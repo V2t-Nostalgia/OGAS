@@ -1,9 +1,14 @@
 .conversation-workspace {
-  grid-template-columns: minmax(220px, .34fr) minmax(0, 1.12fr) minmax(340px, .58fr);
+  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-areas: "campaign conversation" "prompt conversation";
+  gap: 16px;
 }
+.conversation-workspace .campaign-list-panel { grid-area: campaign; }
+.conversation-workspace .conversation-panel { grid-area: conversation; }
+.conversation-workspace .prompt-panel { grid-area: prompt; }
 
 .campaign-list-panel {
-  min-height: 620px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   padding: 16px;
@@ -143,7 +148,7 @@
   flex-direction: column;
   gap: 7px;
   min-height: 120px;
-  max-height: 390px;
+  max-height: 265px;
   overflow-y: auto;
   padding-right: 2px;
   scrollbar-color: rgba(100, 227, 208, .35) rgba(1, 10, 13, .72);
@@ -229,6 +234,7 @@
   min-height: 620px;
   display: flex;
   flex-direction: column;
+  padding: 20px;
 }
 
 .conversation-toolbar {
@@ -264,10 +270,12 @@
 
 .application-chat-shell {
   display: grid;
-  grid-template-columns: minmax(210px, .32fr) minmax(0, 1fr);
+  grid-template-columns: 195px minmax(0, 1fr);
   min-height: 530px;
   border: 1px solid var(--line);
   background: rgba(1, 10, 13, .76);
+  border-radius: 8px;
+  overflow: hidden;
 }
 
 .application-contact-pane {
@@ -478,23 +486,25 @@
 }
 
 .conversation-log {
-  min-height: 360px;
-  height: 470px;
+  min-height: 220px;
+  height: clamp(220px, calc(100dvh - 760px), 560px);
   border-width: 0 0 1px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  border: 1px solid var(--line);
+  border: 0;
+  border-bottom: 1px solid var(--line);
   background:
     linear-gradient(rgba(1, 9, 12, .78), rgba(1, 9, 12, .78)),
     radial-gradient(circle at 80% 20%, rgba(100, 227, 208, .12), transparent 45%);
-  padding: 14px;
+  padding: 20px;
   scrollbar-color: rgba(100, 227, 208, .45) rgba(1, 10, 13, .72);
 }
 
 .conversation-empty {
   color: var(--muted);
   text-align: center;
-  margin: 145px 0 0;
+  margin: 90px 16px;
+  line-height: 1.7;
 }
 
 .conversation-message {
@@ -502,8 +512,9 @@
   margin: 0 0 12px;
   border: 1px solid rgba(95, 196, 181, .18);
   background: rgba(10, 35, 39, .72);
-  padding: 10px 12px;
-  clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+  padding: 13px 15px;
+  border-radius: 8px;
+  font-size: 14px;
 }
 
 .conversation-message.role-user {
@@ -545,7 +556,8 @@
 .conversation-message-heading {
   display: flex;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 12px;
+  flex-wrap: wrap;
   color: var(--teal);
   font-size: 12px;
   margin-bottom: 6px;
@@ -557,7 +569,8 @@
 
 .conversation-message-heading time {
   color: var(--muted);
-  font: 10px Consolas, monospace;
+  font: 11px Consolas, monospace;
+  margin-left: auto;
 }
 
 .conversation-message p {
@@ -568,8 +581,30 @@
 }
 
 .conversation-composer {
-  padding: 10px 12px 0;
+  padding: 14px 16px 0;
 }
+.composer-label { display: block; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+.conversation-composer .button-row { justify-content: space-between; align-items: center; }
+#composer-status { flex: 1 1 180px; font-size: 12px; color: var(--muted); line-height: 1.6; }
+#composer-status[data-state="pending"] { color: var(--amber); }
+#composer-status[data-state="error"] { color: #ffb5b5; }
+#composer-status[data-state="sent"] { color: var(--green); }
+.thread-sync-row { display: flex; gap: 8px; align-items: center; min-height: 32px; padding: 5px 14px; color: var(--muted); font-size: 11px; border-bottom: 1px solid rgba(95,196,181,.12); }
+#conversation-sync-state[data-state="error"] { color: #ffb5b5; }
+.thread-sync-row button { padding: 4px 8px; font-size: 11px; flex-shrink: 0; }
+.new-messages-button { align-self: center; margin: -38px 0 8px; z-index: 1; background: #174644; border-radius: 20px; padding: 7px 15px; font-size: 12px; }
+.audit-message { font-size: 13px; width: 96%; }
+.audit-outcome { font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+.audit-outcome[data-state="error"] { color: #ffc0a0; border-color: rgba(229,170,88,.5); }
+.audit-details { margin-top: 10px; border-top: 1px solid rgba(95,196,181,.15); padding-top: 9px; }
+.audit-details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.audit-details dl { display: grid; grid-template-columns: 85px minmax(0,1fr); gap: 6px 10px; font: 12px/1.5 Consolas, monospace; }
+.audit-details dt { color: var(--muted); }
+.audit-details dd { margin: 0; overflow-wrap: anywhere; }
+.failed-message-recovery { margin: 12px 16px 0; padding: 10px; border: 1px solid rgba(227,109,109,.5); border-radius: 6px; }
+.failed-message-recovery summary { cursor: pointer; color: #ffb5b5; font-size: 12px; }
+.failed-message-recovery pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 13px; }
+.failed-message-recovery button { font-size: 12px; }
 
 .conversation-composer textarea {
   resize: vertical;
@@ -1062,17 +1097,14 @@
 
 @media (max-width: 1250px) and (min-width: 1051px) {
   .conversation-workspace {
-    grid-template-columns: minmax(220px, .34fr) minmax(0, 1fr);
-  }
-
-  .conversation-workspace .prompt-panel {
-    grid-column: 1 / -1;
+    grid-template-columns: 230px minmax(0, 1fr);
   }
 }
 
 @media (max-width: 1050px) {
   .conversation-workspace {
     grid-template-columns: 1fr;
+    grid-template-areas: "conversation" "campaign" "prompt";
   }
 
   .campaign-list-panel {
@@ -1102,8 +1134,9 @@
 
 @media (max-width: 680px) {
   .conversation-toolbar {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .conversation-toolbar button { padding: 9px 6px; font-size: 12px; }
 
   .conversation-message {
     width: 96%;
@@ -1111,7 +1144,17 @@
 
   .conversation-log {
     height: 420px;
+    padding: 12px;
   }
+
+  .conversation-panel { padding: 14px; }
+  .conversation-message { width: 100%; padding: 11px; }
+  .conversation-status-row { flex-wrap: wrap; }
+  .conversation-workspace .panel-heading h2 { font-size: 18px; }
+  .application-thread-heading { flex-wrap: wrap; }
+  .application-thread-hint { font-size: 11px; }
+  .conversation-composer { padding: 12px 10px 0; }
+  .application-contact { min-height: 67px; }
 
   .application-chat-shell {
     grid-template-columns: 1fr;
@@ -1123,7 +1166,9 @@
   }
 
   .application-contact-heading {
-    min-height: 48px;
+    min-height: 38px;
+    display: flex;
+    padding: 7px 10px;
   }
 
   .application-contact-list {

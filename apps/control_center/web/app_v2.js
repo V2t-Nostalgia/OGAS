@@ -1,10 +1,6 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-let captureId = null;
-let calibrationPoint = null;
-let captureAction = "build_building";
-let captureStage = "open";
 let initialized = false;
 let conversationLastId = 0;
 const renderedConversationMessageIds = new Set();
@@ -34,10 +30,78 @@ let catalogActionType = "build_building";
 let catalogSelectionKey = null;
 let renderedStrategyConversationId = null;
 let executionSettingsInitialized = false;
+let executionSettingsSavePending = false;
 let protocolSuitePayload = null;
 let selectedProtocolScenarioId = null;
 let protocolSuiteBusy = false;
 let protocolSuitePollInFlight = false;
+// Server snapshots, editable drafts and requests have separate lifetimes.
+let statusRequestSequence = 0;
+let appliedStatusSequence = 0;
+let campaignRevision = 0;
+let campaignMutationPending = false;
+let conversationGeneration = 0;
+let conversationRequestSequence = 0;
+let appliedConversationSequence = 0;
+let pendingConversationSend = null;
+let visibleComposerKey = null;
+let composerIsComposing = false;
+const conversationDrafts = new Map();
+const composerNotices = new Map();
+const failedConversationSends = new Map();
+let fullDelegationPending = false;
+const fleetPermissionPending = new Set();
+const flowCandidatePending = new Set();
+const serverFormValues = new WeakMap();
+const memoryReadMarkers = new Map();
+
+// Keep a control's draft after blur. Focus alone does not imply dirty state.
+function syncFormValue(element, serverValue, scope = "global") {
+  const value = String(serverValue ?? "");
+  const previous = serverFormValues.get(element);
+  if (!previous || previous.scope !== scope || element.value === previous.value) {
+    element.value = value;
+  }
+  serverFormValues.set(element, {value, scope});
+}
+
+function setText(element, text) {
+  const value = String(text ?? "");
+  if (element.textContent !== value) element.textContent = value;
+}
+
+// Reconcile only direct keyed children. Existing interactive nodes, focus and
+// pointer targets survive polling even when the text beside them changes.
+function keyedRows(parent, items, keyOf, update, keepOrder = false) {
+  const existing = new Map([...parent.children].map((node) => [node.dataset.key, node]));
+  const retained = new Set();
+  let index = 0;
+  for (const item of items) {
+    const key = String(keyOf(item));
+    const node = update(existing.get(key) || null, item);
+    node.dataset.key = key;
+    retained.add(node);
+    if (keepOrder) {
+      if (node.parentNode !== parent) parent.appendChild(node);
+      continue;
+    }
+    if (parent.children[index] !== node) parent.insertBefore(node, parent.children[index] || null);
+    index += 1;
+  }
+  for (const node of [...parent.children]) if (!retained.has(node)) node.remove();
+}
+
+function syncSelectOptions(select, options) {
+  const previous = select.value;
+  keyedRows(select, options, (option) => option.value, (node, option) => {
+    node ||= document.createElement("option");
+    node.value = option.value;
+    setText(node, option.label);
+    node.disabled = Boolean(option.disabled);
+    return node;
+  });
+  if (options.some((option) => option.value === previous)) select.value = previous;
+}
 
 function gameDateFromMonthIndex(value) {
   const index = Number(value);
@@ -45,110 +109,6 @@ function gameDateFromMonthIndex(value) {
   const year = Math.floor(index / 12);
   const month = (index % 12) + 1;
   return year + "." + String(month).padStart(2, "0") + ".01";
-}
-
-const calibrationCopy = {
-  "build_building:open": {
-    label: "川陀建筑入口",
-    target: "建筑命令舱的唯一空槽",
-    prompt: "让川陀保持统一建设控制台基础画面，捕获后选择建筑命令舱的唯一空槽。",
-  },
-  "build_building:command": {
-    label: "川陀建筑载体首项",
-    target: "建设指令中继唯一候选",
-    prompt: "先在游戏内打开川陀建筑列表，捕获后选择唯一的建设指令中继候选。",
-  },
-  "build_district:command": {
-    label: "川陀主区划载体",
-    target: "发电区划",
-    prompt: "让川陀保持统一建设控制台基础画面，捕获后选择发电区划的建造按钮。",
-  },
-  "build_zone:open": {
-    label: "川陀特化入口",
-    target: "控制台的区划特化槽",
-    prompt: "让川陀保持统一建设控制台基础画面，捕获后选择区划特化槽。",
-  },
-  "build_zone:command": {
-    label: "川陀特化载体首项",
-    target: "工程学研究特化唯一候选",
-    prompt: "先在游戏内打开川陀特化列表，捕获后选择唯一的工程学研究特化候选。",
-  },
-  "upgrade_building:open": {
-    label: "川陀升级载体槽",
-    target: "预置升级指令中继所在的建筑槽",
-    prompt: "让川陀保持统一建设控制台基础画面，捕获后选择预置升级指令中继所在的建筑槽。",
-  },
-  "upgrade_building:command": {
-    label: "川陀升级按钮",
-    target: "升级指令中继的升级按钮",
-    prompt: "先在游戏内打开升级指令中继详情，捕获后选择它的升级按钮。",
-  },
-  "replace_building:open": {
-    label: "川陀替换载体槽",
-    target: "预置替换指令中继所在的建筑槽",
-    prompt: "让川陀保持统一建设控制台基础画面，捕获后选择预置替换指令中继所在的建筑槽。",
-  },
-  "replace_building:replace": {
-    label: "川陀替换按钮",
-    target: "建筑详情中的替换按钮",
-    prompt: "先在游戏内打开替换指令中继详情，捕获后选择建筑替换按钮。",
-  },
-  "replace_building:command": {
-    label: "川陀替换载体候选",
-    target: "替换指令中继目标候选",
-    prompt: "先在游戏内打开替换建筑列表，捕获后选择替换指令中继目标候选。",
-  },
-};
-
-function selectedCalibrationAction() {
-  return $("calibration-action").value || "build_building";
-}
-
-function selectedCalibrationStage() {
-  return selectedCalibrationAction() === "build_district"
-    ? "command"
-    : ($("calibration-stage").value || "open");
-}
-
-function selectedCalibrationKey() {
-  return selectedCalibrationAction() + ":" + selectedCalibrationStage();
-}
-
-function updateCalibrationCopy() {
-  const action = selectedCalibrationAction();
-  const stageSelect = $("calibration-stage");
-  const district = action === "build_district";
-  const replacement = action === "replace_building";
-  if (district) stageSelect.value = "command";
-  if (!replacement && stageSelect.value === "replace") {
-    stageSelect.value = district ? "command" : "open";
-  }
-  stageSelect.querySelector('option[value="open"]').disabled = district;
-  stageSelect.querySelector('option[value="replace"]').disabled = !replacement;
-  $("calibration-stage-label").classList.toggle("single-step", district);
-  const actionLabels = {
-    build_building: "建筑（川陀）：建设指令中继",
-    build_district: "主区划（川陀）：发电区划载体",
-    build_zone: "区划特化（川陀）：工程学研究特化唯一载体",
-    upgrade_building: "建筑升级（川陀）：升级指令中继",
-    replace_building: "建筑替换（川陀）：替换指令中继",
-  };
-  for (const option of $("calibration-action").options) {
-    option.textContent = actionLabels[option.value] || option.textContent;
-  }
-  const copy = calibrationCopy[selectedCalibrationKey()];
-  $("calibration-placeholder").textContent = copy.prompt;
-  $("calibration-hint").textContent =
-    "在截图中的" + copy.target + "上单击。该步骤保存独立坐标和局部防误点模板，不调用视觉模型。";
-}
-
-function resetCalibrationCapture() {
-  captureId = null;
-  calibrationPoint = null;
-  const frame = $("calibration-frame");
-  frame.classList.remove("ready", "marked");
-  $("calibration-image").removeAttribute("src");
-  $("commit-button").disabled = true;
 }
 
 const confidence = {
@@ -168,8 +128,16 @@ async function api(path, options = {}) {
     headers: {"Content-Type": "application/json"},
     ...options,
   });
-  const value = await response.json();
-  if (!response.ok) throw new Error(value.error || ("HTTP " + response.status));
+  let value;
+  try {
+    value = await response.json();
+  } catch {
+    throw new Error("HTTP " + response.status + " · 服务返回了无法读取的响应");
+  }
+  if (!response.ok) throw new Error(value?.error || ("HTTP " + response.status));
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("服务返回了无效的数据对象");
+  }
   return value;
 }
 
@@ -545,71 +513,71 @@ function commitSelectedPoolIdentity() {
 
 function renderModelPoolSidebar() {
   const list = $("model-pool-list");
-  list.replaceChildren();
   $("model-pool-count").textContent = modelPools.length;
-  for (const pool of modelPools) {
-    const button = document.createElement("button");
+  keyedRows(list, modelPools, (pool) => pool.pool_id, (existing, pool) => {
+    const button = existing || document.createElement("button");
     button.type = "button";
     button.className = "model-pool-list-item" +
       (pool.pool_id === selectedCatalogPoolId ? " active" : "");
-    const title = document.createElement("strong");
-    title.textContent = pool.display_name;
-    const detail = document.createElement("small");
-    detail.textContent = pool.endpoints.length + " 端点 · " +
-      logicalModels(pool).length + " 模型";
-    button.append(title, detail);
-    button.addEventListener("click", () => {
-      try {
-        if (!$("model-pool-overview").hidden) commitSelectedPoolIdentity();
-        selectedCatalogPoolId = pool.pool_id;
-        showModelPoolOverview();
-      } catch (error) {
-        message(error.message, true);
-      }
-    });
-    list.appendChild(button);
-  }
+    if (!existing) {
+      button.append(document.createElement("strong"), document.createElement("small"));
+      button.addEventListener("click", () => {
+        try {
+          if (!$("model-pool-overview").hidden) commitSelectedPoolIdentity();
+          selectedCatalogPoolId = pool.pool_id;
+          showModelPoolOverview();
+        } catch (error) {
+          message(error.message, true);
+        }
+      });
+    }
+    setText(button.querySelector("strong"), pool.display_name);
+    setText(button.querySelector("small"), pool.endpoints.length + " 端点 · " + logicalModels(pool).length + " 模型");
+    return button;
+  });
 }
 
 function renderCatalogEndpointList(pool) {
   const list = $("catalog-endpoint-list");
-  list.replaceChildren();
   const endpoints = [...(pool?.endpoints || [])].sort(
     (left, right) => Number(left.priority) - Number(right.priority),
   );
   if (!endpoints.length) {
+    list.replaceChildren();
     const empty = document.createElement("div");
     empty.className = "catalog-endpoint-empty";
     empty.textContent = "这个模型池还没有端点。添加第一个供应来源后，Application 才能选择其中的逻辑模型。";
     list.appendChild(empty);
     return;
   }
-  for (const endpoint of endpoints) {
-    const card = document.createElement("button");
+  keyedRows(list, endpoints, (endpoint) => pool.pool_id + ":" + endpoint.endpoint_id, (existing, endpoint) => {
+    const card = existing || document.createElement("button");
     card.type = "button";
     card.className = "catalog-endpoint-card";
     card.dataset.state = endpoint.health?.status || "unknown";
-    const heading = document.createElement("div");
-    heading.className = "catalog-endpoint-card-heading";
-    const title = document.createElement("strong");
-    title.textContent = endpoint.display_name || endpoint.endpoint_id;
-    const priority = document.createElement("span");
-    priority.textContent = "P" + Number(endpoint.priority || 0);
-    heading.append(title, priority);
-    const route = document.createElement("p");
-    route.textContent = endpoint.model_id + " → " + endpoint.model;
-    const status = document.createElement("small");
+    if (!existing) {
+      const heading = document.createElement("div");
+      heading.className = "catalog-endpoint-card-heading";
+      const title = document.createElement("strong");
+      const priority = document.createElement("span");
+      heading.append(title, priority);
+      const route = document.createElement("p");
+      const status = document.createElement("small");
+      const editHint = document.createElement("span");
+      editHint.className = "catalog-endpoint-edit-hint";
+      editHint.textContent = "编辑参数 →";
+      card.append(heading, route, status, editHint);
+      card.addEventListener("click", () => openModelEndpointEditor(endpoint.endpoint_id));
+    }
+    setText(card.querySelector("strong"), endpoint.display_name || endpoint.endpoint_id);
+    setText(card.querySelector(".catalog-endpoint-card-heading span"), "P" + Number(endpoint.priority || 0));
+    setText(card.querySelector("p"), endpoint.model_id + " → " + endpoint.model);
     const health = endpoint.health?.status || "unknown";
-    status.textContent = (endpoint.enabled ? "已启用" : "已停用") + " · " +
-      (endpointHealthLabels[health] || health) + " · " + endpoint.base_url;
-    const editHint = document.createElement("span");
-    editHint.className = "catalog-endpoint-edit-hint";
-    editHint.textContent = "编辑参数 →";
+    setText(card.querySelector("small"), (endpoint.enabled ? "已启用" : "已停用") + " · " +
+      (endpointHealthLabels[health] || health) + " · " + endpoint.base_url);
     card.title = "编辑 " + (endpoint.display_name || endpoint.endpoint_id) + " 的端点参数";
-    card.append(heading, route, status, editHint);
-    card.addEventListener("click", () => openModelEndpointEditor(endpoint.endpoint_id));
-    list.appendChild(card);
-  }
+    return card;
+  });
 }
 
 function updateSelectedPoolHealth(pool) {
@@ -1120,23 +1088,53 @@ function renderStrategy(strategy, conversationId, running = false) {
   $("strategic-emergency-state").textContent = emergency.active
     ? "已启用 · " + (emergency.activated_game_date || "日期未知")
     : "未启用";
-  if (force || emergency.active) {
-    $("strategic-emergency-title").value = emergency.title || "";
-    $("strategic-emergency-directive").value = emergency.directive || "";
-  }
+  syncFormValue($("strategic-emergency-title"), emergency.title, conversationId);
+  syncFormValue($("strategic-emergency-directive"), emergency.directive, conversationId);
   $("save-decade-plan").disabled = running || !strategy?.game_date;
   $("save-next-decade-plan").disabled = running || !decade.renewal_open;
   $("activate-strategic-emergency").disabled = running;
   $("end-strategic-emergency").disabled = running || !emergency.active;
 }
 
+// This page no longer offers the retired screen-click execution route.
+// Read the saved server mode, never an unsaved selector draft, before dispatch.
+function webExecutionModeAvailable() {
+  return latestStatus?.execution_settings?.execution_mode === "session_proxy";
+}
+
+function requireWebExecutionMode() {
+  if (webExecutionModeAvailable()) return true;
+  message("当前保存的执行方式不再由本页面提供入口。请先在执行设置中明确选择并保存会话代理；系统不会自动切换。", true);
+  return false;
+}
+
 function updateExecutionModeVisibility() {
-  const proxyMode = $("execution-mode").value === "session_proxy";
-  $("session-proxy-settings").hidden = !proxyMode;
-  $("carrier-calibration-panel").hidden = proxyMode;
-  $("fixed-click-guard-row").hidden = proxyMode;
-  $("fixed-click-guard-hint").hidden = proxyMode;
-  $("fixed-click-guard-enabled").disabled = proxyMode;
+  // Keep an already-running proxy's status and stop control visible regardless
+  // of a settings draft. Removing a legacy selector must not hide live state.
+  const proxy = latestStatus?.session_proxy || {};
+  $("session-proxy-settings").hidden =
+    $("execution-mode").value !== "session_proxy" &&
+    !webExecutionModeAvailable() && proxy.running !== true;
+  const saved = latestStatus?.execution_settings?.execution_mode;
+  const pendingProxy = $("execution-mode").value === "session_proxy" &&
+    !webExecutionModeAvailable();
+  $("execution-mode-status").textContent = webExecutionModeAvailable()
+    ? "当前保存：会话代理。保存设置不会启动代理或新增授权。"
+    : (saved === "carrier_click"
+      ? "当前保存：旧点击发包。截图校准和屏幕坐标点击入口已移除。"
+      : "当前执行方式未就绪或不受本页面支持。") +
+      (pendingProxy
+        ? "已选择会话代理，尚未保存；保存后后续执行将使用新方式，已有自动建设策略保持原状。"
+        : "未选择新的执行方式；保存其它设置会保留原配置，不会自动切换。");
+  $("execution-mode-status").className = "hint " +
+    (webExecutionModeAvailable() ? "" : "execution-mode-warning");
+}
+
+function updateAutonomyAvailability() {
+  $("autonomy-mode").querySelector('option[value="execute"]').disabled =
+    !webExecutionModeAvailable();
+  $("save-autonomy").disabled = currentJobRunning ||
+    ($("autonomy-mode").value === "execute" && !webExecutionModeAvailable());
 }
 
 function sessionProxyLockMethodLabel(method) {
@@ -1149,80 +1147,68 @@ function sessionProxyLockMethodLabel(method) {
   }[method] || "锁定方式未知";
 }
 
-function renderSessionProxyFlowCandidates(
-  proxy,
-  flowCandidates,
-) {
+function renderSessionProxyFlowCandidates(proxy, flowCandidates) {
   const panel = $("session-proxy-flow-candidates");
   const list = $("session-proxy-flow-candidate-list");
-  list.replaceChildren();
-  panel.hidden = proxy.running !== true || Boolean(proxy.flow) ||
-    flowCandidates.length === 0;
+  panel.hidden = proxy.running !== true || Boolean(proxy.flow) || flowCandidates.length === 0;
   if (panel.hidden) return;
-
   const candidates = [...flowCandidates].sort((left, right) => {
-    const leftRank = Number(left.bidirectional === true) * 2 +
-      Number(left.reliable_observed === true);
-    const rightRank = Number(right.bidirectional === true) * 2 +
-      Number(right.reliable_observed === true);
-    return rightRank - leftRank;
+    const rank = (item) => Number(item.bidirectional === true) * 2 + Number(item.reliable_observed === true);
+    return rank(right) - rank(left);
   });
-  for (const candidate of candidates) {
-    const row = document.createElement("article");
+  keyedRows(list, candidates, (candidate) => candidate.candidate_id, (existing, candidate) => {
+    const row = existing || document.createElement("article");
+    row._candidate = candidate;
     row.className = "proxy-flow-candidate";
-    const identity = document.createElement("div");
-    const tuple = document.createElement("strong");
-    tuple.textContent = (candidate.local_ip || "--") + ":" +
-      (candidate.local_port || "--") + " ↔ " +
-      (candidate.host_ip || "--") + ":" + (candidate.host_port || "--");
-    const detail = document.createElement("small");
-    const reliableCount = Number(candidate.reliable_outbound_packets || 0) +
-      Number(candidate.reliable_inbound_packets || 0);
-    detail.textContent = (candidate.route || "未知路径") +
-      " · 帧 出/入 " + Number(candidate.outbound_packets || 0) + "/" +
-      Number(candidate.inbound_packets || 0) +
-      " · 可靠帧 " + reliableCount +
-      " · 最近 " + Number(candidate.last_seen_age_seconds || 0).toFixed(1) + " 秒";
-    identity.append(tuple, detail);
-
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = candidate.reliable_observed === true
-      ? "确认并锁定"
-      : "确认并强制锁定";
-    button.disabled = proxy.manual_flow_lock_pending === true;
-    button.title = "玩家可直接锁定任意已观察候选；方向、可靠帧和时间不构成限制";
-    button.addEventListener("click", async () => {
-      const markerWarning = candidate.reliable_observed === true
-        ? "该候选已观察到 Stellaris 可靠帧。"
-        : "该候选尚未观察到可靠帧；这将绕过自动可靠帧门槛。";
-      if (!window.confirm(
-        "确认把以下四元组锁定为本局游戏流量？\n\n" +
-        tuple.textContent + "\n" + markerWarning +
-        "\n\n选错流可能导致命令失败或多人同步异常。",
-      )) return;
-      try {
-        await post("/api/session-proxy/flow/lock", {
-          candidate_id: candidate.candidate_id,
-          player_confirmed: true,
-        });
-        message("人工锁定请求已发送；代理将在下一帧切换到该流。 ");
-        await refresh();
-      } catch (error) {
-        message(error.message, true);
-        await refresh();
-      }
-    });
-    row.append(identity, button);
-    list.append(row);
-  }
+    if (!existing) {
+      const identity = document.createElement("div");
+      identity.append(document.createElement("strong"), document.createElement("small"));
+      const button = document.createElement("button");
+      button.type = "button";
+      button.title = "玩家可直接锁定任意已观察候选；方向、可靠帧和时间不构成限制";
+      button.addEventListener("click", async () => {
+        const current = row._candidate;
+        if (flowCandidatePending.has(current.candidate_id)) return;
+        const markerWarning = current.reliable_observed === true
+          ? "该候选已观察到 Stellaris 可靠帧。"
+          : "该候选尚未观察到可靠帧；这将绕过自动可靠帧门槛。";
+        if (!window.confirm(
+          "确认把以下四元组锁定为本局游戏流量？\n\n" +
+          row.querySelector("strong").textContent + "\n" + markerWarning +
+          "\n\n选错流可能导致命令失败或多人同步异常。",
+        )) return;
+        flowCandidatePending.add(current.candidate_id);
+        button.disabled = true;
+        try {
+          await post("/api/session-proxy/flow/lock", {
+            candidate_id: current.candidate_id,
+            player_confirmed: true,
+          });
+          message("人工锁定请求已发送；代理将在下一帧切换到该流。 ");
+        } catch (error) {
+          message(error.message, true);
+        } finally {
+          flowCandidatePending.delete(current.candidate_id);
+          await refresh();
+        }
+      });
+      row.append(identity, button);
+    }
+    setText(row.querySelector("strong"), (candidate.local_ip || "--") + ":" +
+      (candidate.local_port || "--") + " ↔ " + (candidate.host_ip || "--") + ":" + (candidate.host_port || "--"));
+    const reliableCount = Number(candidate.reliable_outbound_packets || 0) + Number(candidate.reliable_inbound_packets || 0);
+    setText(row.querySelector("small"), (candidate.route || "未知路径") +
+      " · 帧 出/入 " + Number(candidate.outbound_packets || 0) + "/" + Number(candidate.inbound_packets || 0) +
+      " · 可靠帧 " + reliableCount + " · 最近 " + Number(candidate.last_seen_age_seconds || 0).toFixed(1) + " 秒");
+    const button = row.querySelector("button");
+    setText(button, candidate.reliable_observed === true ? "确认并锁定" : "确认并强制锁定");
+    button.disabled = proxy.manual_flow_lock_pending === true || flowCandidatePending.has(candidate.candidate_id);
+    return row;
+  }, true);
 }
 
 function renderExecutionSettings(settings, proxy = {}, running = false) {
   if (!executionSettingsInitialized) {
-    $("execution-mode").value = settings.execution_mode || "session_proxy";
-    $("fixed-click-guard-enabled").checked =
-      settings.fixed_click_guard_enabled !== false;
     $("maximum-source-save-lag-versions").value =
       settings.maximum_source_save_lag_versions ?? 2;
     $("fresh-save-seconds").value =
@@ -1292,6 +1278,9 @@ function renderExecutionSettings(settings, proxy = {}, running = false) {
     updateExecutionModeVisibility();
     executionSettingsInitialized = true;
   }
+  syncFormValue($("execution-mode"),
+    settings.execution_mode === "session_proxy" ? "session_proxy" : "");
+  updateExecutionModeVisibility();
   const pending = Number(settings.pending_confirmation_count || 0);
   $("pending-confirmation-state").textContent = pending
     ? pending + " 项等待存档核验"
@@ -1300,7 +1289,7 @@ function renderExecutionSettings(settings, proxy = {}, running = false) {
     "status-tag " + (pending ? "warn" : "good");
   const protocolSuiteActive =
     protocolSuitePayload?.state?.live_active === true;
-  $("save-execution-settings").disabled = running || protocolSuiteActive;
+  $("save-execution-settings").disabled = running || protocolSuiteActive || executionSettingsSavePending;
   const proxyRunning = proxy.running === true;
   const flow = proxy.flow || {};
   const flowCandidates = Array.isArray(proxy.flow_candidates)
@@ -1350,7 +1339,7 @@ function renderExecutionSettings(settings, proxy = {}, running = false) {
     flowCandidates,
   );
   $("start-session-proxy").disabled =
-    running || proxyRunning || protocolSuiteActive;
+    running || proxyRunning || protocolSuiteActive || !webExecutionModeAvailable();
   $("stop-session-proxy").disabled =
     running || !proxyRunning || protocolSuiteActive;
   $("open-protocol-suite").disabled = running;
@@ -1358,33 +1347,35 @@ function renderExecutionSettings(settings, proxy = {}, running = false) {
 
 function renderFleetState(fleetState = {}, running = false) {
   const list = $("fleet-permission-list");
-  list.replaceChildren();
   const fleets = Array.isArray(fleetState.fleets) ? fleetState.fleets : [];
   const fullDelegation = fleetState.full_delegation === true;
   const fullDelegationInput = $("fleet-full-delegation");
-  fullDelegationInput.checked = fullDelegation;
-  fullDelegationInput.disabled = running;
+  if (!fullDelegationPending) fullDelegationInput.checked = fullDelegation;
+  fullDelegationInput.disabled = running || fullDelegationPending;
   $("fleet-summary-state").textContent = fleetState.available
     ? fleets.length + " 支 · 总军力 " + Math.round(Number(fleetState.total_military_power || 0))
     : "等待存档";
   $("fleet-summary-state").className =
     "status-tag " + (fleetState.available ? "good" : "warn");
   if (!fleetState.available) {
+    list.replaceChildren();
     const empty = document.createElement("p");
     empty.className = "hint";
     empty.textContent = fleetState.error || "尚未读取到玩家舰队。";
     list.append(empty);
     return;
   }
-  for (const fleet of fleets) {
-    const row = document.createElement("article");
+  keyedRows(list, fleets, (fleet) => activeConversationId + ":" + fleet.fleet_id, (existing, fleet) => {
+    const row = existing || document.createElement("article");
+    const pendingKey = activeConversationId + ":" + fleet.fleet_id;
+    const pending = fleetPermissionPending.has(pendingKey);
     row.className = "fleet-permission-row";
-    const identity = document.createElement("div");
+    const identity = row.querySelector(".fleet-identity") || document.createElement("div");
     identity.className = "fleet-identity";
-    const title = document.createElement("strong");
+    const title = identity.querySelector("strong") || document.createElement("strong");
     title.textContent = fleet.display_name_hint || fleet.name_key ||
       ("Fleet " + fleet.fleet_id);
-    const detail = document.createElement("small");
+    const detail = identity.querySelector("small") || document.createElement("small");
     const availability = fleet.civilian_role
       ? fleet.civilian_availability
       : (fleet.ship_class === "shipclass_transport"
@@ -1408,8 +1399,8 @@ function renderFleetState(fleetState = {}, running = false) {
       Math.round(Number(fleet.military_power || 0)) + " · " +
       (availability || "UNKNOWN") + orderState +
       " · 可调用 " + (callableLabels.join("/") || "无");
-    identity.append(title, detail);
-    const controls = document.createElement("div");
+    if (!existing) identity.append(title, detail);
+    const controls = row.querySelector(".fleet-permission-controls") || document.createElement("div");
     controls.className = "fleet-permission-controls";
     for (const [field, labelText] of [
       ["allow_move", "移动"],
@@ -1422,11 +1413,12 @@ function renderFleetState(fleetState = {}, running = false) {
       ["allow_bombardment", "轨道轰炸"],
       ["allow_land_armies", "陆军登陆"],
     ]) {
-      const label = document.createElement("label");
+      const previousInput = controls.querySelector('[data-permission="' + field + '"]');
+      const label = previousInput?.parentElement || document.createElement("label");
       label.className = "check-line";
-      const input = document.createElement("input");
+      const input = previousInput || document.createElement("input");
       input.type = "checkbox";
-      input.checked = fleet.permission?.[field] === true;
+      if (!pending) input.checked = fleet.permission?.[field] === true;
       const supported = {
         allow_move: fleet.d32c_move_verified_family === true,
         allow_attack: fleet.attack_verified_family === true,
@@ -1441,7 +1433,8 @@ function renderFleetState(fleetState = {}, running = false) {
       }[field] === true;
       const hasFleetTemplate = fleet.fleet_template_id !== null &&
         fleet.fleet_template_id !== undefined;
-      input.disabled = running || fullDelegation || !supported;
+      input.disabled = running || fullDelegation || !supported || pending;
+      input.title = "";
       if (fullDelegation) {
         input.title = "当前由舰队全权托管统一授权";
       }
@@ -1450,54 +1443,68 @@ function renderFleetState(fleetState = {}, running = false) {
       } else if (!supported && !fullDelegation) {
         input.title = "该船队不属于此操作当前已验证的命令族";
       }
-      input.addEventListener("change", async () => {
-        const moveInput = controls.querySelector('[data-permission="allow_move"]');
-        const attackInput = controls.querySelector('[data-permission="allow_attack"]');
-        const reinforceInput = controls.querySelector('[data-permission="allow_reinforce"]');
-        const repairInput = controls.querySelector('[data-permission="allow_repair"]');
-        const upgradeInput = controls.querySelector('[data-permission="allow_upgrade"]');
-        const automationInput = controls.querySelector('[data-permission="allow_automation"]');
-        const buildStarbaseInput = controls.querySelector('[data-permission="allow_build_starbase"]');
-        const bombardmentInput = controls.querySelector('[data-permission="allow_bombardment"]');
-        const landingInput = controls.querySelector('[data-permission="allow_land_armies"]');
-        try {
-          await post("/api/fleet-permission", {
-            fleet_id: fleet.fleet_id,
-            allow_move: moveInput.checked,
-            allow_attack: attackInput.checked,
-            allow_reinforce: reinforceInput.checked,
-            allow_repair: repairInput.checked,
-            allow_upgrade: upgradeInput.checked,
-            allow_automation: automationInput.checked,
-            allow_build_starbase: buildStarbaseInput.checked,
-            allow_bombardment: bombardmentInput.checked,
-            allow_land_armies: landingInput.checked,
-          });
-          message("舰队 " + fleet.fleet_id + " 的调用权限已保存");
-          await refresh();
-        } catch (error) {
-          message(error.message, true);
-          await refresh();
-        }
-      });
-      input.dataset.permission = field;
-      label.append(input, document.createTextNode(labelText));
-      controls.append(label);
+      if (!previousInput) {
+        input.addEventListener("change", async () => {
+          if (fleetPermissionPending.has(pendingKey)) return;
+          fleetPermissionPending.add(pendingKey);
+          controls.querySelectorAll("input").forEach((control) => { control.disabled = true; });
+          row.dataset.pending = "true";
+          const moveInput = controls.querySelector('[data-permission="allow_move"]');
+          const attackInput = controls.querySelector('[data-permission="allow_attack"]');
+          const reinforceInput = controls.querySelector('[data-permission="allow_reinforce"]');
+          const repairInput = controls.querySelector('[data-permission="allow_repair"]');
+          const upgradeInput = controls.querySelector('[data-permission="allow_upgrade"]');
+          const automationInput = controls.querySelector('[data-permission="allow_automation"]');
+          const buildStarbaseInput = controls.querySelector('[data-permission="allow_build_starbase"]');
+          const bombardmentInput = controls.querySelector('[data-permission="allow_bombardment"]');
+          const landingInput = controls.querySelector('[data-permission="allow_land_armies"]');
+          try {
+            await post("/api/fleet-permission", {
+              fleet_id: fleet.fleet_id,
+              allow_move: moveInput.checked,
+              allow_attack: attackInput.checked,
+              allow_reinforce: reinforceInput.checked,
+              allow_repair: repairInput.checked,
+              allow_upgrade: upgradeInput.checked,
+              allow_automation: automationInput.checked,
+              allow_build_starbase: buildStarbaseInput.checked,
+              allow_bombardment: bombardmentInput.checked,
+              allow_land_armies: landingInput.checked,
+            });
+            message("舰队 " + fleet.fleet_id + " 的调用权限已保存");
+          } catch (error) {
+            message(error.message, true);
+          } finally {
+            fleetPermissionPending.delete(pendingKey);
+            row.dataset.pending = "false";
+            renderFleetState(latestStatus?.fleet_state || {}, currentJobRunning);
+            await refresh();
+          }
+        });
+        input.dataset.permission = field;
+        label.append(input, document.createTextNode(labelText));
+        controls.append(label);
+      }
     }
-    row.append(identity, controls);
-    list.append(row);
-  }
+    if (!existing) row.append(identity, controls);
+    row.dataset.pending = String(pending);
+    return row;
+  });
 }
 
 $("fleet-full-delegation").addEventListener("change", async (event) => {
   const input = event.currentTarget;
+  if (fullDelegationPending) return;
+  fullDelegationPending = true;
   input.disabled = true;
   try {
     await post("/api/fleet-full-delegation", {enabled: input.checked});
     message(input.checked ? "舰队全权托管已开启" : "舰队全权托管已关闭");
-    await refresh();
   } catch (error) {
     message(error.message, true);
+  } finally {
+    fullDelegationPending = false;
+    renderFleetState(latestStatus?.fleet_state || {}, currentJobRunning);
     await refresh();
   }
 });
@@ -1527,15 +1534,27 @@ function openCampaignEditor(mode, item = null) {
 }
 
 async function switchCampaignConversation(conversationId) {
-  if (!conversationId || conversationId === activeConversationId) return;
-  const value = await post("/api/conversations/switch", {
-    conversation_id: conversationId,
-  });
-  renderCampaignCatalog(value, false);
-  loadedConversationId = null;
-  loadedConversationApplicationId = null;
-  await Promise.all([loadConversation(true), refresh()]);
-  message("已切换战役会话");
+  if (!conversationId || conversationId === activeConversationId ||
+      campaignMutationPending || pendingConversationSend) return;
+  campaignMutationPending = true;
+  campaignRevision += 1;
+  conversationGeneration += 1;
+  renderCampaignCatalog(campaignCatalog);
+  renderComposerState();
+  try {
+    const value = await post("/api/conversations/switch", {
+      conversation_id: conversationId,
+    });
+    renderCampaignCatalog(value);
+    message("已切换战役会话");
+  } finally {
+    campaignMutationPending = false;
+    campaignRevision += 1;
+    renderCampaignCatalog(campaignCatalog);
+    renderComposerState();
+    await refresh();
+    await loadConversation();
+  }
 }
 
 function campaignBadge(item) {
@@ -1548,7 +1567,12 @@ function campaignBadge(item) {
 function renderCampaignCatalog(catalog, running = currentJobRunning) {
   if (!catalog) return;
   campaignCatalog = catalog;
+  const previousConversationId = activeConversationId;
   activeConversationId = catalog.active_conversation_id || null;
+  if (previousConversationId !== activeConversationId) {
+    resetConversationView();
+    syncComposerContext();
+  }
   const allConversations = catalog.conversations || [];
   const conversations = $("show-archived-campaigns").checked
     ? allConversations
@@ -1577,104 +1601,127 @@ function renderCampaignCatalog(catalog, running = currentJobRunning) {
     binding.message || "每局游戏使用独立的上下文、规划与审计记录。";
 
   const bindingTarget = $("campaign-binding-target");
-  bindingTarget.replaceChildren();
-  const unboundOption = document.createElement("option");
-  unboundOption.value = "";
-  unboundOption.textContent = "暂不绑定任何会话";
-  bindingTarget.appendChild(unboundOption);
-  for (const item of allConversations.filter((entry) => !entry.archived)) {
-    const option = document.createElement("option");
-    option.value = item.conversation_id;
-    option.textContent =
-      item.title +
-      (item.campaign_label
-        ? " · 当前绑定 " + item.campaign_label
-        : " · 未绑定");
-    bindingTarget.appendChild(option);
+  const bindingDraft = bindingTarget.value;
+  const previousBinding = serverFormValues.get(bindingTarget);
+  const bindingOptions = [
+    {value: "", label: "暂不绑定任何会话"},
+    ...allConversations.filter((item) => !item.archived).map((item) => ({
+      value: item.conversation_id,
+      label: item.title + (item.campaign_label ? " · 当前绑定 " + item.campaign_label : " · 未绑定"),
+    })),
+  ];
+  const unavailableDraft = previousBinding && bindingDraft !== previousBinding.value &&
+    !bindingOptions.some((option) => option.value === bindingDraft);
+  if (unavailableDraft) {
+    bindingOptions.push({value: bindingDraft, label: "原先选择的会话已不可用 · 请重新选择", disabled: true});
+    $("campaign-binding-message").textContent = "原先选择的绑定会话已不可用。请重新选择后再应用绑定。";
   }
-  bindingTarget.value = binding.current_bound_conversation_id || "";
+  bindingTarget.dataset.unavailable = String(Boolean(unavailableDraft));
+  syncSelectOptions(bindingTarget, bindingOptions);
+  syncFormValue(bindingTarget, binding.current_bound_conversation_id || "");
+  const busy = running || campaignMutationPending || Boolean(pendingConversationSend);
   bindingTarget.disabled =
-    running || binding.state === "no_current_save";
+    busy || binding.state === "no_current_save";
 
   const applyBinding = $("apply-campaign-binding");
   applyBinding.disabled =
-    running ||
+    busy ||
+    unavailableDraft ||
     binding.state === "no_current_save" ||
     (binding.current_bound_conversation_id || "") === bindingTarget.value;
   const openBound = $("open-bound-campaign");
   openBound.hidden =
     !binding.current_bound_conversation_id ||
     binding.current_bound_conversation_id === activeConversationId;
-  openBound.disabled = running;
+  openBound.disabled = busy;
 
   const list = $("campaign-list");
-  $("new-campaign").disabled = running;
-  $("show-archived-campaigns").disabled = running;
-  list.replaceChildren();
-  for (const item of conversations) {
-    const card = document.createElement("article");
+  $("new-campaign").disabled = busy;
+  $("campaign-editor-save").disabled = busy;
+  $("show-archived-campaigns").disabled = busy;
+  keyedRows(list, conversations, (item) => item.conversation_id, (existing, item) => {
+    const card = existing || document.createElement("article");
+    card._campaign = item;
     card.className = "campaign-card";
     if (item.active) card.classList.add("active");
     if (item.archived) card.classList.add("archived");
     card.dataset.conversationId = item.conversation_id;
-    if (!item.active && !item.archived) {
+    card.setAttribute("aria-current", item.active ? "true" : "false");
+    card.tabIndex = item.archived ? -1 : 0;
+    card.setAttribute("aria-label", "战役会话：" + (item.title || "未命名战役"));
+    card.setAttribute("aria-disabled", String(busy || item.archived));
+    if (!existing) {
+      card.addEventListener("keydown", (event) => {
+        if (event.target !== card || !["Enter", " "].includes(event.key)) return;
+        event.preventDefault();
+        card.click();
+      });
       card.addEventListener("click", () => {
-        switchCampaignConversation(item.conversation_id)
+        const current = card._campaign;
+        if (current.active || current.archived || currentJobRunning) return;
+        switchCampaignConversation(current.conversation_id)
           .catch((error) => message(error.message, true));
       });
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "campaign-card-title";
+      const title = document.createElement("strong");
+      const badge = document.createElement("span");
+      badge.className = "campaign-card-badge";
+      titleRow.append(title, badge);
+
+      const metadata = document.createElement("div");
+      metadata.className = "campaign-card-meta";
+
+      const actions = document.createElement("div");
+      actions.className = "campaign-card-actions";
+      const rename = document.createElement("button");
+      rename.type = "button";
+      rename.textContent = "重命名";
+      rename.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openCampaignEditor("rename", card._campaign);
+      });
+      const archive = document.createElement("button");
+      archive.type = "button";
+      archive.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        const item = card._campaign;
+        if (campaignMutationPending || pendingConversationSend) return;
+        campaignMutationPending = true;
+        campaignRevision += 1;
+        conversationGeneration += 1;
+        renderCampaignCatalog(campaignCatalog);
+        try {
+          const value = await post("/api/conversations/archive", {
+            conversation_id: item.conversation_id,
+            archived: !item.archived,
+          });
+          renderCampaignCatalog(value);
+          message(item.archived ? "战役会话已恢复" : "战役会话已归档");
+        } catch (error) {
+          message(error.message, true);
+        } finally {
+          campaignMutationPending = false;
+          campaignRevision += 1;
+          renderCampaignCatalog(campaignCatalog);
+          await refresh();
+          await loadConversation();
+        }
+      });
+      actions.append(rename, archive);
+      card.append(titleRow, metadata, actions);
     }
-
-    const titleRow = document.createElement("div");
-    titleRow.className = "campaign-card-title";
-    const title = document.createElement("strong");
-    title.textContent = item.title || "未命名战役";
-    const badge = document.createElement("span");
-    badge.className = "campaign-card-badge";
-    badge.textContent = campaignBadge(item);
-    titleRow.append(title, badge);
-
-    const metadata = document.createElement("div");
-    metadata.className = "campaign-card-meta";
-    const gameDate = item.last_game_date || "日期未知";
-    const campaignLabel = item.campaign_label || "未绑定存档";
-    metadata.textContent =
-      campaignLabel + " · " + gameDate + " · " +
-      (item.stored_messages || 0) + " 条记录";
-
-    const actions = document.createElement("div");
-    actions.className = "campaign-card-actions";
-    const rename = document.createElement("button");
-    rename.type = "button";
-    rename.textContent = "重命名";
-    rename.disabled = running;
-    rename.addEventListener("click", (event) => {
-      event.stopPropagation();
-      openCampaignEditor("rename", item);
-    });
-    const archive = document.createElement("button");
-    archive.type = "button";
-    archive.textContent = item.archived ? "恢复" : "归档";
-    archive.disabled = running;
-    archive.addEventListener("click", async (event) => {
-      event.stopPropagation();
-      try {
-        const value = await post("/api/conversations/archive", {
-          conversation_id: item.conversation_id,
-          archived: !item.archived,
-        });
-        renderCampaignCatalog(value, false);
-        loadedConversationId = null;
-        loadedConversationApplicationId = null;
-        await Promise.all([loadConversation(true), refresh()]);
-        message(item.archived ? "战役会话已恢复" : "战役会话已归档");
-      } catch (error) {
-        message(error.message, true);
-      }
-    });
-    actions.append(rename, archive);
-    card.append(titleRow, metadata, actions);
-    list.appendChild(card);
-  }
+    setText(card.querySelector(".campaign-card-title strong"), item.title || "未命名战役");
+    setText(card.querySelector(".campaign-card-badge"), campaignBadge(item));
+    setText(card.querySelector(".campaign-card-meta"),
+      (item.campaign_label || "未绑定存档") + " · " + (item.last_game_date || "日期未知") +
+      " · " + (item.stored_messages || 0) + " 条记录");
+    const buttons = card.querySelectorAll("button");
+    buttons.forEach((button) => { button.disabled = busy; });
+    setText(buttons[1], item.archived ? "恢复" : "归档");
+    return card;
+  });
 
   if (!conversations.length) {
     const empty = document.createElement("p");
@@ -1685,14 +1732,19 @@ function renderCampaignCatalog(catalog, running = currentJobRunning) {
 }
 
 async function loadCampaignCatalog() {
+  const revision = campaignRevision;
   const includeArchived = $("show-archived-campaigns").checked ? "1" : "0";
   const value = await api(
     "/api/conversations?include_archived=" + includeArchived,
   );
-  renderCampaignCatalog(value, currentJobRunning);
+  if (revision === campaignRevision && !campaignMutationPending) {
+    renderCampaignCatalog(value, currentJobRunning);
+  }
 }
 
 async function applyCurrentCampaignBinding() {
+  if (campaignMutationPending || pendingConversationSend ||
+      $("campaign-binding-target").dataset.unavailable === "true") return;
   const binding = campaignCatalog?.binding || {};
   const selectedId = $("campaign-binding-target").value || null;
   const conversations = campaignCatalog?.conversations || [];
@@ -1726,12 +1778,23 @@ async function applyCurrentCampaignBinding() {
   ) {
     return;
   }
-  const value = await post("/api/conversations/bind-current", {
-    conversation_id: selectedId,
-  });
-  renderCampaignCatalog(value, false);
-  await refresh();
-  message("当前存档的会话绑定已更新；当前打开会话未自动切换");
+  campaignMutationPending = true;
+  campaignRevision += 1;
+  renderCampaignCatalog(campaignCatalog);
+  renderComposerState();
+  try {
+    const value = await post("/api/conversations/bind-current", {
+      conversation_id: selectedId,
+    });
+    renderCampaignCatalog(value);
+    message("当前存档的会话绑定已更新；当前打开会话未自动切换");
+  } finally {
+    campaignMutationPending = false;
+    campaignRevision += 1;
+    renderCampaignCatalog(campaignCatalog);
+    renderComposerState();
+    await refresh();
+  }
 }
 
 const roleLabels = {
@@ -1787,21 +1850,11 @@ function renderConstructionCatalog(catalog, manifest) {
   const group = catalogGroup(catalog, catalogActionType) ||
     catalog.groups?.[0];
   if (!group) return;
-  const carrier = group.carrier || {};
-  const calibration = carrier.calibration || {};
-  $("catalog-carrier-source").textContent =
-    (carrier.planet_name_zh || "川陀") + " · " +
-    (carrier.source_label_zh || carrier.command || "--");
-  $("catalog-carrier-route").textContent =
-    (carrier.source_position_zh || "固定载体") + " · " +
-    (calibration.calibrated_step_count || 0) + "/" +
-    (calibration.required_step_count || carrier.navigation_step_count || 1) +
-    " 步已校准";
-  $("catalog-ready-state").textContent = carrier.sequence_ready
-    ? "载体序列已就绪"
-    : "载体序列未完成";
-  $("catalog-ready-state").className =
-    "status-tag " + (carrier.sequence_ready ? "good" : "warn");
+  const candidateCount = (group.entries || []).reduce((count, entry) =>
+    count + (entry.enabled && entry.planner_enabled ? Number(entry.legal_candidate_count || 0) : 0), 0);
+  $("catalog-candidate-count").textContent = candidateCount + " 个合法落点";
+  $("catalog-ready-state").textContent = candidateCount ? "候选可用" : "暂无可用候选";
+  $("catalog-ready-state").className = "status-tag " + (candidateCount ? "good" : "warn");
 
   const selectedEntry = (selectedGroup?.entries || []).find(
     (item) => item.selected,
@@ -1861,16 +1914,13 @@ function renderAutonomy(status) {
   const mode = autonomy.mode || "paused";
   const labels = {
     paused: "自动巡检已暂停",
-    advisory: "自主分析 · 不自动点击",
+    advisory: "自主分析 · 不自动执行",
     execute: "自主建设已启用",
   };
-  if (document.activeElement !== $("autonomy-mode")) {
-    $("autonomy-mode").value = mode;
-  }
+  syncFormValue($("autonomy-mode"), mode, activeConversationId);
+  updateAutonomyAvailability();
   const interval = String(status.save_ingest?.review_interval_months || 1);
-  if (document.activeElement !== $("save-review-interval")) {
-    $("save-review-interval").value = interval;
-  }
+  syncFormValue($("save-review-interval"), interval, activeConversationId);
   $("autonomy-state").textContent = labels[mode] || mode;
   $("autonomy-state").className =
     "status-tag " + (mode === "execute" ? "good" : (mode === "advisory" ? "warn" : ""));
@@ -1880,19 +1930,15 @@ function renderConversationApplicationSelector(model, running) {
   const select = $("conversation-application");
   const routes = model?.application_agents || [];
   const previous = selectedConversationApplicationId || select.value;
-  select.replaceChildren();
-  for (const route of routes) {
-    const option = document.createElement("option");
-    option.value = route.application_id;
+  syncSelectOptions(select, routes.map((route) => {
     const suffixes = [];
     if (route.binding_mode === "inherited") suffixes.push("沿用经济模型");
     if (!route.tools_enabled) suffixes.push("功能未启用");
     if (!route.conversation_supported) suffixes.push("模型不支持工具");
-    option.textContent = route.display_name +
-      (suffixes.length ? " · " + suffixes.join(" · ") : "");
-    option.disabled = !route.tools_enabled || !route.conversation_supported;
-    select.appendChild(option);
-  }
+    return {value: route.application_id, label: route.display_name +
+      (suffixes.length ? " · " + suffixes.join(" · ") : ""),
+    disabled: !route.tools_enabled || !route.conversation_supported};
+  }));
   const preferred = routes.find(
     (route) => route.application_id === previous,
   );
@@ -1901,6 +1947,8 @@ function renderConversationApplicationSelector(model, running) {
   ) || routes.find((route) => route.tools_enabled && route.conversation_supported);
   selectedConversationApplicationId =
     preferred?.application_id || fallback?.application_id || "economy_governance";
+  if (previous !== selectedConversationApplicationId) resetConversationView();
+  syncComposerContext();
   select.value = selectedConversationApplicationId;
   select.disabled = running || !routes.length;
   const selected = routes.find(
@@ -1919,13 +1967,24 @@ function updateConversationActionAvailability(selected) {
   const executionAllowed = Boolean(
     latestStatus?.campaign_binding?.execution_allowed,
   );
-  $("send-message").disabled = currentJobRunning || !available;
+  const retiredEconomyRoute = selectedConversationApplicationId === "economy_governance" &&
+    !webExecutionModeAvailable();
+  $("send-message").disabled = currentJobRunning || !available || retiredEconomyRoute ||
+    !activeConversationId || Boolean(pendingConversationSend) || campaignMutationPending;
+  $("send-message").title = retiredEconomyRoute
+    ? "经济聊天可能执行动作；请先明确选择并保存当前页面支持的执行方式。" : "";
+  $("send-message").textContent = pendingConversationSend ? "正在发送…" : "发送";
   $("review-button").disabled =
-    currentJobRunning || !executionAllowed || !available;
+    currentJobRunning || !executionAllowed || !available ||
+    (retiredEconomyRoute && latestStatus?.autonomy?.mode === "execute");
 }
 
 function renderStatus(status) {
   latestStatus = status;
+  $("legacy-execution-notice").hidden = webExecutionModeAvailable();
+  $("legacy-execution-title").textContent = status.execution_settings?.execution_mode === "carrier_click"
+    ? "旧点击发包入口已移除，现有配置尚未迁移"
+    : "当前执行方式未就绪或不受本页面支持";
   const network = status.network || {};
   const bridgeClient = status.save_ingest?.client || {};
   const bridgeReady = Boolean(
@@ -2006,8 +2065,8 @@ function renderStatus(status) {
   $("host-bridge-state").textContent = saveClient.connected
     ? (saveClient.host_executor_ready
       ? "READY · 房主入站 WinDivert 可用"
-      : "客户端过旧或未以管理员身份运行 · 禁止载体点击")
-    : "未连接 · 禁止载体点击";
+      : "客户端过旧或未以管理员身份运行 · 房主执行桥未就绪")
+    : "未连接 · 房主执行桥未就绪";
   $("save-campaign").textContent =
     save.campaign_label || lastUpload.campaign_label || saveClient.campaign_label || "--";
   renderResource(snapshot, "energy", "energy");
@@ -2050,29 +2109,17 @@ function renderStatus(status) {
   }
   updateConversationActionAvailability(selectedConversationRoute);
   $("plan-button").disabled = running || !executionAllowed;
-  $("execute-button").disabled = running || !executionAllowed ||
+  $("execute-button").disabled = running || !executionAllowed || !webExecutionModeAvailable() ||
     !run.manifest || manifest.action?.type === "noop";
   const emergencyStopRequested = Boolean(status.emergency_stop_requested);
   $("stop-button").disabled = emergencyStopRequested;
-  $("clear-stop-button").disabled = running || !emergencyStopRequested;
+  $("clear-stop-button").disabled = running || !emergencyStopRequested || !webExecutionModeAvailable();
   $("execution-interlock-state").textContent = emergencyStopRequested
     ? "紧急停止已锁定"
     : "执行锁未启用";
   $("execution-interlock-state").className =
     "status-tag " + (emergencyStopRequested ? "bad" : "good");
 
-  const calibrationAction = selectedCalibrationAction();
-  const calibrationStage = selectedCalibrationStage();
-  const actionCalibration = status.calibration_steps?.[calibrationAction] || {};
-  const calibration = actionCalibration.steps?.[calibrationStage]?.profile;
-  $("calibration-state").textContent = calibration
-    ? "此步已校准 · " +
-      (actionCalibration.calibrated_step_count || 0) + "/" +
-      (actionCalibration.required_step_count || 1)
-    : "此步未校准";
-  $("calibration-state").className =
-    "status-tag " + (calibration ? "good" : "warn");
-  $("test-button").disabled = !calibration;
   renderConstructionCatalog(status.construction_catalog, manifest);
   mergeModelPoolHealth(status.model || {});
   const endpointTotal = status.model?.configured_endpoint_total ??
@@ -2150,12 +2197,24 @@ function applicationReadMarkerKey(applicationId) {
 }
 
 function applicationReadMarker(applicationId) {
-  return Number(localStorage.getItem(applicationReadMarkerKey(applicationId)) || 0);
+  const key = applicationReadMarkerKey(applicationId);
+  try {
+    return Number(localStorage.getItem(key) || memoryReadMarkers.get(key) || 0);
+  } catch {
+    // Unread markers are optional; private browsing must not break the thread.
+    return memoryReadMarkers.get(key) || 0;
+  }
 }
 
 function markApplicationRead(applicationId, messageId) {
   const value = Math.max(applicationReadMarker(applicationId), Number(messageId) || 0);
-  localStorage.setItem(applicationReadMarkerKey(applicationId), String(value));
+  const key = applicationReadMarkerKey(applicationId);
+  memoryReadMarkers.set(key, value);
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // Keep this session's read position when persistent storage is unavailable.
+  }
 }
 
 function applicationActivityTime(value) {
@@ -2169,60 +2228,101 @@ function applicationActivityTime(value) {
   return date.toLocaleDateString("zh-CN", {month: "2-digit", day: "2-digit"});
 }
 
+function composerContextKey() {
+  return JSON.stringify([activeConversationId, selectedConversationApplicationId]);
+}
+
+function syncComposerContext() {
+  if (!activeConversationId) return;
+  const key = composerContextKey();
+  if (key === visibleComposerKey) return;
+  const initialDraft = visibleComposerKey === null ? $("chat-input").value : "";
+  if (visibleComposerKey) conversationDrafts.set(visibleComposerKey, $("chat-input").value);
+  visibleComposerKey = key;
+  $("chat-input").value = conversationDrafts.get(key) ?? initialDraft;
+  renderComposerState();
+}
+
+function renderComposerState() {
+  const key = composerContextKey();
+  const notice = pendingConversationSend?.key === key
+    ? {state: "pending", text: "正在发送请求。你可以继续编写下一条消息。"}
+    : composerNotices.get(key);
+  const status = $("composer-status");
+  status.dataset.state = notice?.state || "ready";
+  setText(status, notice?.text || "Enter 发送 · Shift+Enter 换行");
+  const failures = failedConversationSends.get(key) || [];
+  $("failed-message-recovery").hidden = !failures.length;
+  if (failures.length) setText($("failed-message-text"), failures.map((failure) => failure.text).join("\n\n---\n\n"));
+  $("restore-failed-message").disabled = !failures.length;
+  const route = (latestStatus?.model?.application_agents || conversationApplications).find(
+    (item) => item.application_id === selectedConversationApplicationId,
+  );
+  updateConversationActionAvailability(route);
+}
+
+function resetConversationView() {
+  conversationGeneration += 1;
+  conversationLastId = 0;
+  loadedConversationId = null;
+  loadedConversationApplicationId = null;
+  renderedConversationMessageIds.clear();
+  $("conversation-log").replaceChildren();
+  $("conversation-new-messages").hidden = true;
+  $("conversation-sync-state").textContent = "正在读取会话…";
+  $("conversation-sync-state").dataset.state = "loading";
+}
+
 function selectConversationApplication(applicationId) {
   if (!applicationId || applicationId === selectedConversationApplicationId) return;
   selectedConversationApplicationId = applicationId;
   $("conversation-application").value = applicationId;
-  conversationLastId = 0;
-  loadedConversationApplicationId = null;
-  renderedConversationMessageIds.clear();
-  $("conversation-log").replaceChildren();
+  syncComposerContext();
+  resetConversationView();
   renderApplicationContacts(conversationApplications);
-  loadConversation(true).catch((error) => message(error.message, true));
+  loadConversation().catch((error) => message(error.message, true));
 }
 
 function renderApplicationContacts(applications) {
   conversationApplications = Array.isArray(applications) ? applications : [];
   const list = $("application-contact-list");
-  list.replaceChildren();
-  for (const application of conversationApplications) {
+  keyedRows(list, conversationApplications, (item) => item.application_id, (existing, application) => {
     const applicationId = application.application_id;
-    const button = document.createElement("button");
+    const button = existing || document.createElement("button");
     button.type = "button";
     button.className = "application-contact" +
       (applicationId === selectedConversationApplicationId ? " selected" : "") +
       (application.running ? " running" : "");
     button.dataset.applicationId = applicationId;
-
-    const presence = document.createElement("span");
-    presence.className = "application-contact-presence";
-    const copy = document.createElement("span");
-    copy.className = "application-contact-copy";
-    const name = document.createElement("strong");
-    name.className = "application-contact-name";
-    name.textContent = application.display_name || applicationId;
-    const preview = document.createElement("span");
-    preview.className = "application-contact-preview";
-    preview.textContent = application.last_message_preview || "尚无消息";
-    copy.append(name, preview);
-
-    const meta = document.createElement("span");
-    meta.className = "application-contact-meta";
-    const time = document.createElement("time");
-    time.textContent = applicationActivityTime(application.last_message_at);
-    meta.appendChild(time);
-    const unread = Number(application.last_message_id || 0) >
-      applicationReadMarker(applicationId);
-    if (unread && applicationId !== selectedConversationApplicationId) {
+    button.setAttribute("aria-pressed", String(applicationId === selectedConversationApplicationId));
+    if (!existing) {
+      const presence = document.createElement("span");
+      presence.className = "application-contact-presence";
+      const copy = document.createElement("span");
+      copy.className = "application-contact-copy";
+      const name = document.createElement("strong");
+      name.className = "application-contact-name";
+      const preview = document.createElement("span");
+      preview.className = "application-contact-preview";
+      copy.append(name, preview);
+      const meta = document.createElement("span");
+      meta.className = "application-contact-meta";
+      const time = document.createElement("time");
       const badge = document.createElement("span");
       badge.className = "application-unread";
       badge.textContent = "新";
-      meta.appendChild(badge);
+      meta.append(time, badge);
+      button.append(presence, copy, meta);
+      button.addEventListener("click", () => selectConversationApplication(applicationId));
     }
-    button.append(presence, copy, meta);
-    button.addEventListener("click", () => selectConversationApplication(applicationId));
-    list.appendChild(button);
-  }
+    setText(button.querySelector(".application-contact-name"), application.display_name || applicationId);
+    setText(button.querySelector(".application-contact-preview"), application.last_message_preview || "尚无消息");
+    setText(button.querySelector("time"), applicationActivityTime(application.last_message_at));
+    button.querySelector(".application-unread").hidden =
+      applicationId === selectedConversationApplicationId ||
+      Number(application.last_message_id || 0) <= applicationReadMarker(applicationId);
+    return button;
+  }, true);
 
   const selected = conversationApplications.find(
     (item) => item.application_id === selectedConversationApplicationId,
@@ -2234,7 +2334,7 @@ function renderApplicationContacts(applications) {
       ? "正在处理"
       : (selected.tools_enabled ? "私有上下文" : "功能未启用");
     $("application-thread-state").className =
-      "status-tag " + (selected.running ? "warn" : "good");
+      "status-tag " + (selected.running ? "warn" : (selected.tools_enabled ? "" : "warn"));
     $("conversation-count").textContent = selected.message_count ?? 0;
   }
 }
@@ -2247,10 +2347,10 @@ function appendConversationMessage(item) {
   ].join(":");
   if (renderedConversationMessageIds.has(messageKey)) return false;
   renderedConversationMessageIds.add(messageKey);
-  const log = $("conversation-log");
-  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   const article = document.createElement("article");
-  article.className = "conversation-message role-" + item.role + " kind-" + item.kind;
+  const roleName = ["user", "assistant", "tool", "system"].includes(item.role) ? item.role : "system";
+  article.className = "conversation-message role-" + roleName;
+  if (item.kind === "error") article.classList.add("kind-error");
   article.dataset.messageId = item.id;
 
   const heading = document.createElement("div");
@@ -2260,74 +2360,124 @@ function appendConversationMessage(item) {
   const time = document.createElement("time");
   const parsed = new Date(item.created_at);
   time.textContent = Number.isNaN(parsed.getTime())
-    ? item.created_at
+    ? String(item.created_at || "")
     : parsed.toLocaleString("zh-CN");
+  if (!Number.isNaN(parsed.getTime())) time.dateTime = parsed.toISOString();
   heading.append(role, time);
 
   const body = document.createElement("p");
+  // The public API already chooses the safe user-facing text. Never render its
+  // contents or metadata as HTML, nor infer execution confirmation from success.
   body.textContent = item.content || "";
   article.append(heading, body);
-  log.appendChild(article);
-  if (nearBottom) log.scrollTop = log.scrollHeight;
+  if (item.role === "tool" || item.kind === "application_tool_audit" ||
+      item.kind === "execution_fact_ledger" || item.kind === "error") {
+    article.classList.add("audit-message");
+    const outcome = document.createElement("span");
+    outcome.className = "audit-outcome";
+    const success = item.metadata?.success;
+    outcome.dataset.state = item.kind === "error" || success === false ? "error" : "record";
+    outcome.textContent = item.kind === "error" ? "处理出错" :
+      (success === false ? "含失败或待核验项" : "审计记录");
+    heading.insertBefore(outcome, time);
+    const details = document.createElement("details");
+    details.className = "audit-details";
+    const summary = document.createElement("summary");
+    summary.textContent = "查看记录详情";
+    const fields = document.createElement("dl");
+    for (const [label, value] of [
+      ["消息 ID", item.id], ["类型", item.kind], ["工具", item.tool_name],
+      ["Application", item.metadata?.application_id],
+      ["运行 ID", item.metadata?.run_id], ["触发来源", item.metadata?.trigger],
+      ["工具报告", typeof success === "boolean" ? String(success) : null],
+    ]) {
+      if (value === null || value === undefined || value === "") continue;
+      const term = document.createElement("dt");
+      term.textContent = label;
+      const definition = document.createElement("dd");
+      definition.textContent = String(value);
+      fields.append(term, definition);
+    }
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = "工具返回值不代表动作已核验；执行结果以房主回包或新存档确认为准。";
+    details.append(summary, fields, note);
+    article.append(details);
+  }
+  $("conversation-log").appendChild(article);
   return true;
 }
 
 async function loadConversation(reset = false) {
+  if (campaignMutationPending || !activeConversationId) return;
   const requestedApplicationId = selectedConversationApplicationId;
-  if (
-    reset ||
-    (activeConversationId && loadedConversationId !== activeConversationId) ||
-    loadedConversationApplicationId !== requestedApplicationId
-  ) {
-    conversationLastId = 0;
-    renderedConversationMessageIds.clear();
-    $("conversation-log").replaceChildren();
+  const requestedConversationId = activeConversationId;
+  if (reset || (loadedConversationId && loadedConversationId !== requestedConversationId) ||
+      (loadedConversationApplicationId && loadedConversationApplicationId !== requestedApplicationId)) {
+    resetConversationView();
   }
+  const generation = conversationGeneration;
+  const sequence = ++conversationRequestSequence;
   const requestedAfterId = conversationLastId;
-  const value = await api(
-    "/api/conversation?after_id=" + requestedAfterId + "&limit=500" +
-    "&application_id=" + encodeURIComponent(requestedApplicationId),
-  );
-  if (requestedApplicationId !== selectedConversationApplicationId) return;
-  if (
-    loadedConversationId !== null &&
-    (value.conversation_id !== loadedConversationId ||
-      value.application_id !== loadedConversationApplicationId)
-  ) {
+  const isCurrent = () => generation === conversationGeneration &&
+    requestedApplicationId === selectedConversationApplicationId &&
+    requestedConversationId === activeConversationId &&
+    sequence >= appliedConversationSequence && !campaignMutationPending;
+  try {
+    const value = await api(
+      "/api/conversation?after_id=" + requestedAfterId + "&limit=500" +
+      "&application_id=" + encodeURIComponent(requestedApplicationId),
+    );
+    if (!isCurrent()) return;
+    if (value.conversation_id !== requestedConversationId || value.application_id !== requestedApplicationId ||
+        !Array.isArray(value.messages) || !Array.isArray(value.applications) ||
+        value.applications.some((item) => !item || typeof item.application_id !== "string")) {
+      throw new Error("会话响应与当前战役或 Application 不匹配，请刷新会话。");
+    }
+    const entries = value.messages;
+    if (entries.some((item) => !item || !Number.isSafeInteger(item.id) || item.id < 1 ||
+        typeof item.content !== "string")) {
+      throw new Error("会话响应包含无效的消息记录。");
+    }
+    appliedConversationSequence = sequence;
     loadedConversationId = value.conversation_id;
     loadedConversationApplicationId = value.application_id;
-    conversationLastId = 0;
-    renderedConversationMessageIds.clear();
-    $("conversation-log").replaceChildren();
-    if (requestedAfterId !== 0) return loadConversation(false);
-  } else {
-    loadedConversationId = value.conversation_id;
-    loadedConversationApplicationId = value.application_id;
+    const log = $("conversation-log");
+    const follow = requestedAfterId === 0 || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    const previousScroll = log.scrollTop;
+    if (entries.length) $("conversation-empty")?.remove();
+    if (!entries.length && conversationLastId === 0 && !$("conversation-empty")) {
+      const empty = document.createElement("p");
+      empty.className = "conversation-empty";
+      empty.id = "conversation-empty";
+      empty.textContent = "此 Application 还没有会话记录。发送一条消息开始。";
+      log.appendChild(empty);
+    }
+    let added = 0;
+    for (const item of [...entries].sort((left, right) => left.id - right.id)) {
+      if (appendConversationMessage(item)) added += 1;
+      conversationLastId = Math.max(conversationLastId, item.id);
+    }
+    if (follow) {
+      log.scrollTop = log.scrollHeight;
+      $("conversation-new-messages").hidden = true;
+    } else {
+      log.scrollTop = previousScroll;
+      if (added) $("conversation-new-messages").hidden = false;
+    }
+    markApplicationRead(requestedApplicationId, conversationLastId);
+    renderApplicationContacts(value.applications);
+    $("application-thread-title").textContent = value.application_display_name || requestedApplicationId;
+    setText($("conversation-sync-state"), "会话已同步");
+    $("conversation-sync-state").dataset.state = "ready";
+    $("retry-conversation").hidden = true;
+  } catch (error) {
+    if (!isCurrent()) return;
+    appliedConversationSequence = sequence;
+    $("conversation-sync-state").textContent = "会话读取失败：" + error.message;
+    $("conversation-sync-state").dataset.state = "error";
+    $("retry-conversation").hidden = false;
   }
-  renderApplicationContacts(value.applications || []);
-  $("application-thread-title").textContent =
-    value.application_display_name || requestedApplicationId;
-  const entries = value.messages || [];
-  if (entries.length) $("conversation-empty")?.remove();
-  if (!entries.length && conversationLastId === 0 && !$("conversation-empty")) {
-    const empty = document.createElement("p");
-    empty.className = "conversation-empty";
-    empty.id = "conversation-empty";
-    empty.textContent = "会话尚未建立。";
-    $("conversation-log").appendChild(empty);
-  }
-  for (const item of entries) {
-    appendConversationMessage(item);
-    conversationLastId = Math.max(conversationLastId, Number(item.id) || 0);
-  }
-  const selected = (value.applications || []).find(
-    (item) => item.application_id === requestedApplicationId,
-  );
-  markApplicationRead(
-    requestedApplicationId,
-    Math.max(conversationLastId, Number(selected?.last_message_id || 0)),
-  );
-  renderApplicationContacts(value.applications || []);
 }
 
 function protocolScenarioById(scenarioId, payload = protocolSuitePayload) {
@@ -2437,11 +2587,10 @@ function renderProtocolSuite(payload) {
     (payload?.report?.scenarios || []).map((item) => [item.id, item]),
   );
   const commandList = $("protocol-command-list");
-  commandList.replaceChildren();
-  for (const scenario of plan?.scenarios || []) {
+  keyedRows(commandList, plan?.scenarios || [], (scenario) => scenario.id, (existing, scenario) => {
     const spec = protocolSpecByAction(scenario.action, payload) || {};
     const result = protocolScenarioResult(scenario, reportById.get(scenario.id));
-    const button = document.createElement("button");
+    const button = existing || document.createElement("button");
     button.type = "button";
     button.className = "protocol-command-item";
     if (scenario.id === selectedProtocolScenarioId) button.classList.add("active");
@@ -2449,22 +2598,22 @@ function renderProtocolSuite(payload) {
     button.dataset.result = result[1] === "good"
       ? "passed"
       : (result[1] === "bad" ? "failed" : "pending");
-    const title = document.createElement("strong");
-    title.textContent = spec.title || scenario.action;
-    const detail = document.createElement("small");
-    detail.textContent = scenario.action + " · " + result[0];
-    button.append(title, detail);
-    button.addEventListener("click", () => {
-      try {
-        commitProtocolScenarioEditor();
-        selectedProtocolScenarioId = scenario.id;
-        renderProtocolSuite(protocolSuitePayload);
-      } catch (error) {
-        message(error.message, true);
-      }
-    });
-    commandList.append(button);
-  }
+    if (!existing) {
+      button.append(document.createElement("strong"), document.createElement("small"));
+      button.addEventListener("click", () => {
+        try {
+          commitProtocolScenarioEditor();
+          selectedProtocolScenarioId = scenario.id;
+          renderProtocolSuite(protocolSuitePayload);
+        } catch (error) {
+          message(error.message, true);
+        }
+      });
+    }
+    setText(button.querySelector("strong"), spec.title || scenario.action);
+    setText(button.querySelector("small"), scenario.action + " · " + result[0]);
+    return button;
+  });
 
   const scenario = protocolScenarioById(selectedProtocolScenarioId, payload);
   const spec = protocolSpecByAction(scenario?.action, payload) || {};
@@ -2593,9 +2742,27 @@ async function saveProtocolSuitePlan() {
 }
 
 async function refresh() {
+  const sequence = ++statusRequestSequence;
+  const revision = campaignRevision;
   try {
-    renderStatus(await api("/api/status"));
+    const status = await api("/api/status");
+    if (sequence < appliedStatusSequence || revision !== campaignRevision || campaignMutationPending) return;
+    if (!status.job || typeof status.job.state !== "string" ||
+        !status.conversations || typeof status.conversations.active_conversation_id !== "string" ||
+        !Array.isArray(status.conversations.conversations)) {
+      throw new Error("服务返回了无效的运行状态，保留上次快照。");
+    }
+    appliedStatusSequence = sequence;
+    renderStatus(status);
+    $("status-sync-state").textContent = "已同步 · " + new Date().toLocaleTimeString("zh-CN");
+    $("status-sync-state").dataset.state = "ready";
+    $("retry-status").hidden = true;
   } catch (error) {
+    if (sequence < appliedStatusSequence || revision !== campaignRevision) return;
+    appliedStatusSequence = sequence;
+    $("status-sync-state").textContent = "状态更新中断 · 显示上次快照";
+    $("status-sync-state").dataset.state = "error";
+    $("retry-status").hidden = false;
     message("状态刷新失败：" + error.message, true);
   }
 }
@@ -2617,7 +2784,14 @@ $("campaign-editor-cancel").addEventListener("click", closeCampaignEditor);
 
 $("campaign-editor").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (campaignMutationPending || pendingConversationSend) return;
   const title = $("campaign-title-input").value.trim();
+  const mode = campaignEditorMode;
+  campaignMutationPending = true;
+  campaignRevision += 1;
+  conversationGeneration += 1;
+  renderCampaignCatalog(campaignCatalog);
+  renderComposerState();
   try {
     let value;
     if (campaignEditorMode === "rename") {
@@ -2630,22 +2804,23 @@ $("campaign-editor").addEventListener("submit", async (event) => {
         title,
         bind_current: $("campaign-bind-current").checked,
       });
-      loadedConversationId = null;
-      loadedConversationApplicationId = null;
     }
     closeCampaignEditor();
-    renderCampaignCatalog(value, false);
-    await Promise.all([
-      loadConversation(campaignEditorMode === "create"),
-      refresh(),
-    ]);
+    renderCampaignCatalog(value);
     message(
-      campaignEditorMode === "rename"
+      mode === "rename"
         ? "战役会话名称已更新"
         : "新的战役会话已建立",
     );
   } catch (error) {
     message(error.message, true);
+  } finally {
+    campaignMutationPending = false;
+    campaignRevision += 1;
+    renderCampaignCatalog(campaignCatalog);
+    renderComposerState();
+    await refresh();
+    await loadConversation();
   }
 });
 
@@ -2662,13 +2837,7 @@ $("open-bound-campaign").addEventListener("click", () => {
 });
 
 $("campaign-binding-target").addEventListener("change", () => {
-  const selectedId = $("campaign-binding-target").value || "";
-  const currentId =
-    campaignCatalog?.binding?.current_bound_conversation_id || "";
-  $("apply-campaign-binding").disabled =
-    currentJobRunning ||
-    campaignCatalog?.binding?.state === "no_current_save" ||
-    selectedId === currentId;
+  renderCampaignCatalog(campaignCatalog);
 });
 
 $("show-archived-campaigns").addEventListener("change", () => {
@@ -2677,48 +2846,102 @@ $("show-archived-campaigns").addEventListener("change", () => {
 });
 
 $("conversation-application").addEventListener("change", (event) => {
-  const nextApplicationId = event.currentTarget.value;
-  selectedConversationApplicationId = nextApplicationId;
-  loadedConversationApplicationId = null;
-  conversationLastId = 0;
-  renderedConversationMessageIds.clear();
-  $("conversation-log").replaceChildren();
-  const route = (latestStatus?.model?.application_agents || []).find(
-    (item) => item.application_id === selectedConversationApplicationId,
-  );
-  if (route) {
-    $("chat-input").placeholder =
-      "向" + route.display_name + "下达要求或询问本领域状态。" +
-      "Enter 发送，Shift+Enter 换行。";
-  }
-  renderApplicationContacts(conversationApplications);
-  loadConversation(true).catch((error) => message(error.message, true));
+  selectConversationApplication(event.currentTarget.value);
 });
 
 $("send-message").addEventListener("click", async () => {
-  const text = $("chat-input").value.trim();
-  if (!text) return;
+  const input = $("chat-input");
+  const text = input.value.trim();
+  if (!text || !activeConversationId || pendingConversationSend ||
+      campaignMutationPending || $("send-message").disabled) return;
+  const request = {
+    key: composerContextKey(), text: input.value,
+    applicationId: selectedConversationApplicationId,
+    conversationId: activeConversationId,
+  };
+  pendingConversationSend = request;
+  conversationDrafts.set(request.key, "");
+  input.value = "";
+  renderComposerState();
+  renderCampaignCatalog(campaignCatalog);
   try {
     await post("/api/conversation/message", {
       text,
-      application_id: selectedConversationApplicationId,
+      application_id: request.applicationId,
+      expected_conversation_id: request.conversationId,
     });
-    $("chat-input").value = "";
-    message("消息已发送，所选 Agent 正在处理");
-    await Promise.all([refresh(), loadConversation()]);
+    composerNotices.set(request.key, {
+      state: "sent", text: "请求已接收。处理进度和执行结果以会话记录为准。",
+    });
+    message("消息请求已接收");
   } catch (error) {
-    message(error.message, true);
+    const draft = request.key === composerContextKey()
+      ? input.value : (conversationDrafts.get(request.key) || "");
+    if (!draft) {
+      conversationDrafts.set(request.key, request.text);
+      if (request.key === composerContextKey()) input.value = request.text;
+    } else {
+      // Retain the failed request separately; never overwrite a newer draft or
+      // automatically retry a message that could have started real actions.
+      const failures = failedConversationSends.get(request.key) || [];
+      failedConversationSends.set(request.key, [...failures, request]);
+    }
+    composerNotices.set(request.key, {
+      state: "error", text: "发送状态未确认：" + error.message +
+        "。原文已保留；请先核对会话记录，再决定是否重新发送。",
+    });
+  } finally {
+    pendingConversationSend = null;
+    renderComposerState();
+    renderCampaignCatalog(campaignCatalog);
+    await refresh();
+    await loadConversation();
   }
 });
 
+$("restore-failed-message").addEventListener("click", () => {
+  const key = composerContextKey();
+  const failures = failedConversationSends.get(key) || [];
+  if (!failures.length) return;
+  const input = $("chat-input");
+  const originalText = failures.map((failure) => failure.text).join("\n\n");
+  input.value = input.value ? input.value + "\n\n" + originalText : originalText;
+  conversationDrafts.set(key, input.value);
+  failedConversationSends.delete(key);
+  renderComposerState();
+  input.focus();
+});
+
+$("chat-input").addEventListener("input", () => {
+  conversationDrafts.set(composerContextKey(), $("chat-input").value);
+});
+$("chat-input").addEventListener("compositionstart", () => { composerIsComposing = true; });
+$("chat-input").addEventListener("compositionend", () => { composerIsComposing = false; });
 $("chat-input").addEventListener("keydown", (event) => {
+  if (event.isComposing || composerIsComposing || event.keyCode === 229) return;
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
-    $("send-message").click();
+    if (!event.repeat) $("send-message").click();
   }
 });
 
+$("conversation-new-messages").addEventListener("click", () => {
+  const log = $("conversation-log");
+  log.scrollTop = log.scrollHeight;
+  $("conversation-new-messages").hidden = true;
+});
+$("conversation-log").addEventListener("scroll", () => {
+  const log = $("conversation-log");
+  if (log.scrollHeight - log.scrollTop - log.clientHeight < 80) {
+    $("conversation-new-messages").hidden = true;
+  }
+});
+$("retry-conversation").addEventListener("click", () => loadConversation());
+$("retry-status").addEventListener("click", () => refresh());
+
 $("review-button").addEventListener("click", async () => {
+  if (selectedConversationApplicationId === "economy_governance" &&
+      latestStatus?.autonomy?.mode === "execute" && !requireWebExecutionMode()) return;
   try {
     await post("/api/conversation/review", {
       application_id: selectedConversationApplicationId,
@@ -2730,8 +2953,11 @@ $("review-button").addEventListener("click", async () => {
   }
 });
 
+$("autonomy-mode").addEventListener("change", updateAutonomyAvailability);
+
 $("save-autonomy").addEventListener("click", async () => {
   const mode = $("autonomy-mode").value;
+  if (mode === "execute" && !requireWebExecutionMode()) return;
   const reviewIntervalMonths = Number($("save-review-interval").value);
   if (
     mode === "execute" &&
@@ -3265,10 +3491,17 @@ $("auth-mode").addEventListener("change", () => {
 });
 
 $("save-execution-settings").addEventListener("click", async () => {
+  if (executionSettingsSavePending) return;
+  const selectedMode = $("execution-mode").value;
+  if (selectedMode && selectedMode !== "session_proxy") {
+    message("此页面不提供该执行方式。", true);
+    return;
+  }
+  executionSettingsSavePending = true;
+  $("save-execution-settings").disabled = true;
   try {
     await post("/api/execution-settings", {
-      execution_mode: $("execution-mode").value,
-      fixed_click_guard_enabled: $("fixed-click-guard-enabled").checked,
+      ...(selectedMode ? {execution_mode: selectedMode} : {}),
       maximum_source_save_lag_versions: Number(
         $("maximum-source-save-lag-versions").value,
       ),
@@ -3332,16 +3565,19 @@ $("save-execution-settings").addEventListener("click", async () => {
         $("experimental-research-reselection-enabled").checked,
     });
     executionSettingsInitialized = false;
-    message("执行时效与确认策略已保存");
-    await refresh();
+    message(selectedMode ? "执行设置已保存；后续执行使用会话代理。" : "其它执行设置已保存，原执行方式保持不变。");
   } catch (error) {
     message(error.message, true);
+  } finally {
+    executionSettingsSavePending = false;
+    await refresh();
   }
 });
 
 $("execution-mode").addEventListener("change", updateExecutionModeVisibility);
 
 $("start-session-proxy").addEventListener("click", async () => {
+  if (!requireWebExecutionMode()) return;
   try {
     await post("/api/session-proxy/start", {});
     message("会话代理已启动；现在可以让合作端加入房间。 ");
@@ -3425,13 +3661,14 @@ $("plan-button").addEventListener("click", async () => {
 });
 
 $("execute-button").addEventListener("click", async () => {
+  if (!requireWebExecutionMode()) return;
   const confirmed = window.confirm(
-    "确认执行最新规划？系统只会点击一次载体，并等待房主权威确认。",
+    "确认通过已保存的会话代理方式执行最新规划？动作仍需通过原有校验并等待权威结果确认。",
   );
   if (!confirmed) return;
   try {
     await post("/api/cycle/execute");
-    message("执行任务已启动：正在等待拦截器 READY");
+    message("执行任务已启动，进度和确认结果以运行记录为准");
     await refresh();
   } catch (error) {
     message(error.message, true);
@@ -3449,6 +3686,7 @@ $("stop-button").addEventListener("click", async () => {
 });
 
 $("clear-stop-button").addEventListener("click", async () => {
+  if (!requireWebExecutionMode()) return;
   try {
     await post("/api/emergency-stop/clear");
     message("紧急停止已解除；新的执行请求可以再次启动");
@@ -3458,81 +3696,6 @@ $("clear-stop-button").addEventListener("click", async () => {
   }
 });
 
-$("capture-button").addEventListener("click", async () => {
-  try {
-    const capture = await post("/api/calibration/capture");
-    captureAction = selectedCalibrationAction();
-    captureStage = selectedCalibrationStage();
-    captureId = capture.capture_id;
-    calibrationPoint = null;
-    const frame = $("calibration-frame");
-    frame.classList.add("ready");
-    frame.classList.remove("marked");
-    $("calibration-image").src =
-      "/api/calibration/image/" + captureId + "?t=" + Date.now();
-    $("commit-button").disabled = true;
-    message(
-      "窗口已捕获，请选择" + calibrationCopy[captureAction + ":" + captureStage].target,
-    );
-  } catch (error) {
-    message(error.message, true);
-  }
-});
-
-$("calibration-image").addEventListener("click", (event) => {
-  const rect = event.currentTarget.getBoundingClientRect();
-  const x = (event.clientX - rect.left) / rect.width;
-  const y = (event.clientY - rect.top) / rect.height;
-  calibrationPoint = {x_ratio: x, y_ratio: y};
-  const marker = $("calibration-marker");
-  marker.style.left = (x * 100) + "%";
-  marker.style.top = (y * 100) + "%";
-  $("calibration-frame").classList.add("marked");
-  $("commit-button").disabled = false;
-});
-
-$("commit-button").addEventListener("click", async () => {
-  if (!captureId || !calibrationPoint) return;
-  try {
-    await post("/api/calibration/commit", {
-      capture_id: captureId,
-      action_type: captureAction,
-      stage: captureStage,
-      ...calibrationPoint,
-    });
-    message(calibrationCopy[captureAction + ":" + captureStage].label + "已校准");
-    await refresh();
-  } catch (error) {
-    message(error.message, true);
-  }
-});
-
-$("test-button").addEventListener("click", async () => {
-  try {
-    const actionType = selectedCalibrationAction();
-    const stage = selectedCalibrationStage();
-    const result = await post("/api/calibration/test", {
-      action_type: actionType,
-      stage,
-    });
-    message(calibrationCopy[actionType + ":" + stage].label + "鼠标测试完成，模板得分 " + result.guard_score);
-  } catch (error) {
-    message(error.message, true);
-  }
-});
-
-$("calibration-action").addEventListener("change", async () => {
-  resetCalibrationCapture();
-  updateCalibrationCopy();
-  await refresh();
-});
-
-$("calibration-stage").addEventListener("change", async () => {
-  resetCalibrationCapture();
-  updateCalibrationCopy();
-  await refresh();
-});
-
 for (const tab of document.querySelectorAll(".catalog-tab")) {
   tab.addEventListener("click", () => {
     catalogActionType = tab.dataset.catalogAction || "build_building";
@@ -3540,15 +3703,18 @@ for (const tab of document.querySelectorAll(".catalog-tab")) {
   });
 }
 
-updateCalibrationCopy();
-Promise.all([loadPrompt(), refresh(), loadConversation(true)])
+Promise.all([loadPrompt(), refresh().then(() => loadConversation(true))])
   .catch((error) => message(error.message, true));
+let pollInFlight = false;
 setInterval(() => {
-  const tasks = [refresh(), loadConversation()];
+  if (pollInFlight) return;
+  pollInFlight = true;
+  const tasks = [refresh().then(() => loadConversation())];
   if (
     $("protocol-suite-dialog").open &&
     protocolSuitePayload?.state?.live_active === true
   ) tasks.push(refreshProtocolSuite());
   Promise.all(tasks)
-    .catch((error) => message(error.message, true));
+    .catch((error) => message(error.message, true))
+    .finally(() => { pollInFlight = false; });
 }, 2000);

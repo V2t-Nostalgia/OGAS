@@ -155,28 +155,18 @@ class ModelConfigurationFrontendTests(unittest.TestCase):
         self.assertIn('method: "HEAD"', self.javascript)
         self.assertIn("downloadPairedHostBridge", self.javascript)
 
-    def test_proxy_is_preferred_and_hides_click_calibration(self) -> None:
-        self.assertRegex(
-            self.html,
-            r'<select id="execution-mode"><option value="session_proxy">',
-        )
+    def test_retired_click_surface_is_removed_and_proxy_tools_remain(self) -> None:
         html_ids = set(re.findall(r'\bid="([^"]+)"', self.html))
-        self.assertIn("carrier-calibration-panel", html_ids)
-        self.assertIn("fixed-click-guard-row", html_ids)
-        self.assertIn("fixed-click-guard-hint", html_ids)
+        self.assertNotIn('value="carrier_click"', self.html)
+        self.assertNotIn("/api/calibration/", self.javascript)
+        self.assertEqual({
+            "carrier-calibration-panel", "fixed-click-guard-row",
+            "fixed-click-guard-hint", "fixed-click-guard-enabled",
+            "capture-screen", "calibration-image", "save-calibration", "test-carrier",
+        } & html_ids, set())
+        self.assertIn("execution-mode-status", html_ids)
+        self.assertIn("legacy-execution-notice", html_ids)
         self.assertIn("experimental-fleet-maintenance-tools-enabled", html_ids)
-        self.assertIn(
-            '$("carrier-calibration-panel").hidden = proxyMode;',
-            self.javascript,
-        )
-        self.assertIn(
-            '$("fixed-click-guard-row").hidden = proxyMode;',
-            self.javascript,
-        )
-        self.assertIn(
-            '$("fixed-click-guard-hint").hidden = proxyMode;',
-            self.javascript,
-        )
         self.assertIn('["allow_repair", "返港维修"]', self.javascript)
         self.assertIn('["allow_upgrade", "舰队升级"]', self.javascript)
         self.assertIn("experimental-invasion-tools-enabled", html_ids)

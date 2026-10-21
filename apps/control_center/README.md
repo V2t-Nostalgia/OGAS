@@ -19,3 +19,30 @@
 “保存并检测端点/检测此池端点”只调用配置的模型列表路径，不发送聊天消息。健康状态属于当前进程；持久化的启停和优先级只由玩家修改。API Key 会写入被 Git 忽略的运行配置，但公开状态只返回 `api_key_configured`。
 
 运行配置写入 `runtime/agent_config.json`，不应回写示例文件或提交版本库。
+
+## 前端执行入口
+
+当前网页已移除旧截图校准和屏幕坐标点击入口。已保存的 `carrier_click` 配置只显示
+迁移提示，不自动改写；显式保存 `session_proxy` 不会启动代理、开启自治或新增权限。
+暂停、紧急停止和现有代理状态仍可访问。后端兼容 API、旧配置、校准数据、Host Bridge
+和 Native Runtime 保留；舰队星系内坐标移动不是屏幕点击。
+
+详见[移植与验证记录](../../docs/CONTROL_CENTER_UX_PORT_0_6_0_ALPHA_1.md)及
+[入口退役边界](../../docs/CONTROL_CENTER_CLICK_UI_RETIREMENT_2026_10.md)。
+
+## 可选浏览器回归
+
+在开发用 Python 环境中安装测试专用依赖，不需要前端框架或生产依赖变更：
+
+```powershell
+python -m pip install -r apps/control_center/tests/requirements-browser.txt
+python -m playwright install chromium
+$env:IAG_BROWSER_TESTS = "1"
+python scripts/validation/run_tests.py --path apps/control_center/tests/test_browser_console.py
+```
+
+在 POSIX shell 中使用 `IAG_BROWSER_TESTS=1 python ...`。未启用该变量时浏览器组会
+明确跳过，不能记作浏览器验证通过。`IAG_CHROMIUM` 可指定已有 Chromium；
+`IAG_BROWSER_EVIDENCE` 指定测试截图目录。测试使用拦截的本地 fixture，不连接模型、
+游戏或真实执行服务。草稿只保存在当前页面内存，关闭页面/F5 后不保证恢复；
+合成 IME 事件通过也不代表已验证真实操作系统输入法。

@@ -39,7 +39,9 @@
 | `apps/control_center/agent_config.windows.example.json` | Agent 控制面与 Windows 启动入口。 | 结构化配置、schema 或声明式映射；运行时按 JSON 校验。 | - | `tools/agent_runtime/agent_config.windows.example.json` |
 | `apps/control_center/schemas/fixed_click_profile.schema.json` | Agent 控制面与 Windows 启动入口。 | 结构化配置、schema 或声明式映射；运行时按 JSON 校验。 | - | `tools/agent_runtime/schemas/fixed_click_profile.schema.json` |
 | `apps/control_center/tests/README.md` | Agent 控制面与 Windows 启动入口。 | 该目录的职责、边界、主要文件和开发注意事项。 | - | `新工程文件` |
+| `apps/control_center/tests/requirements-browser.txt` | Agent 控制面与 Windows 启动入口。 | 项目维护文件；用途由路径和邻接 README 约束。 | - | `新工程文件` |
 | `apps/control_center/tests/test_application_agent_routing.py` | Agent 控制面与 Windows 启动入口。 | Integration checks for independent Application conversation agents. | `ApplicationAgentRoutingTests` | `新工程文件` |
+| `apps/control_center/tests/test_browser_console.py` | Agent 控制面与 Windows 启动入口。 | Opt-in Chromium regressions; every HTTP request is fulfilled by local fixtures. | `entry`, `BrowserConsoleTests` | `新工程文件` |
 | `apps/control_center/tests/test_execution_modes_console.py` | Agent 控制面与 Windows 启动入口。 | Python 模块；详细职责见邻接 README。 | `settings_payload`, `ExecutionModeConsoleTests` | `新工程文件` |
 | `apps/control_center/tests/test_model_configuration_frontend.py` | Agent 控制面与 Windows 启动入口。 | Static contracts for the model catalog and Application profile UI. | `ModelConfigurationFrontendTests` | `新工程文件` |
 | `apps/control_center/tests/test_model_pool_console.py` | Agent 控制面与 Windows 启动入口。 | Narrow integration tests for model-pool console persistence. | `endpoint`, `ModelPoolConsoleTests` | `新工程文件` |
@@ -91,6 +93,9 @@
 | `content_packs/vanilla_4_4/prompts/stellaris_4_4_sources.md` | 游戏或 Mod 内容到平台既有概念的声明式映射。 | 项目说明、设计依据或历史参考文档。 | - | `tools/agent_runtime/strategy/stellaris_4_4_sources.md` |
 | `content_packs/vanilla_4_4/tests/README.md` | 游戏或 Mod 内容到平台既有概念的声明式映射。 | 该目录的职责、边界、主要文件和开发注意事项。 | - | `新工程文件` |
 | `docs/ARCHITECTURE.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
+| `docs/CONTROL_CENTER_CLICK_UI_RETIREMENT_2026_10.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
+| `docs/CONTROL_CENTER_UX_ACCEPTANCE_2026_10.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
+| `docs/CONTROL_CENTER_UX_PORT_0_6_0_ALPHA_1.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/DEVELOPMENT.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/DEVELOPMENT.zh-CN.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/EXECUTION_BROKER.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
@@ -99,6 +104,7 @@
 | `docs/PUBLICATION.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/RESEARCH_STRATEGY.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/SESSION_PROXY_MODE.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
+| `docs/UI_UPSTREAM_REVIEW_2026_10.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/VERIFICATION.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/code-map/README.md` | 平台架构、开发和迁移文档。 | 该目录的职责、边界、主要文件和开发注意事项。 | - | `新工程文件` |
 | `docs/protocol/APPLICATION_COMMAND_FRAMING_4_4_6.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
@@ -150,6 +156,8 @@
 | `docs/runtime/GALACTIC_COMMUNITY_LIVE_VERIFICATION_4_4_6.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/runtime/HUMAN_AI_COMMAND_DISCOVERY_4_4_6.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/runtime/LEADER_ASSIGNMENT_LIVE_VERIFICATION_4_4_6.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
+| `docs/runtime/LEGACY_EXECUTION_INVENTORY_2026_10.json` | 平台架构、开发和迁移文档。 | 结构化配置、schema 或声明式映射；运行时按 JSON 校验。 | - | `新工程文件` |
+| `docs/runtime/LEGACY_EXECUTION_MIGRATION_AUDIT_2026_10.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/runtime/LIVE_VALIDATION_PROGRESS_2026_10_18.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/runtime/LONG_RUNNING_AI_COMMAND_CAPTURE_4_4_6.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
 | `docs/runtime/MARKET_EVENT_WAR_COMMANDS_4_4_6.md` | 平台架构、开发和迁移文档。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |

@@ -9,8 +9,9 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY, patch
 
-from apps.control_center.web_console import ConsoleService
+from apps.control_center.web_console import ConsoleError, ConsoleHandler, ConsoleService
 from iag.applications.economy_governance.conversation_agent import (
     ConversationAgent,
 )
@@ -46,6 +47,64 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.service.close()
         self.temporary.cleanup()
+
+    def test_stale_browser_message_cannot_start_in_another_campaign(self) -> None:
+        previous = self.service.conversation_store.conversation_id
+        self.service.create_conversation("另一标签页创建的战役", bind_current=False)
+        self.assertNotEqual(previous, self.service.conversation_store.conversation_id)
+        before = self.service.conversation_store.public_messages()
+
+        with patch.object(self.service, "_start_job") as start_job:
+            with self.assertRaisesRegex(ConsoleError, "战役会话已经切换"):
+                self.service.start_chat(
+                    "原战役的舰队请求",
+                    "fleet_operations",
+                    expected_conversation_id=previous,
+                )
+            start_job.assert_not_called()
+
+        self.assertEqual(self.service.conversation_store.public_messages(), before)
+
+    def test_expected_campaign_keeps_application_and_legacy_call_routing(self) -> None:
+        active = self.service.conversation_store.conversation_id
+        for expected in (active, None):
+            with self.subTest(expected=expected):
+                with patch.object(
+                    self.service, "_start_job", return_value={"state": "running"}
+                ) as start_job:
+                    result = self.service.start_chat(
+                        "检查科研",
+                        "research_strategy",
+                        expected_conversation_id=expected,
+                    )
+                    start_job.assert_called_once_with(
+                        "chat:research_strategy", ANY, conversation_id=active
+                    )
+                self.assertEqual(result, {"state": "running"})
+
+    def test_web_message_route_passes_expected_campaign_to_guard(self) -> None:
+        # Exercise the real handler/service boundary without opening a model or
+        # execution connection; normal HTTP parsing is independent of this guard.
+        handler = ConsoleHandler.__new__(ConsoleHandler)
+        handler.service = self.service
+        handler.path = "/api/conversation/message"
+        body = {
+            "text": "不可投递到当前战役",
+            "application_id": "fleet_operations",
+            "expected_conversation_id": "a-stale-browser-campaign",
+        }
+        with (
+            patch.object(handler, "is_authorized", return_value=True),
+            patch.object(handler, "request_json", return_value=body),
+            patch.object(handler, "send_json") as send_json,
+            patch.object(self.service, "_start_job") as start_job,
+        ):
+            handler.do_POST()
+            start_job.assert_not_called()
+            send_json.assert_called_once_with(
+                {"error": "战役会话已经切换；消息未发送，请刷新后返回原会话重试。"},
+                status=400,
+            )
 
     def test_builds_three_agents_with_isolated_histories(self) -> None:
         self.assertIsInstance(

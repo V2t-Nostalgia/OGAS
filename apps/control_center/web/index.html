@@ -4,11 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OGAS 专业 Agent 控制台</title>
-  <link rel="stylesheet" href="styles.css?v=29">
-  <link rel="stylesheet" href="conversation.css?v=30">
+  <link rel="stylesheet" href="styles.css?v=32">
+  <link rel="stylesheet" href="conversation.css?v=32">
   <link rel="stylesheet" href="construction.css">
 </head>
 <body>
+  <a class="skip-link" href="#chat-input">跳到消息输入</a>
   <div class="stars"></div>
   <main class="shell">
     <header class="masthead">
@@ -24,101 +25,31 @@
           <strong id="connection-label">等待 Stellaris</strong>
         </div>
       </div>
+      <div class="execution-safety-controls" aria-label="执行控制">
+        <div class="button-row">
+          <button class="danger" id="stop-button">紧急停止</button>
+          <button id="clear-stop-button" disabled>解除紧急停止</button>
+        </div>
+        <span id="execution-interlock-state" class="status-tag good">执行锁未启用</span>
+      </div>
     </header>
+    <nav class="workspace-navigation" aria-label="工作区导航">
+      <a href="#conversation-workspace">战役会话</a>
+      <a href="#telemetry">运行状态</a>
+      <a href="#construction-catalog">建设目录</a>
+      <a href="#model-settings">模型配置</a>
+      <a href="#execution-settings">执行设置</a>
+      <span id="status-sync-state" aria-live="off">正在连接控制台…</span>
+      <button id="retry-status" type="button" hidden>重新刷新</button>
+    </nav>
 
-    <section class="telemetry-grid">
-      <article class="panel network-panel">
-        <div class="panel-heading">
-          <div><span class="kicker">NETWORK TELEMETRY</span><h2>联机遥测</h2></div>
-          <span class="status-tag" id="network-confidence">OFFLINE</span>
-        </div>
-        <div class="port-map">
-          <div class="node"><span>合作端</span><strong id="local-port">--</strong><small>本机 UDP</small></div>
-          <div class="route"><i></i><span id="packet-count">0 ↔ 0</span><i></i></div>
-          <div class="node"><span>房主</span><strong id="host-ip">--</strong><small><b id="host-out-port">--</b> / <b id="host-in-port">--</b></small></div>
-        </div>
-        <dl class="kv-list">
-          <div><dt>Stellaris 进程</dt><dd id="process-state">未发现</dd></div>
-          <div><dt>本局端口判定</dt><dd id="port-verdict" class="port-verdict offline">未确认</dd></div>
-          <div><dt>拦截器阶段</dt><dd id="interceptor-phase">未武装</dd></div>
-          <div><dt>最近遥测</dt><dd id="telemetry-time">--</dd></div>
-        </dl>
-      </article>
-
-      <article class="panel">
-        <div class="panel-heading"><div><span class="kicker">EMPIRE STATE</span><h2>帝国快照</h2></div></div>
-        <div class="metric-row">
-          <div><small>游戏日期</small><strong id="game-date">--</strong></div>
-          <div><small>殖民地</small><strong id="planet-count">--</strong></div>
-          <div><small>风险</small><strong id="risk-level">--</strong></div>
-        </div>
-        <div class="resource-grid">
-          <div><small>能源</small><strong id="resource-energy">--</strong><span id="balance-energy">--/月</span></div>
-          <div><small>矿物</small><strong id="resource-minerals">--</strong><span id="balance-minerals">--/月</span></div>
-          <div><small>食物</small><strong id="resource-food">--</strong><span id="balance-food">--/月</span></div>
-          <div><small>消费品</small><strong id="resource-consumer-goods">--</strong><span id="balance-consumer-goods">--/月</span></div>
-          <div><small>合金</small><strong id="resource-alloys">--</strong><span id="balance-alloys">--/月</span></div>
-          <div><small>凝聚力</small><strong id="resource-unity">--</strong><span id="balance-unity">--/月</span></div>
-          <div><small>科研</small><strong id="resource-research">--</strong><span id="balance-research">--/月</span></div>
-        </div>
-        <dl class="kv-list">
-          <div><dt>最新同步存档</dt><dd id="save-name">--</dd></div>
-          <div><dt>房主上传状态</dt><dd id="save-upload-state">等待 GUI 客户端</dd></div>
-          <div><dt>Windows 房主桥</dt><dd id="save-client-connection">未连接</dd></div>
-          <div><dt>入站改写能力</dt><dd id="host-bridge-state">未就绪</dd></div>
-          <div><dt>当前战役</dt><dd id="save-campaign">--</dd></div>
-          <div><dt>存档时间</dt><dd id="save-time">--</dd></div>
-          <div><dt>数值新鲜度</dt><dd id="save-freshness">--</dd></div>
-          <div><dt>本地规则版本</dt><dd id="rules-version">--</dd></div>
-          <div><dt>联网检索</dt><dd id="web-research-state">--</dd></div>
-          <div><dt>当前任务</dt><dd id="job-state">空闲</dd></div>
-        </dl>
-        <div class="button-row">
-          <a id="download-host-bridge" class="button-link" href="/downloads/IAGHostBridge-paired-windows-x64.zip" download>下载已配对 Windows 房主执行桥</a>
-        </div>
-        <p id="host-bridge-download-status" class="hint">首次下载会先生成仅供当前 Agent 使用的配对包。新版需要接受一次管理员权限提示，以便在房主机打开 WinDivert；窗口关闭即停止，不会开机自启。</p>
-      </article>
-
-      <article class="panel decision-panel">
-        <div class="panel-heading"><div><span class="kicker">CURRENT DIRECTIVE</span><h2>本轮决策</h2></div></div>
-        <p class="action-title" id="plan-action">尚未生成规划</p>
-        <p class="reason" id="plan-reason">读取同步存档后，代理会按经济承受能力逐项执行有界建设批次。</p>
-        <div class="button-row">
-          <button class="primary" id="plan-button">分析并规划</button>
-          <button class="danger-outline" id="execute-button">执行最新规划</button>
-        </div>
-      </article>
+    <section id="legacy-execution-notice" class="panel legacy-execution-notice" role="status" hidden>
+      <strong id="legacy-execution-title">当前执行方式未就绪</strong>
+      <p>本页面不再发起旧点击发包。经济聊天、执行规划、启用自动建设和解除执行锁需要先明确选择并保存支持的执行方式；只读规划、记录查看与紧急停止仍可使用。</p>
+      <p>旧配置和已运行的后台任务保持原状态，需要中止执行请使用紧急停止。<a href="#execution-settings">检查执行设置</a></p>
     </section>
 
-    <section class="panel construction-catalog-panel">
-      <div class="panel-heading">
-        <div><span class="kicker">UNIFIED CONSTRUCTION CATALOG</span><h2>统一建设目录</h2></div>
-        <span id="catalog-ready-state" class="status-tag warn">等待校准</span>
-      </div>
-      <div class="catalog-overview">
-        <div>
-          <small>本轮目标</small>
-          <strong id="catalog-current-target">尚未选择建设</strong>
-          <span id="catalog-current-location">运行规划后，目标会自动置顶。</span>
-        </div>
-        <div>
-          <small>合法载体</small>
-          <strong id="catalog-carrier-source">--</strong>
-          <span id="catalog-carrier-route">--</span>
-        </div>
-      </div>
-      <div class="catalog-tabs" role="tablist" aria-label="建设类型">
-        <button class="catalog-tab active" data-catalog-action="build_building" type="button">建筑 <b id="catalog-count-build-building">0</b></button>
-        <button class="catalog-tab" data-catalog-action="build_district" type="button">主区划 <b id="catalog-count-build-district">0</b></button>
-        <button class="catalog-tab" data-catalog-action="build_zone" type="button">区划特化 <b id="catalog-count-build-zone">0</b></button>
-        <button class="catalog-tab" data-catalog-action="upgrade_building" type="button">建筑升级 <b id="catalog-count-upgrade-building">0</b></button>
-        <button class="catalog-tab" data-catalog-action="replace_building" type="button">建筑替换 <b id="catalog-count-replace-building">0</b></button>
-      </div>
-      <div id="construction-catalog-list" class="construction-catalog-list" aria-live="polite"></div>
-      <p class="hint">这里列出模型可用的真实目标；游戏内不逐次寻找目标条目。执行器始终点击川陀上的固定载体首项，再由房主入站桥等长改写为置顶目标。</p>
-    </section>
-
-    <section class="workspace-grid conversation-workspace">
+    <section class="workspace-grid conversation-workspace" id="conversation-workspace">
       <aside class="panel campaign-list-panel">
         <div class="panel-heading">
           <div><span class="kicker">CAMPAIGN ARCHIVE</span><h2>战役会话</h2></div>
@@ -245,18 +176,28 @@
               </div>
               <span id="application-thread-state" class="status-tag">等待消息</span>
             </header>
-            <div id="conversation-log" class="conversation-log" aria-live="polite">
+            <div class="thread-sync-row">
+              <span id="conversation-sync-state" role="status">正在读取会话…</span>
+              <button id="retry-conversation" type="button" hidden>重新读取</button>
+            </div>
+            <div id="conversation-log" class="conversation-log" role="log" aria-label="当前 Application 会话记录" aria-live="polite" aria-relevant="additions" tabindex="0">
               <p class="conversation-empty" id="conversation-empty">会话尚未建立。</p>
             </div>
+            <button id="conversation-new-messages" class="new-messages-button" type="button" hidden>有新消息 · 回到最新 ↓</button>
             <div class="conversation-composer">
-              <textarea id="chat-input" rows="3" placeholder="告诉OGAS新的战略要求，或询问当前帝国状态。Enter 发送，Shift+Enter 换行。"></textarea>
+              <label class="composer-label" for="chat-input">消息</label>
+              <textarea id="chat-input" aria-describedby="composer-status" rows="3" placeholder="告诉OGAS新的战略要求，或询问当前帝国状态。Enter 发送，Shift+Enter 换行。"></textarea>
               <div class="button-row">
-                <button class="primary" id="send-message">发送</button>
-                <button class="danger" id="stop-button">紧急停止</button>
-                <button id="clear-stop-button" disabled>解除紧急停止</button>
-                <span id="execution-interlock-state" class="status-tag good">执行锁未启用</span>
+                <span id="composer-status" role="status" data-state="ready">Enter 发送 · Shift+Enter 换行</span>
+                <button class="primary" id="send-message" disabled>发送</button>
+
               </div>
             </div>
+            <details id="failed-message-recovery" class="failed-message-recovery" hidden>
+              <summary>上次发送的原文已保留</summary>
+              <pre id="failed-message-text"></pre>
+              <button id="restore-failed-message" type="button">将原文加入当前草稿</button>
+            </details>
             <p class="hint application-thread-hint">当前窗口只写入并显示所选 Application 的私有上下文；联合复盘保留在明确的协调记录中。</p>
           </section>
         </div>
@@ -267,34 +208,106 @@
           <div><span class="kicker">STRATEGIC PROMPT</span><h2>战略 Prompt</h2></div>
           <span id="prompt-version-count" class="status-tag">0 历史版本</span>
         </div>
-        <textarea id="prompt" rows="15"></textarea>
+        <textarea id="prompt" rows="8" aria-label="战略 Prompt"></textarea>
         <div class="button-row"><button id="save-prompt">保存并建立版本</button></div>
         <p class="hint">等长、一发式、合法候选和房主确认等安全规则位于 Prompt 外，不能被提示词覆盖。</p>
       </article>
     </section>
 
-    <section class="workspace-grid lower">
-      <article id="carrier-calibration-panel" class="panel calibration-panel">
+    <section class="telemetry-grid" id="telemetry" aria-label="运行状态">
+      <article class="panel network-panel">
         <div class="panel-heading">
-          <div><span class="kicker">CARRIER CALIBRATION</span><h2>载体点击校准</h2></div>
-          <span id="calibration-state" class="status-tag">未校准</span>
+          <div><span class="kicker">NETWORK TELEMETRY</span><h2>联机遥测</h2></div>
+          <span class="status-tag" id="network-confidence">OFFLINE</span>
         </div>
-        <label>载体类型<select id="calibration-action"><option value="build_building">建筑（川陀）：建设指令中继</option><option value="build_district">主区划（川陀）：发电区划载体</option><option value="build_zone">区划特化（川陀）：工程学研究特化唯一载体</option><option value="upgrade_building">建筑升级（川陀）：升级指令中继</option><option value="replace_building">建筑替换（川陀）：替换指令中继</option></select></label>
-        <label id="calibration-stage-label">点击阶段<select id="calibration-stage"><option value="open">第 1 步：打开候选面板</option><option value="replace">第 2 步：点击替换按钮</option><option value="command">最后一步：点击载体候选</option></select></label>
-        <div class="calibration-frame" id="calibration-frame">
-          <p id="calibration-placeholder">让川陀保持统一建设控制台基础画面，然后捕获建筑入口。</p>
-          <img id="calibration-image" alt="Stellaris 校准截图">
-          <span id="calibration-marker"></span>
+        <div class="port-map">
+          <div class="node"><span>合作端</span><strong id="local-port">--</strong><small>本机 UDP</small></div>
+          <div class="route"><i></i><span id="packet-count">0 ↔ 0</span><i></i></div>
+          <div class="node"><span>房主</span><strong id="host-ip">--</strong><small><b id="host-out-port">--</b> / <b id="host-in-port">--</b></small></div>
         </div>
-        <div class="button-row">
-          <button id="capture-button">捕获当前窗口</button>
-          <button id="commit-button" disabled>保存点击位置</button>
-          <button id="test-button">仅移动鼠标测试</button>
-        </div>
-        <p class="hint" id="calibration-hint">在截图中的研究实验室按钮上单击。系统保存相对窗口坐标，不调用视觉模型。</p>
+        <dl class="kv-list">
+          <div><dt>Stellaris 进程</dt><dd id="process-state">未发现</dd></div>
+          <div><dt>本局端口判定</dt><dd id="port-verdict" class="port-verdict offline">未确认</dd></div>
+          <div><dt>拦截器阶段</dt><dd id="interceptor-phase">未武装</dd></div>
+          <div><dt>最近遥测</dt><dd id="telemetry-time">--</dd></div>
+        </dl>
       </article>
 
-      <article class="panel settings-panel application-model-panel">
+      <article class="panel">
+        <div class="panel-heading"><div><span class="kicker">EMPIRE STATE</span><h2>帝国快照</h2></div></div>
+        <div class="metric-row">
+          <div><small>游戏日期</small><strong id="game-date">--</strong></div>
+          <div><small>殖民地</small><strong id="planet-count">--</strong></div>
+          <div><small>风险</small><strong id="risk-level">--</strong></div>
+        </div>
+        <div class="resource-grid">
+          <div><small>能源</small><strong id="resource-energy">--</strong><span id="balance-energy">--/月</span></div>
+          <div><small>矿物</small><strong id="resource-minerals">--</strong><span id="balance-minerals">--/月</span></div>
+          <div><small>食物</small><strong id="resource-food">--</strong><span id="balance-food">--/月</span></div>
+          <div><small>消费品</small><strong id="resource-consumer-goods">--</strong><span id="balance-consumer-goods">--/月</span></div>
+          <div><small>合金</small><strong id="resource-alloys">--</strong><span id="balance-alloys">--/月</span></div>
+          <div><small>凝聚力</small><strong id="resource-unity">--</strong><span id="balance-unity">--/月</span></div>
+          <div><small>科研</small><strong id="resource-research">--</strong><span id="balance-research">--/月</span></div>
+        </div>
+        <dl class="kv-list">
+          <div><dt>最新同步存档</dt><dd id="save-name">--</dd></div>
+          <div><dt>房主上传状态</dt><dd id="save-upload-state">等待 GUI 客户端</dd></div>
+          <div><dt>Windows 房主桥</dt><dd id="save-client-connection">未连接</dd></div>
+          <div><dt>入站改写能力</dt><dd id="host-bridge-state">未就绪</dd></div>
+          <div><dt>当前战役</dt><dd id="save-campaign">--</dd></div>
+          <div><dt>存档时间</dt><dd id="save-time">--</dd></div>
+          <div><dt>数值新鲜度</dt><dd id="save-freshness">--</dd></div>
+          <div><dt>本地规则版本</dt><dd id="rules-version">--</dd></div>
+          <div><dt>联网检索</dt><dd id="web-research-state">--</dd></div>
+          <div><dt>当前任务</dt><dd id="job-state">空闲</dd></div>
+        </dl>
+        <div class="button-row">
+          <a id="download-host-bridge" class="button-link" href="/downloads/IAGHostBridge-paired-windows-x64.zip" download>下载已配对 Windows 房主执行桥</a>
+        </div>
+        <p id="host-bridge-download-status" class="hint">首次下载会先生成仅供当前 Agent 使用的配对包。新版需要接受一次管理员权限提示，以便在房主机打开 WinDivert；窗口关闭即停止，不会开机自启。</p>
+      </article>
+
+      <article class="panel decision-panel">
+        <div class="panel-heading"><div><span class="kicker">CURRENT DIRECTIVE</span><h2>本轮决策</h2></div></div>
+        <p class="action-title" id="plan-action">尚未生成规划</p>
+        <p class="reason" id="plan-reason">读取同步存档后，代理会按经济承受能力逐项执行有界建设批次。</p>
+        <div class="button-row">
+          <button class="primary" id="plan-button">分析并规划</button>
+          <button class="danger-outline" id="execute-button">执行最新规划</button>
+        </div>
+      </article>
+    </section>
+
+    <section class="panel construction-catalog-panel" id="construction-catalog">
+      <div class="panel-heading">
+        <div><span class="kicker">UNIFIED CONSTRUCTION CATALOG</span><h2>统一建设目录</h2></div>
+        <span id="catalog-ready-state" class="status-tag warn">等待候选</span>
+      </div>
+      <div class="catalog-overview">
+        <div>
+          <small>本轮目标</small>
+          <strong id="catalog-current-target">尚未选择建设</strong>
+          <span id="catalog-current-location">运行规划后，目标会自动置顶。</span>
+        </div>
+        <div>
+          <small>当前候选</small>
+          <strong id="catalog-candidate-count">--</strong>
+          <span>候选可用不代表动作已经执行或确认。</span>
+        </div>
+      </div>
+      <div class="catalog-tabs" role="tablist" aria-label="建设类型">
+        <button class="catalog-tab active" data-catalog-action="build_building" type="button">建筑 <b id="catalog-count-build-building">0</b></button>
+        <button class="catalog-tab" data-catalog-action="build_district" type="button">主区划 <b id="catalog-count-build-district">0</b></button>
+        <button class="catalog-tab" data-catalog-action="build_zone" type="button">区划特化 <b id="catalog-count-build-zone">0</b></button>
+        <button class="catalog-tab" data-catalog-action="upgrade_building" type="button">建筑升级 <b id="catalog-count-upgrade-building">0</b></button>
+        <button class="catalog-tab" data-catalog-action="replace_building" type="button">建筑替换 <b id="catalog-count-replace-building">0</b></button>
+      </div>
+      <div id="construction-catalog-list" class="construction-catalog-list" aria-live="polite"></div>
+      <p class="hint">这里列出本地规则和存档提供的建设目标。实际执行仍受候选、权限及存档时效检查约束，结果以执行记录为准。</p>
+    </section>
+
+    <section class="workspace-grid lower">
+      <article class="panel settings-panel application-model-panel" id="model-settings">
         <div class="panel-heading">
           <div><span class="kicker">APPLICATION MODEL PROFILE</span><h2>Application 模型配置</h2></div>
           <span id="key-state" class="status-tag">未配置模型</span>
@@ -352,13 +365,13 @@
         <p class="hint">快速参谋只接收已定位的异常、受影响计划片段和相关事实；它只能确认继续、局部修补或整理后升级给主模型。</p>
       </article>
 
-      <article class="panel settings-panel execution-settings-panel">
+      <article class="panel settings-panel execution-settings-panel" id="execution-settings">
         <div class="panel-heading">
           <div><span class="kicker">EXECUTION LEDGER</span><h2>执行与确认</h2></div>
           <span id="pending-confirmation-state" class="status-tag">无待核验动作</span>
         </div>
-        <label>执行方式<select id="execution-mode"><option value="session_proxy">会话代理（推荐）</option><option value="carrier_click">点击载体（兼容模式）</option></select></label>
-        <label id="fixed-click-guard-row" class="check-line"><input id="fixed-click-guard-enabled" type="checkbox">启用固定点击界面校验</label>
+        <label>执行方式<select id="execution-mode" aria-describedby="execution-mode-status"><option value="">保留当前已保存方式</option><option value="session_proxy">会话代理</option></select></label>
+        <p id="execution-mode-status" class="hint" role="status">正在读取已保存的执行方式…</p>
         <div id="session-proxy-settings" class="session-proxy-settings" hidden>
           <div class="subpanel-heading"><strong>会话代理</strong><span id="session-proxy-state" class="status-tag">未启动</span></div>
           <p class="hint">推荐执行方式。Windows Agent 必须以管理员身份运行，并在合作端加入房间前启动代理。发现阶段会根据本机 Stellaris UDP 端口识别局域网直连或 Steam 中继的实际对端；一旦本局插入过命令，必须先退出房间再停止代理。</p>
@@ -405,7 +418,7 @@
         <label>轰炸转登陆破坏度阈值（%）<input id="campaign-bombardment-threshold" type="number" min="0" max="100" step="1"></label>
         <label class="check-line"><input id="experimental-research-tools-enabled" type="checkbox">向模型开放 062d 科技选择工具（实验）</label>
         <label class="check-line"><input id="experimental-research-reselection-enabled" type="checkbox">允许停止当前科技并中途换题（高影响）</label>
-        <p class="hint">存档版本容差填 0 表示只接受最新上传版本；默认 2 表示一轮分析期间即使又上传两份新档，原批次仍可继续。<span id="fixed-click-guard-hint">关闭界面校验会保留截图和匹配分数，但不再因分数不足阻止点击，需自行承担误点风险。</span>时效填 0 只关闭墙钟年龄限制；存档哈希和战役绑定仍然有效。</p>
+        <p class="hint">存档版本容差填 0 表示只接受最新上传版本；默认 2 表示一轮分析期间即使又上传两份新档，原批次仍可继续。时效填 0 只关闭墙钟年龄限制；存档哈希和战役绑定仍然有效。</p>
         <div class="button-row"><button id="save-execution-settings">保存执行设置</button></div>
       </article>
 
@@ -423,7 +436,7 @@
       </article>
     </section>
 
-    <footer><span id="footer-message">控制台已就绪</span><span id="last-refresh">--</span></footer>
+    <footer><span id="footer-message" role="status">控制台已就绪</span><span id="last-refresh">--</span></footer>
   </main>
 
   <dialog id="model-catalog-dialog" class="model-catalog-dialog">
@@ -609,6 +622,6 @@
     </div>
   </dialog>
 
-  <script src="app_v2.js?v=30"></script>
+  <script src="app_v2.js?v=32"></script>
 </body>
 </html>

@@ -106,6 +106,47 @@ class ExecutionModeConsoleTests(unittest.TestCase):
             "session_proxy",
         )
 
+    def test_omitted_retired_fields_preserve_existing_mode_and_guard(self) -> None:
+        self.service.runtime_config.update(settings={
+            "execution_mode": "carrier_click", "fixed_click_guard_enabled": False,
+            "carrier_click_profile": {"x": 100, "y": 200},
+        })
+        self.service.config = self.service.runtime_config.snapshot().settings
+        payload = settings_payload(require_fresh_save_seconds=600)
+        del payload["execution_mode"]
+        del payload["fixed_click_guard_enabled"]
+        result = self.service.save_execution_settings(payload)
+        self.assertEqual(result["execution_mode"], "carrier_click")
+        self.assertFalse(result["fixed_click_guard_enabled"])
+        reloaded = RuntimeConfig.load(self.path).snapshot().settings
+        self.assertEqual(reloaded["require_fresh_save_seconds"], 600)
+        self.assertEqual(reloaded["carrier_click_profile"], {"x": 100, "y": 200})
+        self.assertEqual(reloaded["execution_mode"], "carrier_click")
+        self.assertFalse(reloaded["fixed_click_guard_enabled"])
+
+    def test_explicit_mode_change_preserves_guard_and_does_not_start_proxy(self) -> None:
+        self.service.runtime_config.update(settings={
+            "execution_mode": "carrier_click", "fixed_click_guard_enabled": False,
+            "autonomy_mode": "advisory",
+        })
+        self.service.config = self.service.runtime_config.snapshot().settings
+        payload = settings_payload(execution_mode="session_proxy")
+        del payload["fixed_click_guard_enabled"]
+        with patch("apps.control_center.web_console.SessionProxyController") as proxy:
+            result = self.service.save_execution_settings(payload)
+        proxy.assert_not_called()
+        self.assertEqual(result["execution_mode"], "session_proxy")
+        self.assertFalse(result["fixed_click_guard_enabled"])
+        self.assertEqual(self.service.config["autonomy_mode"], "advisory")
+
+    def test_omitted_mode_keeps_proxy_default_for_new_configuration(self) -> None:
+        payload = settings_payload()
+        del payload["execution_mode"]
+        del payload["fixed_click_guard_enabled"]
+        result = self.service.save_execution_settings(payload)
+        self.assertEqual(result["execution_mode"], "session_proxy")
+        self.assertTrue(result["fixed_click_guard_enabled"])
+
     def test_fleet_tools_require_session_proxy_mode(self) -> None:
         with self.assertRaisesRegex(ConsoleError, "只能在会话代理"):
             self.service.save_execution_settings(

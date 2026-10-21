@@ -2472,7 +2472,11 @@ class ConsoleService:
             "allow_serial_provisional",
         }:
             raise ConsoleError("不支持的模糊回包处理策略。")
-        execution_mode = str(value.get("execution_mode", "session_proxy"))
+        # The web UI no longer offers carrier_click. Omission means preserve
+        # an existing configuration, not silently migrate its execution route.
+        execution_mode = str(
+            value.get("execution_mode", self.config.get("execution_mode", "session_proxy"))
+        )
         if execution_mode not in {"carrier_click", "session_proxy"}:
             raise ConsoleError("执行模式必须是点击载体或会话代理。")
         fleet_tools_enabled = bool(value.get("experimental_fleet_tools_enabled", False))
@@ -2581,7 +2585,10 @@ class ConsoleService:
         changes = {
             "execution_mode": execution_mode,
             "fixed_click_guard_enabled": bool(
-                value.get("fixed_click_guard_enabled", True)
+                value.get(
+                    "fixed_click_guard_enabled",
+                    self.config.get("fixed_click_guard_enabled", True),
+                )
             ),
             "require_fresh_save_seconds": manual_age,
             "maximum_source_save_lag_versions": maximum_lag,
@@ -3827,8 +3834,17 @@ class ConsoleService:
         self,
         text: str,
         application_id: str = ECONOMY_APPLICATION_ID,
+        *,
+        expected_conversation_id: str | None = None,
     ) -> dict[str, Any]:
         with self._conversation_lock:
+            # The web client may be stale after another tab switches campaigns.
+            # Check and select the store under the same lock as job creation.
+            if (
+                expected_conversation_id is not None
+                and expected_conversation_id != self.conversation_store.conversation_id
+            ):
+                raise ConsoleError("战役会话已经切换；消息未发送，请刷新后返回原会话重试。")
             self.reload_config()
             message_text = str(text).strip()
             if not message_text:
@@ -4880,6 +4896,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                             ECONOMY_APPLICATION_ID,
                         )
                     ),
+                    expected_conversation_id=value.get("expected_conversation_id"),
                 )
             elif path == "/api/conversation/review":
                 result = self.service.start_review(
