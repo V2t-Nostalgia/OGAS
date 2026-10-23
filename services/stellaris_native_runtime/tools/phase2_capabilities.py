@@ -95,6 +95,22 @@ def has_effect_query(candidate):
     }
 
 
+def generic_state_witness(world, candidate):
+    try:
+        return world.command_state_witness(candidate)
+    except (AttributeError, ValueError, KeyError, OSError) as error:
+        return {"effect_attributed":False, "status":"unavailable", "reason":str(error)[:240]}
+
+
+def generic_state_delta(before, after):
+    old = {(r["native_type"],r["reference"]):r for r in before.get("objects",())}
+    new = {(r["native_type"],r["reference"]):r for r in after.get("objects",())}
+    return {"schema":"ogas.unattributed_command_delta.v1", "effect_attributed":False,
+        "before":before, "after":after,
+        "changed_objects":[{"native_type":key[0], "reference":key[1]} for key in sorted(old.keys() | new.keys())
+                           if old.get(key) != new.get(key)]}
+
+
 def reference_query_gaps(candidate):
     """Separate native evidence from an implemented invocation-check path."""
     if candidate.construction_source == "native_domain":
@@ -668,6 +684,8 @@ class PhaseTwoCapabilityProvider:
             before = op.status()
             baseline = ownership_and_snapshot(self.world, candidate)
             write_new(directory / "before-state.json", baseline)
+            generic_before = generic_state_witness(self.world, candidate)
+            write_new(directory / "generic-before-state.json", generic_before)
             native_id = "cap-" + hashlib.sha256(request_id.encode()).hexdigest()
             write_new(
                 directory / "binding.json",
@@ -736,6 +754,8 @@ class PhaseTwoCapabilityProvider:
                 previous["actor_country_id"] = current["actor_country_id"] = (
                     candidate.actor_country_id
                 )
+                if not has_effect_query(candidate):
+                    return None
                 observed = ownership_and_snapshot_after(self.world, candidate)
                 previous["effect_state"], current["effect_state"] = baseline, observed
                 if previous["game_date"] != current["game_date"]:
@@ -755,6 +775,8 @@ class PhaseTwoCapabilityProvider:
                 before_state=baseline,
                 execution_country_id=candidate.actor_country_id,
             )
+            receipt["unattributed_state_delta"] = generic_state_delta(
+                generic_before, generic_state_witness(self.world, candidate))
             write_new(directory / "execution-receipt.json", receipt)
             if "approval" in receipt:
                 return self.store.reject_before_post(
@@ -843,15 +865,15 @@ def advance_ready_capabilities(
 
     started = time.monotonic()
     results = []
-    live = {c.command_name for _, c in provider.store.contracts() if c.effect_evidence}
+    completed = {c.command_name for grade, c in provider.store.contracts()
+                 if grade in {"execution_observed", "live_verified"}}
     for candidate in provider.store.candidates():
         if len(results) >= limit or time.monotonic() - started > seconds or stopped():
             break
         if (
             candidate.phase != CapabilityPhase.NATIVE_VALID
             or candidate.gap
-            or candidate.command_name in live
-            or not has_effect_query(candidate)
+            or candidate.command_name in completed
         ):
             continue
         if not provider.can_submit(candidate):
@@ -888,12 +910,12 @@ def prepare_parameterless_contract(provider, operator, *, attempted, cooldown=60
     """
     import time
 
-    live = {c.command_name for _, c in provider.store.contracts() if c.effect_evidence}
+    completed = {c.command_name for grade, c in provider.store.contracts()
+                 if grade in {"execution_observed", "live_verified"}}
     for _, prototype in provider.store.contracts():
         if (
-            prototype.command_name in live
+            prototype.command_name in completed
             or prototype.tool.parameters
-            or not has_effect_query(prototype)
             or time.time() - attempted.get(prototype.command_name, 0) < cooldown
         ):
             continue
@@ -1317,7 +1339,7 @@ class ResearchNativeDomainProvider:
             raise ValueError("Broker candidate identity or current parameters changed")
         if any(p.get("candidate_id") == candidate.candidate_id for p in self.store.pending()):
             raise ValueError("Candidate has an unresolved execution outcome")
-        if candidate.phase not in {CapabilityPhase.NATIVE_VALID, CapabilityPhase.LIVE_VERIFIED}:
+        if candidate.phase not in {CapabilityPhase.NATIVE_VALID, CapabilityPhase.EXECUTION_OBSERVED, CapabilityPhase.LIVE_VERIFIED}:
             raise ValueError("Candidate requires native validation or pending reconciliation")
 
     def prepare(self, *, action_type, country_id, target):
@@ -1693,6 +1715,10 @@ def dispatch_via_broker(broker, provider, operator, candidate, *, request_id=Non
         SourceSnapshot,
     )
 
+    request_id = request_id or "capability-" + uuid.uuid4().hex
+    checkpoint = getattr(provider, "test_intent_checkpoint", None)
+    if callable(checkpoint) and candidate.tool.risk_class != "state_change":
+        checkpoint(candidate, request_id)
     frame = operator.status()
     if not owns_frozen_fixture(operator, frame):
         raise ValueError("Frozen authorized fixture required")
@@ -1703,7 +1729,6 @@ def dispatch_via_broker(broker, provider, operator, candidate, *, request_id=Non
         spec = broker.registry.get(candidate.tool.action_type)
         target = spec.validate_target(candidate.target)
         app = candidate.tool.application_id
-        request_id = request_id or "capability-" + uuid.uuid4().hex
         action = PreparedAction(
             request_id=request_id,
             action_intent_id=candidate.candidate_id,

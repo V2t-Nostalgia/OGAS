@@ -25,7 +25,6 @@ from phase2_capabilities import (
     capability_broker,
     capability_context,
     import_evidence,
-    has_effect_query,
     ownership_and_snapshot,
     register_candidate,
     import_unresolved_evidence,
@@ -562,14 +561,15 @@ def run(
                     ):
                         continue
                     eligible.append(candidate)
-            live = {c.command_name for c in store.candidates() if c.effect_evidence}
+            completed = {c.command_name for grade, c in store.contracts()
+                         if grade in {"execution_observed", "live_verified"}}
             eligible, validation_cursor = select_validation_batch(
                 eligible,
                 cursor=validation_cursor,
                 priority={
                     c.command_name
                     for _, c in store.contracts()
-                    if not c.effect_evidence and has_effect_query(c)
+                    if c.command_name not in completed
                 },
             )
             ready = [
@@ -577,8 +577,7 @@ def run(
                 for c in store.candidates()
                 if c.phase == CapabilityPhase.NATIVE_VALID
                 and not c.gap
-                and has_effect_query(c)
-                and c.command_name not in live
+                and c.command_name not in completed
                 and provider.can_submit(c)
             ]
             reconcilable = [
@@ -591,9 +590,8 @@ def run(
                 and time.time() - pending_checks.get(p["request_id"], 0) >= cooldown
             ]
             contract_work = execute and any(
-                not c.effect_evidence
+                c.command_name not in completed
                 and not c.tool.parameters
-                and has_effect_query(c)
                 and time.time() - contract_attempts.get(c.command_name, 0) >= cooldown
                 for _, c in store.contracts()
             )
@@ -647,6 +645,7 @@ def run(
                             if cap.phase in {
                                 CapabilityPhase.LIVE_VERIFIED,
                                 CapabilityPhase.NATIVE_VALID,
+                                CapabilityPhase.EXECUTION_OBSERVED,
                                 CapabilityPhase.EXECUTION_PENDING,
                                 CapabilityPhase.ACCEPTED_UNVERIFIED,
                                 CapabilityPhase.INDETERMINATE,

@@ -10,6 +10,24 @@ import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_destructive_headless_test_checkpoints_exact_world_before_post(self):
+        from iag.stellaris.execution.tests.test_native_capabilities import candidate
+        validator = Validator.__new__(Validator)
+        before = {'world_identity':20,'instance_id':30,'country_id':0,'game_date':42,'paused':True}
+        validator.status = Mock(return_value=before)
+        with tempfile.TemporaryDirectory() as folder:
+            validator.output = Path(folder)
+            save = Path(folder)/'actual.sav'
+            save.write_bytes(b'actual native save fixture')
+            validator.engine = SimpleNamespace(snapshot=Mock(return_value=save))
+            validator.checkpoint_test_intent(candidate(),'unique-request')
+            row = json.loads((Path(folder)/'test-checkpoints/unique-request.json').read_text())
+            self.assertEqual(row['sha256'],__import__('hashlib').sha256(save.read_bytes()).hexdigest())
+            self.assertFalse(row['post_invoked'])
+            validator.status = Mock(side_effect=[before,dict(before,game_date=43)])
+            with self.assertRaisesRegex(RuntimeError,'World/date changed'):
+                validator.checkpoint_test_intent(candidate(),'refused')
+            self.assertFalse((Path(folder)/'test-checkpoints/refused.json').exists())
     def test_new_research_area_uses_current_native_state_or_verified_content_not_initial_save_only(self):
         from script_candidates.content import Content
         from script_candidates.syntax import Node

@@ -163,6 +163,7 @@ class NativeRuntimeTool(FrozenContract):
     candidate_ids: tuple[str, ...] = ()
     verification_scope: str = Field(default="implementation", max_length=240)
     candidate_validation_required: bool = False
+    execution_observed: bool = False
 
     @model_validator(mode="after")
     def validate_unique_parameters(self) -> NativeRuntimeTool:
@@ -396,6 +397,7 @@ class NativeCommandValidation(FrozenContract):
     native_rule_valid: bool | None = None
     structure_checked: bool
     constructed_from_generated_metadata: bool
+    validated_object: Literal["factory_image", "reader_copy"] = "factory_image"
     native_is_valid: bool | None
     native_reason: str = Field(default="", max_length=4096)
     validator_kind: Literal["native_predicate", "context_free_constant", "unknown"] = (

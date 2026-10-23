@@ -17,6 +17,25 @@ from phase2_operations import (
 
 
 class PhaseTwoOperationsTests(unittest.TestCase):
+    def test_optional_effect_projection_failure_preserves_post_execute_evidence(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        operator = PhaseTwoOperator.__new__(PhaseTwoOperator)
+        operator.status = Mock(return_value={"capture":{"dropped":0}})
+        operator.sdk = {"commands":[{"class":"CFixture"}], "platform":"linux-x86_64"}
+        window = SimpleNamespace(started_ns=1, wall_ns=2, correlation={"kind":"unique_inline_clone"}, sources=[],
+            finish=Mock(return_value=([{"phase":"session_accepted"},{"phase":"execute_sync"}], True)))
+        with tempfile.TemporaryDirectory() as folder, patch('phase2_operations.time.sleep'):
+            operator.output = Path(folder)
+            row = operator._finish("fixture", "CFixture", {"capture":{"dropped":0}}, window,
+                {"payload":{"post_invoked":True,"command_identity":42}},
+                Mock(side_effect=ValueError("Object intentionally retired")))
+            self.assertTrue(row["executed"])
+            self.assertIsNone(row["effect_query"])
+            self.assertFalse(row["postcondition_verified"])
+            self.assertEqual(row["effect_query_error"]["type"], "ValueError")
+            window.finish.assert_called_once()
     def test_provider_observation_reuse_keeps_each_native_validation_and_rejects_changed_context(self):
         from unittest.mock import Mock
         operator=PhaseTwoOperator.__new__(PhaseTwoOperator)
@@ -44,7 +63,7 @@ class PhaseTwoOperationsTests(unittest.TestCase):
         result=evidence_levels(events,effect=None,complete=True)
         self.assertTrue(result["submitted"])
         self.assertTrue(result["execution_dispatch_observed"])
-        self.assertFalse(result["executed"])
+        self.assertTrue(result["executed"])
         self.assertFalse(result["postcondition_verified"])
         self.assertTrue(evidence_levels(events,effect=True,complete=True)["executed"])
         self.assertFalse(evidence_levels(events,effect=True,complete=False)["postcondition_verified"])

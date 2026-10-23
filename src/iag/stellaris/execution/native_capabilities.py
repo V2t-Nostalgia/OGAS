@@ -63,6 +63,7 @@ class CapabilityPhase(StrEnum):
     NATIVE_VALID = "native_valid"
     EXECUTION_PENDING = "execution_pending"
     ACCEPTED_UNVERIFIED = "accepted_unverified"
+    EXECUTION_OBSERVED = "execution_observed"
     LIVE_VERIFIED = "live_verified"
     INDETERMINATE = "indeterminate"
 
@@ -104,6 +105,7 @@ class NativeCapability(FrozenContract):
     scope: str
     phase: CapabilityPhase = CapabilityPhase.CANDIDATE_GENERATED
     validation: dict[str, Any] = Field(default_factory=dict)
+    execution_evidence: dict[str, Any] = Field(default_factory=dict)
     effect_evidence: dict[str, Any] = Field(default_factory=dict)
     gap: str | None = None
 
@@ -509,7 +511,8 @@ class NativeCapabilityStore:
         previous = db.execute(
             "SELECT grade FROM native_capability_contracts WHERE id=?", (key,)
         ).fetchone()
-        if previous and previous[0] == "live_verified":
+        ranks = {"native_valid": 0, "execution_observed": 1, "live_verified": 2}
+        if previous and ranks[previous[0]] >= ranks[grade]:
             return False
         db.execute(
             "INSERT INTO native_capability_contracts VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET grade=excluded.grade,body=excluded.body",
@@ -623,8 +626,8 @@ class NativeCapabilityStore:
                 update={
                     "phase": previous.phase
                     if own_reservation
-                    else CapabilityPhase.LIVE_VERIFIED
-                    if previous.phase == CapabilityPhase.LIVE_VERIFIED
+                    else previous.phase
+                    if previous.phase in {CapabilityPhase.LIVE_VERIFIED, CapabilityPhase.EXECUTION_OBSERVED}
                     else CapabilityPhase.NATIVE_VALID,
                     "validation": result.model_dump(mode="json"),
                     "gap": None,
@@ -659,6 +662,7 @@ class NativeCapabilityStore:
         for candidate in self.candidates():
             if not candidate.gap and candidate.phase in {
                 CapabilityPhase.NATIVE_VALID,
+                CapabilityPhase.EXECUTION_OBSERVED,
                 CapabilityPhase.LIVE_VERIFIED,
             }:
                 examples.setdefault(candidate.tool.action_type, []).append(
@@ -691,6 +695,7 @@ class NativeCapabilityStore:
                     "verification_state": "live_verified"
                     if any(grade == "live_verified" for grade, _ in contracts)
                     else "native_valid",
+                    "execution_observed": any(grade in {"execution_observed", "live_verified"} for grade, _ in contracts),
                 }
             )
         return compiled.model_copy(
@@ -744,6 +749,7 @@ class NativeCapabilityStore:
                 self._same_contract(current, candidate)
             if current is None or current.phase not in {
                 CapabilityPhase.NATIVE_VALID,
+                CapabilityPhase.EXECUTION_OBSERVED,
                 CapabilityPhase.LIVE_VERIFIED,
             }:
                 raise ValueError(
@@ -800,9 +806,12 @@ class NativeCapabilityStore:
         current = self.get(candidate.candidate_id)
         self._same_contract(current, candidate)
         promoted = self._verified(candidate, receipt)
+        observed = self._execution_observed(candidate, receipt)
         phase = (
             CapabilityPhase.LIVE_VERIFIED
             if promoted
+            else CapabilityPhase.EXECUTION_OBSERVED
+            if observed
             else (
                 CapabilityPhase.ACCEPTED_UNVERIFIED
                 if receipt.get("submitted")
@@ -816,11 +825,11 @@ class NativeCapabilityStore:
             "Native submission requires effect reconciliation",
             {"execution_receipt": receipt},
         )
-        if promoted:
+        if observed:
             response = response.model_copy(
                 update={
                     "outcome": NativeRuntimeOutcome.CONFIRMED,
-                    "detail": "native_effect_and_dispatch_verified",
+                    "detail": "native_effect_and_dispatch_verified" if promoted else "native_execution_observed_effect_unattributed",
                 }
             )
         with self._connect() as db:
@@ -828,7 +837,8 @@ class NativeCapabilityStore:
                 "SELECT result,phase FROM native_capability_requests WHERE request_id=? AND candidate_id=?",
                 (request_id, candidate.candidate_id),
             ).fetchone()
-            if prior and prior[1] in {"live_verified", "rejected_before_post"}:
+            if prior and (prior[1] in {"live_verified", "rejected_before_post"}
+                          or prior[1] == "execution_observed" and not promoted):
                 return NativeRuntimeResponse.model_validate_json(prior[0])
             changed = db.execute(
                 "UPDATE native_capability_requests SET phase=?,result=? WHERE request_id=? AND candidate_id=?",
@@ -841,21 +851,28 @@ class NativeCapabilityStore:
             ).rowcount
             if changed != 1:
                 raise ValueError("Execution result has no matching durable reservation")
+            another_pending = db.execute(
+                "SELECT 1 FROM native_capability_requests WHERE candidate_id=? AND request_id!=? "
+                "AND phase IN ('execution_pending','accepted_unverified','indeterminate')",
+                (candidate.candidate_id, request_id),
+            ).fetchone()
             self._put(
                 db,
                 current.model_copy(
                     update={
-                        "phase": phase,
+                        "phase": current.phase if another_pending else phase,
+                        "execution_evidence": receipt if observed else current.execution_evidence,
                         "effect_evidence": receipt
                         if promoted
                         else current.effect_evidence,
                     }
                 ),
             )
-            if promoted and self._record_contract(
+            if observed and self._record_contract(
                 db,
-                current.model_copy(update={"effect_evidence": receipt}),
-                "live_verified",
+                current.model_copy(update={"phase": phase, "execution_evidence": receipt,
+                    "effect_evidence": receipt if promoted else current.effect_evidence}),
+                phase.value,
             ):
                 self._event(
                     db,
@@ -987,14 +1004,17 @@ class NativeCapabilityStore:
 
     @staticmethod
     def _verified(candidate, receipt):
+        return (NativeCapabilityStore._execution_observed(candidate, receipt)
+                and receipt.get("postcondition_verified") is True and receipt.get("effect_query") is True)
+
+    @staticmethod
+    def _execution_observed(candidate, receipt):
         if not all(
             receipt.get(k) is True
             for k in (
                 "submitted",
                 "execution_dispatch_observed",
                 "executed",
-                "postcondition_verified",
-                "effect_query",
                 "capture_window_complete",
             )
         ):
@@ -1224,6 +1244,9 @@ class NativeCapabilityStore:
             "native_valid_types": len({c.command_name for c in valid}),
             "live_verified_command_types": len(
                 {c.command_name for grade, c in contracts if grade == "live_verified"}
+            ),
+            "execution_observed_command_types": len(
+                {c.command_name for grade, c in contracts if grade in {"execution_observed", "live_verified"}}
             ),
             "integrated_action_types": len({c.tool.action_type for _, c in contracts}),
             "native_valid_contract_types": len({c.command_name for _, c in contracts}),

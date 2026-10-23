@@ -1386,3 +1386,33 @@ cancelled on tick1, zero READY-to-Post ticks. These are not eleven new global
 live types. Source69's90-day and same-process continuation gates still require
 actual completion markers. Ordinary Application/LLM realtime tools acceptance
 and remaining resolver/effect/implicit-intent-epoch gaps are not declared done.
+
+### 2026-10-23: Architect Handoff and OGAS-001
+
+The authoritative handoff is ARCH-20261022 plus ARCH-20261023 and tasks
+OGAS-001 through OGAS-009. OGAS-009 overrides the earlier blanket deferral of
+body construction: OGAS-007 has a dynamic GO gate before a single body-first
+pipeline is activated. No new nested layout or assignment adapters are planned.
+
+`execution_observed` is now a terminal request/candidate tier. It uses all
+existing tuple, ownership-transfer, native predicate and complete unique
+Post/accepted/Execute correlation guards, without requiring attributed effects.
+It releases the reservation and resolves only the matching Watch intent.
+`live_verified` still requires the original attributed postcondition checks.
+The existing Execute probe is a dispatch hook, not a post-return callback;
+neither this tier nor an unattributed byte difference proves a semantic effect.
+
+Generated manifests retain `native_valid` admission and expose a separate
+`execution_observed` flag. Factory-built validation is explicitly labelled
+`factory_image`; Reader validation has not yet replaced it. The effect-query
+allowlist is no longer a validation/submission gate in automatic paths. Optional
+bounded SDK-ID-prefix witnesses cannot confer validity or live promotion.
+Headless destructive/irreversible test intents save and hash the frozen world
+before Broker dispatch. This policy does not authorize destructive Agent intent.
+
+The first new disposable CoM experiment uses frozen source70, Runtime60 and
+Probe43, continuing the exact final source69 save and intent history. Its first
+correlated `activate_cloaking` request reached `execution_observed` automatically.
+This is not an effect promotion or completion of OGAS-001 acceptance. Full
+per-type outcomes and the dynamic review are kept under
+`ROOT/evidence/ogas-001-com-01` and `ROOT/evidence/ogas-001-outcomes-*.json`.

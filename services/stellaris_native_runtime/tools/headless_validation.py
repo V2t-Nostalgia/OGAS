@@ -534,7 +534,24 @@ class Validator:
             self.provider = PhaseTwoCapabilityProvider(self.client, self.context, self.sdk,
                 self.store, self.output / "capability-operations")
             self.provider.attach_native_domain(self.domain_provider)
+        self.provider.test_intent_checkpoint = self.checkpoint_test_intent
         self.broker = capability_broker(self.provider)
+
+    def checkpoint_test_intent(self, candidate, request_id):
+        """Disposable Headless test policy, not normal Application authority."""
+        before = self.status()
+        if before.get("paused") is not True:
+            raise RuntimeError("Destructive Headless test needs a frozen exact-save checkpoint")
+        save = self.engine.snapshot("before-test-"+request_id)
+        after = self.status()
+        keys = ("world_identity", "instance_id", "country_id", "game_date", "paused")
+        if any(before.get(k) != after.get(k) for k in keys):
+            raise RuntimeError("World/date changed while saving destructive test boundary")
+        write_new(self.output/"test-checkpoints"/(request_id+".json"), {
+            "request_id":request_id, "candidate_id":candidate.candidate_id,
+            "risk_class":candidate.tool.risk_class, "context":candidate.context.model_dump(mode="json"),
+            "state":after, "path":str(save), "sha256":headless.sha256(save),
+            "purpose":"headless_test_intent_only", "post_invoked":False})
 
     def status(self, operation="status"):
         check_process(self.context)
@@ -661,7 +678,8 @@ class Validator:
         from itertools import islice, product
 
         tried = set()
-        completed_types = {c.command_name for grade, c in self.store.contracts() if grade == "live_verified"}
+        completed_types = {c.command_name for grade, c in self.store.contracts()
+                           if grade in {"execution_observed", "live_verified"}}
         for round_index in range(rounds):
             stop_root = getattr(self.args,"stop_root",self.output)
             if (stop_root/"STOP").exists():
@@ -700,8 +718,7 @@ class Validator:
                     for actor in self.provider.submission_actor_domain()[:8]:
                         for grade, prototype in self.store.contracts():
                             if (prototype.command_name in completed_types
-                                    or prototype.construction_source != "constraint_plan"
-                                    or not has_effect_query(prototype)):
+                                    or prototype.construction_source != "constraint_plan"):
                                 continue
                             key = (actor, self.store.contract_identity(prototype), self.context["game_date"])
                             if key in tried:
@@ -733,8 +750,6 @@ class Validator:
                                         candidate = self.provider.prepare(action_type=prototype.tool.action_type,
                                             country_id=actor, target=target, operator=operator)
                                         ready_inputs[(candidate.tool.action_type,actor,canonical(target))] = candidate
-                                    if not has_effect_query(candidate):
-                                        continue  # Registered native_valid remains callable.
                                     before = ownership_and_snapshot(world, candidate)
                                     if effect_already_satisfied(candidate, before):
                                         continue
@@ -749,7 +764,7 @@ class Validator:
                                     write_new(self.output/"executions"/(result.run_id+".json"),row)
                                     if self.store.pending():
                                         return
-                                    if current.phase.value == "live_verified":
+                                    if current.phase.value in {"execution_observed", "live_verified"}:
                                         completed_types.add(candidate.command_name)
                                         break
                             except (ValueError, KeyError, OSError) as error:
@@ -1138,14 +1153,6 @@ class Validator:
                         candidate = current
                         assessment.update(status="parameter_resolvable",reason="exact_intent_already_completed_or_pending")
                         continue
-                    # Keep current parameter discovery for all contracts. A
-                    # missing effect observer is not a reason to repeatedly run
-                    # the same native construction as an acceptance experiment.
-                    if not has_effect_query(current):
-                        candidate = current
-                        assessment.update(status="parameter_resolvable",reason="current_effect_observer_gap",
-                            effect_gap="current_postcondition_query_not_recovered")
-                        continue
                     effect_before = ownership_and_snapshot(self.provider.world,current)
                     if effect_already_satisfied(current,effect_before):
                         assessment.update(status="rule_not_satisfied",reason="requested_state_already_present")
@@ -1172,7 +1179,7 @@ class Validator:
                         raise RuntimeError("Native Watch validation exception; isolate engine")
                     if validation.native_is_valid is True:
                         candidate = register_candidate(self.store,self.sdk,data,validation,**registration)
-                        if has_effect_query(candidate) and not effect_already_satisfied(candidate,
+                        if not effect_already_satisfied(candidate,
                                 ownership_and_snapshot(self.provider.world,candidate)):
                             break
                     assessment = {"status":"rule_not_satisfied", "reason":validation.reason}
@@ -1189,8 +1196,8 @@ class Validator:
         technology = candidate.target.get("technology_id") if candidate.construction_source == "native_domain" else None
         if technology and technology in getattr(self,"area_evidence",{}):
             assessment["research_area_sources"] = self.area_evidence[technology]
-        ready = candidate.construction_source == "native_domain" or has_effect_query(candidate)
-        if not ready:
+        ready = True
+        if candidate.construction_source != "native_domain" and not has_effect_query(candidate):
             assessment["effect_gap"] = "current_postcondition_query_not_recovered"
         if candidate.construction_source != "native_domain":
             gap = self.provider.submission_gap(candidate)
@@ -1212,6 +1219,8 @@ class Validator:
         status = "effect_unverified"
         if history and history["phase"] == "live_verified":
             status = "playable_verified"
+        elif history and history["phase"] == "execution_observed":
+            status = "submission_verified"
         elif history and history["phase"] == "rejected_before_post":
             status = "rule_not_satisfied"
         self.watch_cache.clear()

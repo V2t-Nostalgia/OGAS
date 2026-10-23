@@ -12,6 +12,29 @@ from iag.stellaris.execution.native_runtime import NativeProbeBinding as B
 
 
 class PhaseTwoStateTests(unittest.TestCase):
+    def test_unattributed_state_witness_only_reads_sdk_proven_bounded_prefixes(self):
+        from unittest.mock import Mock
+        reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        reader.refresh = Mock()
+        reader.context = {"world_identity":20}
+        reader.sdk = {"build_id":"exact", "object_databases":[
+            {"class":"CCountry", "id_offset":8}, {"class":"CLeader", "id_offset":8}]}
+        reader.object = Mock(return_value=0x1000)
+        reader.read = Mock(return_value=b'\x00'*12)
+        candidate = SimpleNamespace(actor_country_id=1, bindings=(
+            B(field='country',storage_kind='ref',reference_type='CCountry',value=1),
+            B(field='leaders',storage_kind='reference_array',reference_type='CLeader',value=0,
+              reference_ids=tuple(range(100,116)))))
+        value = reader.command_state_witness(candidate)
+        self.assertEqual(len(value['objects']),16)
+        self.assertTrue(value['truncated'])
+        self.assertFalse(value['effect_attributed'])
+        self.assertEqual(value['bytes_read'],16*12)
+        self.assertEqual({call.args[1] for call in reader.read.call_args_list},{12})
+        reader.object.side_effect = ValueError('Reference generation changed')
+        value = reader.command_state_witness(candidate)
+        self.assertEqual(value['bytes_read'],0)
+        self.assertTrue(all(row['status']=='unavailable' for row in value['objects']))
     def definition_context_fixture(self):
         reader, memory, objects, refs = self.membership_fixture()
         actor, _, colony = refs[:3]

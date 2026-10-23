@@ -270,11 +270,17 @@ class CaptureWindow:
 
 
 def evidence_levels(events: list[dict], *, effect: bool | None, complete: bool) -> dict:
+    """Separate correlated Execute dispatch from attributed gameplay effects.
+
+    execute_sync is the existing pre-call dispatch hook, not a post-Execute
+    callback or a proof of economic/semantic success. Store admission also
+    checks the exact native tuple and the window's unique clone correlation.
+    """
     phases = {e.get("phase") for e in events}
     accepted = "session_accepted" in phases
     dispatched = "execute_sync" in phases
     return {"submitted": accepted, "execution_dispatch_observed": dispatched,
-            "executed": accepted and dispatched and effect is True and complete,
+            "executed": accepted and dispatched and complete,
             "postcondition_verified": accepted and dispatched and effect is True and complete,
             "effect_query": effect, "capture_window_complete": complete}
 
@@ -456,7 +462,13 @@ class PhaseTwoOperator:
         # controlled resume without posting the gameplay command again.
         time.sleep(.25)
         after = self.status()
-        effect = effect_query(before, after)
+        effect_error = None
+        try:
+            effect = effect_query(before, after)
+        except (ValueError, KeyError, OSError) as error:
+            # An optional state projection can disappear after a valid delete.
+            # Preserve the independent Post/Execute correlation for reconciliation.
+            effect_error = {"type":type(error).__name__, "detail":str(error)[:500]}
         identity = payload.get("command_identity")
         if type(identity) is not int or identity <= 0:
             raise UncertainEffect("Posted command lacks an allocation correlation identity")
@@ -474,6 +486,7 @@ class PhaseTwoOperator:
                       "identity":identity,"class_name":class_name},
                   "capture_correlation":window.correlation,
                   "capture_sources":window.sources,
+                  "effect_query_error":effect_error,
                   **levels}
         write_new(self.output/("effect-"+uuid.uuid4().hex+".json"),result)
         return result
@@ -484,7 +497,12 @@ class PhaseTwoOperator:
         window = CaptureWindow(self.log,self.context["world_identity"])
         window.started_ns, window.wall_ns = descriptor["started_ns"], descriptor["wall_ns"]
         after = self.status()
-        effect = effect_query(pending["before"],after)
+        effect_error = None
+        try:
+            effect = effect_query(pending["before"],after)
+        except (ValueError, KeyError, OSError) as error:
+            effect = None
+            effect_error = {"type":type(error).__name__, "detail":str(error)[:500]}
         metadata = next((c for c in self.sdk["commands"] if c["class"] == descriptor["class_name"]), None)
         events, complete = window.finish(descriptor["identity"],descriptor["class_name"],
             command=metadata,platform=self.sdk["platform"])
@@ -498,6 +516,7 @@ class PhaseTwoOperator:
             "response":pending["response"],"capture_window":descriptor,
             "capture_correlation":window.correlation,
             "capture_sources":window.sources,
+            "effect_query_error":effect_error,
             "verification_pending":not levels["postcondition_verified"],
             **levels}
         write_new(self.output/("reconciled-"+uuid.uuid4().hex+".json"),result)

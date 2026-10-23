@@ -628,6 +628,21 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
         self.assertEqual(self.execute().outcome, NativeRuntimeOutcome.CONFIRMED)
         self.assertEqual(self.op.calls, 1)
 
+    def test_without_effect_query_fresh_validation_post_and_terminal_execution_still_work(self):
+        self.cap = self.make("example_without_effect_query")
+        result = self.execute()
+        self.assertEqual(result.outcome, NativeRuntimeOutcome.CONFIRMED)
+        self.assertEqual(result.evidence["capability_phase"], "execution_observed")
+        self.assertEqual(self.client.calls, 1)
+        self.assertEqual(self.op.calls, 1)
+        row = result.evidence["execution_receipt"]
+        self.assertIsNone(row["effect_query"])
+        self.assertFalse(row["unattributed_state_delta"]["effect_attributed"])
+        self.assertFalse(self.store.get(self.cap.candidate_id).effect_evidence)
+        self.assertFalse(self.store.pending())
+        self.execute()
+        self.assertEqual(self.op.calls, 1)
+
     def test_current_native_rejection_never_posts(self):
         self.client.result = validation(self.cap).model_copy(
             update={"status": "native_invalid", "native_is_valid": False}

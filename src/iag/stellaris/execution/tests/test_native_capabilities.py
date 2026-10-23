@@ -134,6 +134,82 @@ def manifest():
 
 
 class NativeCapabilityTests(unittest.TestCase):
+    def test_execution_observed_is_terminal_without_claiming_an_effect_or_admission_gate(self):
+        cap = candidate()
+        self.store.validated(cap, validation(cap))
+        self.store.reserve("observed", cap, cap.actor_country_id, cap.target)
+        row = receipt(cap)
+        row.update(postcondition_verified=False, effect_query=None)
+        result = self.store.finish("observed", cap, row)
+        self.assertEqual(result.outcome, NativeRuntimeOutcome.CONFIRMED)
+        self.assertEqual(result.evidence["capability_phase"], "execution_observed")
+        current = self.store.get(cap.candidate_id)
+        self.assertEqual(current.phase, CapabilityPhase.EXECUTION_OBSERVED)
+        self.assertFalse(current.effect_evidence)
+        self.assertEqual(current.execution_evidence, row)
+        self.assertFalse(self.store.pending())
+        self.assertEqual(self.store.contracts()[0][0], "execution_observed")
+        tool = self.store.manifest(manifest()).tools[0]
+        self.assertTrue(tool.execution_observed)
+        self.assertEqual(tool.verification_state, "native_valid")
+        self.assertEqual(tool.candidate_ids, (cap.candidate_id,))
+        self.assertEqual(self.store.statistics()["execution_observed_command_types"], 1)
+        self.assertEqual(self.store.statistics()["live_verified_command_types"], 0)
+        reopened = NativeCapabilityStore(self.store.path, context())
+        self.assertEqual(reopened.reserve("observed", cap, 0, cap.target), result)
+        self.assertIsNone(reopened.reserve("new-intent", current, 0, cap.target))
+
+    def test_execution_observed_keeps_every_existing_capture_and_binding_guard(self):
+        import copy
+
+        cap = candidate()
+        for key in ("submitted", "execution_dispatch_observed", "executed", "capture_window_complete"):
+            row = receipt(cap)
+            row[key] = False
+            self.assertFalse(self.store._execution_observed(cap, row), key)
+        for section, key, wrong in (
+                (None, "command", "other"), ("capture_correlation", "kind", "ambiguous"),
+                ("before", "world_identity", 21), ("after", "instance_id", 31),
+                ("after", "country_id", 1)):
+            row = copy.deepcopy(receipt(cap))
+            (row if section is None else row[section])[key] = wrong
+            self.assertFalse(self.store._execution_observed(cap, row), (section, key))
+        for key, wrong in (("post_invoked", False), ("ownership_transferred", False),
+                ("native_is_valid", False), ("structure_checked", False), ("parameters_populated", False),
+                ("build_id", "wrong"), ("class_name", "Other"), ("world_identity", 21),
+                ("country_id", 1), ("validator_kind", "context_free_constant"), ("bindings", [])):
+            row = copy.deepcopy(receipt(cap))
+            row["response"]["payload"][key] = wrong
+            self.assertFalse(self.store._execution_observed(cap, row), key)
+
+    def test_revalidation_preserves_observed_contract_and_later_effect_can_upgrade_same_request(self):
+        cap = candidate()
+        self.store.validated(cap, validation(cap))
+        self.store.reserve("observed", cap, 0, cap.target)
+        row = receipt(cap)
+        row.update(postcondition_verified=False, effect_query=False)
+        self.store.finish("observed", cap, row)
+        self.store.validated(cap, validation(cap))
+        self.assertEqual(self.store.get(cap.candidate_id).phase, CapabilityPhase.EXECUTION_OBSERVED)
+        self.assertEqual(self.store.contracts()[0][0], "execution_observed")
+        self.store.finish("observed", cap, receipt(cap))
+        self.assertEqual(self.store.get(cap.candidate_id).phase, CapabilityPhase.LIVE_VERIFIED)
+        self.assertEqual(self.store.statistics()["automatic_effect_promotions"], 1)
+
+    def test_late_effect_for_completed_request_does_not_clear_a_later_reservation(self):
+        cap = candidate()
+        self.store.validated(cap, validation(cap))
+        self.store.reserve("first", cap, 0, cap.target)
+        row = receipt(cap)
+        row.update(postcondition_verified=False, effect_query=None)
+        self.store.finish("first", cap, row)
+        self.store.reserve("second", cap, 0, cap.target)
+        self.store.finish("first", cap, receipt(cap))
+        self.assertEqual(self.store.get(cap.candidate_id).phase, CapabilityPhase.EXECUTION_PENDING)
+        self.assertEqual([r["request_id"] for r in self.store.pending()], ["second"])
+        with self.assertRaisesRegex(ValueError, "execution-eligible"):
+            self.store.reserve("third", cap, 0, cap.target)
+
     def test_autonomous_acceptance_coalesces_boolean_goals_not_targets_or_explicit_agent_intents(self):
         def make(ref,setting):
             return candidate(bindings=(B(field="country",storage_kind="ref",reference_type="CCountry",value=0),

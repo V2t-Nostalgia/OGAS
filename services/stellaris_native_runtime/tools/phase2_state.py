@@ -435,6 +435,46 @@ class ReadOnlyWorld:
             raise ValueError("Reference generation changed")
         return value
 
+    def command_state_witness(self, candidate):
+        """Bounded, unattributed bytes from SDK-proven object prefixes only.
+
+        The recovered full-ID offset proves this prefix exists. Do not walk
+        pointers, guess object sizes, or interpret a changed byte as an effect.
+        A missing/retired object is evidence, not authority to submit anything.
+        """
+        self.refresh()
+        requested = [("CCountry", candidate.actor_country_id)]
+        for binding in candidate.bindings:
+            if binding.storage_kind == "ref":
+                requested.append((binding.reference_type, binding.value))
+            elif binding.storage_kind == "reference_array":
+                requested.extend((binding.reference_type, value) for value in binding.reference_ids)
+        requested = list(dict.fromkeys(requested))
+        objects, consumed = [], 0
+        for native_type, reference in requested[:16]:
+            row = {"native_type":native_type, "reference":reference}
+            try:
+                databases = [d for d in self.sdk["object_databases"] if d["class"] == native_type]
+                if len(databases) != 1:
+                    raise ValueError("No unique SDK object database")
+                extent = databases[0]["id_offset"] + 4
+                if type(extent) is not int or not 4 <= extent <= 256 or consumed+extent > 4096:
+                    raise ValueError("SDK prefix exceeds witness budget")
+                address = self.object(native_type, reference)
+                data = self.read(address, extent)
+                if self.object(native_type, reference) != address or self.read(address, extent) != data:
+                    raise ValueError("Object prefix changed during observation")
+                consumed += extent
+                row.update(status="observed", bytes=extent, hex=data.hex(),
+                    sha256=hashlib.sha256(data).hexdigest(), source="sdk_full_id_prefix")
+            except (ValueError, KeyError, OSError) as error:
+                row.update(status="unavailable", reason=str(error)[:240])
+            objects.append(row)
+        return {"schema":"ogas.unattributed_command_state.v1", "objects":objects,
+            "bytes_read":consumed, "truncated":len(requested)>16,
+            "effect_attributed":False, "build_id":self.sdk["build_id"],
+            "world_identity":self.context["world_identity"]}
+
     @discovery_query
     def fleet_controller(self, identity: int) -> int:
         """Full Country ref from the exact read-only CFleet getter projection."""

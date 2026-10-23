@@ -76,12 +76,46 @@ class DailyWatchTests(unittest.TestCase):
             self.assertFalse([e for e in events if e[0] in {"post","check"}])
             self.assertTrue(all(row["statuses"]=={"effect_unverified":1} for row in result["daily_summaries"]))
 
+    def test_observed_execution_completes_only_its_intent_without_claiming_playability(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner, events, requests, _, _ = self.fixture(Path(folder), names=("a",))
+            resolve = runner.resolve
+            def current(watch, directory, tick):
+                result = resolve(watch, directory, tick)
+                if "candidate" in result:
+                    result["candidate"].target = {"ref":100 if tick < 3 else 200}
+                return result
+            def dispatch(candidate, request):
+                key = runner.intent_key(candidate, "a")
+                events.append(("post", candidate.target["ref"]))
+                requests.append({"command_name":"a", "actor_country_id":9,
+                    "request_id":request, "intent_key":key, "phase":"execution_observed"})
+                return {"status":"submission_verified", "submitted":True, "postcondition_verified":False}
+            runner.resolve, runner.dispatch = current, dispatch
+            result = runner.run(4)
+            self.assertEqual([e for e in events if e[0] == "post"], [("post",100),("post",200)])
+            self.assertEqual(result["execution_observed_types"], ["a"])
+            self.assertFalse(result["playable_verified_types"])
+            self.assertFalse(runner.pending_intents)
+
     def test_different_country_history_cannot_complete_this_invocation(self):
         with tempfile.TemporaryDirectory() as folder:
             runner,events,requests,_,_=self.fixture(Path(folder),names=("a",))
             requests.append({"command_name":"a","actor_country_id":10,"phase":"live_verified"})
             runner.run(2)
             self.assertEqual(len([e for e in events if e[0]=="post"]),1)
+
+    def test_completed_history_cannot_hide_another_unknown_request_for_the_same_intent(self):
+        for phases in (("execution_observed","indeterminate"),("indeterminate","execution_observed")):
+            with self.subTest(phases=phases), tempfile.TemporaryDirectory() as folder:
+                runner,events,requests,_,day = self.fixture(Path(folder),names=("a",))
+                day[0] = 1
+                key = runner.intent_key(SimpleNamespace(target={"ref":101}),"a")
+                requests.extend({"command_name":"a","actor_country_id":9,"intent_key":key,
+                    "phase":phase,"request_id":str(index)} for index,phase in enumerate(phases))
+                runner.run(1)
+                self.assertIn(key,runner.pending_intents)
+                self.assertFalse([e for e in events if e[0]=="post"])
 
     def test_shared_contract_change_adds_plan_without_manual_watch_program(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -18,6 +18,7 @@ from iag.stellaris.execution.native_capabilities import canonical, operation_ide
 
 SCHEMA = "ogas.command_watch_plan.v1"
 UNCERTAIN = {"execution_pending", "accepted_unverified", "indeterminate"}
+COMPLETED = {"execution_observed", "live_verified"}
 HISTORY_SCHEMA = "ogas.command_watch_intent_history.v2"
 LEGACY_HISTORY_SCHEMA = "ogas.command_watch_intent_history.v1"
 
@@ -105,7 +106,7 @@ class DailyCommandWatches:
         self.compile_plan, self.state, self.resolve, self.dispatch = compile_plan, state, resolve, dispatch
         self.advance, self.request_history, self.stopped = advance, request_history, stopped
         self.last_status, self.ready_tick, self.last_plan = {}, {}, None
-        self.posted, self.playable = set(), set()
+        self.posted, self.playable, self.execution_observed = set(), set(), set()
         self.total_days = 0
         self.intent_history = intent_history
         self.checkpoint = checkpoint
@@ -143,7 +144,7 @@ class DailyCommandWatches:
         for row in self.request_history():
             if row["actor_country_id"] != self.context["country_id"]:
                 continue
-            phase = ("completed" if row["phase"] == "live_verified" else
+            phase = ("completed" if row["phase"] in COMPLETED else
                      "pending" if row["phase"] in UNCERTAIN | {"watch_dispatch_intent"} else None)
             if phase is None:
                 continue
@@ -213,14 +214,23 @@ class DailyCommandWatches:
             current_completed = {r["command_name"] for r in history
                          if r["actor_country_id"] == self.context["country_id"] and r["phase"] == "live_verified"}
             self.playable.update(current_completed)
+            current_observed = {r["command_name"] for r in history
+                                if r["actor_country_id"] == self.context["country_id"] and r["phase"] in COMPLETED}
+            self.execution_observed.update(current_observed)
+            resolved_keys, unknown_keys = set(), set()
             for item in history:
                 if item["actor_country_id"] != self.context["country_id"]:
                     continue
                 key = item.get("acceptance_intent_key",item.get("intent_key"))
-                if item["phase"] == "live_verified":
+                if item["phase"] in COMPLETED:
+                    if key:
+                        resolved_keys.add(key)
                     (self.completed_intents if key else self.legacy_completed).add(key or item["command_name"])
                 elif item["phase"] in UNCERTAIN | {"watch_dispatch_intent"}:
+                    if key:
+                        unknown_keys.add(key)
                     (self.pending_intents if key else self.legacy_pending).add(key or item["command_name"])
+            self.pending_intents.difference_update(resolved_keys - unknown_keys)
             if self.begin_day is not None:
                 self.begin_day(before, tick)
             assessments, timings, latencies = [], [], []
@@ -234,11 +244,11 @@ class DailyCommandWatches:
                 else:
                     result = self.resolve(watch, directory, tick)
                     record.update(result["assessment"])
-                    if name in current_completed | inherited_completed:
+                    if name in current_observed | inherited_completed:
                         # A completed acceptance intent prevents oscillation,
                         # not discovery of tools/parameters for a new intent.
-                        record["execution_evidence"] = ("playable_verified" if name in current_completed
-                                                        else "prior_save_intent_complete_not_new_world_proof")
+                        record["execution_evidence"] = ("playable_verified" if name in current_completed else
+                            "submission_verified" if name in current_observed else "prior_save_intent_complete_not_new_world_proof")
                     candidate = result.get("candidate")
                     if candidate is not None:
                         record["candidate_id"] = candidate.candidate_id
@@ -263,15 +273,17 @@ class DailyCommandWatches:
                             latencies.append(record["ready_to_post_ticks"])
                             if outcome.get("submitted") is True:
                                 self.posted.add(name)
-                            if outcome.get("status") == "playable_verified":
-                                self.playable.add(name)
+                            if outcome.get("status") in {"playable_verified", "submission_verified"}:
+                                self.execution_observed.add(name)
+                                if outcome["status"] == "playable_verified":
+                                    self.playable.add(name)
                                 self.pending_intents.discard(key)
                                 self.completed_intents.add(key)
                             elif outcome.get("status") == "rule_not_satisfied" and not outcome.get("submitted"):
                                 self.pending_intents.discard(key)
                 record["previous_status"] = self.last_status.get(name)
                 record["became_ready"] = (record.get("candidate_id") is not None
-                                          and self.last_status.get(name) not in {"native_valid", "playable_verified"})
+                                          and self.last_status.get(name) not in {"native_valid", "playable_verified", "submission_verified"})
                 self.last_status[name] = record["status"]
                 elapsed = time.perf_counter()-start
                 record["check_seconds"] = elapsed
@@ -303,6 +315,7 @@ class DailyCommandWatches:
         result = {"schema":"ogas.command_watch_run.v1", "context":self.context,
             "days_completed":self.total_days, "daily_summaries":rows,
             "submitted_types":sorted(self.posted), "playable_verified_types":sorted(self.playable),
+            "execution_observed_types":sorted(self.execution_observed),
             "inherited_completed_intents":sorted(inherited_completed),
             "inherited_pending_intents":sorted(inherited_pending),
             "time_policy":"evaluate_all_then_exactly_one_day", "broker_queue_depth":None}
