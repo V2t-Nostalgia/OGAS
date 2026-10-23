@@ -63,10 +63,10 @@ def provider_candidate_window(probe, start, limit):
             break
         visited.add(index)
         result = probe(index)
-        yield index, result
         count = result.candidate_count
         if not 0 <= count <= 16:
             raise ValueError("Provider domain exceeds native candidate bound")
+        yield index, result
         if not count:
             break
         index = 0 if index >= count else (index+1) % count

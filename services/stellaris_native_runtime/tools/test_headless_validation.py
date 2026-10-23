@@ -10,6 +10,11 @@ import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_provider_bound_is_checked_before_a_candidate_can_be_consumed(self):
+        for count in (-1, 17):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "candidate bound"):
+                next(provider_candidate_window(lambda _:SimpleNamespace(candidate_count=count, native_is_valid=True), 0, 4))
+
     def test_provider_domain_shrink_wraps_in_the_same_day_without_raising_call_budget(self):
         calls = []
         def probe(index):
