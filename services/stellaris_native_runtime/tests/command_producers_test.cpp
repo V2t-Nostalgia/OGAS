@@ -12,6 +12,7 @@
 #include "iag_native_runtime/command_producers.h"
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/sdk_probe.h"
+#include "iag_native_runtime/serialization_probe.h"
 
 namespace {
 using namespace iag::native_runtime;
@@ -1064,6 +1065,14 @@ int main(int argc, char** argv) {
       g_factories == calls_before_roundtrip && transfers == 1,
       "serialization comparison entered a submitting invocation");
   options.transfer_validated = {};
+  const auto decoded_body = DecodeSerializedProbeBody("01020304");
+  ok &= Expect(decoded_body && *decoded_body == std::vector<unsigned char>({1,2,3,4}),
+      "serialized diagnostic body hex changed its bytes");
+  for (const auto invalid : {"", "0", "00", "000", "gg00", "AA00"}) {
+    ok &= Expect(!DecodeSerializedProbeBody(invalid), "malformed body hex reached native Reader");
+  }
+  ok &= Expect(!DecodeSerializedProbeBody(std::string(5122U, 'a')),
+      "oversized serialized diagnostic body accepted");
   commands[0].lifecycle_probe_safe = false;
   const auto no_roundtrip_lifecycle = ProbeRecoveredCommand(game, sdk, "building", options);
   ok &= Expect(no_roundtrip_lifecycle.payload.find("serialization_probe_factory_lifecycle_unresolved") != std::string::npos &&

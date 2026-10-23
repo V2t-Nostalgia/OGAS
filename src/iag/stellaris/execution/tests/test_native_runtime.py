@@ -20,6 +20,60 @@ from iag.stellaris.execution.native_runtime import (
 
 
 class NativeRuntimeClientTests(unittest.TestCase):
+    def body_probe_fixture(self):
+        from iag.stellaris.execution.native_runtime import NativeRecoveredCommandCatalog, NativeRuntimeResponse
+        catalog = NativeRecoveredCommandCatalog(schema_version="iag.recovered_command_catalog.v1",
+            build_id=NATIVE_RUNTIME_BUILD_ID, process_id=5, instance_id=6, probe_revision=14,
+            commands=("example",), sdk_fingerprint="a"*64, serialized_body_inspection=True)
+        payload = {"status": "reader_probe_complete", "validated_object": "native_reader",
+            "input_body_hex": "01020304", "reserialized_body_hex": "01020304", "bytes_equal": True,
+            "body_token": 513, "native_is_valid": True, "destroyed": True, "submitted": False,
+            "effects_verified": False, "world_identity": 7, "instance_id": 6,
+            "game_date_before": 8, "game_date_after": 8}
+        response = NativeRuntimeResponse(request_id="body-test", action="inspect_serialized_command",
+            outcome=NativeRuntimeOutcome.CONFIRMED, build_id=NATIVE_RUNTIME_BUILD_ID, country_id=9,
+            target_echo=json.dumps(payload), detail="serialized_body_probe_non_submitting")
+        args = dict(request_id="body-test", command_name="example", country_id=9, catalog=catalog,
+            expected_world=7, expected_date=8, token="b"*64, body_hex="01020304")
+        return response, payload, args
+
+    def test_captured_body_inspection_is_non_submitting_and_hash_bound(self):
+        import hashlib
+        response, _, args = self.body_probe_fixture()
+        client = NativeRuntimeClient(Path("unused.sock"))
+        with patch.object(client, "_request", return_value=response) as call:
+            result = client.inspect_serialized_command(**args)
+        self.assertEqual(call.call_args.kwargs["action"], "inspect_serialized_command")
+        self.assertEqual(call.call_args.kwargs["target_fields"], (
+            "example", "7", "6", "8", "b"*64, "a"*64, "01020304", "read_validate"))
+        self.assertFalse(result.submitted)
+        self.assertFalse(result.effects_verified)
+        self.assertEqual(result.body_sha256, hashlib.sha256(bytes((1, 2, 3, 4))).hexdigest())
+
+    def test_body_probe_rejects_old_runtime_and_malformed_input_without_native_call(self):
+        _, _, args = self.body_probe_fixture()
+        client = NativeRuntimeClient(Path("unused.sock"))
+        cases = [{"body_hex": value} for value in ("", "abc", "GG000000", "aa"*2561)]
+        cases += [{"catalog": args["catalog"].model_copy(update={"probe_revision": 13})},
+                  {"catalog": args["catalog"].model_copy(update={"serialized_body_inspection": False})},
+                  {"expected_world": 0}, {"country_id": True}, {"token": ""}, {"check_validity": 1}]
+        for changes in cases:
+            with self.subTest(changes=changes), patch.object(client, "_request") as call:
+                with self.assertRaises(NativeRuntimeError):
+                    client.inspect_serialized_command(**(args | changes))
+                call.assert_not_called()
+
+    def test_body_probe_cannot_claim_effects_or_change_world_date_or_body(self):
+        response, payload, args = self.body_probe_fixture()
+        client = NativeRuntimeClient(Path("unused.sock"))
+        for field, value in (("world_identity", 77), ("instance_id", 66), ("game_date_after", 88),
+                             ("input_body_hex", "01020305"), ("submitted", True), ("effects_verified", True),
+                             ("destroyed", False)):
+            with self.subTest(field=field), patch.object(client, "_request", return_value=response.model_copy(
+                    update={"target_echo": json.dumps(payload | {field: value})})):
+                with self.assertRaises(NativeRuntimeError):
+                    client.inspect_serialized_command(**args)
+
     def test_serialization_roundtrip_is_not_effect_or_submission_evidence(self) -> None:
         from pydantic import ValidationError
         from iag.stellaris.execution.native_runtime import NativeSerializationComparison

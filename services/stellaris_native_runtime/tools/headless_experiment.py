@@ -47,6 +47,10 @@ def write_new(path, value):
 
 
 def start(args):
+    if getattr(args, "capture_command_bodies", False) and not getattr(args, "probe_library", None):
+        raise ValueError("Command body capture requires an explicit exact-build probe library")
+    if getattr(args, "serialized_body_research", False) and not args.runtime_library:
+        raise ValueError("Serialized body research requires an explicit Runtime library")
     if not 1 <= args.port <= 65535:
         raise ValueError("A fixed TCP port between 1 and 65535 is required")
     game = args.game.resolve(strict=True)
@@ -85,12 +89,16 @@ galaxy_config_sp={template="tiny" shape="elliptical" num_empires=3 num_advanced_
            "HEADLESS_LOG": str(run / "headless.log"),
            "IAG_NATIVE_RUNTIME_SOCKET": str(run / "runtime.sock"),
            "IAG_NATIVE_RUNTIME_LOG": str(run / "runtime.log")}
+    if getattr(args, "serialized_body_research", False):
+        env["IAG_NATIVE_RUNTIME_BODY_RESEARCH"] = "1"
     if len(env["IAG_NATIVE_RUNTIME_SOCKET"].encode()) >= 108:
         raise ValueError("Run directory is too long for the Unix socket")
     if getattr(args, "probe_library", None):
         env["IAG_COMMAND_PROBE_LOG"] = str(run / "commands.jsonl")
         env["IAG_COMMAND_PROBE_ROTATE_BYTES"] = str(16 * 1024 * 1024)
         env["IAG_COMMAND_PROBE_ROTATE_SECONDS"] = "300"
+        if getattr(args, "capture_command_bodies", False):
+            env["IAG_COMMAND_PROBE_CAPTURE_BODIES"] = "1"
     libraries = []
     for source, name in ((args.headless_library, "headless.so"),
                          (args.runtime_library, "ogas.so"),
@@ -232,6 +240,10 @@ def main():
     launch.add_argument("--headless-library", type=Path, required=True)
     launch.add_argument("--runtime-library", type=Path)
     launch.add_argument("--probe-library", type=Path, help="Exact-build passive Session/Execute capture")
+    launch.add_argument("--capture-command-bodies", action="store_true",
+                        help="Opt in to bounded native Writer-body capture in a supporting probe")
+    launch.add_argument("--serialized-body-research", action="store_true",
+                        help="Arm a supporting Runtime's non-submitting Reader research endpoint")
     launch.add_argument("--save", type=Path, help="Omit to create a tiny vanilla galaxy")
     launch.add_argument("--port", type=int, required=True)
     launch.add_argument("--timeout", type=int, default=3600)

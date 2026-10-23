@@ -647,3 +647,53 @@ Ruff/compile/diff通过；服务器181聚焦（1skip）。原生输入未变，�
 外部工具夹具不计通过；2个默认关闭wire沿用native60同输入的明确启用证据。
 普通OGAS Application/LLM实时tool入口仍未最终验收，不宣称整体正常游玩已全部完成。
 定时任务已更新上述专项检查，保留原PAUSED状态；远端detached控制器独立继续运行。
+
+## 2026-10-23: Architect-Directed Execution and Body Capture
+
+The current engineering round follows OGAS-001 through OGAS-009, with009
+overriding the older no-body-construction restriction. See
+[Body-First Command Construction](BODY_FIRST_COMMAND_CONSTRUCTION_4_5_2.md)
+for the capture/inspection implementation and its incomplete GO checklist.
+No new nested-layout or assignment adapters are authorized pending that result.
+
+The OGAS-001 CoM continuation produced40 distinct terminal observed/live types,
+not40 new live effects.68 requests reached the new `execution_observed` tier,
+two reconfirmed existing effects,13 remain accepted with insufficient unique
+correlation, and one native Execute incident is retained as indeterminate.
+All original guards remain; Execute dispatch is not an after-return witness.
+The incident contract is quarantined without erasing its prior native validity.
+Exact pre-Post saves, completed intents and unknown intents were preserved in
+the new-world continuation. Three all351 daily checks and three unique step1
+operations completed. Its final2306.01.03 save was verified before normal STOP.
+
+The new Probe's `--capture-command-bodies` option is startup-only and requires
+an explicit library. `--serialized-body-research` independently arms a supporting
+Runtime's non-submitting diagnostic. Scenario restarts preserve only the options
+recorded by the prior owned session; neither flag arms an existing live process.
+The frozen source75 runtime and probe builds passed Linux four plus two CTests;
+the corresponding Windows Runtime passed four CTests. These are distinct from
+the old native60/Probe43 mappings; no hot replacement occurred.
+
+The corrected source72 capture completed30 exact one-day steps,367 complete
+native Writer bodies,39 types and14 Architect gameplay-gap types. It does not
+establish replay legality or effects. The first driver stale-date rejection,
+source74 Creator-anchor compatibility rejection, and source75 pre-launch hash
+transcription error are retained separately from native failures. The last of
+these occurred before any new game or Reader request. Build receipts now supply
+the exact library hashes to the corrected experiment driver. Do not interpret
+these Python/preflight outcomes as evidence against native deserialization.
+
+Production Application/LLM tool composition (OGAS-002), body-first GO/Phase2,
+the full actor-gap retest and a sharded throughput comparison remain unfinished.
+The shared coordination deliveries identify implemented stages and outstanding
+acceptance separately; no overall normal-gameplay completion is declared.
+
+The corrected source75 run completed62 Reader requests over31 types: all31
+round-tripped exactly,18 had current-state positive predicates, and saved
+gamestate bytes were unchanged. It performed no experimental Post or day step.
+The later truncated-body safety test produced a real native re-Write SIGSEGV,
+not a caught parser exception. The affected disposable process is isolated and
+the last safe save retained. Synthesized/untrusted bodies are NO-GO; the opt-in
+diagnostic must not be mistaken for a fault-isolating sandbox or production tool.
+See the body-first note for exact artifacts and the independent preserved
+source74 preflight versus source75 native-failure distinction.

@@ -1416,3 +1416,52 @@ correlated `activate_cloaking` request reached `execution_observed` automaticall
 This is not an effect promotion or completion of OGAS-001 acceptance. Full
 per-type outcomes and the dynamic review are kept under
 `ROOT/evidence/ogas-001-com-01` and `ROOT/evidence/ogas-001-outcomes-*.json`.
+
+The joined 2026-10-23 11:05 UTC report now records40 distinct terminal observed
+or effect-verified types:68 requests reached `execution_observed`, and two
+requests independently reconfirmed effects for already-live types. Thirteen
+requests remain accepted without sufficient unique execution correlation. One
+`auto_ship_design_command` request remains indeterminate after an actual native
+SIGSEGV in `CShipDesignCollection::SetAutoGenerateShipDesigns(bool)`. Its exact
+build/SDK/operation contract is quarantined; its historical native-valid proof
+is retained. The recovered enum domain alone did not prove the current design
+collection relationship. Reader construction is not presumed to repair it.
+
+The safe CoM continuation completed three all351 daily evaluations and three
+unique step(1) operations, then saved2306.01.03 and stopped at its existing
+controller boundary to free an experiment slot. No unknown Post or Step was
+replayed. All84 pre-Post checkpoints and the original native crash are retained.
+The English task delivery is in the shared coordination directory at
+`deliveries/OGAS-001/20261023-execution-observed/`; it does not claim general
+Application/LLM readiness or40 newly recovered capabilities.
+
+### 2026-10-23: Real Writer Bodies and Reader Diagnostics
+
+See [Body-First Command Construction](BODY_FIRST_COMMAND_CONSTRUCTION_4_5_2.md).
+The exact-build opt-in Probe captures the real `CDummyServer::Post` Writer body
+before native Reader reconstruction. A corrected UNE controller completed30
+single-day capture steps with367 complete bodies across39 types, including14
+types in the Architect's gameplay-construction-gap census. Bodies, inline
+snapshots and network frames are not interchangeable. Current-process drops
+were zero; all older loss counters remain preserved.
+
+Runtime revision14 adds a frozen, explicitly armed non-submitting Reader /
+Writer / optional IsValid / native destructor diagnostic on the existing Idle
+lane. No raw-body Broker tool or production construction switch is enabled.
+The first composition rejected31 types before Reader because the passive hook
+changed the exact Creator entry prefix. Source75 resolves only its own verified
+original trampoline, with build, entry, relay, handler, original-byte and
+continuation checks; it does not accept arbitrary hooks. New libraries are
+loaded only in a new owned process. The dynamic GO criteria, mutation and
+exact pre-Post determinism remain outstanding until actual evidence is filed.
+
+Source75 subsequently completed62 non-submitting Reader diagnostics:31 types
+all re-Write byte-identically,18 have current-state positive predicates (nine
+Architect gameplay-gap types), and the before/after saved gamestate is identical.
+These are not new Broker contracts or exact pre-Post determinism results.
+An isolated four-byte truncation test then caused a native re-Write SIGSEGV in
+`CItemFactory<CBuildableBase>::Write`. Reader had returned an incomplete object;
+the C++ exception boundary did not contain the fault. The safe save and all
+positive/negative evidence are retained, with no Post, date step or retry.
+Synthesized/untrusted bodies are NO-GO pending structural/schema safety review;
+proven native-Writer captures remain a separate, restricted research route.

@@ -12,6 +12,7 @@
 #include "iag_native_runtime/command_builder.h"
 #include "iag_native_runtime/command_producers.h"
 #include "iag_native_runtime/game_api.h"
+#include "iag_native_runtime/serialization_probe.h"
 
 namespace iag::native_runtime {
 namespace {
@@ -231,6 +232,26 @@ bool ResearchSession::AuthorizeSubmission(
   if (!AuthorizeContext(game, country, world, instance, date, token, error)) return false;
   if (!Reviewed(command)) { error = "research_command_effect_not_reviewed"; return false; }
   return true;
+}
+
+StateQueryResult ResearchSession::InspectSerializedCommand(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
+    std::uint32_t country, std::uint64_t world, std::uint64_t instance,
+    std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
+    std::string_view body_hex, bool check_validity) const {
+  if (!SerializedBodyResearchEnabled()) return Rejected("serialized_body_research_disabled");
+  if (sdk.metadata_fingerprint != sdk_fingerprint) return Rejected("serialized_body_sdk_mismatch");
+  std::string error;
+  if (!AuthorizeContext(game, country, world, instance, date, token, error)) return Rejected(error);
+  auto result = ProbeNativeSerializedBody(game, sdk, command_name, body_hex, check_validity);
+  if (reinterpret_cast<std::uintptr_t>(game.CurrentGameState()) != world || Date(game) != date ||
+      NativeProducerFixturePaused(game) != true) return Rejected("serialized_body_probe_state_changed");
+  result.pop_back();
+  result += ",\"world_identity\":" + std::to_string(world) + ",\"instance_id\":" + std::to_string(instance) +
+      ",\"game_date_before\":" + std::to_string(date) + ",\"game_date_after\":" + std::to_string(Date(game)) + '}';
+  // This diagnostic cannot transfer an object, increment posts_, or grant a
+  // capability. Reader/Writer exceptions reach the existing Idle boundary.
+  return {"confirmed", std::move(result), "serialized_body_probe_non_submitting"};
 }
 
 bool ResearchSession::AuthorizeContext(

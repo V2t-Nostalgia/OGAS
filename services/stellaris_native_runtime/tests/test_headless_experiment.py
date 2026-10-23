@@ -75,6 +75,20 @@ def command_args(root: Path, command: str, timeout: float = 2.0):
 
 
 class BinaryAndEvidenceBoundaryTests(unittest.TestCase):
+    def test_body_research_requires_runtime_before_any_startup(self):
+        args = SimpleNamespace(serialized_body_research=True, runtime_library=None)
+        with patch.object(MODULE.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "explicit Runtime library"):
+                MODULE.start(args)
+        popen.assert_not_called()
+
+    def test_body_capture_requires_probe_before_any_startup(self):
+        args = SimpleNamespace(capture_command_bodies=True, probe_library=None)
+        with patch.object(MODULE.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "explicit exact-build probe"):
+                MODULE.start(args)
+        popen.assert_not_called()
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux listener semantics")
     def test_restart_accepts_time_wait_but_rejects_active_listener(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -204,6 +218,10 @@ class ProcessIdentityAndCleanupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             args = BinaryAndEvidenceBoundaryTests().launch_args(root)
+            args.probe_library = args.headless_library
+            args.capture_command_bodies = True
+            args.serialized_body_research = True
+            args.runtime_library = args.headless_library
             binary = args.game.resolve(strict=True) / "stellaris"
             xvfb = FakeProcess(100)
             game = FakeProcess(200)
@@ -235,7 +253,7 @@ class ProcessIdentityAndCleanupTests(unittest.TestCase):
                 MODULE, "identity", side_effect=lambda pid: identities[pid]
             ), patch.object(
                 MODULE.subprocess, "Popen", side_effect=[xvfb, game]
-            ), patch.object(
+            ) as popen, patch.object(
                 MODULE, "write_new", side_effect=OSError("evidence disk failed")
             ), patch.object(PATH_TYPE, "resolve", fake_resolve), patch.object(Path, "open", fake_open):
                 with self.assertRaises(OSError):
@@ -244,6 +262,10 @@ class ProcessIdentityAndCleanupTests(unittest.TestCase):
             self.assertEqual(game.wait.call_count, 1)
             self.assertEqual(xvfb.terminate.call_count, 1)
             self.assertEqual(xvfb.wait.call_count, 1)
+            self.assertEqual(popen.call_args_list[1].kwargs["env"]["IAG_COMMAND_PROBE_CAPTURE_BODIES"], "1")
+            self.assertNotIn("IAG_COMMAND_PROBE_CAPTURE_BODIES", popen.call_args_list[0].kwargs["env"])
+            self.assertEqual(popen.call_args_list[1].kwargs["env"]["IAG_NATIVE_RUNTIME_BODY_RESEARCH"], "1")
+            self.assertNotIn("IAG_NATIVE_RUNTIME_BODY_RESEARCH", popen.call_args_list[0].kwargs["env"])
 
     def test_xvfb_spawn_failure_closes_the_display_pipe(self):
         with tempfile.TemporaryDirectory() as folder:

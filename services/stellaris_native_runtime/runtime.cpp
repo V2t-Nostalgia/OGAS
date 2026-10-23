@@ -32,6 +32,7 @@
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/sdk_probe.h"
 #include "iag_native_runtime/research_session.h"
+#include "iag_native_runtime/serialization_probe.h"
 #include "iag_native_runtime/state_query.h"
 #include "iag_native_runtime/version_profile.h"
 
@@ -58,6 +59,7 @@ enum class RequestKind {
   kResearchSession,
   kResearchSubmission,
   kResearchConstraint,
+  kSerializedBodyProbe,
   kInspectOpenEvents,
   kValidateRecoveredCommand,
   kInspectPendingDiplomaticActions
@@ -75,6 +77,9 @@ struct RuntimeRequest {
   std::string probe_command_name;
   bool probe_native_domain = false;
   bool probe_serialization_roundtrip = false;
+  std::string probe_serialized_body;
+  std::string probe_serialized_sdk;
+  bool probe_body_check_validity = false;
   std::string research_operation;
   std::string research_token;
   std::string research_identity;
@@ -304,6 +309,7 @@ std::string RequestFingerprint(const RuntimeRequest& request) {
       request.kind != RequestKind::kValidateRecoveredCommand &&
       request.kind != RequestKind::kResearchSession &&
       request.kind != RequestKind::kResearchSubmission &&
+      request.kind != RequestKind::kSerializedBodyProbe &&
       request.kind != RequestKind::kResearchConstraint) {
     return request.action_type + '\t' + std::to_string(request.country_id);
   }
@@ -391,7 +397,7 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
   if (!ShouldDispatchPending(
           run_game_update, request.kind == RequestKind::kValidateRecoveredCommand ||
           request.kind == RequestKind::kResearchSession || request.kind == RequestKind::kResearchSubmission ||
-          request.kind == RequestKind::kResearchConstraint)) {
+          request.kind == RequestKind::kResearchConstraint || request.kind == RequestKind::kSerializedBodyProbe)) {
     return;
   }
   if (request.kind == RequestKind::kResearchSession) {
@@ -399,6 +405,14 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
         request.research_operation, request.country_id, request.research_world,
         request.research_instance, reinterpret_cast<std::uintptr_t>(&g_active_request),
         request.research_date, request.research_token));
+    return;
+  }
+  if (request.kind == RequestKind::kSerializedBodyProbe) {
+    FinishStateQuery(request.generation, g_research_session.InspectSerializedCommand(
+        *g_game, ActiveRecoveredSdk(), request.probe_command_name, request.country_id,
+        request.research_world, request.research_instance, request.research_date,
+        request.research_token, request.probe_serialized_sdk, request.probe_serialized_body,
+        request.probe_body_check_validity));
     return;
   }
   if (request.kind == RequestKind::kResearchSubmission) {
@@ -629,6 +643,7 @@ std::string HandleRequest(std::string_view line) {
       (fields.size() == 6U || fields.size() == 7U || fields.size() == 8U || fields.size() == 14U) && fields[0] == kProtocolVersion &&
       fields[2] == kValidateRecoveredCommandAction;
   const bool research_session = fields.size() == 9U && fields[2] == "research_session";
+  const bool serialized_body_probe = fields.size() == 12U && fields[2] == "inspect_serialized_command";
   const bool research_submission = fields.size() == 11U && fields[2] == "submit_recovered_command";
   const bool research_constraint = fields.size() == 18U &&
       (fields[2] == "approve_recovered_candidate" || fields[2] == "post_recovered_candidate");
@@ -672,14 +687,14 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.research_postcondition = fields[16];
     parsed_request.research_evidence_digest = fields[17];
     for (std::size_t i = 4U; i < fields.size(); ++i) parsed_request.target_echo += fields[i] + ":";
-  } else if (research_session || research_submission) {
+  } else if (research_session || research_submission || serialized_body_probe) {
     const auto number64 = [](const std::string& text) -> std::optional<std::uint64_t> {
       std::uint64_t value = 0U;
       const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
       if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return std::nullopt;
       return value;
     };
-    const std::size_t start = research_session ? 5U : 6U;
+    const std::size_t start = research_session || serialized_body_probe ? 5U : 6U;
     const auto world = number64(fields[start]);
     const auto instance = number64(fields[start + 1U]);
     const auto date = ParseUint32(fields[start + 2U]);
@@ -689,7 +704,8 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.research_instance = *instance;
     parsed_request.research_date = *date;
     parsed_request.research_token = fields[start + 3U];
-    parsed_request.kind = research_session ? RequestKind::kResearchSession : RequestKind::kResearchSubmission;
+    parsed_request.kind = research_session ? RequestKind::kResearchSession :
+        serialized_body_probe ? RequestKind::kSerializedBodyProbe : RequestKind::kResearchSubmission;
     parsed_request.research_operation = fields[4];
     if (research_submission) {
       const auto index = ParseUint32(fields[5]);
@@ -698,6 +714,15 @@ std::string HandleRequest(std::string_view line) {
       parsed_request.probe_command_name = fields[4];
       parsed_request.probe_candidate_index = *index;
       parsed_request.research_identity = fields[10];
+    }
+    if (serialized_body_probe) {
+      if (fields[9].size() != 64U || !DecodeSerializedProbeBody(fields[10]) ||
+          (fields[11] != "read_only" && fields[11] != "read_validate"))
+        return ImmediateResponse(request_id, action_type, "rejected", "invalid_serialized_body_probe");
+      parsed_request.probe_command_name = fields[4];
+      parsed_request.probe_serialized_sdk = fields[9];
+      parsed_request.probe_serialized_body = fields[10];
+      parsed_request.probe_body_check_validity = fields[11] == "read_validate";
     }
     for (std::size_t i = 4U; i < fields.size(); ++i) parsed_request.target_echo += fields[i] + ":";
   } else if (validate_recovered_command) {
@@ -775,6 +800,7 @@ std::string HandleRequest(std::string_view line) {
   const std::string fingerprint = RequestFingerprint(parsed_request);
   const bool research_effect = parsed_request.kind == RequestKind::kResearchSubmission ||
       parsed_request.kind == RequestKind::kResearchConstraint ||
+      parsed_request.kind == RequestKind::kSerializedBodyProbe ||
       (parsed_request.kind == RequestKind::kResearchSession &&
        (parsed_request.research_operation == "pause" || parsed_request.research_operation == "resume" ||
         parsed_request.research_operation == "bind"));
@@ -783,7 +809,8 @@ std::string HandleRequest(std::string_view line) {
   if (g_active_request && g_active_request->phase == RequestPhase::kDone &&
       (g_active_request->kind == RequestKind::kResearchSession ||
        g_active_request->kind == RequestKind::kResearchSubmission ||
-       g_active_request->kind == RequestKind::kResearchConstraint)) {
+       g_active_request->kind == RequestKind::kResearchConstraint ||
+       g_active_request->kind == RequestKind::kSerializedBodyProbe)) {
     // A timed-out connection does not cancel a game-thread request. Harvest
     // late completion without replaying it or leaving the request lane busy.
     const auto completed = g_research_results.find(g_active_request->request_id);

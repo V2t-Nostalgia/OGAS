@@ -329,7 +329,9 @@ class Engine:
                 headless.start(SimpleNamespace(game=Path(self.manifest["game"]["exe"]).parent,
                     headless_library=libraries["headless.so"], runtime_library=libraries["ogas.so"],
                     probe_library=libraries["command-probe.so"], save=Path(save), run_dir=next_run,
-                    port=next_port, timeout=14400))
+                    port=next_port, timeout=14400,
+                    capture_command_bodies=self.manifest.get("environment", {}).get("IAG_COMMAND_PROBE_CAPTURE_BODIES") == "1",
+                    serialized_body_research=self.manifest.get("environment", {}).get("IAG_NATIVE_RUNTIME_BODY_RESEARCH") == "1"))
             self.run = next_run; self.refresh(); self.ready()
 
 
@@ -1493,12 +1495,16 @@ def main():
     parser.add_argument("--headless-library",type=Path)
     parser.add_argument("--runtime-library",type=Path)
     parser.add_argument("--probe-library",type=Path)
+    parser.add_argument("--capture-command-bodies",action="store_true",help="Startup-only passive Writer-body capture")
+    parser.add_argument("--serialized-body-research",action="store_true",help="Startup-only non-submitting Reader diagnostics")
     parser.add_argument("--input-save",type=Path)
     parser.add_argument("--port",type=int,default=18815)
     parser.add_argument("--timeout",type=int,default=43200)
     parser.add_argument("--cycles",type=int,default=1,choices=range(1,129))
     parser.add_argument("--advance-days",type=int,default=30,choices=range(1,361))
     args=parser.parse_args()
+    if (args.capture_command_bodies or args.serialized_body_research) and not args.launch_game:
+        parser.error("Body research options require a new owned launch; never arm a live Runtime")
     if not 1 <= args.watch_days <= 3660:
         parser.error("watch-days must be between 1 and 3660")
     if args.mode == "playable" and (not args.rule_knowledge or not args.launch_game or args.cycles != 1
@@ -1529,7 +1535,8 @@ def main():
             parser.error("Owned launch needs input save and libraries, with no existing session or reload")
         headless.start(SimpleNamespace(game=args.launch_game,run_dir=args.run_dir,
             headless_library=args.headless_library,runtime_library=args.runtime_library,
-            probe_library=args.probe_library,save=args.input_save,port=args.port,timeout=args.timeout))
+            probe_library=args.probe_library,save=args.input_save,port=args.port,timeout=args.timeout,
+            capture_command_bodies=args.capture_command_bodies,serialized_body_research=args.serialized_body_research))
     root_output = args.output
     args.stop_root = root_output
     for cycle in range(args.cycles):

@@ -28,6 +28,11 @@ class ResearchSession final {
       const GameApi& game, NativeCommandBuilder& builder,
       std::uint32_t country, std::string_view candidate_identity,
       std::string_view expected_identity, std::string& error);
+  [[nodiscard]] StateQueryResult InspectSerializedCommand(
+      const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
+      std::uint32_t country, std::uint64_t world, std::uint64_t instance,
+      std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
+      std::string_view body_hex, bool check_validity) const;
   [[nodiscard]] bool ConstraintPermit(
       const GameApi& game, NativeCommandBuilder& builder,
       const RecoveredConstraintCandidate& candidate, std::uint32_t country,

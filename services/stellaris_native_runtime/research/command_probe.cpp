@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <limits>
+#include <limits.h>
 #include <initializer_list>
 #include <pthread.h>
 #include <string>
@@ -47,6 +48,13 @@ constexpr std::uintptr_t kTurnTickCommandVtableOffset = 0x5212d18;
 constexpr std::uintptr_t kAddBuildableToQueueCommandVptrOffset = 0x5261f80;
 constexpr std::uintptr_t kOrdinaryBuildableBuildingVptrOffset = 0x5216908;
 constexpr std::size_t kOrdinaryBuildableBuildingSize = 0x20;
+constexpr std::uintptr_t kCreateCommandBytesOffset = 0x3c9fe00;
+constexpr std::uintptr_t kDummyServerCreateReturnOffset = 0x3d525c2;
+constexpr std::size_t kCreateCommandBytesHookLength = 6;
+constexpr std::array<unsigned char, 16> kCreateCommandBytesPrefix = {
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81,
+    0xec, 0xa8, 0x05, 0x00, 0x00, 0x89, 0xf2, 0x48};
+constexpr std::size_t kSerializedBodyCapacity = 2560;
 #else
 constexpr char kExpectedBuildId[] =
     "c6969e60fd81d738948222a94c0b5a0841abbffc";
@@ -157,6 +165,8 @@ enum class Phase : std::uint8_t {
   kExecuteSync = 3,
   kSessionAccepted = 4,
   kSessionRejected = 5,
+  kSerializedBody = 6,
+  kReaderConstructed = 7,
 };
 
 struct ProbeEvent {
@@ -200,9 +210,16 @@ struct ProbeEvent {
   std::array<std::uintptr_t, kStackCapacity> stack{};
   std::array<std::uintptr_t, kVtableMethodCapacity> command_vtable_methods{};
   std::array<std::uintptr_t, kVtableMethodCapacity> nested_vtable_methods{};
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  std::uint32_t serialized_body_size = 0;
+  std::uint32_t serialized_body_token = 0;
+  std::uint16_t serialized_body_copied = 0;
+  std::uintptr_t serialized_source_command = 0;
+  std::array<unsigned char, kSerializedBodyCapacity> serialized_body{};
+#endif
 };
 
-static_assert(sizeof(ProbeEvent) <= 2048);
+static_assert(sizeof(ProbeEvent) <= PIPE_BUF);
 
 struct KnownLayout {
   std::size_t object_size = 0;
@@ -233,6 +250,13 @@ DispatchOrderFn g_original_dispatch_order = nullptr;
 HookPatch g_session_post_patch;
 HookPatch g_dispatch_order_patch;
 HookPatch g_execute_sync_patch;
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+using CreateCommandBytesFn = void* (*)(const unsigned char*, unsigned int);
+CreateCommandBytesFn g_original_create_command_bytes = nullptr;
+HookPatch g_create_command_bytes_patch;
+bool g_body_capture_enabled = false;
+thread_local void* g_command_being_posted = nullptr;
+#endif
 std::array<std::atomic<std::uintptr_t>, kSeenCapacity> g_seen_vtables{};
 std::array<std::atomic<std::uintptr_t>, kSeenCapacity> g_seen_nested_vtables{};
 std::atomic<std::uint64_t> g_sequence{0};
@@ -697,7 +721,9 @@ void QueueEvent(const ProbeEvent& event) {
 }
 
 void CaptureEvent(Phase phase, void* command, std::uintptr_t caller,
-                  ProbeEvent* snapshot = nullptr) {
+                  ProbeEvent* snapshot = nullptr,
+                  const unsigned char* serialized_body = nullptr, unsigned int body_size = 0,
+                  std::uintptr_t serialized_source = 0) {
   if (command == nullptr || g_event_write_fd < 0 || !g_capture_enabled.load(std::memory_order_relaxed)) {
     return;
   }
@@ -707,6 +733,7 @@ void CaptureEvent(Phase phase, void* command, std::uintptr_t caller,
   }
   ProbeEvent event;
 #if defined(IAG_COMMAND_PROBE_4_5_2)
+  event.serialized_source_command = serialized_source;
   event.world = *reinterpret_cast<const std::uintptr_t*>(g_module_base + 0x5733568);
   if (event.world != 0U) std::memcpy(&event.game_date,
       reinterpret_cast<const unsigned char*>(event.world) + 0xc0, sizeof(event.game_date));
@@ -741,9 +768,28 @@ void CaptureEvent(Phase phase, void* command, std::uintptr_t caller,
   event.field_18_u32 = *reinterpret_cast<const std::uint32_t*>(
       static_cast<const unsigned char*>(command) + 0x18);
   event.phase = phase;
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  if (phase == Phase::kSerializedBody) {
+    event.serialized_body_size = body_size;
+    for (const auto& metadata : iag::native_runtime::generated::kCommands) {
+      if (event.vtable == g_module_base + metadata.vtable_rva) {
+        event.serialized_body_token = metadata.token;
+        break;
+      }
+    }
+    if (serialized_body && body_size > 0U && body_size <= event.serialized_body.size()) {
+      event.serialized_body_copied = static_cast<std::uint16_t>(body_size);
+      std::memcpy(event.serialized_body.data(), serialized_body, body_size);
+    }
+  }
+#else
+  (void)serialized_body;
+  (void)body_size;
+  (void)serialized_source;
+#endif
   std::memcpy(event.common_header.data(), command, event.common_header.size());
   CaptureKnownFields(&event, command);
-  if (ClaimFirstVtable(event.vtable, g_seen_vtables)) {
+  if (ClaimFirstVtable(event.vtable, g_seen_vtables) || phase == Phase::kSerializedBody) {
     event.command_vtable_fingerprint_included = 1;
     CaptureVtableFingerprint(
         event.vtable, &event.command_vtable_methods);
@@ -870,6 +916,13 @@ bool SessionPostHook(void* session, void* command) {
     CaptureEvent(Phase::kSessionPost, command, caller, &before);
     g_inside_session_post = false;
   }
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  struct PostedCommandScope {
+    void* previous = g_command_being_posted;
+    explicit PostedCommandScope(void* current) { g_command_being_posted = current; }
+    ~PostedCommandScope() { g_command_being_posted = previous; }
+  } posted(command);
+#endif
   const bool accepted = g_original_session_post(session, command);
 #if defined(IAG_COMMAND_PROBE_4_5_2)
   // Post may synchronously consume/destroy a Command. Only use the entry copy
@@ -885,6 +938,25 @@ bool SessionPostHook(void* session, void* command) {
 #endif
   return accepted;
 }
+
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+void* CreateCommandBytesHook(const unsigned char* body, unsigned int size) {
+  const auto caller = reinterpret_cast<std::uintptr_t>(
+      __builtin_extract_return_addr(__builtin_return_address(0)));
+  // The native Writer has completed; the original Command is still alive.
+  // Ignore replay/network callers and diagnostic Writer round trips.
+  const auto source = reinterpret_cast<std::uintptr_t>(g_command_being_posted);
+  const bool capture = source && caller == g_module_base + kDummyServerCreateReturnOffset;
+  if (capture) {
+    CaptureEvent(Phase::kSerializedBody, g_command_being_posted, caller, nullptr, body, size, source);
+  }
+  void* decoded = g_original_create_command_bytes(body, size);
+  if (capture && decoded) {
+    CaptureEvent(Phase::kReaderConstructed, decoded, caller, nullptr, nullptr, 0U, source);
+  }
+  return decoded;
+}
+#endif
 
 void DispatchOrderHook(void* server, void* command) {
   const auto caller = reinterpret_cast<std::uintptr_t>(
@@ -1016,12 +1088,31 @@ std::string SerializeEvent(
     output += "session_accepted";
   } else if (event.phase == Phase::kSessionRejected) {
     output += "session_rejected";
+  } else if (event.phase == Phase::kSerializedBody) {
+    output += "serialized_body";
+  } else if (event.phase == Phase::kReaderConstructed) {
+    output += "reader_constructed";
   } else {
     output += "execute_sync";
   }
   output += "\",\"monotonic_ns\":" + std::to_string(event.monotonic_ns);
   output += ",\"world_identity\":" + std::to_string(event.world);
   output += ",\"game_date\":" + std::to_string(event.game_date);
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  if (event.serialized_source_command) {
+    output += ",\"serialized_source_command\":\"" + Hex(event.serialized_source_command) + "\"";
+  }
+  if (event.phase == Phase::kSerializedBody) {
+    output += ",\"serialized_body_size\":" + std::to_string(event.serialized_body_size);
+    output += ",\"serialized_body_token\":" + std::to_string(event.serialized_body_token);
+    output += ",\"serialized_body_complete\":" + std::string(
+        event.serialized_body_size > 0U && event.serialized_body_copied == event.serialized_body_size ? "true" : "false");
+    output += ",\"serialized_body_hex\":\"" + BytesHex(event.serialized_body, event.serialized_body_copied) + "\"";
+    output += ",\"serialized_body_sdk_fingerprint\":\"";
+    output += iag::native_runtime::generated::kRecoveredSdk.metadata_fingerprint;
+    output += "\"";
+  }
+#endif
   output += ",\"inline_payload_truncated\":" + std::string(event.known_command_object_size > event.known_command_size ? "true" : "false");
   output += ",\"realtime_ns\":" + std::to_string(event.realtime_ns);
   output += ",\"thread_id\":" + std::to_string(event.thread_id);
@@ -1199,6 +1290,9 @@ bool OpenEventStream() {
   header += "\",\"event_pipe_capacity_bytes\":" + std::to_string(pipe_buffer.capacity);
   header += ",\"event_pipe_resize_errno\":" + std::to_string(pipe_buffer.resize_error);
   header += ",\"event_record_size_bytes\":" + std::to_string(sizeof(ProbeEvent));
+  header += ",\"serialized_body_capture_enabled\":" + std::string(g_body_capture_enabled ? "true" : "false");
+  header += ",\"serialized_body_capacity_bytes\":" + std::to_string(kSerializedBodyCapacity);
+  header += ",\"create_command_bytes_offset\":\"" + Hex(kCreateCommandBytesOffset) + "\"";
   header += ",\"session_post_offset\":\"" + Hex(kSessionPostOffset);
 #else
   header += "\",\"session_post_offset\":\"" + Hex(kSessionPostOffset);
@@ -1245,6 +1339,22 @@ bool VerifyExecutable() {
   }
   g_module_base = identity.base;
   g_module_end = identity.end;
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  if (g_body_capture_enabled && !HasPrefix(g_module_base + kCreateCommandBytesOffset, kCreateCommandBytesPrefix)) {
+    std::snprintf(g_probe_status, sizeof(g_probe_status), "body_entry_signature_mismatch");
+    return false;
+  }
+  if (g_body_capture_enabled) {
+    const auto* call = reinterpret_cast<const unsigned char*>(g_module_base + kDummyServerCreateReturnOffset - 5U);
+    std::int32_t displacement = 0;
+    std::memcpy(&displacement, call + 1U, sizeof(displacement));
+    if (call[0] != 0xe8 || g_module_base + kDummyServerCreateReturnOffset + displacement !=
+        g_module_base + kCreateCommandBytesOffset) {
+      std::snprintf(g_probe_status, sizeof(g_probe_status), "body_callsite_signature_mismatch");
+      return false;
+    }
+  }
+#endif
   if (!HasPrefix(g_module_base + kSessionPostOffset, kSessionPostPrefix) ||
       !HasPrefix(g_module_base + kDispatchOrderOffset, kDispatchOrderPrefix) ||
       !HasPrefix(g_module_base + kExecuteSyncOffset, kExecuteSyncPrefix)) {
@@ -1256,6 +1366,11 @@ bool VerifyExecutable() {
 }
 
 bool InstallHooks() {
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  if (g_body_capture_enabled && !PrepareHook(&g_create_command_bytes_patch,
+      g_module_base + kCreateCommandBytesOffset, kCreateCommandBytesHookLength)) return false;
+  g_original_create_command_bytes = reinterpret_cast<CreateCommandBytesFn>(g_create_command_bytes_patch.trampoline);
+#endif
   if (!PrepareHook(
           &g_session_post_patch,
           g_module_base + kSessionPostOffset,
@@ -1288,10 +1403,22 @@ bool InstallHooks() {
     RestoreHook(&g_session_post_patch);
     return false;
   }
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  if (g_body_capture_enabled && !ApplyHook(&g_create_command_bytes_patch, reinterpret_cast<void*>(&CreateCommandBytesHook))) {
+    RestoreHook(&g_execute_sync_patch);
+    RestoreHook(&g_dispatch_order_patch);
+    RestoreHook(&g_session_post_patch);
+    return false;
+  }
+#endif
   return true;
 }
 
 __attribute__((constructor)) void InitializeProbe() {
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  const char* body_capture = std::getenv("IAG_COMMAND_PROBE_CAPTURE_BODIES");
+  g_body_capture_enabled = body_capture && std::strcmp(body_capture, "1") == 0;
+#endif
   if (!VerifyExecutable()) {
     return;
   }
@@ -1316,6 +1443,41 @@ __attribute__((constructor)) void InitializeProbe() {
 extern "C" const char* iag_stellaris_command_probe_status() {
   return g_probe_status;
 }
+
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+// Non-submitting serialization diagnostics must not mistake our own exact
+// entry hook for a foreign binary. Return only the still-owned original path.
+extern "C" void* iag_stellaris_command_probe_original_creator(
+    const void* expected_entry, const char* expected_build) {
+  const auto& patch = g_create_command_bytes_patch;
+  if (!g_body_capture_enabled || !patch.applied || !patch.trampoline || !patch.relay ||
+      patch.length != kCreateCommandBytesHookLength || !expected_build ||
+      std::strcmp(expected_build, kExpectedBuildId) != 0 ||
+      std::strncmp(g_probe_status, "ready:", 6U) != 0 ||
+      expected_entry != patch.target ||
+      reinterpret_cast<std::uintptr_t>(expected_entry) != g_module_base + kCreateCommandBytesOffset ||
+      std::memcmp(patch.original.data(), kCreateCommandBytesPrefix.data(), patch.length) != 0 ||
+      std::memcmp(patch.trampoline, kCreateCommandBytesPrefix.data(), patch.length) != 0 ||
+      std::memcmp(patch.target + patch.length, kCreateCommandBytesPrefix.data() + patch.length,
+                  kCreateCommandBytesPrefix.size() - patch.length) != 0 || patch.target[0] != 0xe9) return nullptr;
+  std::int32_t displacement = 0;
+  std::memcpy(&displacement, patch.target + 1U, sizeof(displacement));
+  if (reinterpret_cast<std::uintptr_t>(patch.target) + 5U + displacement !=
+      reinterpret_cast<std::uintptr_t>(patch.relay)) return nullptr;
+  constexpr std::array<unsigned char, 6> indirect_jump{0xff,0x25,0,0,0,0};
+  const auto* relay = static_cast<const unsigned char*>(patch.relay);
+  const auto* tail = static_cast<const unsigned char*>(patch.trampoline) + patch.length;
+  std::uintptr_t handler = 0, continuation = 0;
+  std::memcpy(&handler, relay + indirect_jump.size(), sizeof(handler));
+  std::memcpy(&continuation, tail + indirect_jump.size(), sizeof(continuation));
+  if (std::memcmp(relay, indirect_jump.data(), indirect_jump.size()) != 0 ||
+      std::memcmp(tail, indirect_jump.data(), indirect_jump.size()) != 0 ||
+      handler != reinterpret_cast<std::uintptr_t>(&CreateCommandBytesHook) ||
+      continuation != reinterpret_cast<std::uintptr_t>(patch.target + patch.length) ||
+      reinterpret_cast<void*>(g_original_create_command_bytes) != patch.trampoline) return nullptr;
+  return patch.trampoline;
+}
+#endif
 
 // Stopping capture never unpatches a live instruction stream. The original
 // functions continue to run; only the bounded recording path is disabled.

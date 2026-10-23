@@ -8,6 +8,7 @@ runtime manifest with its authority and semantic contracts first.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import socket
@@ -311,6 +312,29 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     native_candidate_commands: tuple[str, ...] = ()
     sdk_fingerprint: str = ""
     serialization_probe: Literal["native_writer_reader_roundtrip_non_submitting"] | None = None
+    serialized_body_inspection: bool = False
+
+
+class NativeBodyInspection(FrozenContract):
+    """Diagnostic evidence only, never a Broker admission or execution result."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    status: Literal["reader_probe_complete", "reader_returned_null", "rejected"]
+    reason: str = ""
+    validated_object: Literal["native_reader"] | None = None
+    input_body_hex: str = ""
+    reserialized_body_hex: str = ""
+    bytes_equal: bool | None = None
+    body_token: int | None = None
+    native_is_valid: bool | None = None
+    destroyed: bool = False
+    submitted: Literal[False] = False
+    effects_verified: Literal[False] = False
+    world_identity: int
+    instance_id: int
+    game_date_before: int
+    game_date_after: int
+    body_sha256: str = ""
 
 
 class NativeProbeBinding(FrozenContract):
@@ -1138,6 +1162,50 @@ class NativeRuntimeClient:
                 or result.bindings != bindings):
             raise NativeRuntimeError("Constraint-plan state or populated bindings changed.")
         return result
+
+    def inspect_serialized_command(
+        self, *, request_id: str, command_name: str, country_id: int,
+        catalog: NativeRecoveredCommandCatalog, expected_world: int, expected_date: int,
+        token: str, body_hex: str, check_validity: bool = True,
+    ) -> NativeBodyInspection:
+        """Explicitly armed, frozen Headless research; no Post/Execute route.
+
+        Raw bodies are not parameters accepted by the Broker or an Application.
+        The native grant and identity are checked again on the game thread.
+        Only proven native-Writer bytes are suitable inputs. This is not fault
+        isolation: a malformed Reader result can fault during Writer or IsValid.
+        Synthesized or untrusted bodies are NO-GO after the OGAS-007 safety test.
+        """
+        _require_token(request_id, maximum=96, label="request id")
+        _require_token(command_name, maximum=96, label="command name")
+        if (catalog.probe_revision < 14 or not catalog.serialized_body_inspection
+                or command_name not in catalog.commands
+                or type(country_id) is not int or not 0 <= country_id < 0xFFFFFFFF
+                or type(expected_world) is not int or expected_world <= 0
+                or type(expected_date) is not int or not 0 <= expected_date <= 0xFFFFFFFF
+                or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token)
+                or not re.fullmatch(r"[0-9a-f]{64}", catalog.sdk_fingerprint)
+                or not isinstance(body_hex, str) or not 4 <= len(body_hex) <= 5120
+                or len(body_hex)%2 or not re.fullmatch(r"[0-9a-f]+", body_hex)
+                or type(check_validity) is not bool):
+            raise NativeRuntimeError("Invalid serialized-body research context or body.")
+        response = self._request(request_id=request_id, action="inspect_serialized_command", country_id=country_id,
+            target_fields=(command_name, str(expected_world), str(catalog.instance_id), str(expected_date),
+                           token, catalog.sdk_fingerprint, body_hex, "read_validate" if check_validity else "read_only"))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id:
+            raise NativeRuntimeError("Serialized-body inspection rejected: "+response.detail)
+        try:
+            result = NativeBodyInspection.model_validate_json(response.target_echo)
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError("Invalid serialized-body inspection response.") from error
+        if (response.country_id != country_id or result.world_identity != expected_world
+                or result.instance_id != catalog.instance_id or result.game_date_before != expected_date
+                or result.game_date_after != expected_date
+                or result.status == "reader_probe_complete" and (
+                    result.input_body_hex != body_hex or result.destroyed is not True
+                    or result.validated_object != "native_reader")):
+            raise NativeRuntimeError("Serialized-body inspection identity changed.")
+        return result.model_copy(update={"body_sha256": hashlib.sha256(bytes.fromhex(body_hex)).hexdigest()})
 
     def probe_hire_leader(
         self, *, request_id: str, country_id: int, leader_id: int

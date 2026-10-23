@@ -10,6 +10,14 @@ import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_body_research_cli_cannot_arm_an_existing_process(self):
+        for option in ("--capture-command-bodies", "--serialized-body-research"):
+            with self.subTest(option=option), patch("sys.argv", ["headless_validation", "--run-dir", "unused",
+                    "--output", "unused", "--sdk", "unused.json", option]), patch("headless_validation.headless.start") as start:
+                with self.assertRaises(SystemExit):
+                    main()
+                start.assert_not_called()
+
     def test_provider_bound_is_checked_before_a_candidate_can_be_consumed(self):
         for count in (-1, 17):
             with self.subTest(count=count), self.assertRaisesRegex(ValueError, "candidate bound"):
@@ -645,6 +653,7 @@ class ScenarioTests(unittest.TestCase):
             engine.run=root/'old';engine.reload_count=0;engine.metrics=MagicMock()
             engine.manifest={'game':{'pid':42,'exe':str(root/'game/stellaris')},
                 'libraries':{str(root/name):'sha' for name in ('headless.so','ogas.so','command-probe.so')},
+                'environment':{'IAG_COMMAND_PROBE_CAPTURE_BODIES':'1','IAG_NATIVE_RUNTIME_BODY_RESEARCH':'1'},
                 'port':18823}
             listener=Mock();listener.getsockname.return_value=('127.0.0.1',39001)
             with patch('headless_validation.headless.check_process',side_effect=[None,FileNotFoundError]),patch(
@@ -656,6 +665,8 @@ class ScenarioTests(unittest.TestCase):
             stop.assert_called_once()
             listener.bind.assert_called_once_with(('127.0.0.1',0))
             self.assertEqual(start.call_args.args[0].port,39001)
+            self.assertTrue(start.call_args.args[0].capture_command_bodies)
+            self.assertTrue(start.call_args.args[0].serialized_body_research)
             self.assertEqual(engine.run,root/'old-s1')
 
     def test_inspected_scene_path_roundtrip_rebinds_before_more_validation(self):
