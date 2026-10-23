@@ -1490,3 +1490,43 @@ shared capability Store remain authoritative. Covered native domains supersede
 CWTools as a live candidate source only after their native validation; CWTools
 remains an offline/diagnostic tool. No affordance integration or dynamic purity
 result is claimed by adopting this task.
+
+### OGAS-013: Delivered Corrections and Unresolved Attribution
+
+Runtime16 and the companion Probe now carry independent pre-Post native Writer
+and Creator-input SHA-256 values over the Command token plus complete `0x41`
+member block. The full `0x1f3` header is excluded, with exact lexer framing and
+offline Python/C++ agreement on345 prior bodies. The production Reader policy
+has no captured-provenance exception: false IsValid destroys without Writer.
+This does not activate a production Reader backend.
+
+All eight new isolated comparison requests had fresh native-valid parameters
+and Broker Posts. Member digests matched8/8; differences were exclusively in
+three header fields. Nevertheless, all eight remain accepted-unverified because
+the raw Execute allocation is not the Creator return and acceptance precedes
+Execute. No existing guard was widened, no old receipt was reclassified, and
+no new live effect or Command type is claimed. The213 historical receipts,
+including17 uncertain ones, were checked unchanged. See the new OGAS-010 stage
+delivery and `requests/20261023-reader-execute-identity-discrepancy.md`.
+
+The separate read-only restored-save observation confirmed the federation
+null singleton's `r--p` anonymous mapping, expected vptr and const getter result
+at `singleton + 0xa8`. The auto-design contract remains quarantined. The static
+null-write census is informational only: one known hazard candidate, no proved
+guarded cases and292 unknown gameplay types, not292 safe Commands.
+
+OGAS-012 now uses bounded exact-ELF call-graph roots rather than the Architect's
+338-row name sample. The malformed lambda seed row is dropped, not normalized.
+The generated map covers239/293 scope-eligible gameplay types and56/62 gap types;
+it records unresolved indirect calls, graph budgets, raw instruction evidence,
+Producer field attestation and unqualified collection-loop candidates. No
+predicate ABI/purity qualification, dynamic availability call or production
+affordance promotion is inferred from these static counts.
+
+Both temporary native runs are safely stopped, including their parents and
+Xvfb processes. Their requests are paired and original saves/logs/failed Python
+diagnostics remain intact. The completed passive collector was stopped at its
+existing safe boundary as well; this stage leaves no ongoing UNE/CoM engine.
+Normal Application/LLM readiness, remaining OGAS-010 acceptance and general
+body-first production admission remain unfinished. The stage deliveries retain
+these boundaries instead of substituting static coverage for playable tools.

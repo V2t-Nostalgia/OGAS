@@ -717,3 +717,42 @@ observer switch. Availability is candidate information, not another admission
 gate. No dynamic purity/cost or production affordance result follows from a
 static signature inventory. Existing research/building Providers, Broker,
 shared Store and game-thread queue remain the execution backbone.
+
+## OGAS-013 Stage Handoff
+
+Use the latest OGAS-013 amendments, not the historical seed-signature inventory
+or full-body correlation digest. Runtime16 and its companion Probe provide
+independent native Writer/Creator member-scope digests, excluding the complete
+`0x1f3` header. Exact framing and the345-body Python/C++ parity check are in
+`BODY_FIRST_COMMAND_CONSTRUCTION_4_5_2.md`.
+
+The eight-type new-request experiment posted all eight current tuples, but
+upgraded none: matching member digests did not establish Creator-return/Execute
+allocation equality or the existing required event order. Keep all eight
+accepted-unverified; do not replay, reinterpret them as failed Posts, or rewrite
+historical receipts. Preserve the measured header differences and the raw
+chain in the architecture request. There is no new production body-first tool.
+
+Both temporary OGAS-013 engines were stopped immediately after their bounded
+runs. A subsequent read-only audit confirmed each game, Python parent and Xvfb
+absent, all4/86 started requests paired, and no cleanup signal sent to another
+project. The earlier completed passive capture engine was also stopped normally
+after its safe checkpoint was verified. Do not describe these stopped engines
+as a continuing UNE/CoM discovery deployment. Any next native experiment needs
+an explicit new isolated launch and the retained save/identity checks; the
+current stage does not leave a memory-consuming background test behind.
+
+OGAS-012's new exact-ELF bounded call-graph artifacts replace the seed table as
+the static discovery method. All351 validators plus906 verified submit sites
+are roots. Decision-call associations cover239/293 scope-eligible gameplay types
+and56/62 Architect gap types. These are candidates, not qualified callable or
+pure availability functions. Indirect edges and budget gaps remain explicit;
+an absent mapping never means `no_player_affordance`. The two AI auto-design
+Producer sites attest `EDesignOwner{0}`; the UI Producer remains dynamic.
+Typed collection loops are retained as unqualified enumerator candidates.
+
+The informational null-write census labels auto-design a hazard candidate and
+the other292 gameplay types unknown, not safe. It changes no admission gate.
+The read-only singleton observation is attached to the original quarantined
+contract. Detailed English reports, immutable manifests, tests, first-failure
+receipts and reproduction scripts are in the three new shared stage deliveries.

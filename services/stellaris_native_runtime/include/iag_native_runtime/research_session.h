@@ -28,7 +28,7 @@ class ResearchSession final {
   [[nodiscard]] bool TransferValidated(
       const GameApi& game, NativeCommandBuilder& builder,
       std::uint32_t country, std::string_view candidate_identity,
-      std::string_view expected_identity, std::string& error);
+      std::string_view expected_identity, std::string& error, std::string* writer_evidence = nullptr);
   [[nodiscard]] StateQueryResult InspectSerializedCommand(
       const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
       std::uint32_t country, std::uint64_t world, std::uint64_t instance,
@@ -40,7 +40,7 @@ class ResearchSession final {
       const RecoveredConstraintCandidate& candidate, std::uint32_t country,
       std::string_view token, std::string_view actor_field,
       std::string_view postcondition, std::string_view evidence_digest,
-      bool post, std::string& error);
+      bool post, std::string& error, std::string* writer_evidence = nullptr);
 
  private:
   [[nodiscard]] bool AuthorizeContext(

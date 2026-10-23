@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "rotating_probe_log.h"
+#include "../include/iag_native_runtime/command_body_scope.h"
 
 #if defined(IAG_COMMAND_PROBE_4_5_2)
 #if defined(IAG_NATIVE_RUNTIME_RECOVERED_SDK_HEADER)
@@ -1108,6 +1109,14 @@ std::string SerializeEvent(
     output += ",\"serialized_body_complete\":" + std::string(
         event.serialized_body_size > 0U && event.serialized_body_copied == event.serialized_body_size ? "true" : "false");
     output += ",\"serialized_body_hex\":\"" + BytesHex(event.serialized_body, event.serialized_body_copied) + "\"";
+    if(event.serialized_body_copied==event.serialized_body_size) {
+      const auto members=iag::native_runtime::CanonicalCommandMembers(
+          std::span<const unsigned char>(event.serialized_body.data(),event.serialized_body_copied));
+      if(members) {
+        output += ",\"serialized_member_scope\":\""+std::string(iag::native_runtime::kCommandMemberScope)+"\"";
+        output += ",\"serialized_member_sha256\":\""+iag::native_runtime::BodyDigestSha256(members->canonical)+"\"";
+      }
+    }
     output += ",\"serialized_body_sdk_fingerprint\":\"";
     output += iag::native_runtime::generated::kRecoveredSdk.metadata_fingerprint;
     output += "\"";

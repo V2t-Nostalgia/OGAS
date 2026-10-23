@@ -14,6 +14,7 @@ import re
 
 from incremental_recovered_commands import write_new
 from sdk_recovery.emit_ogas import catalog_fingerprint, recovered_command_name
+from serialized_command_scope import SCOPE, member_scope
 
 SCHEMA = "iag.stellaris.command_probe.v4"
 BODY_LIMIT = 2560
@@ -56,7 +57,7 @@ def correlate_body_reader(
     token,
     world_identity,
     game_date,
-    submitted_write_body_sha256,
+    submitted_write_member_sha256,
     sdk_fingerprint,
     max_window_ns=30_000_000_000,
 ):
@@ -84,8 +85,8 @@ def correlate_body_reader(
         or game_date < 0
         or type(max_window_ns) is not int
         or not 0 < max_window_ns <= 60_000_000_000
-        or not isinstance(submitted_write_body_sha256, str)
-        or re.fullmatch(r"[0-9a-f]{64}", submitted_write_body_sha256) is None
+        or not isinstance(submitted_write_member_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", submitted_write_member_sha256) is None
         or not isinstance(sdk_fingerprint, str)
         or re.fullmatch(r"[0-9a-f]{64}", sdk_fingerprint) is None
     ):
@@ -182,9 +183,16 @@ def correlate_body_reader(
     if int.from_bytes(raw[:2], "little") != token:
         return [], dict(metadata, reason="writer_body_token_mismatch")
     body_sha256 = hashlib.sha256(raw).hexdigest()
-    if (body_sha256 != submitted_write_body_sha256
+    try:
+        scoped = member_scope(raw)
+    except ValueError:
+        return [], dict(metadata, reason="creator_member_scope_incomplete")
+    if (scoped['sha256'] != submitted_write_member_sha256
             or body["serialized_body_sdk_fingerprint"] != sdk_fingerprint):
         return [], dict(metadata, reason="request_writer_digest_or_sdk_mismatch")
+    if (body.get('serialized_member_scope',SCOPE) != SCOPE
+            or body.get('serialized_member_sha256',scoped['sha256']) != scoped['sha256']):
+        return [], dict(metadata, reason="probe_member_digest_mismatch")
 
     readers = [
         event
@@ -255,10 +263,23 @@ def correlate_body_reader(
         and reader["monotonic_ns"] <= event["monotonic_ns"] <= window_end_ns
     ]
     if len(executions) != 1:
+        observed = [event for event in events if event.get("phase") == "execute_sync"
+            and _ordered_event(event, class_name, vtable, world_identity, game_date, thread_id)
+            and reader["sequence"] < event["sequence"]
+            and reader["monotonic_ns"] <= event["monotonic_ns"] <= window_end_ns]
+        reason = "reader_execution_not_unique"
+        if observed and all(_pointer(event.get("command")) != reader_allocation for event in observed):
+            reason = "reader_execution_allocation_mismatch"
+        elif observed and not executions:
+            reason = "reader_execution_outside_required_order"
         return [], dict(
             metadata,
-            reason="reader_execution_not_unique",
+            reason=reason,
             matching_executions=len(executions),
+            expected_reader_allocation=hex(reader_allocation),
+            observed_dispatches=[{"allocation":event.get("command"),"sequence":event["sequence"],
+                "monotonic_ns":event["monotonic_ns"],
+                "after_session_accepted":event["sequence"] > accepted_event["sequence"]} for event in observed],
         )
     execution = executions[0]
     if not (
@@ -282,7 +303,9 @@ def correlate_body_reader(
         "capture_provenance": "native_dummy_server_writer",
         "session_outcome": "accepted",
         "submitted_allocation": submitted,
-        "submitted_write_body_sha256": submitted_write_body_sha256,
+        "scope": SCOPE,
+        "submitted_write_member_sha256": submitted_write_member_sha256,
+        "creator_member_sha256": scoped['sha256'],
         "body_sha256": body_sha256,
         "body_size": body["serialized_body_size"],
         "body_token": token,

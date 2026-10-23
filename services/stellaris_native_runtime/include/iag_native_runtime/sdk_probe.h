@@ -62,6 +62,8 @@ struct RecoveredProbeOptions {
   // Explicit, non-submitting Writer/Reader comparison only. Does not select a
   // production construction backend or admit an unproven parameter source.
   bool serialization_roundtrip = false;
+  // Independent native Writer receipt, filled by the ownership-transfer lane.
+  const std::string* submission_writer = nullptr;
 };
 
 // Bounded research mapping, not an Action descriptor. Runs on the existing

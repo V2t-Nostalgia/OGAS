@@ -17,7 +17,7 @@ from linux_elf import register
 ARGUMENTS = ("rsi", "rdx", "rcx", "r8", "r9")
 
 
-def recover_callsites(image, targets: set[int]) -> list[dict]:
+def recover_callsites(image, targets: set[int], *, include_tail_calls=False) -> list[dict]:
     functions = {}
     for s in image.symbols:
         if (
@@ -30,7 +30,7 @@ def recover_callsites(image, targets: set[int]) -> list[dict]:
     grouped = defaultdict(set)
     for start, offset, length in image.segments:
         raw = image.data[offset : offset + length]
-        for match in re.finditer(b"\xe8", raw):
+        for match in re.finditer(b"[\xe8\xe9]" if include_tail_calls else b"\xe8", raw):
             pos = match.start()
             if pos + 5 > len(raw):
                 continue
@@ -62,7 +62,7 @@ def recover_callsites(image, targets: set[int]) -> list[dict]:
         instructions = image.instructions(symbol, 65536)
         block_starts = {start}
         for i in instructions:
-            if i.mnemonic == "call":
+            if i.mnemonic == "call" or (include_tail_calls and i.mnemonic == "jmp"):
                 block_starts.add(i.address + i.size)
             if i.mnemonic.startswith("j"):
                 block_starts.add(i.address + i.size)
@@ -75,7 +75,7 @@ def recover_callsites(image, targets: set[int]) -> list[dict]:
             if i.address in block_starts:
                 known.clear()
             ops = i.operands
-            if i.mnemonic == "call":
+            if i.mnemonic == "call" or (include_tail_calls and i.mnemonic == "jmp"):
                 if (
                     i.address in wanted
                     and ops
@@ -92,6 +92,7 @@ def recover_callsites(image, targets: set[int]) -> list[dict]:
                             "register_literals": {
                                 r: known[r] for r in ARGUMENTS if r in known
                             },
+                            **({"edge_kind":"tail_jump" if i.mnemonic == "jmp" else "direct_call"} if include_tail_calls else {}),
                         }
                     )
                 known.clear()

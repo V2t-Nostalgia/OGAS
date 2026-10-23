@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "iag_native_runtime/command_builder.h"
+#include "iag_native_runtime/command_body_scope.h"
 #include "iag_native_runtime/command_producers.h"
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/sdk_probe.h"
@@ -241,6 +242,14 @@ int ConstraintWireFixture(const GameApi& game, const RecoveredSdk& sdk, const vo
 }  // namespace
 
 int main(int argc, char** argv) {
+  if(argc==2 && std::string_view(argv[1])=="--member-scope") {
+    for(std::string line;std::getline(std::cin,line);) {
+      const auto bytes=DecodeSerializedProbeBody(line);
+      const auto scope=bytes?CanonicalCommandMembers(*bytes):std::nullopt;
+      std::cout<<(scope?BodyDigestSha256(scope->canonical):"rejected")<<std::endl;
+    }
+    return 0;
+  }
   bool ok = true;
   {
     BuildProfile p{};
@@ -1091,6 +1100,13 @@ int main(int argc, char** argv) {
       [&](void*){order+='V';return false;},[&](void*){order+='W';return std::vector<unsigned char>{1};},
       [&](void*){order+='D';}},BodyProvenance::kCapturedNativeWriter,true);
     ok &= Expect(order=="RIVWD","explicit native provenance lost invalid-body fidelity exception");
+    // A matching provenance digest is not an argument to the production API.
+    // The same operations still must validate and destroy without Writer.
+    order.clear();
+    const auto production=RunProductionReaderProbe({[&]()->void*{order+='R';return &order;},[&](void*){order+='I';},
+      [&](void*){order+='V';return false;},[&](void*){order+='W';return std::vector<unsigned char>{1};},
+      [&](void*){order+='D';}});
+    ok &= Expect(order=="RIVD" && !production.writer_invoked,"production accepted a provenance Writer exception");
     order.clear();
     try { (void)RunOrderedReaderProbe({[&]()->void*{order+='R';return &order;},[&](void*){order+='I';},
       [&](void*){order+='V';return true;},[&](void*)->std::vector<unsigned char>{order+='W';throw std::runtime_error("writer");},

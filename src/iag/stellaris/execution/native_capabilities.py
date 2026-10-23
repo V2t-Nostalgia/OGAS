@@ -1081,11 +1081,14 @@ class NativeCapabilityStore:
         if correlation.get("kind") == "body_reader_identity":
             # The native request's Writer result is independent of the Creator
             # capture. A capture cannot attest to its own request provenance.
-            digest = payload.get("submitted_write_body_sha256")
+            writer = payload.get('submission_writer') or {}
+            digest = writer.get('member_sha256')
             if not (
                 isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-                and correlation.get("submitted_write_body_sha256") == digest
-                and correlation.get("body_sha256") == digest
+                and writer.get('available') is True
+                and writer.get('scope') == correlation.get('scope') == 'command_token_and_complete_0x41_block.v1'
+                and correlation.get("submitted_write_member_sha256") == digest
+                and correlation.get("creator_member_sha256") == digest
                 and correlation.get("body_sdk_fingerprint") == candidate.context.sdk_fingerprint
                 and correlation.get("world_identity") == candidate.context.world_identity
                 and correlation.get("class_name") == candidate.class_name

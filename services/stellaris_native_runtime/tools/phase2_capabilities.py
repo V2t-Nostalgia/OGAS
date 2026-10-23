@@ -1666,9 +1666,13 @@ class ResearchNativeDomainProvider:
         capture_complete = False
         correlation = {}
         try:
+            writer = payload.get("submission_writer") or {}
+            proof = ({"request_write_proof": dict(writer,
+                sdk_fingerprint=self.store.context.sdk_fingerprint)}
+                if writer.get("available") is True else {})
             events, capture_complete = window.finish(submission.validation.command_identity,
                 candidate.class_name, command=self._command_metadata(candidate.class_name),
-                platform=self._platform())
+                platform=self._platform(), **proof)
             correlation = dict(getattr(window, "correlation", {}) or {})
         except Exception:
             capture_complete = False

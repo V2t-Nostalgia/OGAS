@@ -785,6 +785,8 @@ StateQueryResult Serialize(
   if (options.transfer_validated) out << ",\"post_invoked\":" << (r.transferred ? "true" : "false")
       << ",\"ownership_transferred\":" << (r.transferred ? "true" : "false")
       << ",\"command_identity\":" << r.command_identity;
+  if(options.submission_writer && !options.submission_writer->empty())
+    out << ",\"submission_writer\":" << *options.submission_writer;
   out << ",\"bindings\":[";
   bool first = true;
   for (const auto& b : r.bindings) {
@@ -855,7 +857,7 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":15";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":16";
   if (game != nullptr && game->profile().platform_id == std::string_view{"linux-x86_64"} &&
       game->profile().build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"}) {
     out << ",\"serialization_probe\":\"native_writer_reader_roundtrip_non_submitting\"";

@@ -14,6 +14,7 @@
 #endif
 
 #include "iag_native_runtime/command_builder.h"
+#include "iag_native_runtime/command_body_scope.h"
 #include "iag_native_runtime/game_api.h"
 
 namespace iag::native_runtime {
@@ -209,6 +210,22 @@ ReaderProbeResult RunOrderedReaderProbe(const ReaderProbeOperations& operations,
   }
   owner.reset();
   return result;
+}
+
+ReaderProbeResult RunProductionReaderProbe(const ReaderProbeOperations& operations, const BodyProbeTrace& trace) {
+  return RunOrderedReaderProbe(operations,BodyProvenance::kUntrusted,true,trace);
+}
+
+std::string NativeSubmissionBodyEvidence(const GameApi& game, NativeCommandBuilder& source) {
+  if(!Exact(game) || !source.owns_command() || !source.IsValid())
+    return "{\"available\":false,\"reason\":\"submission_writer_requires_exact_valid_object\"}";
+  const auto body=NativeWriter(game).Write(reinterpret_cast<void*>(source.evidence_identity()),
+      static_cast<int>(source.metadata().token));
+  const auto members=CanonicalCommandMembers(body);
+  if(!members) return "{\"available\":false,\"reason\":\"submission_member_scope_unsupported\"}";
+  return "{\"available\":true,\"scope\":\""+std::string(kCommandMemberScope)+
+      "\",\"member_sha256\":\""+BodyDigestSha256(members->canonical)+
+      "\",\"full_sha256\":\""+BodyDigestSha256(body)+"\",\"full_body_hex\":\""+Hex(body)+"\"}";
 }
 
 bool SerializedBodyResearchEnabled() {

@@ -432,6 +432,7 @@ class NativeCommandValidation(FrozenContract):
     )
     parameters_populated: bool | None = None
     serialization_comparison: NativeSerializationComparison | None = None
+    submission_writer: dict | None = None
     factory_rva: int = Field(ge=0)
     vtable_rva: int = Field(ge=0)
     object_size: int = Field(ge=0, le=1024 * 1024)
@@ -941,6 +942,7 @@ class NativeRuntimeClient:
             "bind",
             "status",
             "check_pause_constructor",
+            "inspect_federation_null",
             "pause",
             "resume",
             "capture_stop",
@@ -958,6 +960,7 @@ class NativeRuntimeClient:
             "bind",
             "status",
             "check_pause_constructor",
+            "inspect_federation_null",
             "pause",
             "resume",
             "capture_stop",

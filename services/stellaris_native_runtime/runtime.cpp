@@ -429,6 +429,8 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
     }
     RecoveredProbeOptions options{request.country_id, std::nullopt,
         request.probe_candidate_index, run_game_update, true, nullptr};
+    std::string writer_evidence;
+    options.submission_writer=&writer_evidence;
     options.transfer_validated = [&](NativeCommandBuilder& builder, std::uint32_t country,
                                      std::string_view identity, std::string& detail) {
       if (!g_research_session.AuthorizeSubmission(*g_game, request.probe_command_name,
@@ -437,7 +439,7 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
       Log("research request=%s command=%s world=%llu country=%u transfer_started\n",
           request.request_id.c_str(), request.probe_command_name.c_str(),
           static_cast<unsigned long long>(request.research_world), country);
-      return g_research_session.TransferValidated(*g_game, builder, country, identity, request.research_identity, detail);
+      return g_research_session.TransferValidated(*g_game, builder, country, identity, request.research_identity, detail,&writer_evidence);
     };
     FinishStateQuery(request.generation, ProbeRecoveredCommand(
         *g_game, ActiveRecoveredSdk(), request.probe_command_name, options));
@@ -446,12 +448,14 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
   if (request.kind == RequestKind::kResearchConstraint) {
     RecoveredProbeOptions options{request.country_id, std::nullopt, 0U, run_game_update,
         false, &*request.probe_constraint_candidate};
+    std::string writer_evidence;
+    options.submission_writer=&writer_evidence;
     options.transfer_validated = [&](NativeCommandBuilder& builder, std::uint32_t country,
                                      std::string_view, std::string& detail) {
       return g_research_session.ConstraintPermit(*g_game, builder, *request.probe_constraint_candidate,
           country, request.research_token, request.research_actor_field,
           request.research_postcondition, request.research_evidence_digest,
-          request.research_operation == "post", detail);
+          request.research_operation == "post", detail,&writer_evidence);
     };
     FinishStateQuery(request.generation, ProbeRecoveredCommand(*g_game, ActiveRecoveredSdk(),
         request.probe_command_name, options));

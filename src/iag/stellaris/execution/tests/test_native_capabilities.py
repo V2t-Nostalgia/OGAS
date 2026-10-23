@@ -207,14 +207,17 @@ class NativeCapabilityTests(unittest.TestCase):
         cap = candidate()
         row = receipt(cap)
         row.update(postcondition_verified=False,effect_query=None)
-        row["response"]["payload"]["submitted_write_body_sha256"] = "b"*64
+        row["response"]["payload"]["submission_writer"] = {'available':True,
+            'scope':'command_token_and_complete_0x41_block.v1','member_sha256':'b'*64}
         row["capture_correlation"] = {"kind":"body_reader_identity",
-            "submitted_write_body_sha256":"b"*64,"body_sha256":"b"*64,
+            "submitted_write_member_sha256":"b"*64,"creator_member_sha256":"b"*64,
+            "scope":"command_token_and_complete_0x41_block.v1",
             "body_sdk_fingerprint":cap.context.sdk_fingerprint,
             "world_identity":cap.context.world_identity,"class_name":cap.class_name,
             "creator_return_allocation":"0x456","execution_allocation":"0x456","post_window_ns":100}
         self.assertTrue(self.store._execution_observed(cap,row))
-        for key,wrong in (("submitted_write_body_sha256","c"*64),("body_sha256","c"*64),
+        for key,wrong in (("submitted_write_member_sha256","c"*64),("creator_member_sha256","c"*64),
+                ("scope","whole_body"),
                 ("body_sdk_fingerprint","c"*64),("world_identity",21),("class_name","Other"),
                 ("execution_allocation","0x789"),("creator_return_allocation",None),
                 ("post_window_ns",30_000_000_001),("post_window_ns",True)):
@@ -222,8 +225,13 @@ class NativeCapabilityTests(unittest.TestCase):
             changed["capture_correlation"][key] = wrong
             self.assertFalse(self.store._execution_observed(cap,changed),key)
         changed = copy.deepcopy(row)
-        del changed["response"]["payload"]["submitted_write_body_sha256"]
+        del changed["response"]["payload"]["submission_writer"]
         self.assertFalse(self.store._execution_observed(cap,changed))
+        for key, wrong in (("scope", "whole_body"), ("available", False),
+                ("member_sha256", "c" * 64)):
+            changed = copy.deepcopy(row)
+            changed["response"]["payload"]["submission_writer"][key] = wrong
+            self.assertFalse(self.store._execution_observed(cap, changed), key)
         for key,wrong in (("native_is_valid",False),("bindings",[]),("country_id",1)):
             changed = copy.deepcopy(row)
             changed["response"]["payload"][key] = wrong

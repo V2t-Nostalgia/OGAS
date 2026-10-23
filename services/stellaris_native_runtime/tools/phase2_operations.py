@@ -126,7 +126,8 @@ def correlate_captured_submission(events, identity, command, platform, *, reques
         return without_dispatch, dict(metadata, reason="entry_not_unique")
     entry = entries[0]
     body_events, body_correlation = [], {"capture_present": False}
-    if type(command.get("token")) is int and request_write_proof is not None:
+    if (type(command.get("token")) is int and request_write_proof is not None
+            and request_write_proof.get("scope") == "command_token_and_complete_0x41_block.v1"):
         body_events, body_correlation = correlate_body_reader(
             events,
             submitted_identity=identity,
@@ -135,8 +136,8 @@ def correlate_captured_submission(events, identity, command, platform, *, reques
             token=command["token"],
             world_identity=entry.get("world_identity"),
             game_date=entry.get("game_date"),
-            submitted_write_body_sha256=request_write_proof["body_sha256"],
-            sdk_fingerprint=request_write_proof["sdk_fingerprint"],
+            submitted_write_member_sha256=request_write_proof.get("member_sha256"),
+            sdk_fingerprint=request_write_proof.get("sdk_fingerprint"),
         )
     if body_correlation.get("kind") == "body_reader_identity":
         return body_events, body_correlation
@@ -190,7 +191,7 @@ class CaptureWindow:
         self.started_ns = time.monotonic_ns()
         self.wall_ns = time.time_ns()
 
-    def finish(self, identity: int | None, class_name: str, *, command=None, platform="linux-x86_64") -> tuple[list[dict], bool]:
+    def finish(self, identity: int | None, class_name: str, *, command=None, platform="linux-x86_64", request_write_proof=None) -> tuple[list[dict], bool]:
         ended = min(time.monotonic_ns(), self.started_ns+30_000_000_000)
         paths = [self.path, *self.path.parent.glob(self.path.name + ".*.ready")]
         index = self.path.parents[1]/"watch-01/capture/segment_index.jsonl"
@@ -286,7 +287,8 @@ class CaptureWindow:
         events.sort(key=lambda e: e["sequence"])
         self.correlation = None
         if command is not None and identity is not None:
-            events, self.correlation = correlate_captured_submission(events, identity, command, platform)
+            events, self.correlation = correlate_captured_submission(events, identity, command, platform,
+                request_write_proof=request_write_proof)
         return events, complete
 
 
@@ -494,7 +496,9 @@ class PhaseTwoOperator:
         if type(identity) is not int or identity <= 0:
             raise UncertainEffect("Posted command lacks an allocation correlation identity")
         metadata = next((c for c in self.sdk["commands"] if c["class"] == class_name), None)
-        events, complete = window.finish(identity,class_name,command=metadata,platform=self.sdk["platform"])
+        writer = payload.get('submission_writer') or {}
+        proof = dict(writer,sdk_fingerprint=self.context['sdk_fingerprint']) if writer.get('available') is True else None
+        events, complete = window.finish(identity,class_name,command=metadata,platform=self.sdk["platform"],request_write_proof=proof)
         before_drops = before.get("capture",{}).get("dropped")
         after_drops = after.get("capture",{}).get("dropped")
         if before_drops is not None and after_drops is not None and after_drops > before_drops:
@@ -526,7 +530,9 @@ class PhaseTwoOperator:
             effect_error = {"type":type(error).__name__, "detail":str(error)[:500]}
         metadata = next((c for c in self.sdk["commands"] if c["class"] == descriptor["class_name"]), None)
         events, complete = window.finish(descriptor["identity"],descriptor["class_name"],
-            command=metadata,platform=self.sdk["platform"])
+            command=metadata,platform=self.sdk["platform"],request_write_proof=(
+                dict(pending['response']['payload']['submission_writer'],sdk_fingerprint=self.context['sdk_fingerprint'])
+                if (pending.get('response',{}).get('payload',{}).get('submission_writer') or {}).get('available') is True else None))
         before_drops = pending.get("capture_drops_before")
         after_drops = after.get("capture", {}).get("dropped")
         if before_drops is not None and after_drops is not None and after_drops > before_drops:

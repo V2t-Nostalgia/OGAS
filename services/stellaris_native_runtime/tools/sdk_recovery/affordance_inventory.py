@@ -1,4 +1,4 @@
-"""Compile a static predicate-family inventory; never authorize native calls.
+"""Compile signature families from a historical seed sample, not an inventory.
 
 The input is the Architect's three-column TSV (receiver, method, arguments).
 Grouping signatures is not an ABI recovery, purity verdict or Command mapping.
@@ -56,11 +56,15 @@ def compile_inventory(raw: bytes, *, build_id: str, sdk_fingerprint: str, source
         raise ValueError("Static inventory requires exact build and SDK identity")
     if len(raw) > 1024**2:
         raise ValueError("Predicate inventory exceeds one MiB")
-    families, entries, seen, rejected = {}, [], set(), []
+    families, entries, seen, rejected, dropped = {}, [], set(), [], []
     for line, row in enumerate(csv.reader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t"),1):
         if len(row) != 3 or not row[0].strip() or not row[1].strip():
             raise ValueError(f"Invalid predicate TSV row {line}")
         receiver, method = row[0].strip(), row[1].strip()
+        if "::$_" in row[2] or "::operator()" in row[2]:
+            dropped.append({"source_line":line,"input":row,
+                "reason":"architect_seed_regex_artifact_dropped_not_normalized"})
+            continue
         try:
             arguments = split_arguments(row[2])
         except ValueError as error:
@@ -85,7 +89,9 @@ def compile_inventory(raw: bytes, *, build_id: str, sdk_fingerprint: str, source
     return {"schema":"ogas.native_affordance.static_inventory.v1",
         "build_id":build_id,"sdk_fingerprint":sdk_fingerprint,
         "input":{"path":source,"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)},
-        "statistics":{"input_rows":len(entries)+len(rejected),"predicates":len(entries),
+        "input_role":"historical_name_regex_seed_sample_not_predicate_inventory",
+        "statistics":{"input_rows":len(entries)+len(rejected)+len(dropped),"predicates":len(entries),
+            "dropped_seed_artifacts":len(dropped),
             "rejected_rows":len(rejected),"receivers":len({item['receiver'] for item in entries}),
             "signature_families":len(families),
             "reason_output_predicates":sum("CString*" in item['arguments'] for item in entries),
@@ -93,7 +99,7 @@ def compile_inventory(raw: bytes, *, build_id: str, sdk_fingerprint: str, source
                 for arg in item['arguments']) for item in entries),
             "gui_hybrid_predicates":sum(item['gui_hybrid'] for item in entries),
             "methods":dict(sorted(Counter(item['method'] for item in entries).items()))},
-        "families":dict(sorted(families.items())),"rejected_rows":rejected,
+        "families":dict(sorted(families.items())),"rejected_rows":rejected,"dropped_rows":dropped,
         "native_calls":0,"production_promotions":0,
         "unresolved":["ELF signature/RVA verification", "object source and argument-role recovery",
             "predicate-to-producer-to-Command edges", "producer value attestation and token-path mapping",

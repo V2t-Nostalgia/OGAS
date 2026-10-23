@@ -1,6 +1,8 @@
 #include "iag_native_runtime/research_session.h"
 
 #include <array>
+#include <algorithm>
+#include <fstream>
 #include <charconv>
 #include <cstring>
 #include <sstream>
@@ -167,6 +169,59 @@ std::string CaptureStats(bool stop, bool resume) {
   return "{\"available\":false,\"records\":null,\"dropped\":null}";
 }
 
+StateQueryResult InspectFederationNullObject(const GameApi& game, const RecoveredSdk& sdk, std::uint32_t country) {
+#if defined(_WIN32)
+  (void)game;(void)sdk;(void)country;
+  return Rejected("federation_null_inspection_linux_only");
+#else
+  static constexpr unsigned char getter[]={0x83,0xfe,0x02,0x74,0x14,0x83,0xfe,0x01,0x74,0x25,0x85,0xf6,0x75,0x63};
+  if(!SerializedBodyResearchEnabled() || !Prefix(game,0x2340c20,getter))
+    return Rejected("federation_null_inspection_exact_getter_required");
+  struct Mapping {std::uintptr_t begin,end;std::string permissions,path;};
+  std::vector<Mapping> maps;
+  std::ifstream stream("/proc/self/maps");
+  for(std::string line;std::getline(stream,line);) {
+    std::istringstream row(line);std::string range,permissions,offset,device,inode,path;
+    if(!(row>>range>>permissions>>offset>>device>>inode)) continue;
+    std::getline(row,path);
+    const auto dash=range.find('-');
+    if(dash==std::string::npos) continue;
+    maps.push_back({std::stoull(range.substr(0,dash),nullptr,16),std::stoull(range.substr(dash+1),nullptr,16),permissions,path});
+  }
+  const auto readable=[&](std::uintptr_t pointer,std::size_t bytes){
+    for(const auto& map:maps) if(pointer>=map.begin && pointer<map.end && bytes<=map.end-pointer && map.permissions.starts_with("r")) return true;
+    return false;
+  };
+  const auto global=game.Address(0x572d440);
+  if(!readable(global,sizeof(void*))) return Rejected("federation_null_global_unreadable");
+  const auto instance=Read<std::uintptr_t>(reinterpret_cast<const void*>(global),0U);
+  if(!instance || !readable(instance,0x270U)) return Rejected("federation_null_instance_unreadable");
+  const void* actor=nullptr;
+  for(const auto& database:sdk.object_databases) if(database.class_name=="CCountry")
+    actor=game.ResolvePdxObject({database.database_rva,database.null_rva,database.id_offset},country);
+  if(!actor || !readable(reinterpret_cast<std::uintptr_t>(actor)+0x1be8,4U)) return Rejected("federation_null_actor_unresolved");
+  const auto federation=Read<std::uint32_t>(actor,0x1be8U);
+  if(federation!=UINT32_MAX) return Rejected("federation_null_actor_has_non_null_federation_reference");
+  const auto* result=game.FunctionAt<const void* (*)(const void*,int)>(0x2340c20)(actor,1);
+  const auto vptr=Read<std::uintptr_t>(reinterpret_cast<const void*>(instance),0U);
+  const auto map=std::find_if(maps.begin(),maps.end(),[&](const auto& value){return instance>=value.begin && instance<value.end;});
+  if(map==maps.end() || Read<std::uintptr_t>(reinterpret_cast<const void*>(global),0U)!=instance ||
+      Read<std::uint32_t>(actor,0x1be8U)!=federation) return Rejected("federation_null_state_changed");
+  std::ostringstream out;
+  out<<"{\"country\":"<<country<<",\"federation_reference\":"<<federation
+     <<",\"null_instance\":"<<instance<<",\"mapping_begin\":"<<map->begin<<",\"mapping_end\":"<<map->end
+     <<",\"mapping_size\":"<<map->end-map->begin<<",\"mapping_permissions\":\""<<map->permissions
+     <<"\",\"anonymous\":"<<(map->path.find_first_not_of(' ')==std::string::npos?"true":"false")
+     <<",\"first_qword\":"<<vptr<<",\"expected_null_vptr\":"<<game.Address(0x51e1240)+0x10U
+     <<",\"expected_null_vptr_matches\":"<<(vptr==game.Address(0x51e1240)+0x10U?"true":"false")
+     <<",\"const_getter_result\":"<<reinterpret_cast<std::uintptr_t>(result)
+     <<",\"getter_equals_null_plus_a8\":"<<(reinterpret_cast<std::uintptr_t>(result)==instance+0xa8U?"true":"false")
+     <<",\"world_identity\":"<<reinterpret_cast<std::uintptr_t>(game.CurrentGameState())
+     <<",\"game_date\":"<<Date(game)<<",\"read_only\":true,\"submitted\":false}";
+  return {"confirmed",out.str(),"federation_null_const_getter_observed"};
+#endif
+}
+
 }  // namespace
 
 StateQueryResult ResearchSession::Control(
@@ -189,6 +244,9 @@ StateQueryResult ResearchSession::Control(
     std::string error;
     auto command = PauseCommand(game, sdk, "OGAS-" + token_.substr(0, 24), true, error);
     if (!command) return Rejected("research_pause_constructor:" + error);
+  } else if(operation=="inspect_federation_null") {
+    if(!*paused) return Rejected("federation_null_inspection_requires_paused_fixture");
+    return InspectFederationNullObject(game,sdk,country);
   } else if (operation == "pause" || operation == "resume") {
     const std::string owner = "OGAS-" + token_.substr(0, 24);
     if (operation == "pause") {
@@ -276,12 +334,13 @@ bool ResearchSession::AuthorizeContext(
 bool ResearchSession::TransferValidated(
     const GameApi& game, NativeCommandBuilder& builder,
     std::uint32_t country, std::string_view identity,
-    std::string_view expected_identity, std::string& error) {
+    std::string_view expected_identity, std::string& error, std::string* writer_evidence) {
   if (identity.empty() || identity != expected_identity) {
     error = "research_candidate_identity_changed";
     return false;
   }
   if (!AuthorizeSubmission(game, builder.metadata().name, country, world_, instance_, Date(game), token_, error)) return false;
+  if(writer_evidence) *writer_evidence=NativeSubmissionBodyEvidence(game,builder);
   void* value = builder.ReleaseForSubmission();
   if (!value) { error = "research_ownership_transfer_failed"; return false; }
   ++posts_;
@@ -294,7 +353,7 @@ bool ResearchSession::ConstraintPermit(
     const RecoveredConstraintCandidate& candidate, std::uint32_t country,
     std::string_view token, std::string_view actor_field,
     std::string_view postcondition, std::string_view evidence_digest,
-    bool post, std::string& error) {
+    bool post, std::string& error, std::string* writer_evidence) {
   if (!AuthorizeContext(game, country, candidate.expected_world,
       candidate.expected_instance, candidate.expected_date, token, error)) return false;
   const auto& meta = builder.metadata();
@@ -373,6 +432,7 @@ bool ResearchSession::ConstraintPermit(
   // Consume before transfer. Even an uncertain result can never replay this
   // permit; the transport also retains its side-effect request ID.
   permits_.erase(found);
+  if(writer_evidence) *writer_evidence=NativeSubmissionBodyEvidence(game,builder);
   void* value = builder.ReleaseForSubmission();
   if (!value) { error = "research_ownership_transfer_failed"; return false; }
   ++posts_;

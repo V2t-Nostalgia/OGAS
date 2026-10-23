@@ -42,13 +42,14 @@ class AffordanceInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compile_inventory(b"Class\tMethod\tint",build_id="",sdk_fingerprint="sdk",source="fixture")
 
-    def test_lossy_upstream_lambda_signature_is_reported_not_silently_bound(self):
+    def test_architect_regex_lambda_artifact_is_dropped_not_normalized(self):
         result = self.compile(b"Class\tMethod\tint\nClass\tIsPotential\tint) const::$_7::operator()(CString*\n")
         self.assertEqual(result['statistics']['input_rows'],2)
         self.assertEqual(result['statistics']['predicates'],1)
-        self.assertEqual(result['statistics']['rejected_rows'],1)
-        self.assertEqual(result['rejected_rows'][0]['source_line'],2)
-        self.assertFalse(result['rejected_rows'][0]['native_callable'])
+        self.assertEqual(result['statistics']['rejected_rows'],0)
+        self.assertEqual(result['statistics']['dropped_seed_artifacts'],1)
+        self.assertEqual(result['dropped_rows'][0]['source_line'],2)
+        self.assertEqual(result['input_role'],'historical_name_regex_seed_sample_not_predicate_inventory')
 
 
 if __name__ == "__main__":

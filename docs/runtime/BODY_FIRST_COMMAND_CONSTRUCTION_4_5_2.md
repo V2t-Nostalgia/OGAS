@@ -238,3 +238,69 @@ Synthesis remains NO-GO pending the per-type mandatory-token/schema/encoder and
 InitPostRead requirements in OGAS-010. Native-Writer experiments have partial GO;
 this order correction alone does not establish full Phase-One or Phase-Two
 acceptance. See `deliveries/OGAS-010/` for stage-specific raw evidence and gaps.
+
+## OGAS-013: Member Digest Transport and Allocation Discrepancy
+
+This section supersedes the preceding statement that submission transport has
+no independent Writer digest. Runtime revision16 supplies `submission_writer`
+from the submitted object on the game thread, after authority and fresh IsValid
+checks and immediately before ownership transfer/Post. The Probe independently
+digests the complete native Creator input. This is an attribution facility, not
+a new body-construction backend or admission bypass.
+
+The scope `command_token_and_complete_0x41_block.v1` is byte-preserving:
+
+1. Decode two-byte little-endian CBin token IDs. Consume literal payloads before
+   interpreting subsequent tokens: `0x0c/0x0d/0x14` have four payload bytes,
+   `0x0e` one, `0x167/0x29c/0x414` eight, and `0x0f/0x17` a two-byte length
+   followed by that many bytes.
+2. Require one Command root `token = { ... }`, exactly one complete `0x1f3`
+   header block and one complete `0x41` member block, no unknown root blocks,
+   no duplicates and no trailing tokens. Incomplete or over-budget framing is
+   rejected. Literal payload bytes are not searched for brace values.
+3. Concatenate the original two Command-token bytes with the original complete
+   `0x41 = { ... }` byte range, including its key, assignment, braces and nested
+   values. Do not re-encode, reorder or normalize any member. Exclude the entire
+   `0x1f3` range, not selected header fields. SHA-256 covers only this result.
+
+Python and the compiled C++ canonicalizer agreed on all345 previously captured
+bodies across31 types. This was an offline parity check, not another native
+Reader census. The research-only captured-provenance exception is retained;
+the separate production Reader policy always evaluates IsValid before Writer
+and destroys on false, regardless of provenance. No production Reader backend
+is activated by that policy entry point.
+
+A new disposable experiment restored the verified2305.12.30 native save and
+resolved fresh current-country parameters for the eight formerly uncertain
+types. All eight passed current native validation and received new Broker
+Posts. Side A/Side B member hashes matched8/8. Nothing outside `0x1f3` changed;
+the changed header token paths were `0x1f3/0x240`, `/0xc7` and `/0xdb` in all
+eight cases. Full bodies, raw offsets/hashes and field-level differences are
+retained separately from the member digest.
+
+**No attribution or effect upgrade resulted.** In all eight raw chains, the
+Probe's Execute allocation differed from the Creator return, and the recorded
+Session acceptance preceded Execute. For example, the first chain is Post31,
+body32, Reader33, accepted34, Execute35. The existing classifier's ordering and
+OGAS-013's explicit Reader-return/Execute-equality condition therefore remain
+unsatisfied. Added diagnostics report these differences without relaxing the
+guards. The same eight receipts are uncertain with and without the independent
+digest; this is a classifier ablation, not a second set of Posts. All213 prior
+receipts are unchanged, including17 historical accepted-unverified requests.
+The eight new requests add eight uncertain receipts, not eight live types.
+
+The experiment made no Step or captured-body replay, saved its post-experiment
+world, and stopped its game, parent and Xvfb. Another disposable read-only run
+confirmed the federation null singleton's anonymous `r--p` mapping, expected
+vptr and const `GetShipDesigns(1) == singleton + 0xa8`. Its Python driver later
+misread the response envelope; the successful native response and failure are
+both preserved. No Execute/setter was used for that observation, and the
+original auto-design quarantine remains unchanged.
+
+The English stage deliveries and the allocation/order question are under
+`deliveries/OGAS-010/20261023-member-digest-transport/`,
+`deliveries/OGAS-013/20261023-null-object-observation-census/` and
+`requests/20261023-reader-execute-identity-discrepancy.md` in the shared
+coordination directory. The other OGAS-010 malformed matrices, mutations,
+contract divergence and controlled overhead measurements remain outstanding.
+Synthesis and general production body-first admission remain NO-GO.

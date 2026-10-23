@@ -33,6 +33,11 @@ struct ReaderProbeResult {
 [[nodiscard]] ReaderProbeResult RunOrderedReaderProbe(
     const ReaderProbeOperations& operations, BodyProvenance provenance,
     bool check_validity, const BodyProbeTrace& trace = {});
+// Production has no provenance exception and no optional IsValid flag.
+[[nodiscard]] ReaderProbeResult RunProductionReaderProbe(
+    const ReaderProbeOperations& operations, const BodyProbeTrace& trace = {});
+[[nodiscard]] std::string NativeSubmissionBodyEvidence(
+    const GameApi& game, NativeCommandBuilder& source);
 // Research only; untrusted bodies must pass IsValid before any Writer call.
 // The caller must establish the exact paused single-player research grant.
 // This function has no Post/Execute path and grants no capability grade.

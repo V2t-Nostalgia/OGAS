@@ -60,6 +60,10 @@ def function_evidence(image, symbol: dict, *, limit: int = 65536) -> dict:
                         else "indirect_jump_unresolved",
                     }
                 )
+        if instruction.mnemonic.startswith("j") and instruction.operands:
+            operand = instruction.operands[0]
+            if operand.type == 2:
+                target = operand.imm
         rip_references = []
         for operand in instruction.operands:
             if operand.type == 3 and instruction.reg_name(operand.mem.base) == "rip":
