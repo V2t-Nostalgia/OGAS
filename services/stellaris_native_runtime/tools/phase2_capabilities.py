@@ -366,6 +366,9 @@ class PhaseTwoCapabilityProvider:
         return self.submission_gap(candidate) is None
 
     def submission_gap(self, candidate):
+        incident = self.store.execution_quarantines().get(self.store.contract_identity(candidate))
+        if incident:
+            return "Native execution incident quarantines this operation contract: " + incident["reason"]
         gaps = reference_query_gaps(candidate)
         if gaps:
             return "Invocation reference query not recovered for " + ", ".join(gaps)
@@ -464,6 +467,8 @@ class PhaseTwoCapabilityProvider:
         if not templates:
             raise ValueError("No recovered contract with native evidence")
         template = templates[0]
+        if self.store.contract_identity(template) in self.store.execution_quarantines():
+            raise ValueError("Native execution incident quarantines this operation contract")
         gaps = reference_query_gaps(template)
         if gaps:
             raise ValueError("Invocation reference query not recovered for " + ", ".join(gaps))
@@ -632,6 +637,12 @@ class PhaseTwoCapabilityProvider:
                 )
         if candidate.tool.action_type != action_type:
             raise ValueError("Action differs from candidate contract")
+        try:
+            recorded = self.store.recorded_response(request_id, candidate, country_id, target)
+        except ValueError as error:
+            return self._response(request_id, candidate, NativeRuntimeOutcome.REJECTED, str(error))
+        if recorded is not None:
+            return recorded
         if self.native_suspended:
             return self._response(
                 request_id,
@@ -804,6 +815,20 @@ class PhaseTwoCapabilityProvider:
                     str(error),
                     {"exception": type(error).__name__},
                 )
+            self.native_suspended = True
+            if "executable" in self.context:
+                from phase2_research import check_process
+                from incremental_recovered_commands import SessionChanged
+
+                try:
+                    check_process(self.context)
+                except SessionChanged as identity_error:
+                    incident_path = directory / "native-session-lost.json"
+                    write_new(incident_path, {"request_id":request_id, "candidate_id":candidate.candidate_id,
+                        "context":candidate.context.model_dump(mode="json"), "post_completion_unknown":True,
+                        "failure":str(error), "identity_failure":str(identity_error), "retry_permitted":False})
+                    self.store.quarantine_execution(candidate, reason="Native session lost during Post; incident review required",
+                        source=incident_path, sha256=hashlib.sha256(incident_path.read_bytes()).hexdigest())
             return self.store.finish(
                 request_id,
                 candidate,

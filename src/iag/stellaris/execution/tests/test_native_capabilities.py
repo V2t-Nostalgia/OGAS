@@ -134,6 +134,25 @@ def manifest():
 
 
 class NativeCapabilityTests(unittest.TestCase):
+    def test_native_incident_fences_contract_across_worlds_without_deleting_positive_evidence(self):
+        cap = candidate()
+        self.store.validated(cap, validation(cap))
+        self.store.reserve("unknown",cap,0,cap.target)
+        unknown = self.store.indeterminate("unknown",cap,"session lost after Post")
+        self.store.quarantine_execution(cap,reason="observed native crash",source="exception.txt",sha256="a"*64)
+        tool = self.store.manifest(manifest()).tools[0]
+        self.assertFalse(tool.execution_available)
+        self.assertEqual(tool.verification_state,"native_valid")
+        self.assertEqual(self.store.recorded_response("unknown",cap,0,cap.target),unknown)
+        with self.assertRaisesRegex(ValueError,"quarantines"):
+            self.store.reserve("must-not-replay",cap,0,cap.target)
+        other_context = context().model_copy(update={"process_id":11,"world_identity":21})
+        other = NativeCapabilityStore(self.store.path,other_context)
+        self.assertEqual(set(other.execution_quarantines()),{self.store.contract_identity(cap)})
+        self.assertFalse(other.manifest(manifest()).tools[0].execution_available)
+        self.assertEqual(len(self.store.pending()),1)
+        with self.assertRaisesRegex(ValueError,"evidence SHA"):
+            self.store.quarantine_execution(cap,reason="no hash",source="x",sha256="")
     def test_execution_observed_is_terminal_without_claiming_an_effect_or_admission_gate(self):
         cap = candidate()
         self.store.validated(cap, validation(cap))

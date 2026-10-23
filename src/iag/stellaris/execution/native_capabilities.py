@@ -536,6 +536,25 @@ class NativeCapabilityStore:
             (grade, NativeCapability.model_validate_json(body)) for grade, body in rows
         )
 
+    def quarantine_execution(self, candidate, *, reason, source, sha256):
+        """Retain positive evidence while fencing an observed native incident."""
+        if candidate.context != self.context or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ValueError("Execution incident needs its exact context and evidence SHA-256")
+        with self._connect() as db:
+            self._event(db, candidate.candidate_id, "native_execution_incident", {
+                "contract_id":self.contract_identity(candidate), "reason":reason[:500],
+                "source":str(source), "sha256":sha256, "context":candidate.context.model_dump(mode="json")})
+
+    def execution_quarantines(self):
+        with self._connect() as db:
+            return self._execution_quarantines(db)
+
+    def _execution_quarantines(self, db):
+        rows = db.execute("SELECT evidence FROM native_capability_events WHERE event='native_execution_incident'").fetchall()
+        return {item["contract_id"]:item for row in rows if
+                (item := json.loads(row[0]))["context"]["build_id"] == self.context.build_id
+                and item["context"]["sdk_fingerprint"] == self.context.sdk_fingerprint}
+
     def generated(self, candidate: NativeCapability):
         if candidate.context != self.context:
             raise ValueError("Capability context mismatch")
@@ -652,6 +671,7 @@ class NativeCapabilityStore:
         ):
             raise ValueError("Loaded generic command transport belongs to another SDK")
         grouped = {}
+        quarantines = self.execution_quarantines()
         examples = {}
         for grade, prototype in self.contracts():
             if not actor_transport_supports(prototype, compiled.recovered_capabilities):
@@ -690,7 +710,7 @@ class NativeCapabilityStore:
             tools[name] = first.model_copy(
                 update={
                     "candidate_ids": tuple(examples.get(name, ())),
-                    "execution_available": True,
+                    "execution_available": all(self.contract_identity(c) not in quarantines for _,c in contracts),
                     "candidate_validation_required": True,
                     "verification_state": "live_verified"
                     if any(grade == "live_verified" for grade, _ in contracts)
@@ -702,13 +722,7 @@ class NativeCapabilityStore:
             update={"tools": tuple(tools[name] for name in sorted(tools))}
         )
 
-    def reserve(
-        self,
-        request_id: str,
-        candidate: NativeCapability,
-        country_id: int,
-        target: Mapping[str, Any],
-    ):
+    def _request_fingerprint(self, request_id, candidate, country_id, target):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", request_id):
             raise ValueError("Invalid request ID")
         if (
@@ -719,9 +733,30 @@ class NativeCapabilityStore:
             raise ValueError(
                 "Different authority or parameters cannot reuse native_valid evidence"
             )
-        fingerprint = hashlib.sha256(
+        return hashlib.sha256(
             canonical([candidate.candidate_id, country_id, dict(target)]).encode()
         ).hexdigest()
+
+    def recorded_response(self, request_id, candidate, country_id, target):
+        fingerprint = self._request_fingerprint(request_id, candidate, country_id, target)
+        with self._connect() as db:
+            prior = db.execute("SELECT fingerprint,result FROM native_capability_requests WHERE request_id=?",
+                               (request_id,)).fetchone()
+        if prior is None:
+            return None
+        if prior[0] != fingerprint:
+            raise ValueError("Request ID belongs to different parameters")
+        return NativeRuntimeResponse.model_validate_json(prior[1]) if prior[1] else self._pending(
+            request_id, candidate, "indeterminate", "Existing durable reservation; inspect before retry")
+
+    def reserve(
+        self,
+        request_id: str,
+        candidate: NativeCapability,
+        country_id: int,
+        target: Mapping[str, Any],
+    ):
+        fingerprint = self._request_fingerprint(request_id, candidate, country_id, target)
         with self._connect() as db:
             prior = db.execute(
                 "SELECT fingerprint,result FROM native_capability_requests WHERE request_id=?",
@@ -738,6 +773,8 @@ class NativeCapabilityStore:
                     "indeterminate",
                     "Existing durable reservation; inspect before retry",
                 )
+            if self.contract_identity(candidate) in self._execution_quarantines(db):
+                raise ValueError("Native execution incident quarantines this operation contract")
             stored = db.execute(
                 "SELECT body FROM native_capability_candidates WHERE id=?",
                 (candidate.candidate_id,),

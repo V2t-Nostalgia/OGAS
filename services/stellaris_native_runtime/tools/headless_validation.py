@@ -53,6 +53,25 @@ CANCEL = "cancel_research_technology_command"
 BUILD = "add_buildable_to_queue_command"
 
 
+def provider_candidate_window(probe, start, limit):
+    """Wrap a shrinking native domain within the existing per-day call budget."""
+    if not 0 <= start < 16 or not 1 <= limit <= 4:
+        raise ValueError("Invalid bounded Provider cursor")
+    visited, index = set(), start
+    for _ in range(limit):
+        if index in visited:
+            break
+        visited.add(index)
+        result = probe(index)
+        yield index, result
+        count = result.candidate_count
+        if not 0 <= count <= 16:
+            raise ValueError("Provider domain exceeds native candidate bound")
+        if not count:
+            break
+        index = 0 if index >= count else (index+1) % count
+
+
 def recoverable_watch_read_failure(error):
     if isinstance(error, TimeoutError):
         return True
@@ -1079,10 +1098,10 @@ class Validator:
         stage_seconds = {}
         if name in {START, CANCEL, BUILD} and row["routes"]["native_domain"]["available"]:
             provider_state = self.watch_operator.status()
-            for offset in range(min(4, self.args.candidates)):
-                index = (cursor["provider_offset"]+offset) % 16
+            for index, validation in provider_candidate_window(
+                    lambda index:self.watch_operator.probe_provider(name, index, before_state=provider_state),
+                    cursor["provider_offset"], min(4, self.args.candidates)):
                 calls += 1
-                validation = self.watch_operator.probe_provider(name, index, before_state=provider_state)
                 if validation.native_is_valid is True:
                     try:
                         current = self.domain_provider.register(validation)
@@ -1093,8 +1112,6 @@ class Validator:
                                "source":"native_domain_semantic_registration"}
                         write_new(directory/f"registration-gap-{index}.json",gap)
                         assessment = gap
-                        if index+1 >= validation.candidate_count:
-                            break
                         continue
                     candidate = current
                     if self.watch_runner.intent_allowed(current, name):
@@ -1102,9 +1119,8 @@ class Validator:
                         break
                     assessment = {"status":"parameter_resolvable", "reason":"exact_intent_already_completed_or_pending"}
                 assessment = {"status":"rule_not_satisfied", "reason":validation.reason}
-                if index+1 >= validation.candidate_count:
-                    break
-            cursor["provider_offset"] = (index+1) % max(1,min(16,validation.candidate_count))
+            count = max(1,min(16,validation.candidate_count))
+            cursor["provider_offset"] = 0 if index >= count else (index+1) % count
         elif not row["routes"]["constraint_plan"]["available"]:
             assessment = {"status":"construction_gap", "reason":row["routes"]["constraint_plan"]["gap"],
                           "gaps":row["gaps"]}

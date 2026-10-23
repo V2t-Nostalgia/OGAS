@@ -5,11 +5,33 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from types import SimpleNamespace
 
-from headless_validation import BUILD, CANCEL, START, Engine, HeadlessDayOperator, ScenarioPlanner, Validator, building_effect, main, recoverable_watch_read_failure
+from headless_validation import BUILD, CANCEL, START, Engine, HeadlessDayOperator, ScenarioPlanner, Validator, building_effect, main, recoverable_watch_read_failure, provider_candidate_window
 import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_provider_domain_shrink_wraps_in_the_same_day_without_raising_call_budget(self):
+        calls = []
+        def probe(index):
+            calls.append(index)
+            return SimpleNamespace(candidate_count=2, native_is_valid=index==0)
+        rows = []
+        for index, result in provider_candidate_window(probe,14,4):
+            rows.append(index)
+            if result.native_is_valid:
+                break
+        self.assertEqual(rows,[14,0])
+        self.assertEqual(calls,[14,0])
+        calls.clear()
+        self.assertEqual([index for index,_ in provider_candidate_window(probe,14,1)],[14])
+        self.assertEqual(len(calls),1)
+
+    def test_provider_wrap_visits_new_candidate_once_and_never_duplicates_small_domains(self):
+        def probe(index):
+            return SimpleNamespace(candidate_count=3,native_is_valid=index==2)
+        self.assertEqual([i for i,_ in provider_candidate_window(probe,14,4)],[14,0,1,2])
+        self.assertEqual([i for i,_ in provider_candidate_window(lambda _:SimpleNamespace(candidate_count=1),0,4)],[0])
+        self.assertEqual([i for i,_ in provider_candidate_window(lambda _:SimpleNamespace(candidate_count=0),14,4)],[14])
     def test_destructive_headless_test_checkpoints_exact_world_before_post(self):
         from iag.stellaris.execution.tests.test_native_capabilities import candidate
         validator = Validator.__new__(Validator)
