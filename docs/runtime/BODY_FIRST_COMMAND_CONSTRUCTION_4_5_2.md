@@ -179,3 +179,62 @@ byte identity alone does not establish parameter provenance or gameplay effects.
 
 No body-first production backend, raw-body Broker tool, automatic live promotion
 or overall OGAS-007 acceptance is claimed by this initial phase-one record.
+
+## OGAS-010 Review Correction (2026-10-23)
+
+The Chief Architect's `reviews/OGAS-007.md` supersedes the preceding Phase-One
+criteria. The original malformed result remains preserved: its immediate fault
+was the diagnostic's **Writer-before-IsValid**, not a demonstrated Reader fault.
+Exact pre-Post replay success is no longer an admission criterion. The revised
+fidelity metric is byte equality across distinct captured gameplay bodies;
+current-world re-qualification is measured separately, not required to be95%.
+Mutation, on/off capture cost and ordering characterization are still required.
+
+Runtime revision15 enforces explicit provenance in the research request.
+Untrusted bytes require `read_validate`; the native sequence is Creator,
+vtable/token verification, IsValid, then destruction on false without Writer.
+Native-Writer-provenance bodies may be rewritten for fidelity even when their
+current predicate is false. A captured-body request supplies its SHA-256, which
+the Runtime independently recomputes; a same-request `Write(image)` round trip
+has its own native provenance. These digest checks bind bytes, not an external
+cryptographic attestation: the authorized research coordinator must retain the
+original capture record and its hash. No raw-byte production tool is introduced.
+Each diagnostic emits request-linked Reader/identity/IsValid/Writer/destructor
+stage records, without installing a signal recovery handler.
+
+The isolated `body-78-order-01` experiment restored the safe source75 native save
+(`600909056d19e2e1dbfb7b7f59afec8dfc96adaa0ea27e16a83a9b73b010406a`).
+The exact four-byte Buildable truncation now returns IsValid=false,
+writer_invoked=false and destroyed=true. The engine survived. The same run
+completed31 captured-type inspections with31 byte-identical rewrites and18
+current-state positive predicates. All32 requests paired; no Post or Step was
+issued, and no capability was promoted. This is not the required five-type
+top-level-token truncation matrix.
+
+The subsequent `body-78-fidelity-01` census consumed all345 distinct bodies
+across31 types selected from the bounded body72 index after its recorded
+session/script exclusions. All345 rewrote byte-identically;265 bodies across20
+types re-qualified in the restored current world. The Architect's explicitly
+classified gameplay-gap subset accounts for205 bodies across14 types, all
+byte-identical. The broader31-type sample includes AI bookkeeping and types
+still awaiting the semantic classification required by OGAS-008/012; it is not
+a count of31 player affordances. All345 requests paired, capture drops remained
+zero within this experiment, and the isolated engine was safely stopped after
+the census. Historical losses, uncertain requests and capability grades remain
+unchanged. Neither current predicate failure nor successful fidelity is treated
+as replay authorization or an effect verdict.
+
+The body/Reader correlation classifier now requires an **independent submitted
+request Writer digest** as well as Creator-body SHA, exact SDK, type, world,
+date, thread, unique bounded Post window and Reader-allocation/Execute equality.
+The Store recognizes the new kind only when the native request payload also
+contains that digest, preserving every existing tuple and capture guard.
+Current submission transport does not yet supply this independent digest or
+measure Session-header restamping. Consequently this path has not reclassified
+any historical uncertain request; the old correlation paths remain unchanged
+when no independent request proof is supplied.
+
+Synthesis remains NO-GO pending the per-type mandatory-token/schema/encoder and
+InitPostRead requirements in OGAS-010. Native-Writer experiments have partial GO;
+this order correction alone does not establish full Phase-One or Phase-Two
+acceptance. See `deliveries/OGAS-010/` for stage-specific raw evidence and gaps.

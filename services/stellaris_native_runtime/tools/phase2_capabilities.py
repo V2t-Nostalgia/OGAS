@@ -1155,7 +1155,11 @@ def import_evidence(
                 metadata,
                 sdk["platform"],
             )
-            if correlation["kind"] not in {"allocation", "unique_inline_clone"}:
+            if correlation["kind"] not in {
+                "allocation",
+                "unique_inline_clone",
+                "body_reader_identity",
+            }:
                 raise ValueError(
                     "Historical submission/dispatch is not uniquely correlated"
                 )

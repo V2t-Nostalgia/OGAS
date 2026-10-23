@@ -697,3 +697,23 @@ the last safe save retained. Synthesized/untrusted bodies are NO-GO; the opt-in
 diagnostic must not be mistaken for a fault-isolating sandbox or production tool.
 See the body-first note for exact artifacts and the independent preserved
 source74 preflight versus source75 native-failure distinction.
+
+## Second Review: OGAS-010 and OGAS-012
+
+Follow the second Architect review rather than the old exact-pre-Post replay
+criterion. The isolated revision15 Reader diagnostic enforces explicit native
+Writer provenance and IsValid-first handling for untrusted bodies. The corrected
+four-byte Buildable case returned false, skipped Writer and destroyed; the
+subsequent345 distinct-body fidelity census completed without Post or Step.
+The disposable instance has a verified stopped receipt. See
+`BODY_FIRST_COMMAND_CONSTRUCTION_4_5_2.md` and the OGAS-010 stage delivery for
+measurement scope, hashes, retained failures and outstanding acceptance work.
+Never hot-replace a library or resume an uncertain submission from these tests.
+
+OGAS-012 static work runs alongside OGAS-010; native evaluation needs a new
+disposable engine slot and yields to OGAS-010. Reuse explicit-country native
+availability predicates and domain enumerators, not UI widgets or a global
+observer switch. Availability is candidate information, not another admission
+gate. No dynamic purity/cost or production affordance result follows from a
+static signature inventory. Existing research/building Providers, Broker,
+shared Store and game-thread queue remain the execution backbone.

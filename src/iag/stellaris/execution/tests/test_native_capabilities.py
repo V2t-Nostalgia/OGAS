@@ -201,6 +201,37 @@ class NativeCapabilityTests(unittest.TestCase):
             row["response"]["payload"][key] = wrong
             self.assertFalse(self.store._execution_observed(cap, row), key)
 
+    def test_body_reader_identity_requires_independent_native_request_digest_and_old_guards(self):
+        import copy
+
+        cap = candidate()
+        row = receipt(cap)
+        row.update(postcondition_verified=False,effect_query=None)
+        row["response"]["payload"]["submitted_write_body_sha256"] = "b"*64
+        row["capture_correlation"] = {"kind":"body_reader_identity",
+            "submitted_write_body_sha256":"b"*64,"body_sha256":"b"*64,
+            "body_sdk_fingerprint":cap.context.sdk_fingerprint,
+            "world_identity":cap.context.world_identity,"class_name":cap.class_name,
+            "creator_return_allocation":"0x456","execution_allocation":"0x456","post_window_ns":100}
+        self.assertTrue(self.store._execution_observed(cap,row))
+        for key,wrong in (("submitted_write_body_sha256","c"*64),("body_sha256","c"*64),
+                ("body_sdk_fingerprint","c"*64),("world_identity",21),("class_name","Other"),
+                ("execution_allocation","0x789"),("creator_return_allocation",None),
+                ("post_window_ns",30_000_000_001),("post_window_ns",True)):
+            changed = copy.deepcopy(row)
+            changed["capture_correlation"][key] = wrong
+            self.assertFalse(self.store._execution_observed(cap,changed),key)
+        changed = copy.deepcopy(row)
+        del changed["response"]["payload"]["submitted_write_body_sha256"]
+        self.assertFalse(self.store._execution_observed(cap,changed))
+        for key,wrong in (("native_is_valid",False),("bindings",[]),("country_id",1)):
+            changed = copy.deepcopy(row)
+            changed["response"]["payload"][key] = wrong
+            self.assertFalse(self.store._execution_observed(cap,changed),key)
+        changed = copy.deepcopy(row)
+        changed["capture_window_complete"] = False
+        self.assertFalse(self.store._execution_observed(cap,changed))
+
     def test_revalidation_preserves_observed_contract_and_later_effect_can_upgrade_same_request(self):
         cap = candidate()
         self.store.validated(cap, validation(cap))

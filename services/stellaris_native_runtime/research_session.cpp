@@ -238,12 +238,14 @@ StateQueryResult ResearchSession::InspectSerializedCommand(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
     std::uint32_t country, std::uint64_t world, std::uint64_t instance,
     std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
-    std::string_view body_hex, bool check_validity) const {
+    std::string_view body_hex, bool check_validity, std::string_view provenance,
+    std::string_view provenance_sha256, const std::function<void(std::string_view)>& trace) const {
   if (!SerializedBodyResearchEnabled()) return Rejected("serialized_body_research_disabled");
   if (sdk.metadata_fingerprint != sdk_fingerprint) return Rejected("serialized_body_sdk_mismatch");
   std::string error;
   if (!AuthorizeContext(game, country, world, instance, date, token, error)) return Rejected(error);
-  auto result = ProbeNativeSerializedBody(game, sdk, command_name, body_hex, check_validity);
+  auto result = ProbeNativeSerializedBody(game, sdk, command_name, body_hex, check_validity,
+                                        provenance, provenance_sha256, trace);
   if (reinterpret_cast<std::uintptr_t>(game.CurrentGameState()) != world || Date(game) != date ||
       NativeProducerFixturePaused(game) != true) return Rejected("serialized_body_probe_state_changed");
   result.pop_back();

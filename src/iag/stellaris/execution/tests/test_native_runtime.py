@@ -23,13 +23,16 @@ class NativeRuntimeClientTests(unittest.TestCase):
     def body_probe_fixture(self):
         from iag.stellaris.execution.native_runtime import NativeRecoveredCommandCatalog, NativeRuntimeResponse
         catalog = NativeRecoveredCommandCatalog(schema_version="iag.recovered_command_catalog.v1",
-            build_id=NATIVE_RUNTIME_BUILD_ID, process_id=5, instance_id=6, probe_revision=14,
+            build_id=NATIVE_RUNTIME_BUILD_ID, process_id=5, instance_id=6, probe_revision=15,
             commands=("example",), sdk_fingerprint="a"*64, serialized_body_inspection=True)
         payload = {"status": "reader_probe_complete", "validated_object": "native_reader",
             "input_body_hex": "01020304", "reserialized_body_hex": "01020304", "bytes_equal": True,
             "body_token": 513, "native_is_valid": True, "destroyed": True, "submitted": False,
             "effects_verified": False, "world_identity": 7, "instance_id": 6,
             "game_date_before": 8, "game_date_after": 8}
+        import hashlib
+        payload.update(body_provenance="untrusted", writer_invoked=True,
+                       provenance_sha256=hashlib.sha256(bytes.fromhex("01020304")).hexdigest())
         response = NativeRuntimeResponse(request_id="body-test", action="inspect_serialized_command",
             outcome=NativeRuntimeOutcome.CONFIRMED, build_id=NATIVE_RUNTIME_BUILD_ID, country_id=9,
             target_echo=json.dumps(payload), detail="serialized_body_probe_non_submitting")
@@ -45,7 +48,7 @@ class NativeRuntimeClientTests(unittest.TestCase):
             result = client.inspect_serialized_command(**args)
         self.assertEqual(call.call_args.kwargs["action"], "inspect_serialized_command")
         self.assertEqual(call.call_args.kwargs["target_fields"], (
-            "example", "7", "6", "8", "b"*64, "a"*64, "01020304", "read_validate"))
+            "example", "7", "6", "8", "b"*64, "a"*64, "01020304", "read_validate", "untrusted", "-"))
         self.assertFalse(result.submitted)
         self.assertFalse(result.effects_verified)
         self.assertEqual(result.body_sha256, hashlib.sha256(bytes((1, 2, 3, 4))).hexdigest())
@@ -56,7 +59,8 @@ class NativeRuntimeClientTests(unittest.TestCase):
         cases = [{"body_hex": value} for value in ("", "abc", "GG000000", "aa"*2561)]
         cases += [{"catalog": args["catalog"].model_copy(update={"probe_revision": 13})},
                   {"catalog": args["catalog"].model_copy(update={"serialized_body_inspection": False})},
-                  {"expected_world": 0}, {"country_id": True}, {"token": ""}, {"check_validity": 1}]
+                  {"expected_world": 0}, {"country_id": True}, {"token": ""}, {"check_validity": 1},
+                  {"check_validity": False}, {"provenance": "captured_native_writer", "capture_sha256": "0"*64}]
         for changes in cases:
             with self.subTest(changes=changes), patch.object(client, "_request") as call:
                 with self.assertRaises(NativeRuntimeError):
@@ -68,7 +72,8 @@ class NativeRuntimeClientTests(unittest.TestCase):
         client = NativeRuntimeClient(Path("unused.sock"))
         for field, value in (("world_identity", 77), ("instance_id", 66), ("game_date_after", 88),
                              ("input_body_hex", "01020305"), ("submitted", True), ("effects_verified", True),
-                             ("destroyed", False)):
+                             ("destroyed", False), ("body_provenance", "captured_native_writer"),
+                             ("provenance_sha256", "0"*64)):
             with self.subTest(field=field), patch.object(client, "_request", return_value=response.model_copy(
                     update={"target_echo": json.dumps(payload | {field: value})})):
                 with self.assertRaises(NativeRuntimeError):

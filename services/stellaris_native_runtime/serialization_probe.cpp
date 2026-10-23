@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#include <bit>
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
@@ -141,6 +142,75 @@ class NativeWriter final {
 
 }  // namespace
 
+std::string SerializedBodySha256(std::span<const unsigned char> bytes) {
+  constexpr std::array<std::uint32_t,64> k{
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+  std::array<std::uint32_t,8> h{0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+  std::vector<unsigned char> data(bytes.begin(),bytes.end());
+  data.push_back(0x80);
+  while(data.size()%64U != 56U) data.push_back(0);
+  const auto bits=static_cast<std::uint64_t>(bytes.size())*8U;
+  for(int i=7;i>=0;--i) data.push_back(static_cast<unsigned char>(bits>>(i*8)));
+  for(std::size_t start=0;start<data.size();start+=64U) {
+    std::array<std::uint32_t,64> w{};
+    for(std::size_t i=0;i<16;++i) for(std::size_t j=0;j<4;++j) w[i]=(w[i]<<8U)|data[start+i*4U+j];
+    for(std::size_t i=16;i<64;++i) {
+      const auto s0=std::rotr(w[i-15],7)^std::rotr(w[i-15],18)^(w[i-15]>>3U);
+      const auto s1=std::rotr(w[i-2],17)^std::rotr(w[i-2],19)^(w[i-2]>>10U);
+      w[i]=w[i-16]+s0+w[i-7]+s1;
+    }
+    auto [a,b,c,d,e,f,g,v]=h;
+    for(std::size_t i=0;i<64;++i) {
+      const auto s1=std::rotr(e,6)^std::rotr(e,11)^std::rotr(e,25);
+      const auto t1=v+s1+((e&f)^((~e)&g))+k[i]+w[i];
+      const auto s0=std::rotr(a,2)^std::rotr(a,13)^std::rotr(a,22);
+      const auto t2=s0+((a&b)^(a&c)^(b&c));
+      v=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
+    }
+    h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=v;
+  }
+  std::vector<unsigned char> digest;
+  for(auto word:h) for(int i=3;i>=0;--i) digest.push_back(static_cast<unsigned char>(word>>(i*8)));
+  return Hex(digest);
+}
+
+ReaderProbeResult RunOrderedReaderProbe(const ReaderProbeOperations& operations,
+    BodyProvenance provenance, bool check_validity, const BodyProbeTrace& trace) {
+  const auto stage=[&](std::string_view value){if(trace) trace(value);};
+  if(provenance==BodyProvenance::kUntrusted && !check_validity)
+    throw std::invalid_argument("untrusted_body_requires_is_valid");
+  ReaderProbeResult result;
+  stage("reader_enter");
+  void* decoded=operations.create();
+  stage("reader_return");
+  if(!decoded) return result;
+  const auto destroy=[&](void* value){stage("destroy_enter");operations.destroy(value);stage("destroy_return");};
+  std::unique_ptr<void,decltype(destroy)> owner(decoded,destroy);
+  result.created=true;
+  operations.check_identity(decoded);
+  stage("identity_checked");
+  if(check_validity) {
+    stage("is_valid_enter");
+    result.valid=operations.is_valid(decoded);
+    stage(*result.valid?"is_valid_true":"is_valid_false");
+  }
+  if(result.valid!=false || provenance!=BodyProvenance::kUntrusted) {
+    stage("writer_enter");
+    result.rewritten=operations.write(decoded);
+    result.writer_invoked=true;
+    stage("writer_return");
+  }
+  owner.reset();
+  return result;
+}
+
 bool SerializedBodyResearchEnabled() {
 #if defined(_WIN32)
   return false;
@@ -165,7 +235,8 @@ std::optional<std::vector<unsigned char>> DecodeSerializedProbeBody(std::string_
 
 std::string ProbeNativeSerializedBody(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
-    std::string_view body_hex, bool check_validity) {
+    std::string_view body_hex, bool check_validity, std::string_view provenance,
+    std::string_view provenance_sha256, const BodyProbeTrace& trace) {
   if (!Exact(game) || sdk.build_id != game.profile().build_id)
     return "{\"status\":\"rejected\",\"reason\":\"exact_serialization_anchors_required\",\"submitted\":false}";
   const auto* metadata = FindRecoveredCommand(sdk, command_name);
@@ -173,21 +244,29 @@ std::string ProbeNativeSerializedBody(
   if (!metadata || !body || metadata->token > UINT16_MAX ||
       (static_cast<unsigned int>((*body)[0]) | (static_cast<unsigned int>((*body)[1]) << 8U)) != metadata->token)
     return "{\"status\":\"rejected\",\"reason\":\"body_size_hex_or_token_mismatch\",\"submitted\":false}";
-  // Native Reader owns nested construction; do not consult Factory-population
-  // completeness or copy owning fields from an inline memory snapshot.
-  void* decoded = Creator(game)(
-      body->data(), static_cast<unsigned int>(body->size()));
-  if (!decoded) return "{\"status\":\"reader_returned_null\",\"submitted\":false}";
-  const auto deleter = [&game](void* value) { game.DestroyCommand(value); };
-  std::unique_ptr<void, decltype(deleter)> owner(decoded, deleter);
-  if (Read<std::uintptr_t>(decoded, 0U) != game.Address(metadata->vtable_rva))
-    throw std::runtime_error("serialization_decoded_type_mismatch");
-  const auto repeated = NativeWriter(game).Write(decoded, static_cast<int>(metadata->token));
-  const std::string valid = check_validity ? (game.IsCommandValid(decoded) ? "true" : "false") : "null";
-  owner.reset();
+  const auto digest=SerializedBodySha256(*body);
+  const bool trusted=provenance=="captured_native_writer" && provenance_sha256==digest;
+  if ((!trusted && provenance!="untrusted") ||
+      (provenance=="untrusted" && (!check_validity || provenance_sha256!="-")))
+    return "{\"status\":\"rejected\",\"reason\":\"serialized_body_provenance_mismatch\",\"submitted\":false}";
+  const auto result=RunOrderedReaderProbe({
+      [&](){return Creator(game)(body->data(),static_cast<unsigned int>(body->size()));},
+      [&](void* value){
+        if(Read<std::uintptr_t>(value,0U)!=game.Address(metadata->vtable_rva) ||
+           game.FunctionAt<int (*)(const void*)>(metadata->token_getter_rva)(value)!=static_cast<int>(metadata->token))
+          throw std::runtime_error("serialization_decoded_type_mismatch");},
+      [&](void* value){return game.IsCommandValid(value);},
+      [&](void* value){return NativeWriter(game).Write(value,static_cast<int>(metadata->token));},
+      [&](void* value){game.DestroyCommand(value);}},
+      trusted?BodyProvenance::kCapturedNativeWriter:BodyProvenance::kUntrusted,check_validity,trace);
+  if(!result.created) return "{\"status\":\"reader_returned_null\",\"submitted\":false}";
+  const auto& repeated=result.rewritten;
+  const std::string valid=result.valid.has_value()?(*result.valid?"true":"false"):"null";
   return "{\"status\":\"reader_probe_complete\",\"validated_object\":\"native_reader\","
       "\"input_body_hex\":\"" + Hex(*body) + "\",\"reserialized_body_hex\":\"" + Hex(repeated) +
-      "\",\"bytes_equal\":" + (*body == repeated ? "true" : "false") +
+      "\",\"bytes_equal\":" + (result.writer_invoked?(*body == repeated ? "true" : "false"):"null") +
+      ",\"body_provenance\":\""+std::string(provenance)+"\",\"provenance_sha256\":\""+digest+"\""+
+      ",\"writer_invoked\":"+(result.writer_invoked?"true":"false")+
       ",\"body_token\":" + std::to_string(metadata->token) +
       ",\"native_is_valid\":" + valid + ",\"destroyed\":true,\"submitted\":false,\"effects_verified\":false}";
 }
@@ -221,10 +300,12 @@ std::string ProbeNativeSerializationRoundtrip(
   if (Read<std::uintptr_t>(decoded, 0U) != game.Address(metadata.vtable_rva)) {
     throw std::runtime_error("serialization_decoded_type_mismatch");
   }
-  const auto repeated = NativeWriter(game).Write(decoded, token);
   // Never call a validator on an unpopulated factory default merely to collect
   // a true/false. Complex defaults may require non-null semantic references.
   const std::string valid = parameters_valid ? (game.IsCommandValid(decoded) ? "true" : "false") : "null";
+  // This body was produced by the native Writer in this same request. It may
+  // be rewritten for fidelity even if its current predicate is false.
+  const auto repeated = NativeWriter(game).Write(decoded, token);
   owner.reset();
   return "{\"status\":\"roundtrip_complete\",\"native_writer_body_hex\":\"" + Hex(body) +
       "\",\"reserialized_body_hex\":\"" + Hex(repeated) + "\",\"bytes_equal\":" +

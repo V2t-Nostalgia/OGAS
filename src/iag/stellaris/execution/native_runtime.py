@@ -335,6 +335,9 @@ class NativeBodyInspection(FrozenContract):
     game_date_before: int
     game_date_after: int
     body_sha256: str = ""
+    body_provenance: Literal["untrusted", "captured_native_writer"] = "untrusted"
+    provenance_sha256: str = ""
+    writer_invoked: bool = False
 
 
 class NativeProbeBinding(FrozenContract):
@@ -1167,18 +1170,22 @@ class NativeRuntimeClient:
         self, *, request_id: str, command_name: str, country_id: int,
         catalog: NativeRecoveredCommandCatalog, expected_world: int, expected_date: int,
         token: str, body_hex: str, check_validity: bool = True,
+        provenance: Literal["untrusted", "captured_native_writer"] = "untrusted",
+        capture_sha256: str | None = None,
     ) -> NativeBodyInspection:
         """Explicitly armed, frozen Headless research; no Post/Execute route.
 
         Raw bodies are not parameters accepted by the Broker or an Application.
         The native grant and identity are checked again on the game thread.
-        Only proven native-Writer bytes are suitable inputs. This is not fault
-        isolation: a malformed Reader result can fault during Writer or IsValid.
-        Synthesized or untrusted bodies are NO-GO after the OGAS-007 safety test.
+        Untrusted inputs are diagnostic-only and always use IsValid-first in
+        a disposable process. Native provenance is hash-bound but is supplied
+        by the authorized research coordinator, not inferred from arbitrary hex.
         """
         _require_token(request_id, maximum=96, label="request id")
         _require_token(command_name, maximum=96, label="command name")
-        if (catalog.probe_revision < 14 or not catalog.serialized_body_inspection
+        digest = hashlib.sha256(bytes.fromhex(body_hex)).hexdigest() if (
+            isinstance(body_hex, str) and len(body_hex)%2 == 0 and re.fullmatch(r"[0-9a-f]{4,5120}", body_hex)) else None
+        if (catalog.probe_revision < 15 or not catalog.serialized_body_inspection
                 or command_name not in catalog.commands
                 or type(country_id) is not int or not 0 <= country_id < 0xFFFFFFFF
                 or type(expected_world) is not int or expected_world <= 0
@@ -1187,11 +1194,15 @@ class NativeRuntimeClient:
                 or not re.fullmatch(r"[0-9a-f]{64}", catalog.sdk_fingerprint)
                 or not isinstance(body_hex, str) or not 4 <= len(body_hex) <= 5120
                 or len(body_hex)%2 or not re.fullmatch(r"[0-9a-f]+", body_hex)
-                or type(check_validity) is not bool):
+                or type(check_validity) is not bool
+                or provenance not in {"untrusted", "captured_native_writer"}
+                or provenance == "untrusted" and (not check_validity or capture_sha256 is not None)
+                or provenance == "captured_native_writer" and capture_sha256 != digest):
             raise NativeRuntimeError("Invalid serialized-body research context or body.")
         response = self._request(request_id=request_id, action="inspect_serialized_command", country_id=country_id,
             target_fields=(command_name, str(expected_world), str(catalog.instance_id), str(expected_date),
-                           token, catalog.sdk_fingerprint, body_hex, "read_validate" if check_validity else "read_only"))
+                           token, catalog.sdk_fingerprint, body_hex, "read_validate" if check_validity else "read_only",
+                           provenance, capture_sha256 if capture_sha256 is not None else "-"))
         if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id:
             raise NativeRuntimeError("Serialized-body inspection rejected: "+response.detail)
         try:
@@ -1203,7 +1214,11 @@ class NativeRuntimeClient:
                 or result.game_date_after != expected_date
                 or result.status == "reader_probe_complete" and (
                     result.input_body_hex != body_hex or result.destroyed is not True
-                    or result.validated_object != "native_reader")):
+                    or result.validated_object != "native_reader"
+                    or result.body_provenance != provenance or result.provenance_sha256 != digest
+                    or provenance == "untrusted" and (result.native_is_valid is None
+                        or result.native_is_valid is False and result.writer_invoked)
+                    or check_validity and result.native_is_valid is None)):
             raise NativeRuntimeError("Serialized-body inspection identity changed.")
         return result.model_copy(update={"body_sha256": hashlib.sha256(bytes.fromhex(body_hex)).hexdigest()})
 

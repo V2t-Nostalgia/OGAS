@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from command_bodies import BODY_LIMIT, SCHEMA, index_capture, parse_body_record
+from command_bodies import BODY_LIMIT, SCHEMA, correlate_body_reader, index_capture, parse_body_record
 from sdk_recovery.emit_ogas import catalog_fingerprint
 
 
@@ -104,6 +104,60 @@ class CommandBodyCaptureTests(unittest.TestCase):
             coverage = next(iter(result["coverage"].values()))
             self.assertEqual(coverage["body_count"], 2)
             self.assertEqual(coverage["distinct_bodies"], 1)
+
+
+class BodyReaderCorrelationTests(unittest.TestCase):
+    def setUp(self):
+        self.body = bytes.fromhex("17000304")
+        self.digest = hashlib.sha256(self.body).hexdigest()
+        common = {"schema":SCHEMA,"command_type":"CExampleCommand","vtable":"stellaris+0x1000",
+                  "world_identity":91,"game_date":10,"thread_id":7,"command":"0x123"}
+        self.events = [dict(common,phase=phase,sequence=i,monotonic_ns=1000+i)
+                       for i,phase in enumerate(("session_post","serialized_body","reader_constructed",
+                                                 "execute_sync","session_accepted"),1)]
+        for row in self.events[1:3]:
+            row["serialized_source_command"] = "0x123"
+        self.events[1].update(caller="stellaris+0x3d525c2",serialized_body_complete=True,
+            serialized_body_size=4,serialized_body_token=23,serialized_body_sdk_fingerprint="a"*64,
+            serialized_body_hex=self.body.hex())
+        self.events[2]["command"] = self.events[3]["command"] = "0x456"
+        self.context = dict(submitted_identity=0x123,class_name="CExampleCommand",vtable=4096,
+            token=23,world_identity=91,game_date=10,submitted_write_body_sha256=self.digest,
+            sdk_fingerprint="a"*64)
+
+    def test_independent_writer_digest_reader_allocation_and_unique_post_window(self):
+        events, proof = correlate_body_reader(self.events,**self.context)
+        self.assertEqual(len(events),5)
+        self.assertEqual(proof["kind"],"body_reader_identity")
+        self.assertEqual(proof["body_sha256"],self.digest)
+        self.assertEqual(proof["submitted_write_body_sha256"],self.digest)
+        self.assertEqual(proof["creator_return_allocation"],"0x456")
+        self.assertNotEqual(proof["submitted_allocation"],proof["execution_allocation"])
+
+    def test_missing_request_digest_never_self_attests_from_creator_capture(self):
+        for value in (None,"","x"*64):
+            context = dict(self.context,submitted_write_body_sha256=value)
+            with self.assertRaises(ValueError):
+                correlate_body_reader(self.events,**context)
+        for key in ("submitted_write_body_sha256","sdk_fingerprint"):
+            rows, proof = correlate_body_reader(self.events,**dict(self.context,**{key:"b"*64}))
+            self.assertFalse(rows)
+            self.assertEqual(proof["reason"],"request_writer_digest_or_sdk_mismatch")
+
+    def test_foreign_stale_partial_duplicate_or_reused_allocation_is_not_proof(self):
+        for index,key,value in ((1,"serialized_body_complete",False),(1,"caller","other"),
+                (1,"serialized_source_command","0x124"),(1,"serialized_body_token",24),
+                (1,"serialized_body_hex","170003"),(2,"world_identity",92),
+                (2,"thread_id",8),(2,"game_date",11),(2,"vtable","stellaris+0x2000"),
+                (3,"command","0x457"),(3,"monotonic_ns",40_000_000_000),
+                (3,"sequence",6),(4,"phase","session_rejected")):
+            rows = copy.deepcopy(self.events)
+            rows[index][key] = value
+            selected, proof = correlate_body_reader(rows,**self.context)
+            self.assertFalse(selected,(index,key,value,proof))
+        for index in range(5):
+            selected, _ = correlate_body_reader(self.events+[dict(self.events[index])],**self.context)
+            self.assertFalse(selected,index)
 
 
 if __name__ == "__main__":

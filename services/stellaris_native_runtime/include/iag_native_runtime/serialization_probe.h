@@ -4,6 +4,8 @@
 #include <string_view>
 #include <optional>
 #include <vector>
+#include <functional>
+#include <span>
 
 namespace iag::native_runtime {
 class GameApi;
@@ -12,12 +14,32 @@ struct RecoveredSdk;
 
 [[nodiscard]] std::optional<std::vector<unsigned char>> DecodeSerializedProbeBody(std::string_view hex);
 [[nodiscard]] bool SerializedBodyResearchEnabled();
-// Research only: Reader -> Writer -> optional IsValid -> native destruction.
+enum class BodyProvenance { kUntrusted, kCapturedNativeWriter, kNativeWriterImage };
+using BodyProbeTrace = std::function<void(std::string_view)>;
+struct ReaderProbeOperations {
+  std::function<void*()> create;
+  std::function<void(void*)> check_identity;
+  std::function<bool(void*)> is_valid;
+  std::function<std::vector<unsigned char>(void*)> write;
+  std::function<void(void*)> destroy;
+};
+struct ReaderProbeResult {
+  bool created = false;
+  std::optional<bool> valid;
+  bool writer_invoked = false;
+  std::vector<unsigned char> rewritten;
+};
+[[nodiscard]] std::string SerializedBodySha256(std::span<const unsigned char> bytes);
+[[nodiscard]] ReaderProbeResult RunOrderedReaderProbe(
+    const ReaderProbeOperations& operations, BodyProvenance provenance,
+    bool check_validity, const BodyProbeTrace& trace = {});
+// Research only; untrusted bodies must pass IsValid before any Writer call.
 // The caller must establish the exact paused single-player research grant.
 // This function has no Post/Execute path and grants no capability grade.
 [[nodiscard]] std::string ProbeNativeSerializedBody(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
-    std::string_view body_hex, bool check_validity);
+    std::string_view body_hex, bool check_validity, std::string_view provenance,
+    std::string_view provenance_sha256, const BodyProbeTrace& trace = {});
 
 // Non-submitting A/B experiment. Input is an already-owned Builder object,
 // never caller-supplied binary data or a pointer from a previous capture.

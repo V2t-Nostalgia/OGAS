@@ -1066,6 +1066,37 @@ int main(int argc, char** argv) {
       "serialization comparison entered a submitting invocation");
   options.transfer_validated = {};
   const auto decoded_body = DecodeSerializedProbeBody("01020304");
+  ok &= Expect(SerializedBodySha256({}) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty SHA256 mismatch");
+  const std::array<unsigned char,3> abc{'a','b','c'};
+  ok &= Expect(SerializedBodySha256(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA256 abc mismatch");
+  const std::vector<unsigned char> multi(1000,'a');
+  ok &= Expect(SerializedBodySha256(multi) == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3", "multiblock SHA256 mismatch");
+  for(const bool predicate : {false,true}) {
+    std::string order;
+    const auto result=RunOrderedReaderProbe({
+      [&]()->void*{order+='R';return &order;},
+      [&](void*){order+='I';},[&](void*){order+='V';return predicate;},
+      [&](void*){order+='W';return std::vector<unsigned char>{1};},
+      [&](void*){order+='D';}},BodyProvenance::kUntrusted,true);
+    ok &= Expect(order==(predicate?"RIVWD":"RIVD") && result.valid==predicate && result.writer_invoked==predicate,
+        "untrusted Reader order or false-predicate destruction changed");
+  }
+  {
+    bool created=false;
+    try { (void)RunOrderedReaderProbe({[&]()->void*{created=true;return nullptr;},{},{},{},{}},BodyProvenance::kUntrusted,false);
+      ok=false; } catch(const std::invalid_argument&) {}
+    ok &= Expect(!created,"untrusted read-only bypass reached Reader");
+    std::string order;
+    (void)RunOrderedReaderProbe({[&]()->void*{order+='R';return &order;},[&](void*){order+='I';},
+      [&](void*){order+='V';return false;},[&](void*){order+='W';return std::vector<unsigned char>{1};},
+      [&](void*){order+='D';}},BodyProvenance::kCapturedNativeWriter,true);
+    ok &= Expect(order=="RIVWD","explicit native provenance lost invalid-body fidelity exception");
+    order.clear();
+    try { (void)RunOrderedReaderProbe({[&]()->void*{order+='R';return &order;},[&](void*){order+='I';},
+      [&](void*){order+='V';return true;},[&](void*)->std::vector<unsigned char>{order+='W';throw std::runtime_error("writer");},
+      [&](void*){order+='D';}},BodyProvenance::kUntrusted,true); ok=false; } catch(const std::runtime_error&) {}
+    ok &= Expect(order=="RIVWD","writer exception failed to destroy Reader object");
+  }
   ok &= Expect(decoded_body && *decoded_body == std::vector<unsigned char>({1,2,3,4}),
       "serialized diagnostic body hex changed its bytes");
   for (const auto invalid : {"", "0", "00", "000", "gg00", "AA00"}) {

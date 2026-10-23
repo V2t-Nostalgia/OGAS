@@ -13,6 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
+from command_bodies import correlate_body_reader
 from incremental_recovered_commands import ProcessObservation, Settings, write_new
 from phase2_research import check_process, constraint_request, request
 from sdk_recovery.emit_ogas import catalog_fingerprint, field_layout, population_layout_complete
@@ -110,7 +111,7 @@ def inline_payload_identity(event: dict, command: dict, platform: str):
     return tuple(values) if values else None
 
 
-def correlate_captured_submission(events, identity, command, platform):
+def correlate_captured_submission(events, identity, command, platform, *, request_write_proof=None):
     """Prove a unique submission -> execution, allowing a native clone.
 
     Base header serial/peer fields legitimately change in CSession::Post.
@@ -124,6 +125,26 @@ def correlate_captured_submission(events, identity, command, platform):
     if len(entries) != 1:
         return without_dispatch, dict(metadata, reason="entry_not_unique")
     entry = entries[0]
+    body_events, body_correlation = [], {"capture_present": False}
+    if type(command.get("token")) is int and request_write_proof is not None:
+        body_events, body_correlation = correlate_body_reader(
+            events,
+            submitted_identity=identity,
+            class_name=command["class"],
+            vtable=command["vtable"],
+            token=command["token"],
+            world_identity=entry.get("world_identity"),
+            game_date=entry.get("game_date"),
+            submitted_write_body_sha256=request_write_proof["body_sha256"],
+            sdk_fingerprint=request_write_proof["sdk_fingerprint"],
+        )
+    if body_correlation.get("kind") == "body_reader_identity":
+        return body_events, body_correlation
+    if body_correlation.get("capture_present"):
+        # Once a Writer body or Reader return was observed for this submission,
+        # an incomplete chain is a correlation gap. Do not downgrade it to a
+        # weaker pointer-only inference.
+        return without_dispatch, body_correlation
     building = command.get("class") == _BUILDING_COMMAND_CLASS
     key = building_payload_identity(entry, command, platform) if building else None
     if building and key is None:

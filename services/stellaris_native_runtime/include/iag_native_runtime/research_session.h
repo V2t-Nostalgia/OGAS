@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 
 #include <cstdint>
 #include <memory>
@@ -32,7 +33,8 @@ class ResearchSession final {
       const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
       std::uint32_t country, std::uint64_t world, std::uint64_t instance,
       std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
-      std::string_view body_hex, bool check_validity) const;
+      std::string_view body_hex, bool check_validity, std::string_view provenance,
+      std::string_view provenance_sha256, const std::function<void(std::string_view)>& trace) const;
   [[nodiscard]] bool ConstraintPermit(
       const GameApi& game, NativeCommandBuilder& builder,
       const RecoveredConstraintCandidate& candidate, std::uint32_t country,

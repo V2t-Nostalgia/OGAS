@@ -1061,6 +1061,7 @@ class NativeCapabilityStore:
         allowed_correlation = {
             "allocation",
             "unique_inline_clone",
+            "body_reader_identity",
         }
         if candidate.construction_source == "native_domain" and candidate.scope == "ordinary_new_building":
             allowed_correlation.add("unique_semantic_clone")
@@ -1076,6 +1077,26 @@ class NativeCapabilityStore:
             ):
                 return False
         payload = receipt.get("response", {}).get("payload", {})
+        correlation = receipt.get("capture_correlation", {})
+        if correlation.get("kind") == "body_reader_identity":
+            # The native request's Writer result is independent of the Creator
+            # capture. A capture cannot attest to its own request provenance.
+            digest = payload.get("submitted_write_body_sha256")
+            if not (
+                isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                and correlation.get("submitted_write_body_sha256") == digest
+                and correlation.get("body_sha256") == digest
+                and correlation.get("body_sdk_fingerprint") == candidate.context.sdk_fingerprint
+                and correlation.get("world_identity") == candidate.context.world_identity
+                and correlation.get("class_name") == candidate.class_name
+                and correlation.get("creator_return_allocation")
+                == correlation.get("execution_allocation")
+                and isinstance(correlation.get("creator_return_allocation"), str)
+                and re.fullmatch(r"0x[1-9a-f][0-9a-f]*", correlation["creator_return_allocation"])
+                and type(correlation.get("post_window_ns")) is int
+                and 0 <= correlation["post_window_ns"] <= 30_000_000_000
+            ):
+                return False
         if not (
             payload.get("post_invoked") is True
             and payload.get("native_is_valid") is True

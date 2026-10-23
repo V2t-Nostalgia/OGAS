@@ -1465,3 +1465,28 @@ the C++ exception boundary did not contain the fault. The safe save and all
 positive/negative evidence are retained, with no Post, date step or retry.
 Synthesized/untrusted bodies are NO-GO pending structural/schema safety review;
 proven native-Writer captures remain a separate, restricted research route.
+
+### Second Architect Review and OGAS-010/012
+
+The second reviews accept OGAS-001's terminal dispatch tier and exact-contract
+quarantine, request further OGAS-005 measurements, and give OGAS-007 partial GO
+for native-Writer provenance. OGAS-010 supersedes the old exact-pre-Post replay
+criterion; synthesis remains separately unqualified. Runtime78/revision15 fixes
+Reader ordering and enforces explicit body provenance. The isolated corrected
+Buildable truncation returned native false, skipped Writer and destroyed safely.
+The subsequent345-body census was byte-identical; it made no Post, Step or
+Ledger promotion. Full malformed matrices, mutations, divergence, overhead and
+header restamping remain outstanding. The body-correlation classifier requires
+an independent request Writer digest; current transport does not yet provide
+that evidence, so no uncertain historical request was reclassified.
+
+OGAS-012 is now part of the implementation order: its static predicate-family,
+producer-attestation and enumerator work may run alongside OGAS-010. Its dynamic
+work yields an isolated engine slot to OGAS-010. The primary future player-action
+source is the explicit-country **game-logic** availability layer, not widgets,
+click handlers or an observer switch. Availability supplies candidates and
+reasons, not a new admission gate. The existing Broker, construction routes and
+shared capability Store remain authoritative. Covered native domains supersede
+CWTools as a live candidate source only after their native validation; CWTools
+remains an offline/diagnostic tool. No affordance integration or dynamic purity
+result is claimed by adopting this task.

@@ -855,7 +855,7 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":14";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":15";
   if (game != nullptr && game->profile().platform_id == std::string_view{"linux-x86_64"} &&
       game->profile().build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"}) {
     out << ",\"serialization_probe\":\"native_writer_reader_roundtrip_non_submitting\"";
