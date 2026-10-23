@@ -107,7 +107,9 @@ class ActionRegistration final {
     std::string_view action_type) noexcept;
 [[nodiscard]] std::vector<const ActionDescriptor*> RegisteredActionDescriptors();
 [[nodiscard]] bool ValidateActionDescriptors(std::string& error_detail);
-[[nodiscard]] std::string BuildToolManifestJson(const BuildProfile& profile);
+struct RecoveredSdk;
+[[nodiscard]] std::string BuildToolManifestJson(
+    const BuildProfile& profile, const RecoveredSdk* recovered_sdk = nullptr);
 [[nodiscard]] bool IsSemanticToken(
     std::string_view value,
     std::size_t maximum) noexcept;

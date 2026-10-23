@@ -1,0 +1,683 @@
+import unittest
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
+from types import SimpleNamespace
+
+from headless_validation import BUILD, CANCEL, START, Engine, HeadlessDayOperator, ScenarioPlanner, Validator, building_effect, main, recoverable_watch_read_failure
+import test_phase2_capture_candidates as capture_tests
+
+
+class ScenarioTests(unittest.TestCase):
+    def test_new_research_area_uses_current_native_state_or_verified_content_not_initial_save_only(self):
+        from script_candidates.content import Content
+        from script_candidates.syntax import Node
+        validator=Validator.__new__(Validator);validator.areas={};validator.knowledge=None
+        for index,area in enumerate(("physics","society","engineering")):
+            technology=f"new_{index}"
+            self.assertEqual(validator.area_for(technology,"native_valid",{
+                "game_date":42,"research_state":[{"area":index,"technology":technology}]}),area)
+            self.assertEqual(validator.area_evidence[technology][0]["source"],"current_native_research_state")
+        content=Content(entries={("technology","rolled_later"):Node("rolled_later",children=(Node("area",value="society"),))})
+        content.freeze();validator.knowledge=SimpleNamespace(content=content)
+        self.assertEqual(validator.area_for("rolled_later","native_valid",{}),"society")
+        self.assertEqual(validator.area_evidence["rolled_later"][0]["content_fingerprint"],content.fingerprint)
+        for state in ({},{"research_state":[{"area":True,"technology":"missing"}]},
+                      {"research_state":[{"area":3,"technology":"missing"}]}):
+            with self.subTest(state=state),self.assertRaises(ValueError):validator.area_for("missing","native_valid",state)
+        with self.assertRaisesRegex(ValueError,"disagree"):
+            validator.area_for("rolled_later","physics",{})
+        with self.assertRaisesRegex(ValueError,"disagree"):
+            validator.area_for("new_0","native_valid",{"research_state":[{"area":1,"technology":"new_0"}]})
+    def test_native_valid_with_unresolved_semantics_does_not_abort_other_provider_candidates(self):
+        for all_missing in (False,True):
+            with self.subTest(all_missing=all_missing),tempfile.TemporaryDirectory() as folder:
+                validator=Validator.__new__(Validator)
+                validator.watch_frontier=SimpleNamespace(rows={START:{"routes":{"native_domain":{"available":True}}}})
+                validator.watch_search={};validator.args=SimpleNamespace(candidates=4)
+                validator.watch_operator=Mock();validator.domain_provider=Mock();validator.watch_runner=Mock()
+                validator.watch_runner.intent_allowed.return_value=True
+                validator.watch_operator.probe_provider.side_effect=[SimpleNamespace(native_is_valid=True,
+                    candidate_identity=f"candidate-{i}",candidate_count=2,reason="valid") for i in range(2)]
+                candidate=SimpleNamespace(candidate_id="ok",phase=SimpleNamespace(value="native_valid"),
+                    target={"technology_id":"known"},construction_source="native_domain")
+                validator.domain_provider.register.side_effect=[ValueError("Missing semantic source"),
+                    ValueError("Still missing") if all_missing else candidate]
+                result=validator._resolve_watch({"command_name":START},Path(folder),0)
+                self.assertEqual(result["assessment"]["native_is_valid_calls"],2)
+                self.assertEqual((Path(folder)/START/"registration-gap-0.json").is_file(),True)
+                if all_missing:
+                    self.assertEqual(result["assessment"]["status"],"resolver_gap")
+                    self.assertNotIn("candidate",result)
+                else:
+                    self.assertIs(result["candidate"],candidate)
+                    self.assertTrue(result["execute"])
+                self.assertEqual(validator.watch_search[START]["provider_offset"],0)
+    def test_galaxy_view_setup_uses_existing_control_without_advancing_time_or_speed(self):
+        before={"view":"system 125","days":20,"date":"2200.01.01","clock":{"paused":True,"speed":3}}
+        after=dict(before,view="galaxy")
+        with tempfile.TemporaryDirectory() as folder:
+            engine=Engine.__new__(Engine);engine.output=Path(folder);engine.manifest={"game":{"pid":42}}
+            engine.control=Mock(side_effect=["ok view galaxy",after])
+            self.assertEqual(engine.establish_galaxy_view(before),after)
+            self.assertEqual([call.args[0] for call in engine.control.call_args_list],["view galaxy","state"])
+            engine.control.reset_mock()
+            self.assertEqual(engine.establish_galaxy_view(after),after)
+            engine.control.assert_not_called()
+        for altered in (dict(after,days=21),dict(after,clock={"paused":False,"speed":3}),dict(after,view="unknown")):
+            with tempfile.TemporaryDirectory() as folder:
+                engine.output=Path(folder);engine.control=Mock(side_effect=["ok",altered])
+                with self.assertRaisesRegex(RuntimeError,"clock changes"):engine.establish_galaxy_view(before)
+                self.assertEqual(engine.control.call_count,2)
+        with self.assertRaisesRegex(RuntimeError,"known frozen"):engine.establish_galaxy_view(dict(before,view="unknown"))
+    def test_restored_camera_focus_has_one_visual_fallback_without_game_steps_or_clock_changes(self):
+        before={"view":"system 133","days":20,"ticks":200,"date":"2200.01.01",
+            "clock":{"paused":True,"speed":3},"input":{"keys":[],"buttons":[]}}
+        after=dict(before,view="galaxy")
+        with tempfile.TemporaryDirectory() as folder:
+            engine=Engine.__new__(Engine);engine.output=Path(folder);engine.manifest={"game":{"pid":42}}
+            engine.control=Mock(side_effect=["ok view system 133",before,"ok hold",before,"ok view galaxy",after])
+            self.assertEqual(engine.establish_galaxy_view(before),after)
+            self.assertEqual([c.args[0] for c in engine.control.call_args_list],
+                ["view galaxy","state","hold Right 2f","state","view galaxy","state"])
+        for altered in (dict(before,ticks=201),dict(before,clock={"paused":False,"speed":3}),
+                        dict(before,input={"keys":["Right"],"buttons":[]})):
+            with self.subTest(altered=altered),tempfile.TemporaryDirectory() as folder:
+                engine.output=Path(folder);engine.control=Mock(side_effect=["ok",before,"ok hold",altered])
+                with self.assertRaisesRegex(RuntimeError,"clock changes"):engine.establish_galaxy_view(before)
+                self.assertEqual(engine.control.call_count,4)
+        with tempfile.TemporaryDirectory() as folder:
+            engine.output=Path(folder);engine.control=Mock(side_effect=["ok",dict(before,input={"keys":["Left"]})])
+            with self.assertRaisesRegex(RuntimeError,"held input"):engine.establish_galaxy_view(before)
+            self.assertEqual(engine.control.call_count,2)
+    def test_recovery_classifies_only_read_confirmation_failures_not_unknown_native_operations(self):
+        for detail in ("runtime_response_timeout","runtime_request_active"):
+            self.assertTrue(recoverable_watch_read_failure(RuntimeError(
+                "No current single-player research status: "+detail)))
+        for detail in ("runtime_request_active","Post runtime_response_timeout", "Native Watch validation exception; isolate engine"):
+            self.assertFalse(recoverable_watch_read_failure(RuntimeError(detail)))
+    def test_unobserved_parameter_variant_does_not_hide_a_later_executable_scope(self):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier,plan_constraints
+        document=fixtures.sdk(fixtures.command(fields=[fixtures.field(),fixtures.field("setting","bool",32)]))
+        frontier=CatalogFrontier(document,fixtures.catalog(document))
+        world=Mock();plan=plan_constraints(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
+        with tempfile.TemporaryDirectory() as folder:
+            v=Validator.__new__(Validator);v.context=dict(fixtures.CONTEXT);v.sdk=document;v.catalog=fixtures.catalog(document)
+            v.watch_frontier=frontier;v.watch_cache={};v.watch_facts=Mock();v.knowledge=Mock();v.watch_search={};v.watch_domains={}
+            v.watch_runner=Mock();v.watch_runner.intent_allowed.return_value=True
+            v.args=SimpleNamespace(country=0,candidates=2);v.provider=Mock(world=world);v.provider.actor_types.return_value=()
+            v.provider.submission_gap.return_value=None;v.store=Mock();v.client=Mock()
+            result=v.client.validate_constraint_candidate.return_value
+            result.status="native_valid";result.native_is_valid=True;result.model_dump.return_value={"native_is_valid":True}
+            candidates=[SimpleNamespace(candidate_id="unobserved",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="candidate_generated")),
+                SimpleNamespace(candidate_id="observed",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid"))]
+            with patch("headless_validation.register_candidate",side_effect=[candidates[0],candidates[1],candidates[1]]), \
+                    patch("headless_frontier.plan_constraints",return_value=plan), \
+                    patch("headless_validation.has_effect_query",side_effect=lambda c:c.candidate_id=="observed"), \
+                    patch("headless_validation.ownership_and_snapshot",return_value={}), \
+                    patch("headless_validation.effect_already_satisfied",return_value=False):
+                ready=v._resolve_watch({"command_name":"alpha_command"},Path(folder),0)
+            self.assertEqual(ready["candidate"].candidate_id,"observed")
+            self.assertTrue(ready["execute"])
+            v.client.validate_constraint_candidate.assert_called_once()
+    def test_completed_prerequisite_is_not_a_watch_intent_but_unknown_other_callers_still_fence(self):
+        validator=Validator.__new__(Validator);validator.store=Mock()
+        rows=[{"request_id":"scenario-setup-known","phase":"live_verified"},
+              {"request_id":"watch-known","phase":"live_verified"},
+              {"request_id":"ordinary-app-unknown","phase":"indeterminate"}]
+        validator.store.request_history.return_value=rows
+        self.assertEqual(validator.watch_request_history(),tuple(rows[1:]))
+        self.assertEqual(validator.store.request_history.return_value,rows)
+    def test_forced_retirement_requires_exact_checkpoint_and_unchanged_owned_pid(self):
+        for digest,expected in ((None,None),("wrong",None),("exact",9)):
+            with self.subTest(digest=digest),tempfile.TemporaryDirectory() as folder:
+                engine=Engine.__new__(Engine)
+                engine.run=Path(folder)/"run";engine.output=Path(folder);engine.reload_count=0
+                engine.manifest={"game":{"pid":17,"exe":"/game/stellaris"},
+                    "libraries":["/lib/headless.so","/lib/ogas.so","/lib/command-probe.so"]}
+                engine.metrics=MagicMock();engine.refresh=Mock();engine.ready=Mock()
+                sequence=[None,None,FileNotFoundError()] if expected else [None]
+                with patch("headless_validation.headless.check_process",side_effect=sequence), \
+                        patch("headless_validation.headless.stop"),patch("headless_validation.headless.start") as launch, \
+                        patch("headless_validation.headless.sha256",return_value="exact"), \
+                        patch("headless_validation.time.monotonic",side_effect=[0,31,32,33]), \
+                        patch("headless_validation.signal.SIGKILL",9,create=True),patch("headless_validation.os.kill") as kill:
+                    if expected:
+                        engine.reload(Path(folder)/"save.sav",continuation_sha256=digest)
+                        kill.assert_called_once_with(17,9)
+                        launch.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,"no verified continuation"):
+                            engine.reload(Path(folder)/"save.sav",continuation_sha256=digest)
+                        kill.assert_not_called();launch.assert_not_called()
+    def test_lost_step_receipt_is_reconciled_by_date_never_second_step(self):
+        engine=Engine.__new__(Engine)
+        engine.control=Mock(side_effect=[{"days":10},TimeoutError("lost reply"),
+            {"days":11,"clock":{"paused":True}}])
+        engine.metrics=MagicMock();engine.snapshot=Mock();engine.manifest={"game":{"pid":17}}
+        with tempfile.TemporaryDirectory() as folder:
+            engine.output=Path(folder)
+            result=engine.advance(1,persist=False)
+            self.assertTrue(result["confirmation_recovered"])
+            self.assertEqual(sum(c.args==("step 1",) for c in engine.control.call_args_list),1)
+            record=json.loads(next(Path(folder).glob("step-*/completed.json")).read_text())
+            self.assertFalse(record["step_replayed"])
+
+    def test_unresponsive_or_unchanged_step_is_unknown_not_retried(self):
+        for observations in ([TimeoutError("offline")]*3,[{"days":10,"clock":{"paused":True}}]):
+            engine=Engine.__new__(Engine)
+            engine.control=Mock(side_effect=[{"days":10},TimeoutError("lost reply"),*observations])
+            engine.metrics=MagicMock();engine.manifest={"game":{"pid":17}}
+            with tempfile.TemporaryDirectory() as folder:
+                engine.output=Path(folder)
+                with self.assertRaisesRegex(RuntimeError,"no automatic step replay"):
+                    engine.advance(1,persist=False)
+                self.assertEqual(sum(c.args==("step 1",) for c in engine.control.call_args_list),1)
+                record=json.loads(next(Path(folder).glob("step-*/uncertain.json")).read_text())
+                self.assertIn(record["classification"],{"runtime_unresponsive","step_not_observed_no_retry"})
+
+    def test_read_timeout_can_restore_exact_save_with_pending_intent_suppression(self):
+        import hashlib
+        from headless_watch import HISTORY_SCHEMA
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);checkpoint=root/"checkpoint";checkpoint.mkdir()
+            save=root/"native.sav";save.write_bytes(b"exact saved fixture")
+            digest=hashlib.sha256(save.read_bytes()).hexdigest()
+            history={"schema":HISTORY_SCHEMA,"save_sha256":digest,"next_tick":4,"source_evidence":"old",
+                "build_id":"b","sdk_fingerprint":"s","effective_content_identity":"c","actor_country_id":0,
+                "search_cursors":{},"intents":[]}
+            (checkpoint/"intent-history.json").write_text(json.dumps(history))
+            (checkpoint/"continuation-save.json").write_text(json.dumps({"path":str(save),"sha256":digest}))
+            validator=Validator.__new__(Validator)
+            validator.output=root;validator.args=SimpleNamespace(watch_days=10,watch_intent_history=None)
+            validator.watch_runner=SimpleNamespace(last_checkpoint=checkpoint)
+            validator.context={"world_identity":11};validator.engine=Mock();validator.watch_operator=Mock()
+            validator.engine.run=root/"recovered-engine"
+            validator.store=Mock();validator.store.request_history.return_value=[{
+                "command_name":"op","request_id":"unconfirmed","phase":"indeterminate",
+                "acceptance_intent_key":"b"*64}]
+            validator._run_playable_once=Mock(side_effect=[RuntimeError(
+                "No current single-player research status: runtime_request_active"),{"done":True}])
+            validator.bind=Mock(side_effect=lambda:setattr(validator,"context",{"world_identity":22}))
+            validator.load_rule_knowledge=Mock()
+            self.assertEqual(validator.run_playable(),{"done":True})
+            validator.engine.reload.assert_called_once_with(save,continuation_sha256=digest)
+            self.assertEqual(validator.args.watch_days,6)
+            pending=validator.args.watch_intent_history["intents"]
+            self.assertEqual(pending,[{"command_name":"op","phase":"pending","intent_key":"b"*64,
+                "request_ids":["unconfirmed"]}])
+            record=json.loads((root/"recovery-1/completed.json").read_text())
+            self.assertEqual(record["old_context"]["world_identity"],11)
+            self.assertEqual(record["new_context"]["world_identity"],22)
+            self.assertFalse(record["step_or_post_replayed"])
+
+    def test_unknown_native_watch_completion_isolated_without_another_probe(self):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier, plan_constraints
+        document=fixtures.sdk()
+        frontier=CatalogFrontier(document,fixtures.catalog(document))
+        world=Mock()
+        plan=plan_constraints(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=1)
+        with tempfile.TemporaryDirectory() as folder:
+            validator=Validator.__new__(Validator)
+            validator.context=dict(fixtures.CONTEXT);validator.sdk=document;validator.catalog=fixtures.catalog(document)
+            validator.watch_frontier=frontier;validator.watch_cache={};validator.watch_facts=Mock();validator.knowledge=Mock()
+            validator.watch_search={};validator.watch_domains={};validator.watch_runner=Mock();validator.watch_runner.intent_allowed.return_value=True
+            validator.args=SimpleNamespace(country=0,candidates=2);validator.provider=Mock(world=world)
+            validator.provider.actor_types.return_value=();validator.store=Mock();validator.client=Mock()
+            validator.client.validate_constraint_candidate.side_effect=TimeoutError("reply lost")
+            candidate=SimpleNamespace(candidate_id="fresh",actor_country_id=0,construction_source="constraint_plan")
+            with patch("headless_validation.register_candidate",return_value=candidate), patch(
+                    "headless_frontier.plan_constraints",return_value=plan), patch(
+                    "headless_validation.has_effect_query",return_value=True), patch(
+                    "headless_validation.ownership_and_snapshot",return_value={}), patch(
+                    "headless_validation.effect_already_satisfied",return_value=False),self.assertRaisesRegex(RuntimeError,"completion uncertain"):
+                validator._resolve_watch({"command_name":"alpha_command"},Path(folder),0)
+            validator.client.validate_constraint_candidate.assert_called_once()
+            self.assertTrue(validator.provider.native_suspended)
+            self.assertEqual(len(list(Path(folder).glob("*/*-started.json"))),1)
+            self.assertEqual(len(list(Path(folder).glob("*/*-uncertain.json"))),1)
+            self.assertFalse(list(Path(folder).glob("*/*-completed.json")))
+
+    def test_watch_tries_next_proven_tuple_when_first_valid_setting_already_present(self):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier, plan_constraints
+        document=fixtures.sdk(fixtures.command(fields=[fixtures.field(),fixtures.field("setting","bool",32)]))
+        frontier=CatalogFrontier(document,fixtures.catalog(document))
+        world=Mock()
+        plan=plan_constraints(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
+        self.assertEqual(len(plan["parameter_proofs"]),2)
+        with tempfile.TemporaryDirectory() as folder:
+            validator=Validator.__new__(Validator)
+            validator.context=dict(fixtures.CONTEXT);validator.sdk=document;validator.catalog=fixtures.catalog(document)
+            validator.watch_frontier=frontier;validator.watch_cache={};validator.watch_facts=Mock();validator.knowledge=Mock()
+            validator.watch_search={};validator.watch_domains={};validator.watch_runner=Mock();validator.watch_runner.intent_allowed.return_value=True
+            validator.args=SimpleNamespace(country=0,candidates=2);validator.provider=Mock(world=world)
+            validator.provider.actor_types.return_value=();validator.provider.submission_gap.return_value=None
+            validator.store=Mock();validator.client=Mock()
+            response=validator.client.validate_constraint_candidate.return_value
+            response.status="native_valid";response.native_is_valid=True;response.model_dump.return_value={"native_is_valid":True}
+            candidates=[SimpleNamespace(candidate_id="false",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid")),
+                        SimpleNamespace(candidate_id="true",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid"))]
+            with patch("headless_validation.register_candidate",side_effect=[candidates[0],candidates[1],candidates[1]]), patch(
+                    "headless_frontier.plan_constraints",return_value=plan), patch("headless_validation.has_effect_query",return_value=True), patch(
+                    "headless_validation.ownership_and_snapshot",return_value={}), patch(
+                    "headless_validation.effect_already_satisfied",side_effect=[True,False,False,False]):
+                ready=validator._resolve_watch({"command_name":"alpha_command"},Path(folder),0)
+            self.assertIn("candidate",ready,repr(ready))
+            self.assertEqual(ready["candidate"].candidate_id,"true")
+            self.assertTrue(ready["execute"])
+            self.assertEqual(validator.client.validate_constraint_candidate.call_count,1)
+
+    def test_daily_fixture_does_not_adopt_unowned_launch_or_changed_identity(self):
+        operator=HeadlessDayOperator.__new__(HeadlessDayOperator)
+        operator.context={"pid":17,"start_ticks":"10","world_identity":99,"instance_id":8}
+        validator=SimpleNamespace(args=SimpleNamespace(launch_game=Path("owned-game")),
+            engine=Mock(manifest={"game":{"pid":17,"start_ticks":10}}))
+        validator.engine.control.return_value={"screen":"game","clock":{"paused":True}}
+        operator.validator=validator
+        state={"world_identity":99,"instance_id":8,"paused":True,"single_player":True}
+        with patch("headless_validation.check_process"):
+            self.assertTrue(operator.owns_frozen_fixture(state))
+            self.assertFalse(operator.owns_frozen_fixture({**state,"instance_id":9}))
+            self.assertFalse(operator.owns_frozen_fixture({**state,"single_player":False}))
+            validator.args.launch_game=None
+            self.assertFalse(operator.owns_frozen_fixture(state))
+        self.assertTrue(all(call.args==("state",) for call in validator.engine.control.call_args_list))
+
+    def test_daily_step_has_no_implicit_save_or_second_time_control(self):
+        engine=Engine.__new__(Engine)
+        engine.control=Mock(side_effect=[{"days":10},{"reply":"step"},{"days":11,"clock":{"paused":True}}])
+        engine.metrics=MagicMock()
+        engine.snapshot=Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            engine.output=Path(folder);engine.manifest={"game":{"pid":17,"start_ticks":"10"}}
+            engine.advance(1,persist=False)
+        self.assertEqual([call.args for call in engine.control.call_args_list],[("state",),("step 1",),("state",)])
+        engine.snapshot.assert_not_called()
+
+    def checkpoint_fixture(self, folder):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier
+        validator = Validator.__new__(Validator)
+        validator.output = Path(folder)
+        validator.context = {"pid": 17, "world_identity": 99, "instance_id": 8}
+        validator.catalog = fixtures.catalog(fixtures.sdk())
+        validator.discovery_state = {"source_offsets": {"old-log": 123}, "attempts": {"old-request": "done"}}
+        validator.frontier = CatalogFrontier(fixtures.sdk(), validator.catalog)
+        validator.provider = SimpleNamespace(native_suspended=False)
+        validator.store = Mock()
+        validator.store.pending.return_value = ()
+        return validator
+
+    def test_checkpoint_exports_search_only_projection_alongside_unchanged_full_identity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            validator = self.checkpoint_fixture(folder)
+            result = validator.checkpoint_discovery()
+            self.assertTrue(result["available"])
+            self.assertTrue(result["search_only"])
+            full = json.loads((Path(folder) / "discovery-checkpoint.json").read_text())
+            self.assertEqual((full["process_id"], full["world_identity"], full["instance_id"]), (17, 99, 8))
+            self.assertEqual(full["discovery"], validator.discovery_state)
+            history = json.loads(Path(result["path"]).read_text())
+            self.assertTrue(history["search_only"])
+            self.assertNotIn("discovery", history)
+            self.assertNotIn("source_offsets", history)
+            self.assertNotIn("process_id", history)
+            with self.assertRaises(FileExistsError):
+                validator.checkpoint_discovery()
+
+    def test_pending_or_suspended_work_retains_full_checkpoint_without_portable_export(self):
+        for state in ("pending", "provider", "frontier"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as folder:
+                validator = self.checkpoint_fixture(folder)
+                if state == "pending":
+                    validator.store.pending.return_value = ({"request_id": "uncertain", "phase": "indeterminate"},)
+                elif state == "provider":
+                    validator.provider.native_suspended = True
+                else:
+                    validator.frontier.state["suspended"] = {"reason": "native exception"}
+                result = validator.checkpoint_discovery()
+                self.assertFalse(result["available"])
+                self.assertEqual(result["reason"], "native_work_suspended_or_effect_pending")
+                self.assertTrue((Path(folder) / "discovery-checkpoint.json").exists())
+                self.assertFalse((Path(folder) / "frontier-search-history.json").exists())
+
+    def test_oversize_history_does_not_discard_full_checkpoint_or_stop_research(self):
+        with tempfile.TemporaryDirectory() as folder:
+            validator = self.checkpoint_fixture(folder)
+            validator.frontier = Mock(state={"suspended": None})
+            validator.frontier.search_history.return_value = {"fixture": "x" * (16 * 1024**2)}
+            result = validator.checkpoint_discovery()
+            self.assertFalse(result["available"])
+            self.assertEqual(result["reason"], "search_history_exceeds_bounded_input_size")
+            self.assertTrue((Path(folder) / "discovery-checkpoint.json").exists())
+            self.assertFalse((Path(folder) / "frontier-search-history.json").exists())
+
+    def test_history_and_full_checkpoint_cannot_be_combined_before_engine_access(self):
+        args = SimpleNamespace(discovery_checkpoint=Path("old-full.json"), frontier_history=Path("hints.json"))
+        with patch("headless_validation.Engine") as engine, self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            Validator(args)
+        engine.assert_not_called()
+
+    def test_cli_rejects_full_checkpoint_as_history_before_owned_launch(self):
+        import test_headless_frontier as fixtures
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "sdk.json").write_text(json.dumps(fixtures.sdk()))
+            (root / "history.json").write_text(json.dumps({"process_id": 12, "source_offsets": {}}))
+            argv = ["headless_validation.py", "--sdk", str(root / "sdk.json"), "--run-dir", str(root / "run"),
+                "--output", str(root / "output"), "--frontier-history", str(root / "history.json"),
+                "--launch-game", "game", "--input-save", "save", "--headless-library", "headless", "--runtime-library", "runtime"]
+            with patch("sys.argv", argv), patch("sys.stderr"), patch("headless_validation.headless.start") as start, self.assertRaises(SystemExit):
+                main()
+            start.assert_not_called()
+
+    def test_search_history_is_used_only_on_first_cycle_then_same_engine_checkpoint(self):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            document = fixtures.sdk()
+            (root / "sdk.json").write_text(json.dumps(document))
+            history = root / "history.json"
+            history.write_text(json.dumps(CatalogFrontier(document, fixtures.catalog(document)).search_history()))
+            argv = ["headless_validation.py", "--sdk", str(root / "sdk.json"), "--run-dir", str(root / "run"),
+                "--output", str(root / "output"), "--frontier-history", str(history), "--cycles", "2"]
+            observed = []
+            def make(args):
+                observed.append((args.frontier_history, args.discovery_checkpoint))
+                return SimpleNamespace(engine=Mock(run=root / "run"), session_path=root / "session.json", run=Mock())
+            with patch("sys.argv", argv), patch("headless_validation.Validator", side_effect=make):
+                main()
+            self.assertEqual(observed[0], (history, None))
+            self.assertEqual(observed[1], (None, root / "output/cycle-0000/discovery-checkpoint.json"))
+
+    def test_full_checkpoint_engine_identity_checks_are_unchanged(self):
+        import test_headless_frontier as fixtures
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            document = fixtures.sdk()
+            (root / "sdk.json").write_text(json.dumps(document))
+            for index, changed in enumerate(({"process_id": 999}, {"world_identity": 100},
+                    {"instance_id": 9}, {"sdk_fingerprint": "f" * 64})):
+                checkpoint = root / (str(index) + ".json")
+                checkpoint.write_text(json.dumps({"process_id": 17, "world_identity": 99, "instance_id": 8,
+                    "sdk_fingerprint": fixtures.catalog(document).sdk_fingerprint, "discovery": {}, **changed}))
+                args = SimpleNamespace(output=root / ("output-" + str(index)), run_dir=root / "run", sdk=root / "sdk.json",
+                    step_days=[], scenario_save=[], restore_save=None, session=None, discovery_checkpoint=checkpoint)
+                def bind(validator, context):
+                    validator.context = {"pid": 17, "world_identity": 99, "instance_id": 8}
+                    validator.catalog = fixtures.catalog(document)
+                with self.subTest(changed=changed), patch("headless_validation.Engine"), patch.object(
+                        Validator, "bind", autospec=True, side_effect=bind), self.assertRaisesRegex(ValueError, "another engine"):
+                    Validator(args)
+
+    def test_catalog_consumes_only_projected_history_not_old_requests(self):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier
+        document = fixtures.sdk()
+        catalog = fixtures.catalog(document)
+        old = CatalogFrontier(document, catalog)
+        old.record_result(old.select(fixtures.SCENARIO, now=100)[0], fixtures.result(document), now=100)
+        with tempfile.TemporaryDirectory() as folder:
+            validator = Validator.__new__(Validator)
+            validator.sdk = document; validator.catalog = catalog; validator.frontier = None
+            validator.search_history = old.search_history()
+            validator.store = Mock(); validator.store.contracts.return_value = []
+            validator.engine = Mock(); validator.provider = Mock()
+            validator.provider.submission_actor_domain.return_value = (0,)
+            validator.provider.world.resources.return_value = {}
+            validator.args = SimpleNamespace(candidates=4)
+            validator.context = dict(fixtures.CONTEXT)
+            validator.discovery_state = {}; validator.planner = SimpleNamespace(saves=[])
+            validator.client = Mock(); validator.discover_generic = Mock()
+            report = {"aborted": None, "selected": ["alpha_command"],
+                "observations": [{"result": {"native_is_valid": True, "status": "native_valid"}}]}
+            fixture = SimpleNamespace(sha256="a" * 64, objects=[])
+            with patch("headless_scenarios.inspect_fixture", return_value=fixture), patch(
+                    "headless_frontier.probe_frontier_round", return_value=report):
+                validator.discover_catalog(SimpleNamespace(catalog=catalog), Path(folder))
+            self.assertIsNone(validator.search_history)
+            self.assertIn("history_import", validator.frontier.state)
+            self.assertNotIn("source_offsets", validator.discovery_state)
+            validator.client.validate_constraint_candidate.assert_not_called()
+
+    def test_catalog_loop_connects_existing_constraint_planner_to_native_runner(self):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier
+        document=fixtures.sdk();catalog=fixtures.catalog(document)
+        with tempfile.TemporaryDirectory() as folder:
+            validator=Validator.__new__(Validator)
+            validator.sdk=document;validator.catalog=catalog;validator.frontier=CatalogFrontier(document,catalog)
+            validator.store=Mock();validator.store.contracts.return_value=[]
+            validator.engine=Mock();validator.provider=Mock();validator.provider.submission_actor_domain.return_value=(0,)
+            validator.provider.world.resources.return_value={}
+            validator.args=SimpleNamespace(candidates=4)
+            validator.context=dict(fixtures.CONTEXT)
+            validator.discovery_state={};validator.planner=SimpleNamespace(saves=[])
+            validator.client=Mock();validator.discover_generic=Mock()
+            report={'aborted':None,'selected':['alpha_command'],
+                    'observations':[{'result':{'native_is_valid':True,'status':'native_valid'}}]}
+            fixture=SimpleNamespace(sha256='a'*64,objects=[])
+            with patch('headless_scenarios.inspect_fixture',return_value=fixture),patch(
+                    'headless_frontier.probe_frontier_round',return_value=report) as runner:
+                validator.discover_catalog(SimpleNamespace(catalog=catalog),Path(folder))
+            plan=runner.call_args.kwargs['constraint_plans']['alpha_command']
+            self.assertTrue(plan['candidates'])
+            self.assertTrue(plan['parameter_proofs'])
+            self.assertTrue((Path(folder)/'constraint-plans.json').exists())
+            validator.discover_generic.assert_called_once()
+
+    def test_natural_ai_sample_reaches_validation_without_player_rebinding(self):
+        sdk,event=capture_tests.CaptureCandidateTests().fixture(
+            {'name':'setting','kind':'bool','linux_off':32,'confidence':'direct_dataflow'})
+        raw=bytearray(40);raw[28:32]=(0x02000007).to_bytes(4,'little');raw[32]=1
+        event['known_command_hex']=raw.hex()
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);output=root/'results';output.mkdir()
+            validator=Validator.__new__(Validator)
+            validator.sdk=sdk;validator.log=root/'commands.jsonl'
+            validator.log.write_text(json.dumps(event)+'\n')
+            validator.provider=SimpleNamespace(world=Mock(),actor_binding=lambda:"command_parameter",actor_types=lambda:())
+            validator.store=Mock();validator.store.contracts.return_value=[]
+            validator.context={'world_identity':99,'country_id':0,'game_date':123}
+            validator.catalog=SimpleNamespace(sdk_fingerprint='a'*64)
+            validator.discovery_state={'sdk_position':0,'source_offsets':{},'attempts':{}}
+            candidate=SimpleNamespace(candidate_id='fixture',actor_country_id=0x02000007,
+                                      validation={},effect_evidence={},bindings=('typed-binding',))
+            validator.client=Mock()
+            result=validator.client.validate_constraint_candidate.return_value
+            result.status='native_invalid';result.native_is_valid=False;result.reason='rules rejected'
+            result.model_dump.return_value={'status':'native_invalid','native_is_valid':False}
+            with patch('headless_validation.register_candidate',return_value=candidate) as register:
+                validator.discover_generic(SimpleNamespace(catalog='exact-sdk'),output,include_sdk=False)
+            self.assertEqual(register.call_args.args[2]['bindings'][0]['value'],0x02000007)
+            self.assertEqual(validator.client.validate_constraint_candidate.call_args.kwargs['country_id'],0x02000007)
+            self.assertEqual(validator.context['country_id'],0)
+
+    def test_enabled_human_ai_never_toggles_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            validator=Validator.__new__(Validator)
+            world=Mock();world.human_ai_state.return_value={'enabled':True,'forced':True}
+            validator.provider=SimpleNamespace(world=world)
+            validator.output=Path(folder);validator.engine=Mock();validator.gaps=[]
+            validator.ensure_human_ai()
+            validator.engine.control.assert_not_called()
+            self.assertEqual(len(list(Path(folder).glob('human-ai-*/result.json'))),1)
+
+    def test_missing_human_ai_read_does_not_stop_other_empire_research(self):
+        with tempfile.TemporaryDirectory() as folder:
+            validator=Validator.__new__(Validator)
+            world=Mock();world.human_ai_state.side_effect=OSError('read unavailable')
+            validator.provider=SimpleNamespace(world=world)
+            validator.output=Path(folder);validator.engine=Mock();validator.gaps=[]
+            validator.ensure_human_ai()
+            validator.engine.control.assert_not_called()
+            self.assertEqual(validator.gaps[0]['reason'],'human_ai_state_unavailable')
+
+    def test_uncertain_human_ai_intent_is_not_replayed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            validator=Validator.__new__(Validator)
+            world=Mock();world.human_ai_state.return_value={'enabled':False,'forced':False}
+            validator.provider=SimpleNamespace(world=world)
+            validator.output=Path(folder);validator.engine=Mock(run=Path(folder));validator.gaps=[]
+            (Path(folder)/'human-ai-activation.json').write_text('{"automatic_replay":false}')
+            validator.ensure_human_ai()
+            validator.engine.control.assert_not_called()
+            self.assertEqual(validator.gaps[0]['reason'],'existing_human_ai_intent_unconfirmed_no_replay')
+
+    def test_disabled_human_ai_uses_existing_console_and_reads_result(self):
+        with tempfile.TemporaryDirectory() as folder:
+            validator=Validator.__new__(Validator)
+            world=Mock();world.human_ai_state.side_effect=[
+                {'enabled':False,'forced':False},{'enabled':True,'forced':True}]
+            validator.provider=SimpleNamespace(world=world)
+            validator.output=Path(folder);validator.engine=Mock(run=Path(folder));validator.gaps=[]
+            validator.context={'world_identity':99,'game_date':123}
+            validator.client=Mock();validator.sdk={}
+            validator.engine.control.side_effect=[{'clock':{'paused':True}},'ok console','ok tick']
+            with patch('headless_validation.PhaseTwoOperator') as operator:
+                validator.ensure_human_ai()
+            self.assertEqual([c.args[0] for c in validator.engine.control.call_args_list],
+                             ['state','console ToggleHumanAI','tick 2'])
+            operator.return_value.close.assert_called_once()
+            intent=json.loads((Path(folder)/'human-ai-activation.json').read_text())
+            self.assertFalse(intent['automatic_replay'])
+            result=json.loads(next(Path(folder).glob('human-ai-*/result.json')).read_text())
+            self.assertTrue(result['enabled_verified'])
+            self.assertFalse(result['behavior_verified'])
+
+    def test_catalog_worker_arguments_preserve_shared_store_and_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            argv=['headless_validation.py','--run-dir',directory+'/worker-1','--sdk',directory+'/sdk.json',
+                  '--output',directory+'/evidence-1','--catalog-rounds','32',
+                  '--worker-index','1','--worker-count','2','--capability-ledger',directory+'/shared.sqlite']
+            with patch('sys.argv',argv),patch('headless_validation.Validator') as validator:
+                main()
+            args=validator.call_args.args[0]
+            self.assertEqual((args.worker_index,args.worker_count,args.catalog_rounds),(1,2,32))
+            self.assertEqual(args.capability_ledger,Path(directory+'/shared.sqlite'))
+
+    def test_invalid_catalog_shard_never_starts_an_engine(self):
+        argv=['headless_validation.py','--run-dir','unused','--sdk','unused','--output','unused',
+              '--worker-index','2','--worker-count','2']
+        with patch('sys.argv',argv),patch('headless_validation.headless.start') as start, self.assertRaises(SystemExit):
+            main()
+        start.assert_not_called()
+
+    def test_owned_launch_and_validation_share_one_python_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            argv=['headless_validation.py','--run-dir',directory+'/run','--sdk',directory+'/sdk.json',
+                  '--output',directory+'/evidence','--launch-game',directory+'/game',
+                  '--headless-library',directory+'/headless.so','--runtime-library',directory+'/runtime.so',
+                  '--input-save',directory+'/input.sav','--generic-rounds','0']
+            with patch('sys.argv',argv),patch('headless_validation.headless.start') as start,patch(
+                    'headless_validation.Validator') as validator:
+                main()
+                start.assert_called_once()
+                validator.assert_called_once()
+                validator.return_value.run.assert_called_once()
+                self.assertEqual(start.call_args.args[0].run_dir,Path(directory+'/run'))
+
+    def test_new_process_can_precede_log_creation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/"session.json").write_text(json.dumps({"game":{"pid":42}}))
+            engine=Engine(root,root,None)
+            state={"screen":"game","view":"galaxy","clock":{"paused":True}}
+            with patch("headless_validation.headless.check_process"), patch.object(engine,"control",return_value=state), patch(
+                "headless_validation.time.sleep",side_effect=lambda _: (root/"headless.log").write_text("view: in game")) as sleep:
+                self.assertEqual(engine.ready(),state)
+                sleep.assert_called_once()
+
+    def test_new_scenario_uses_fresh_control_port_after_old_pid_exits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            engine=Engine.__new__(Engine)
+            engine.run=root/'old';engine.reload_count=0;engine.metrics=MagicMock()
+            engine.manifest={'game':{'pid':42,'exe':str(root/'game/stellaris')},
+                'libraries':{str(root/name):'sha' for name in ('headless.so','ogas.so','command-probe.so')},
+                'port':18823}
+            listener=Mock();listener.getsockname.return_value=('127.0.0.1',39001)
+            with patch('headless_validation.headless.check_process',side_effect=[None,FileNotFoundError]),patch(
+                    'headless_validation.headless.stop') as stop,patch(
+                    'headless_validation.headless.start') as start,patch(
+                    'headless_validation.socket.socket') as connection,patch.object(engine,'refresh'),patch.object(engine,'ready'):
+                connection.return_value.__enter__.return_value=listener
+                engine.reload(root/'alternate.sav')
+            stop.assert_called_once()
+            listener.bind.assert_called_once_with(('127.0.0.1',0))
+            self.assertEqual(start.call_args.args[0].port,39001)
+            self.assertEqual(engine.run,root/'old-s1')
+
+    def test_inspected_scene_path_roundtrip_rebinds_before_more_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            validator=Validator.__new__(Validator)
+            fixture=root/'alternate.sav'
+            fixture.write_bytes(b'inspected fixture')
+            validator.planner=ScenarioPlanner([], [fixture])
+            validator.engine=Mock(run=root/'new-world')
+            validator.frontier=object();validator.bind=Mock()
+            validator.discovery_state={}
+            validator.apply_scene(('load',str(fixture)))
+            validator.engine.reload.assert_called_once_with(fixture)
+            self.assertEqual(validator.planner.saves,[])
+            self.assertEqual(validator.log,root/'new-world/commands.jsonl')
+            self.assertIsNone(validator.frontier)
+            validator.bind.assert_called_once_with()
+            self.assertEqual(len(validator.discovery_state['scene']['tried_fixtures']),1)
+
+    def test_unplanned_fixture_does_not_stop_existing_engine(self):
+        validator=Validator.__new__(Validator)
+        validator.planner=ScenarioPlanner([], [])
+        validator.engine=Mock()
+        with self.assertRaisesRegex(ValueError,'pending inspected'):
+            validator.apply_scene(('load','unplanned.sav'))
+        validator.engine.reload.assert_not_called()
+
+    def test_next_cycle_uses_current_engine_and_exact_session_not_uuid_sort(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            argv=['headless_validation.py','--run-dir',str(root/'old-world'),'--sdk',str(root/'sdk.json'),
+                  '--output',str(root/'evidence'),'--cycles','2','--generic-rounds','0']
+            instances=[]
+            def create(args):
+                instances.append({'run':args.run_dir,'session':args.session,'checkpoint':args.discovery_checkpoint})
+                validator=Mock()
+                validator.engine.run=root/'new-world'
+                validator.session_path=root/'evidence/cycle-0000/session-000-current.json'
+                return validator
+            with patch('sys.argv',argv),patch('headless_validation.Validator',side_effect=create):
+                main()
+            self.assertEqual(instances[1]['run'],root/'new-world')
+            self.assertEqual(instances[1]['session'],root/'evidence/cycle-0000/session-000-current.json')
+            self.assertEqual(instances[1]['checkpoint'],root/'evidence/cycle-0000/discovery-checkpoint.json')
+
+    def test_cancellation_constructs_only_known_prerequisite(self):
+        self.assertEqual(ScenarioPlanner.prerequisite(CANCEL,"no_country_research_candidate"),START)
+        self.assertIsNone(ScenarioPlanner.prerequisite(BUILD,"no_owned_colony_with_bounded_zone_lists"))
+        self.assertIsNone(ScenarioPlanner.prerequisite(CANCEL,"native_is_valid_false_unclassified"))
+
+    def test_unavailable_parameters_select_another_bounded_scenario(self):
+        planner=ScenarioPlanner([30], ["midgame.sav","colony.sav"])
+        self.assertEqual(planner.next_scenario(),("advance",30))
+        self.assertEqual(planner.next_scenario(),("load","midgame.sav"))
+        self.assertEqual(planner.next_scenario(),("load","colony.sav"))
+        self.assertIsNone(planner.next_scenario())
+
+    def test_building_effect_requires_new_item_and_exact_target_in_queue(self):
+        target={"colony_id":0,"zone_id":1,"building_id":"building_research_lab_1"}
+        row={"item_id":7,**target,"queued":True}
+        before={"items":[]}; after={"items":[row]}
+        self.assertTrue(building_effect(before,after,target))
+        self.assertFalse(building_effect(after,after,target))
+        self.assertFalse(building_effect(before,{"items":[dict(row,zone_id=2)]},target))
+        self.assertFalse(building_effect(before,{"items":[dict(row,queued=False)]},target))
+        self.assertFalse(building_effect(before,{"items":[row,dict(row,item_id=8)]},target))
+
+
+if __name__=="__main__": unittest.main()

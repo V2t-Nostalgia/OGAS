@@ -72,6 +72,10 @@ def builtin_application_registry() -> ApplicationRegistry:
                     "create_ship_design",
                     "create_new_fleet",
                     "reinforce_fleet_to_target",
+                    "create_fleet_template",
+                    "copy_fleet_template",
+                    "destroy_fleet_template",
+                    "set_system_restriction",
                 ),
                 required_platform_capabilities=(
                     "stellaris_fleet_state_v1",
@@ -91,6 +95,10 @@ def builtin_application_registry() -> ApplicationRegistry:
                     "stellaris.action.create_ship_design.v1",
                     "stellaris.action.create_new_fleet.v1",
                     "stellaris.action.reinforce_fleet_to_target.v1",
+                    "stellaris.action.create_fleet_template.v1",
+                    "stellaris.action.copy_fleet_template.v1",
+                    "stellaris.action.destroy_fleet_template.v1",
+                    "stellaris.action.set_system_restriction.v1",
                 ),
             ),
             ApplicationManifest(

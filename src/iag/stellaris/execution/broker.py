@@ -13,7 +13,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Annotated, Any, Literal, Protocol, get_args, get_origin, runtime_checkable
 
 from pydantic import (
     ConfigDict,
@@ -73,14 +73,27 @@ class IdempotencyConflict(ExecutionBrokerError):
 
 
 class SourceSnapshot(FrozenContract):
-    """Stable identity of the save used to validate an action."""
+    """Stable save or explicit native-state fixture used to validate an action."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     campaign_id: str = Field(min_length=1, max_length=96)
     revision: int = Field(ge=0)
-    save_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    save_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     game_date: str | None = Field(default=None, max_length=40)
+    source_kind: Literal["save", "native_state"] = "save"
+    native_state_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    world_identity: int | None = Field(default=None, gt=0)
+    runtime_instance_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def require_source_identity(self) -> SourceSnapshot:
+        if self.source_kind=="save" and self.save_sha256 is None:
+            raise ValueError("Save-backed actions require the real save digest.")
+        if self.source_kind=="native_state" and (self.save_sha256 is not None or not self.native_state_sha256
+                or not self.world_identity or not self.runtime_instance_id):
+            raise ValueError("Native-state actions require their own digest/world/runtime, not a purported save.")
+        return self
 
 
 class ExecutionAuthority(FrozenContract):
@@ -241,12 +254,13 @@ class ExecutionToolParameter(FrozenContract):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     name: str
-    parameter_type: Literal["uint32", "uint64", "string", "boolean"]
+    parameter_type: Literal["uint32", "uint64", "int32", "int64", "string", "boolean", "native_text", "uint32_array"]
     required: bool
     description: str
     minimum: int | None = None
     maximum: int | None = None
     maximum_length: int | None = None
+    maximum_items: int | None = None
 
 
 class ExecutionToolDescriptor(FrozenContract):
@@ -264,6 +278,9 @@ class ExecutionToolDescriptor(FrozenContract):
     backend_id: BackendId
     parameters: tuple[ExecutionToolParameter, ...]
     execution_ready: bool
+    candidate_ids: tuple[str, ...] = ()
+    verification_scope: str = "implementation"
+    candidate_validation_required: bool = False
 
 
 class BrokerCapabilities(FrozenContract):
@@ -436,6 +453,7 @@ class NativeRuntimeBackend:
         config: Mapping[str, Any],
         *,
         client_factory: Callable[..., NativeRuntimeClient] = NativeRuntimeClient,
+        capabilities=None,
     ) -> None:
         self._enabled = bool(config.get("native_runtime_enabled", False))
         endpoint = config.get("native_runtime_endpoint") or config.get(
@@ -448,6 +466,8 @@ class NativeRuntimeBackend:
             loader_path=config.get("native_runtime_loader_path"),
             library_path=config.get("native_runtime_library_path"),
         )
+        if capabilities is not None:
+            self._client.configure_capabilities(capabilities)
 
     def manifest(self, *, refresh: bool = False) -> NativeRuntimeManifest:
         if not self._enabled or not self._client.ensure_available():
@@ -476,17 +496,34 @@ class NativeRuntimeBackend:
         expected = {
             "uint32": int,
             "uint64": int,
+            "int32": int,
+            "int64": int,
             "string": str,
+            "native_text": str,
             "boolean": bool,
+            "uint32_array": list,
         }[parameter.parameter_type]
-        return field.annotation is expected
+        annotation = field.annotation
+        if annotation is expected:
+            return True
+        if expected is list and get_origin(annotation) is list:
+            arguments = get_args(annotation)
+            if len(arguments) != 1:
+                return False
+            item = arguments[0]
+            return item is int or (get_origin(item) is Annotated and get_args(item)[0] is int)
+        if get_origin(annotation) is Literal:
+            values = get_args(annotation)
+            return bool(values) and all(type(value) is expected for value in values)
+        return False
 
     def _tool_for(self, spec: ActionSpec) -> NativeRuntimeTool | None:
         try:
             tool = self.manifest().get(spec.action_type, spec.action_version)
         except (KeyError, NativeRuntimeError):
             return None
-        if tool.verification_state != VerificationState.LIVE_VERIFIED.value:
+        if (not tool.execution_available or tool.verification_state not in {
+                VerificationState.NATIVE_VALID.value, VerificationState.LIVE_VERIFIED.value}):
             return None
         if tool.risk_class != spec.risk_class.value:
             return None
@@ -541,10 +578,14 @@ class NativeRuntimeBackend:
                             minimum=parameter.minimum,
                             maximum=parameter.maximum,
                             maximum_length=parameter.maximum_length,
+                            maximum_items=parameter.maximum_items,
                         )
                         for parameter in tool.parameters
                     ),
                     execution_ready=ready,
+                    candidate_ids=tool.candidate_ids,
+                    verification_scope=tool.verification_scope,
+                    candidate_validation_required=tool.candidate_validation_required,
                 )
             )
         return tuple(result)
@@ -555,6 +596,10 @@ class NativeRuntimeBackend:
             status: ExecutionStatus = "confirmed_by_packet"
             error = None
         elif response.outcome == NativeRuntimeOutcome.PENDING:
+            status = "provisional_pending_save"
+            error = response.detail
+        elif response.outcome == NativeRuntimeOutcome.FAILED:
+            # A generic native failure does not prove that Post was not reached.
             status = "provisional_pending_save"
             error = response.detail
         elif response.outcome in {
@@ -572,6 +617,9 @@ class NativeRuntimeBackend:
             evidence={
                 "native_runtime_result": response.model_dump(mode="json"),
                 "confirmation_kind": "native_runtime_postcondition",
+                **({"execution_outcome":"indeterminate","automatic_retry_permitted":False}
+                   if response.outcome==NativeRuntimeOutcome.FAILED else {}),
+                **getattr(response, "evidence", {}),
             },
             error=error,
         )
@@ -583,18 +631,24 @@ class NativeRuntimeBackend:
                 "Native execution requires an authority country id."
             )
         try:
-            response = self._client.execute(
+            tool = self.manifest().get(action.action_type, action.action_version)
+            if tool.source == "sdk_recovered":
+                response = self._client.execute_recovered(
+                    request_id=action.request_id,action_type=action.action_type,country_id=country_id,
+                    target=action.target.model_dump(mode="python"),candidate_id=action.candidate.candidate_id)
+            else:
+                response = self._client.execute(
                 request_id=action.request_id,
                 action_type=action.action_type,
                 action_version=action.action_version,
                 country_id=country_id,
                 target=action.target.model_dump(mode="python"),
-            )
+                )
         except NativeRuntimeError as error:
             return BackendExecutionResult(
                 backend_id=self.backend_id,
-                status="failed",
-                evidence={},
+                status="provisional_pending_save",
+                evidence={"execution_outcome":"indeterminate", "automatic_retry_permitted":False},
                 error=str(error),
             )
         return self._normalize(response)
@@ -642,6 +696,7 @@ class ExecutionBroker:
         self.audit_sink = audit_sink
 
     def capabilities(self) -> BrokerCapabilities:
+        self.refresh_native_capabilities()
         capabilities = {"stellaris.execution.v1"}
         backend_ids: set[BackendId] = set()
         tools: dict[
@@ -670,6 +725,20 @@ class ExecutionBroker:
             backend_ids=tuple(sorted(backend_ids, key=str)),
             tools=tuple(tools[key] for key in sorted(tools, key=str)),
         )
+
+    def refresh_native_capabilities(self) -> None:
+        """Expose newly evidenced candidates without rebuilding the Broker."""
+        for backend in self.backends:
+            if not isinstance(backend, NativeRuntimeBackend):
+                continue
+            try:
+                manifest = backend.manifest()
+            except NativeRuntimeError:
+                continue
+            assignments = {key:set(value) for key,value in self.application_action_types.items()}
+            _merge_runtime_assignments(self.registry, assignments, manifest)
+            self.registry = _native_registry_overlay(self.registry, manifest)
+            self.application_action_types = {key:frozenset(value) for key,value in assignments.items()}
 
     @staticmethod
     def _fingerprint(action: PreparedAction) -> str:
@@ -737,6 +806,7 @@ class ExecutionBroker:
         return result
 
     def _validate_action(self, action: PreparedAction) -> ActionSpec:
+        self.refresh_native_capabilities()
         try:
             spec = self.registry.get(action.action_type, action.action_version)
         except KeyError as error:
@@ -822,7 +892,8 @@ class ExecutionBroker:
                 try:
                     backend_result = backend.execute(action)
                 except Exception as error:  # noqa: BLE001 - uncertain backend failure
-                    result = self._result(action, "failed", error=str(error))
+                    result = self._result(action, "provisional_pending_save", error=str(error),
+                        evidence={"execution_outcome":"indeterminate","automatic_retry_permitted":False})
                 else:
                     result = self._result(
                         action,
@@ -965,13 +1036,17 @@ def _runtime_target_model(tool: NativeRuntimeTool) -> type[SemanticTarget]:
     python_types: dict[str, type[Any]] = {
         "uint32": int,
         "uint64": int,
+        "int32": int,
+        "int64": int,
         "string": str,
+        "native_text": str,
         "boolean": bool,
+        "uint32_array": list[Annotated[int, Field(strict=True, ge=0, lt=0xFFFFFFFF)]],
     }
     for parameter in tool.parameters:
         annotation = python_types[parameter.parameter_type]
         constraints: dict[str, Any] = {"description": parameter.description}
-        if parameter.parameter_type in {"uint32", "uint64"}:
+        if parameter.parameter_type in {"uint32", "uint64", "int32", "int64"}:
             constraints.update(
                 ge=parameter.minimum,
                 le=parameter.maximum,
@@ -981,6 +1056,10 @@ def _runtime_target_model(tool: NativeRuntimeTool) -> type[SemanticTarget]:
                 min_length=1,
                 max_length=parameter.maximum_length,
             )
+        elif parameter.parameter_type == "native_text":
+            constraints.update(min_length=0, max_length=parameter.maximum_length)
+        elif parameter.parameter_type == "uint32_array":
+            constraints.update(min_length=1, max_length=parameter.maximum_items)
         if parameter.required:
             fields[parameter.name] = (annotation, Field(..., **constraints))
         else:
@@ -1019,7 +1098,7 @@ def _native_registry_overlay(
                 supported_backends=(BackendId.NATIVE_RUNTIME,),
                 broker_enabled_backends=(
                     (BackendId.NATIVE_RUNTIME,)
-                    if state == VerificationState.LIVE_VERIFIED
+                    if state in {VerificationState.NATIVE_VALID, VerificationState.LIVE_VERIFIED}
                     else ()
                 ),
                 verification_state=state,
@@ -1056,6 +1135,8 @@ def _native_registry_overlay(
             }
             if VerificationState.LIVE_VERIFIED in verification_states:
                 aggregate = VerificationState.LIVE_VERIFIED
+            elif VerificationState.NATIVE_VALID in verification_states:
+                aggregate = VerificationState.NATIVE_VALID
             elif (
                 VerificationState.BUILD_VALIDATION_PENDING
                 in verification_states
@@ -1068,7 +1149,7 @@ def _native_registry_overlay(
                 for backend_id in existing.broker_enabled_backends
                 if backend_id != BackendId.NATIVE_RUNTIME
             )
-            if state == VerificationState.LIVE_VERIFIED:
+            if state in {VerificationState.NATIVE_VALID, VerificationState.LIVE_VERIFIED}:
                 enabled_backends = (*enabled_backends, BackendId.NATIVE_RUNTIME)
             specs[key] = existing.model_copy(
                 update={
@@ -1083,6 +1164,8 @@ def _native_registry_overlay(
             or state == VerificationState.LIVE_VERIFIED
         ):
             aggregate = VerificationState.LIVE_VERIFIED
+        elif VerificationState.NATIVE_VALID in {existing.verification_state, state}:
+            aggregate = VerificationState.NATIVE_VALID
         elif (
             existing.verification_state
             == VerificationState.BUILD_VALIDATION_PENDING
@@ -1099,7 +1182,7 @@ def _native_registry_overlay(
                 ),
                 "broker_enabled_backends": (
                     *existing.broker_enabled_backends,
-                    *((BackendId.NATIVE_RUNTIME,) if state == VerificationState.LIVE_VERIFIED else ()),
+                    *((BackendId.NATIVE_RUNTIME,) if state in {VerificationState.NATIVE_VALID, VerificationState.LIVE_VERIFIED} else ()),
                 ),
                 "verification_state": aggregate,
                 "backend_verification": (
@@ -1142,6 +1225,7 @@ def build_execution_broker(
     snapshot_validator: SnapshotValidator,
     candidate_validator: CandidateValidator,
     audit_sink: AuditSink | None = None,
+    native_capabilities=None,
 ) -> ExecutionBroker:
     """Build the configured platform Broker without exposing backend choice.
 
@@ -1156,7 +1240,7 @@ def build_execution_broker(
     }
     assignments.setdefault("etc", set())
     if bool(config.get("native_runtime_enabled", False)):
-        native = NativeRuntimeBackend(config)
+        native = NativeRuntimeBackend(config, capabilities=native_capabilities)
         backends.append(native)
         try:
             manifest = native.manifest()

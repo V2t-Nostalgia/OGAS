@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -26,6 +27,8 @@ class GameApi {
   [[nodiscard]] const void* CurrentGameState() const noexcept;
   [[nodiscard]] const void* LocalObservedCountry() const noexcept;
   [[nodiscard]] std::uint32_t CountryId(const void* country) const noexcept;
+  [[nodiscard]] std::optional<std::uint32_t> FleetControllerRef(
+      const void* fleet) const noexcept;
   [[nodiscard]] const void* ResolvePdxObject(
       const ObjectDatabaseProfile& database,
       std::uint32_t object_id) const noexcept;

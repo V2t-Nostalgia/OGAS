@@ -185,6 +185,23 @@ class NativeGuardTests(unittest.TestCase):
 
 
 class PlannerTests(unittest.TestCase):
+    def test_current_binding_guard_prunes_only_proven_false_relations(self):
+        def provider(field, kind, offset):
+            return [Binding(field=field['name'], offset=offset, storage_kind=kind,
+                            reference_type='CPlanet', value=value, source='current_native_reference')
+                    for value in (1, 2)]
+        kwargs = dict(candidate_limit=1, domain_provider=provider)
+        arguments = (command(), 0, {'platform': 'linux-x86_64', 'build_id': 'b', 'sha256': 's'},
+                     World(), Content(), {'sha256': 'save'}, {'rules': []}, {'guards': []})
+        result = plan_command(*arguments, binding_guard=lambda bindings: False if bindings[0].value == 1 else None,
+                              **kwargs)
+        self.assertEqual(result['current_relation_pruned'], 1)
+        self.assertEqual(result['candidates'][0]['bindings'][0]['value'], 2)
+        self.assertEqual(result['candidates'][0]['script_result'], 'unknown')
+        self.assertEqual(result['native_is_valid_calls'], 0)
+        with self.assertRaisesRegex(ValueError, 'true, false or unknown'):
+            plan_command(*arguments, binding_guard=lambda _: 1, **kwargs)
+
     def test_typed_frozen_bindings(self):
         with self.assertRaises(ValidationError):
             Binding(field="x", offset=28, storage_kind="ref", value={"raw_address": 1}, source="frozen_save_reference")
@@ -509,6 +526,57 @@ class NativeConstraintClientTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("IAG_CONSTRAINT_CODEC_TEST_EXE"), "Set IAG_CONSTRAINT_CODEC_TEST_EXE for the C++ mock wire fixture")
 class NativeConstraintWireTests(unittest.TestCase):
+    def test_expanded_python_cpp_population_roundtrip(self):
+        from iag.stellaris.execution.native_runtime import NativeProbeBinding, NativeRecoveredCommandCatalog, NativeRuntimeClient, NATIVE_RUNTIME_BUILD_ID
+        process = subprocess.Popen([os.environ["IAG_CONSTRAINT_CODEC_TEST_EXE"], "--expanded-wire", NATIVE_RUNTIME_BUILD_ID],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        def stop():
+            if not process.stdin.closed:
+                process.stdin.close()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill(); process.wait(timeout=5)
+            process.stdout.close(); process.stderr.close()
+        self.addCleanup(stop)
+        lines = Queue()
+        def read_lines():
+            for line in process.stdout:
+                lines.put(line)
+            lines.put(None)
+        reader = threading.Thread(target=read_lines,daemon=True); reader.start()
+        hello = json.loads(lines.get(timeout=10))
+        catalog = NativeRecoveredCommandCatalog.model_validate_json(json.dumps(hello["catalog"]))
+        self.assertGreaterEqual(catalog.probe_revision,8)
+        self.assertEqual(catalog.constraint_codec_version,2)
+        client = NativeRuntimeClient("offline-cpp-expanded-fixture-only")
+        def exchange(request):
+            process.stdin.write(request); process.stdin.flush()
+            response = lines.get(timeout=10)
+            self.assertIsNotNone(response,"Expanded fixture stopped before returning")
+            return client._decode_line(response)
+        for index,text in enumerate(("", "a|b~c\t\n\r\"", "\u540d\u5b57", "a"*512)):
+            refs=(hello["queue_id"],134217736)  # Exact kOtherQueue in the C++ fixture.
+            bindings=(
+                NativeProbeBinding(field="country",storage_kind="ref",reference_type="CCountry",value=hello["country_id"]),
+                NativeProbeBinding(field="queue",storage_kind="ref",reference_type="CConstructionQueue",value=refs[0]),
+                NativeProbeBinding(field="name",storage_kind="string",reference_type="",value=0,text_value=text),
+                NativeProbeBinding(field="native_name",storage_kind="native_text_value",reference_type="",value=0,text_value=text),
+                NativeProbeBinding(field="queues",storage_kind="reference_array",reference_type="CConstructionQueue",value=0,reference_ids=refs),
+                NativeProbeBinding(field="date",storage_kind="game_date32",reference_type="",value=hello["game_date"]),
+            )
+            with self.subTest(text=text[:10]),patch.object(client,"_exchange",side_effect=exchange):
+                result=client.validate_constraint_candidate(request_id=f"expanded-wire-{index}",command_name="expanded_fixture",
+                    catalog=catalog,expected_world=hello["world_identity"],expected_date=hello["game_date"],
+                    candidate_identity="b"*64,bindings=bindings,country_id=hello["country_id"])
+                self.assertEqual(result.bindings,bindings)
+                self.assertTrue(result.native_is_valid and result.parameters_populated and result.destroyed)
+                self.assertFalse(result.post_invoked or result.producer_relationship_proven or result.execution_verified)
+                self.assertEqual(result.validation_scope,"native_predicate_for_exact_candidate")
+        process.stdin.close()
+        self.assertEqual(process.wait(timeout=5),0,process.stderr.read().decode("utf-8"))
+        reader.join(timeout=5)
+
     def test_real_python_wire_cpp_parser_builder_json_roundtrip(self):
         from iag.stellaris.execution.native_runtime import NativeProbeBinding, NativeRecoveredCommandCatalog, NativeRuntimeClient, NATIVE_RUNTIME_BUILD_ID
         process = subprocess.Popen([os.environ["IAG_CONSTRAINT_CODEC_TEST_EXE"], "--i64-wire", NATIVE_RUNTIME_BUILD_ID],
@@ -532,7 +600,7 @@ class NativeConstraintWireTests(unittest.TestCase):
         reader.start()
         hello = json.loads(lines.get(timeout=10))
         catalog = NativeRecoveredCommandCatalog.model_validate_json(json.dumps(hello["catalog"]))
-        self.assertEqual(catalog.probe_revision, 7)
+        self.assertGreaterEqual(catalog.probe_revision, 7)
         client = NativeRuntimeClient("offline-cpp-fixture-only")
         sent = []
         def exchange(request):

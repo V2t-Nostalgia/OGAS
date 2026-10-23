@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -19,6 +20,9 @@ class GameApi;
 // posts or executes a command. Call only on the CGameIdler game thread.
 class NativeCommandBuilder final {
  public:
+  static constexpr std::size_t kMaximumTextBytes = 512U;
+  static constexpr std::size_t kMaximumReferenceCount = 16U;
+
   [[nodiscard]] static bool Preflight(
       const GameApi& game, const RecoveredSdk& sdk,
       std::string_view command_name, std::string& error);
@@ -59,6 +63,9 @@ class NativeCommandBuilder final {
       std::uintptr_t value_destructor_rva,
       const std::function<void(void*)>& construct, std::string& error);
   [[nodiscard]] bool owns_command() const noexcept { return command_ != nullptr; }
+  [[nodiscard]] std::uintptr_t evidence_identity() const noexcept {
+    return reinterpret_cast<std::uintptr_t>(command_);
+  }
   [[nodiscard]] bool IsValid(std::string* reason = nullptr);
   [[nodiscard]] void* ReleaseForSubmission() noexcept;
   [[nodiscard]] const RecoveredCommand& metadata() const noexcept;

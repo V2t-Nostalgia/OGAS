@@ -78,6 +78,32 @@ std::uint32_t GameApi::CountryId(const void* country) const noexcept {
       profile_.core.country_id_offset);
 }
 
+std::optional<std::uint32_t> GameApi::FleetControllerRef(
+    const void* fleet) const noexcept {
+  if (fleet == nullptr ||
+      profile_.platform_id == nullptr || profile_.build_id == nullptr ||
+      profile_.platform_id != std::string_view{"linux-x86_64"} ||
+      profile_.build_id != std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} ||
+      profile_.move_fleet.fleet_get_controller_ref == 0U) {
+    return std::nullopt;
+  }
+  // Exact CFleet::GetControllerRef: mov eax,[rdi+0x448]; ret. The
+  // projection is valid only for a previously resolved typed CFleet.
+  constexpr unsigned char signature[] = {0x8b, 0x87, 0x48, 0x04, 0, 0, 0xc3};
+  const auto* getter = reinterpret_cast<const void*>(
+      Address(profile_.move_fleet.fleet_get_controller_ref));
+  if (!IsTextPointer(getter) ||
+      !IsTextPointer(static_cast<const unsigned char*>(getter) + sizeof(signature) - 1U) ||
+      std::memcmp(getter, signature, sizeof(signature)) != 0) {
+    return std::nullopt;
+  }
+  std::uint32_t controller = UINT32_MAX;
+  std::memcpy(&controller, static_cast<const unsigned char*>(fleet) + 0x448,
+              sizeof(controller));
+  return controller == UINT32_MAX ? std::nullopt
+                                 : std::optional<std::uint32_t>{controller};
+}
+
 const void* GameApi::ResolvePdxObject(
     const ObjectDatabaseProfile& database_profile,
     std::uint32_t object_id) const noexcept {

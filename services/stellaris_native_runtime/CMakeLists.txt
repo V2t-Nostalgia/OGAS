@@ -25,6 +25,8 @@ add_library(
     command_producers.cpp
     sdk_metadata.cpp
     sdk_probe.cpp
+    serialization_probe.cpp
+    research_session.cpp
     state_query.cpp
     ${IAG_NATIVE_RUNTIME_ACTION_SOURCES}
     ${IAG_NATIVE_RUNTIME_VERSION_SOURCE}
@@ -142,10 +144,12 @@ if(IAG_NATIVE_RUNTIME_BUILD_TESTS)
   add_executable(
     iag_native_runtime_command_builder_test
       tests/command_builder_test.cpp
+      research_session.cpp
       command_builder.cpp
       command_producers.cpp
       sdk_metadata.cpp
       sdk_probe.cpp
+      serialization_probe.cpp
       game_api.cpp
       ${IAG_NATIVE_RUNTIME_VERSION_SOURCE}
   )
@@ -155,6 +159,7 @@ if(IAG_NATIVE_RUNTIME_BUILD_TESTS)
     target_compile_options(iag_native_runtime_command_builder_test PRIVATE /W4 /WX /EHsc /permissive-)
   else()
     target_compile_options(iag_native_runtime_command_builder_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_link_libraries(iag_native_runtime_command_builder_test PRIVATE dl)
   endif()
   add_test(
     NAME native_runtime_generated_command_builder
@@ -162,7 +167,7 @@ if(IAG_NATIVE_RUNTIME_BUILD_TESTS)
   )
   add_executable(iag_native_runtime_command_producers_test
     tests/command_producers_test.cpp command_builder.cpp command_producers.cpp
-    sdk_metadata.cpp sdk_probe.cpp game_api.cpp ${IAG_NATIVE_RUNTIME_VERSION_SOURCE})
+    sdk_metadata.cpp sdk_probe.cpp serialization_probe.cpp game_api.cpp ${IAG_NATIVE_RUNTIME_VERSION_SOURCE})
   target_compile_features(iag_native_runtime_command_producers_test PRIVATE cxx_std_20)
   target_include_directories(iag_native_runtime_command_producers_test PRIVATE include)
   if(MSVC)

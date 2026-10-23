@@ -18,7 +18,7 @@ import time
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, Protocol
 
 from pydantic import ConfigDict, Field, model_validator
 
@@ -49,6 +49,10 @@ class NativeRuntimeError(RuntimeError):
     """The native runtime was unavailable or violated its private contract."""
 
 
+class NativeRuntimePrePostRejection(NativeRuntimeError):
+    """The runtime explicitly rejected a candidate before any command was posted."""
+
+
 class NativeRuntimeOutcome(StrEnum):
     CONFIRMED = "confirmed"
     REJECTED = "rejected"
@@ -69,35 +73,39 @@ class NativeRuntimeParameter(FrozenContract):
     )
 
     name: str = Field(pattern=r"^[a-z][a-z0-9_]{1,63}$")
-    parameter_type: Literal["uint32", "uint64", "string", "boolean"] = Field(
+    parameter_type: Literal["uint32", "uint64", "int32", "int64", "string", "boolean", "native_text", "uint32_array"] = Field(
         alias="type"
     )
     required: bool
     description: str = Field(min_length=1, max_length=500)
-    minimum: int | None = Field(default=None, ge=0)
-    maximum: int | None = Field(default=None, ge=0)
+    minimum: int | None = None
+    maximum: int | None = None
     maximum_length: int | None = Field(default=None, ge=1, le=60_000)
+    maximum_items: int | None = Field(default=None, ge=1, le=16)
 
     @model_validator(mode="after")
     def validate_type_limits(self) -> NativeRuntimeParameter:
-        if self.parameter_type in {"uint32", "uint64"}:
+        ranges = {"uint32": (0, 0xFFFFFFFF), "uint64": (0, 0xFFFFFFFFFFFFFFFF),
+                  "int32": (-(1 << 31), (1 << 31)-1), "int64": (-(1 << 63), (1 << 63)-1)}
+        if self.parameter_type in ranges:
             if self.minimum is None or self.maximum is None:
                 raise ValueError(
                     f"{self.parameter_type} runtime parameters require numeric bounds."
                 )
-            type_maximum = (
-                0xFFFFFFFF if self.parameter_type == "uint32" else 0xFFFFFFFFFFFFFFFF
-            )
-            if self.maximum > type_maximum or self.minimum > self.maximum:
+            type_minimum, type_maximum = ranges[self.parameter_type]
+            if (self.minimum < type_minimum or self.maximum > type_maximum
+                    or self.minimum > self.maximum):
                 raise ValueError(
                     f"Invalid {self.parameter_type} runtime parameter bounds."
                 )
-        elif self.parameter_type == "string" and self.maximum_length is None:
+        elif self.parameter_type in {"string", "native_text"} and self.maximum_length is None:
             raise ValueError("String runtime parameters require maximum_length.")
+        elif self.parameter_type == "uint32_array" and self.maximum_items is None:
+            raise ValueError("Reference arrays require maximum_items.")
         return self
 
     def encode(self, value: object) -> str:
-        if self.parameter_type in {"uint32", "uint64"}:
+        if self.parameter_type in {"uint32", "uint64", "int32", "int64"}:
             if isinstance(value, bool) or not isinstance(value, int):
                 raise NativeRuntimeError(f"{self.name} must be an integer.")
             minimum = int(self.minimum or 0)
@@ -109,9 +117,23 @@ class NativeRuntimeParameter(FrozenContract):
             if not isinstance(value, bool):
                 raise NativeRuntimeError(f"{self.name} must be a boolean.")
             return "1" if value else "0"
+        if self.parameter_type == "uint32_array":
+            if (not isinstance(value, (list, tuple)) or not 1 <= len(value) <= int(self.maximum_items or 0)
+                    or any(type(item) is not int or not 0 <= item < 0xFFFFFFFF for item in value)
+                    or len(set(value)) != len(value)):
+                raise NativeRuntimeError(f"{self.name} must contain distinct full uint32 references.")
+            return ",".join(map(str, value))
         if not isinstance(value, str):
             raise NativeRuntimeError(f"{self.name} must be a string.")
         maximum = int(self.maximum_length or 0)
+        if self.parameter_type == "native_text":
+            try:
+                data = value.encode("utf-8", errors="strict")
+            except UnicodeError as error:
+                raise NativeRuntimeError(f"{self.name} must be valid UTF-8.") from error
+            if b"\x00" in data or len(data) > min(maximum, 512):
+                raise NativeRuntimeError(f"{self.name} exceeds the native text contract.")
+            return "hex:" + data.hex()
         if not value or len(value) > maximum or "\t" in value or "\n" in value:
             raise NativeRuntimeError(f"{self.name} is not a valid runtime string.")
         return value
@@ -133,9 +155,14 @@ class NativeRuntimeTool(FrozenContract):
         "state_change_requires_fresh_save",
     ]
     verification_state: Literal[
-        "live_verified", "build_validation_pending", "paired_capture"
+        "live_verified", "native_valid", "build_validation_pending", "paired_capture"
     ]
     parameters: tuple[NativeRuntimeParameter, ...]
+    source: Literal["compiled", "sdk_recovered"] = "compiled"
+    execution_available: bool = True
+    candidate_ids: tuple[str, ...] = ()
+    verification_scope: str = Field(default="implementation", max_length=240)
+    candidate_validation_required: bool = False
 
     @model_validator(mode="after")
     def validate_unique_parameters(self) -> NativeRuntimeTool:
@@ -144,11 +171,43 @@ class NativeRuntimeTool(FrozenContract):
             raise ValueError("Runtime tool parameter names must be unique.")
         if any(not item.required for item in self.parameters[:-1]):
             raise ValueError("Optional runtime parameters must follow required ones.")
+        if self.execution_available and (self.source=="sdk_recovered" or self.verification_state=="native_valid"):
+            if ((not self.candidate_ids and not self.candidate_validation_required)
+                    or any(not re.fullmatch(r"[0-9a-f]{64}",c) for c in self.candidate_ids)):
+                raise ValueError("Executable recovered/native_valid tools require exact candidate identities.")
         return self
 
     @property
     def semantic_capability(self) -> str:
         return f"stellaris.action.{self.action_type}.v{self.action_version}"
+
+
+LEGACY_OBJECT_COUNTRY_TYPES = ("CFleet", "CShip", "CLeader", "CArmy", "CPopFaction", "CPlanet")
+
+
+class NativeRecoveredCapabilityTransport(FrozenContract):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    sdk_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    command_count: int = Field(ge=0)
+    validation_action: Literal["validate_recovered_command"]
+    submission_action: Literal["post_recovered_candidate"]
+    game_thread: Literal["CGameIdler"]
+    candidate_bound: Literal[True]
+    single_player_only: Literal[True]
+    actor_binding: Literal[
+        "session_controller", "command_parameter", "command_parameter_or_fleet_controller",
+        "command_parameter_or_object_country"
+    ] = "session_controller"
+    object_country_types: tuple[str, ...] = Field(default=LEGACY_OBJECT_COUNTRY_TYPES, max_length=64)
+
+    @model_validator(mode="after")
+    def unique_actor_types(self):
+        if len(set(self.object_country_types)) != len(self.object_country_types) or any(
+            re.fullmatch(r"C[A-Za-z0-9_]+", name) is None for name in self.object_country_types
+        ):
+            raise ValueError("Invalid or duplicate native actor reference types")
+        return self
 
 
 class NativeRuntimeManifest(FrozenContract):
@@ -161,6 +220,7 @@ class NativeRuntimeManifest(FrozenContract):
     game_version: str = Field(min_length=1, max_length=120)
     build_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     tools: tuple[NativeRuntimeTool, ...]
+    recovered_capabilities: NativeRecoveredCapabilityTransport | None = None
 
     @model_validator(mode="after")
     def validate_catalog(self) -> NativeRuntimeManifest:
@@ -191,12 +251,40 @@ class NativeRuntimeResponse(FrozenContract):
     country_id: int = Field(ge=0)
     target_echo: str = Field(min_length=1, max_length=60_000)
     detail: str = Field(max_length=240)
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def technology_id(self) -> str | None:
         """Compatibility view for the original research-only runtime client."""
 
         return self.target_echo if self.action == "stop_research" else None
+
+
+class NativeResearchSessionState(FrozenContract):
+    """Read-only state returned by the existing research-session control lane."""
+
+    model_config = ConfigDict(extra="allow", frozen=True, strict=True)
+
+    schema_name: Literal["ogas.phase2.session.v1"] = Field(alias="schema")
+    world_identity: int = Field(gt=0)
+    instance_id: int = Field(gt=0)
+    country_id: int = Field(ge=0, lt=0xFFFFFFFF)
+    game_date: int = Field(ge=0, le=0xFFFFFFFF)
+    initial_date: int = Field(ge=0, le=0xFFFFFFFF)
+    single_player: bool
+    paused: bool
+    authorized: bool
+    pause_owned: bool
+    research_state: tuple[dict[str, Any], ...] = ()
+    post_invocations: int = Field(default=0, ge=0)
+    submitted: Literal[False] = False
+
+
+class NativeDomainSubmission(FrozenContract):
+    """Correlated result of submitting one current native-domain candidate."""
+
+    response: NativeRuntimeResponse
+    validation: NativeCommandValidation
 
 
 class NativeOpenEventOption(FrozenContract):
@@ -216,9 +304,12 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     process_id: int = Field(gt=0)
     instance_id: int = Field(gt=0)
     probe_revision: int = Field(default=1, ge=1)
+    constraint_codec_version: int = Field(default=1, ge=1)
+    constraint_storage_kinds: tuple[str, ...] = ()
     commands: tuple[str, ...]
     native_candidate_commands: tuple[str, ...] = ()
     sdk_fingerprint: str = ""
+    serialization_probe: Literal["native_writer_reader_roundtrip_non_submitting"] | None = None
 
 
 class NativeProbeBinding(FrozenContract):
@@ -252,6 +343,23 @@ class NativeProbeBinding(FrozenContract):
         return self
 
 
+class NativeSerializationComparison(FrozenContract):
+    """A native Reader comparison, never submission or capability admission."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    status: Literal["unavailable", "source_parameter_gap", "reader_returned_null", "roundtrip_complete"]
+    reason: str = ""
+    native_writer_body_hex: str = Field(default="", max_length=16384)
+    reserialized_body_hex: str = Field(default="", max_length=16384)
+    bytes_equal: bool | None = None
+    decoded_type_matches: bool = False
+    destroyed: bool = False
+    native_is_valid: bool | None = None
+    submitted: Literal[False] = False
+    effects_verified: Literal[False] = False
+
+
 class NativeCommandValidation(FrozenContract):
     """Construction/legality evidence, never execution or live_verified evidence."""
 
@@ -264,6 +372,9 @@ class NativeCommandValidation(FrozenContract):
     status: Literal[
         "native_valid",
         "native_invalid",
+        "post_invoked",
+        "submission_blocked",
+        "candidate_approved",
         "structure_failed",
         "call_exception",
         "missing_parameters",
@@ -278,6 +389,8 @@ class NativeCommandValidation(FrozenContract):
     scoped_lookup_calls: int = Field(default=0, ge=0, le=256)
     candidate_source: Literal["legacy_bounded", "native_domain", "constraint_plan"] = "legacy_bounded"
     parameter_source: str = Field(default="legacy_independent_pools", max_length=96)
+    validation_scope: Literal["native_predicate_for_exact_candidate", "context_free_constant_only", "not_evaluated"] = "not_evaluated"
+    producer_relationship_proven: bool = False
     candidate_identity: str = Field(default="", max_length=1024)
     domain_query_calls: int = Field(default=0, ge=0, le=64)
     native_rule_valid: bool | None = None
@@ -289,11 +402,15 @@ class NativeCommandValidation(FrozenContract):
         "unknown"
     )
     parameters_populated: bool | None = None
+    serialization_comparison: NativeSerializationComparison | None = None
     factory_rva: int = Field(ge=0)
     vtable_rva: int = Field(ge=0)
     object_size: int = Field(ge=0, le=1024 * 1024)
     submitted: Literal[False]
     execution_verified: Literal[False]
+    post_invoked: bool = False
+    ownership_transferred: bool = False
+    command_identity: int = Field(default=0, ge=0)
     destroyed: bool
     run_game_update: bool
     fixture_paused: bool | None = None
@@ -316,21 +433,25 @@ class NativeCommandValidation(FrozenContract):
         if (
             self.constructed_from_generated_metadata
             and not self.destroyed
-            and self.status != "call_exception"
+            and self.status not in {"call_exception", "post_invoked"}
         ):
             raise ValueError("Incomplete native object destruction evidence.")
-        if self.status in {"native_valid", "native_invalid"}:
+        if self.status in {"native_valid", "native_invalid", "post_invoked", "submission_blocked", "candidate_approved"}:
             if self.candidate_source in {"native_domain", "constraint_plan"} and not self.candidate_identity:
                 raise ValueError(
                     "Native domain validation lacks correlated input identity."
                 )
-            if not (
+            lifecycle_valid = (
                 self.structure_checked
                 and self.constructed_from_generated_metadata
-                and self.destroyed
-                and self.native_is_valid is (self.status == "native_valid")
+                and self.native_is_valid is (self.status != "native_invalid")
                 and self.parameters_populated is not False
-            ):
+            )
+            if self.status in {"native_valid", "native_invalid"}:
+                lifecycle_valid = lifecycle_valid and self.destroyed
+            if self.status == "post_invoked":
+                lifecycle_valid = lifecycle_valid and self.post_invoked and self.ownership_transferred
+            if not lifecycle_valid:
                 raise ValueError("Incomplete native validation lifecycle evidence.")
         elif self.native_is_valid is not None:
             raise ValueError("Non-validation result claims native legality.")
@@ -392,6 +513,16 @@ def _require_token(value: str, *, maximum: int, label: str) -> str:
     return value
 
 
+class NativeCapabilityProvider(Protocol):
+    """Candidate evidence integrated with this client's existing transport."""
+
+    def manifest(self, compiled: NativeRuntimeManifest) -> NativeRuntimeManifest: ...
+    def execute(self, *, request_id: str, action_type: str, country_id: int,
+                target: Mapping[str, Any], candidate_id: str) -> NativeRuntimeResponse: ...
+
+    def prepare(self, *, action_type: str, country_id: int, target: Mapping[str, Any]): ...
+
+
 class NativeRuntimeClient:
     """Synchronous client for a Unix socket or Windows named pipe runtime."""
 
@@ -423,6 +554,22 @@ class NativeRuntimeClient:
         )
         self._manifest: NativeRuntimeManifest | None = None
         self._manifest_lock = threading.Lock()
+        self._capabilities: NativeCapabilityProvider | None = None
+
+    def configure_capabilities(self, provider: NativeCapabilityProvider) -> None:
+        self._capabilities = provider
+
+    def prepare_recovered_candidate(self, *, action_type: str, country_id: int, target: Mapping[str, Any]):
+        if self._capabilities is None:
+            raise NativeRuntimeError("No candidate-bound capability provider configured.")
+        return self._capabilities.prepare(action_type=action_type,country_id=country_id,target=target)
+
+    def execute_recovered(self, *, request_id: str, action_type: str, country_id: int,
+                          target: Mapping[str, Any], candidate_id: str) -> NativeRuntimeResponse:
+        if self._capabilities is None:
+            raise NativeRuntimeError("No candidate-backed native capability provider.")
+        return self._capabilities.execute(request_id=request_id,action_type=action_type,
+            country_id=country_id,target=target,candidate_id=candidate_id)
 
     def available(self) -> bool:
         if os.name == "posix":
@@ -604,7 +751,7 @@ class NativeRuntimeClient:
 
         with self._manifest_lock:
             if self._manifest is not None and not refresh:
-                return self._manifest
+                return self._capabilities.manifest(self._manifest) if self._capabilities else self._manifest
             request_id = "runtime-tool-manifest"
             request = (
                 f"{_PROTOCOL_VERSION}\t{request_id}\t{_DESCRIBE_ACTION}\t0\n"
@@ -630,7 +777,7 @@ class NativeRuntimeClient:
             if manifest.build_id != response.build_id:
                 raise NativeRuntimeError("Runtime manifest build identity changed.")
             self._manifest = manifest
-            return manifest
+            return self._capabilities.manifest(manifest) if self._capabilities else manifest
 
     def inspect_open_events(
         self,
@@ -756,10 +903,136 @@ class NativeRuntimeClient:
                 )
         return result
 
-    def validate_constraint_candidate(
+    def research_session(
         self,
         *,
         request_id: str,
+        country_id: int,
+        operation: Literal[
+            "bind",
+            "status",
+            "check_pause_constructor",
+            "pause",
+            "resume",
+            "capture_stop",
+            "capture_resume",
+        ],
+        world_identity: int,
+        instance_id: int,
+        game_date: int,
+        token: str,
+    ) -> NativeRuntimeResponse:
+        """Call the existing research-session control lane without submitting."""
+
+        request_id = _require_token(request_id, maximum=96, label="request id")
+        if operation not in {
+            "bind",
+            "status",
+            "check_pause_constructor",
+            "pause",
+            "resume",
+            "capture_stop",
+            "capture_resume",
+        }:
+            raise NativeRuntimeError("Invalid research-session operation.")
+        for value, maximum in (
+            (country_id, 0xFFFFFFFF),
+            (game_date, 0xFFFFFFFF),
+        ):
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise NativeRuntimeError("Invalid research-session numeric field.")
+        for value in (world_identity, instance_id):
+            if type(value) is not int or not 0 < value <= 0xFFFFFFFFFFFFFFFF:
+                raise NativeRuntimeError("Invalid research-session object identity.")
+        if re.fullmatch(r"[0-9a-f]{64}", token) is None:
+            raise NativeRuntimeError("Invalid research-session token.")
+        return self._request(
+            request_id=request_id,
+            action="research_session",
+            country_id=country_id,
+            target_fields=(
+                operation,
+                str(world_identity),
+                str(instance_id),
+                str(game_date),
+                token,
+            ),
+        )
+
+    def submit_native_domain_candidate(
+        self,
+        *,
+        request_id: str,
+        country_id: int,
+        command_name: str,
+        candidate_index: int,
+        world_identity: int,
+        instance_id: int,
+        game_date: int,
+        token: str,
+        candidate_identity: str,
+    ) -> NativeDomainSubmission:
+        """Submit one exact current native-domain candidate on the shared lane."""
+
+        request_id = _require_token(request_id, maximum=96, label="request id")
+        _require_token(command_name, maximum=96, label="command name")
+        if type(candidate_index) is not int or not 0 <= candidate_index < 16:
+            raise NativeRuntimeError("Invalid native-domain candidate index.")
+        for value, maximum in (
+            (country_id, 0xFFFFFFFF),
+            (game_date, 0xFFFFFFFF),
+        ):
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise NativeRuntimeError("Invalid native-domain numeric field.")
+        for value in (world_identity, instance_id):
+            if type(value) is not int or not 0 < value <= 0xFFFFFFFFFFFFFFFF:
+                raise NativeRuntimeError("Invalid native-domain object identity.")
+        if re.fullmatch(r"[0-9a-f]{64}", token) is None:
+            raise NativeRuntimeError("Invalid native-domain session token.")
+        if (
+            not candidate_identity
+            or len(candidate_identity) > 512
+            or any(character in candidate_identity for character in "\t\r\n\0")
+        ):
+            raise NativeRuntimeError("Invalid native-domain candidate identity.")
+        response = self._request(
+            request_id=request_id,
+            action="submit_recovered_command",
+            country_id=country_id,
+            target_fields=(
+                command_name,
+                str(candidate_index),
+                str(world_identity),
+                str(instance_id),
+                str(game_date),
+                token,
+                candidate_identity,
+            ),
+        )
+        if response.outcome == NativeRuntimeOutcome.REJECTED:
+            raise NativeRuntimePrePostRejection(response.detail)
+        try:
+            validation = NativeCommandValidation.model_validate_json(
+                response.target_echo
+            )
+        except (TypeError, ValueError) as error:
+            raise NativeRuntimeError(
+                "Native-domain submission returned invalid lifecycle evidence."
+            ) from error
+        if (
+            validation.command_name != command_name
+            or validation.build_id != response.build_id
+            or validation.candidate_index != candidate_index
+            or validation.candidate_source != "native_domain"
+            or validation.candidate_identity != candidate_identity
+            or validation.country_id != country_id
+        ):
+            raise NativeRuntimeError("Native-domain submission correlation failed.")
+        return NativeDomainSubmission(response=response, validation=validation)
+
+    @staticmethod
+    def _constraint_target_fields(
+        *,
         command_name: str,
         catalog: NativeRecoveredCommandCatalog,
         expected_world: int,
@@ -767,14 +1040,8 @@ class NativeRuntimeClient:
         candidate_identity: str,
         bindings: tuple[NativeProbeBinding, ...],
         country_id: int | None = None,
-    ) -> NativeCommandValidation:
-        """Private research lane: generated typed bindings, never submission.
-
-        Does not attach/inject, reload, or unpause. The active SDK rechecks every
-        field, enum domain, generation-bearing ref and lifecycle on CGameIdler.
-        A matching date/world does not prove complete save-state equivalence.
-        """
-        _require_token(request_id, maximum=96, label="request id")
+    ) -> tuple[str, ...]:
+        """One strict codec shared by validation and session-bound research."""
         _require_token(command_name, maximum=96, label="command name")
         if (
             catalog.probe_revision < 6
@@ -792,25 +1059,66 @@ class NativeRuntimeClient:
         for binding in bindings:
             _require_token(binding.field, maximum=96, label="recovered field")
             kind = binding.storage_kind
-            if kind not in {"ref", "i32", "i64", "u32", "bool", "definition_pointer"} or binding.reference_ids:
+            if kind not in {"ref", "i32", "i64", "u32", "bool", "definition_pointer", "string", "native_text_value", "reference_array", "game_date32"}:
                 raise NativeRuntimeError("Unsupported constraint-plan field kind.")
+            expanded = kind in {"string", "native_text_value", "reference_array", "game_date32"}
+            if expanded and (catalog.probe_revision < 8 or catalog.constraint_codec_version < 2
+                             or kind not in catalog.constraint_storage_kinds):
+                raise NativeRuntimeError("Expanded constraint bindings require advertised codec 2 and revision 8.")
+            if kind != "reference_array" and binding.reference_ids:
+                raise NativeRuntimeError("Unexpected reference array values.")
             if kind == "i64" and catalog.probe_revision < 7:
                 raise NativeRuntimeError("Signed i64 constraint bindings require probe revision 7.")
             if kind == "definition_pointer":
                 value = _require_token(binding.text_value, maximum=128, label="definition key")
+            elif kind in {"string", "native_text_value"}:
+                if binding.value != 0:
+                    raise NativeRuntimeError("Native text bindings require a zero numeric echo.")
+                value = NativeRuntimeParameter(name="native_text", parameter_type="native_text", required=True,
+                    description="Recovered native UTF-8 text", maximum_length=512).encode(binding.text_value)
+            elif kind == "reference_array":
+                if binding.text_value or not binding.reference_ids or binding.value != 0:
+                    raise NativeRuntimeError("Inconsistent reference array binding.")
+                value = NativeRuntimeParameter(name="native_refs", parameter_type="uint32_array", required=True,
+                    description="Recovered native reference array", maximum_items=16).encode(binding.reference_ids)
             else:
                 if binding.text_value or (kind == "ref" and binding.value == 0xFFFFFFFF) or (kind == "bool" and binding.value > 1):
                     raise NativeRuntimeError("Invalid constraint-plan field value.")
+                if kind == "game_date32" and binding.value != expected_date:
+                    raise NativeRuntimeError("Date binding must match the paused fixture date.")
                 value = str(binding.value - 0x100000000 if kind == "i32" and binding.value > 0x7FFFFFFF else binding.value)
             encoded.append(f"{binding.field}~{kind}~{value}")
         document = "|".join(encoded)
         if len(document) > 8192:
             raise NativeRuntimeError("Constraint-plan binding document exceeds limit.")
+        return (command_name, "auto", "0", "constraint_plan", str(expected_world), str(expected_date),
+                candidate_identity, catalog.sdk_fingerprint, document, str(catalog.instance_id))
+
+    def validate_constraint_candidate(
+        self,
+        *,
+        request_id: str,
+        command_name: str,
+        catalog: NativeRecoveredCommandCatalog,
+        expected_world: int,
+        expected_date: int,
+        candidate_identity: str,
+        bindings: tuple[NativeProbeBinding, ...],
+        country_id: int | None = None,
+    ) -> NativeCommandValidation:
+        """Generated typed bindings on Idle; never submit, reload or unpause.
+
+        Native SDK gates recheck fields, enum domains, references and lifecycle.
+        Matching world/date does not establish complete save-state equivalence.
+        """
+        _require_token(request_id, maximum=96, label="request id")
+        fields = self._constraint_target_fields(command_name=command_name, catalog=catalog,
+            expected_world=expected_world, expected_date=expected_date,
+            candidate_identity=candidate_identity, bindings=bindings, country_id=country_id)
         response = self._request(
             request_id=request_id, action="validate_recovered_command",
             country_id=0xFFFFFFFF if country_id is None else country_id,
-            target_fields=(command_name, "auto", "0", "constraint_plan", str(expected_world), str(expected_date),
-                           candidate_identity, catalog.sdk_fingerprint, document, str(catalog.instance_id)),
+            target_fields=fields,
         )
         if response.outcome != NativeRuntimeOutcome.CONFIRMED:
             raise NativeRuntimeError(f"Constraint-plan validation failed: {response.detail}")
@@ -822,11 +1130,11 @@ class NativeRuntimeClient:
                 or result.command_name != command_name or result.candidate_source != "constraint_plan"
                 or result.candidate_identity != candidate_identity):
             raise NativeRuntimeError("Constraint-plan identity changed.")
-        if result.native_is_valid is not None:
-            if (result.world_identity != expected_world or result.game_date_before != expected_date
-                    or result.game_date_after != expected_date or result.fixture_paused is not True
-                    or result.bindings != bindings):
-                raise NativeRuntimeError("Constraint-plan state or populated bindings changed.")
+        if result.native_is_valid is not None and (
+                result.world_identity != expected_world or result.game_date_before != expected_date
+                or result.game_date_after != expected_date or result.fixture_paused is not True
+                or result.bindings != bindings):
+            raise NativeRuntimeError("Constraint-plan state or populated bindings changed.")
         return result
 
     def probe_hire_leader(

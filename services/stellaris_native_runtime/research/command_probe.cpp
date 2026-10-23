@@ -26,8 +26,28 @@
 
 #include "rotating_probe_log.h"
 
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+#if defined(IAG_NATIVE_RUNTIME_RECOVERED_SDK_HEADER)
+#include IAG_NATIVE_RUNTIME_RECOVERED_SDK_HEADER
+#else
+#include "../versions/generated/stellaris_4_5_2_linux_sdk.hpp"
+#endif
+#endif
+
 namespace {
 
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+constexpr char kExpectedBuildId[] = "121ecb516cbc5f1d39917fbcc36620534384e2c2";
+constexpr char kDefaultLogPath[] = "/tmp/ogas-command-probe-4-5-2.jsonl";
+constexpr char kSchema[] = "iag.stellaris.command_probe.v4";
+constexpr std::uintptr_t kSessionPostOffset = 0x3ca7880;
+constexpr std::uintptr_t kDispatchOrderOffset = 0x3d4d660;
+constexpr std::uintptr_t kExecuteSyncOffset = 0x3ca891d;
+constexpr std::uintptr_t kTurnTickCommandVtableOffset = 0x5212d18;
+constexpr std::uintptr_t kAddBuildableToQueueCommandVptrOffset = 0x5261f80;
+constexpr std::uintptr_t kOrdinaryBuildableBuildingVptrOffset = 0x5216908;
+constexpr std::size_t kOrdinaryBuildableBuildingSize = 0x20;
+#else
 constexpr char kExpectedBuildId[] =
     "c6969e60fd81d738948222a94c0b5a0841abbffc";
 constexpr char kDefaultLogPath[] = "/tmp/iag-stellaris-command-probe.jsonl";
@@ -39,6 +59,7 @@ constexpr std::uintptr_t kSessionPostOffset = 0x38250d0;
 constexpr std::uintptr_t kDispatchOrderOffset = 0x38c8c80;
 constexpr std::uintptr_t kExecuteSyncOffset = 0x3826178;
 constexpr std::uintptr_t kTurnTickCommandVtableOffset = 0x42c7228;
+#endif
 constexpr std::size_t kSessionPostHookLength = 6;
 constexpr std::size_t kDispatchOrderHookLength = 5;
 constexpr std::size_t kExecuteSyncHookLength = 7;
@@ -134,9 +155,13 @@ enum class Phase : std::uint8_t {
   kSessionPost = 1,
   kDispatchOrder = 2,
   kExecuteSync = 3,
+  kSessionAccepted = 4,
+  kSessionRejected = 5,
 };
 
 struct ProbeEvent {
+  std::uintptr_t world = 0;
+  std::uint32_t game_date = 0;
   std::uint64_t sequence = 0;
   std::uint64_t monotonic_ns = 0;
   std::uint64_t realtime_ns = 0;
@@ -214,6 +239,10 @@ std::atomic<std::uint64_t> g_sequence{0};
 std::atomic<std::uint64_t> g_dropped{0};
 int g_event_read_fd = -1;
 int g_event_write_fd = -1;
+std::atomic<bool> g_capture_enabled{true};
+std::atomic<std::uint64_t> g_captured_total{0};
+std::atomic<std::uint64_t> g_drop_total{0};
+std::atomic<std::uint64_t> g_writer_drop_total{0};
 iag::stellaris::research::RotatingProbeLog g_event_log;
 char g_probe_status[256] = "not_initialized";
 thread_local bool g_inside_session_post = false;
@@ -335,14 +364,31 @@ bool SetTargetProtection(const HookPatch& patch, int protection) {
   return ::mprotect(reinterpret_cast<void*>(first_page), size, protection) == 0;
 }
 
+void* AllocateRelayNear(std::uintptr_t target, std::size_t size) {
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  // The 4.5.2 executable is PIE. MAP_32BIT is not within rel32 reach of it.
+  // Never replace an existing mapping, including executable/game allocations.
+  constexpr std::uintptr_t step = 0x1000000U;
+  const auto page = target & ~std::uintptr_t{0xfffU};
+  for (std::uintptr_t distance = step; distance <= 0x70000000U; distance += step) {
+    for (const bool above : {false, true}) {
+      const auto address = above ? page + distance : page - distance;
+      void* memory = ::mmap(reinterpret_cast<void*>(address), size,
+          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+      if (memory != MAP_FAILED) return memory;
+    }
+  }
+  return MAP_FAILED;
+#else
+  (void)target;
+  return ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+#endif
+}
+
 bool ApplyHook(HookPatch* patch, void* hook) {
-  patch->relay = ::mmap(
-      nullptr,
-      kAbsoluteJumpLength,
-      PROT_READ | PROT_WRITE | PROT_EXEC,
-      MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
-      -1,
-      0);
+  patch->relay = AllocateRelayNear(reinterpret_cast<std::uintptr_t>(patch->target),
+      kAbsoluteJumpLength);
   if (patch->relay == MAP_FAILED) {
     patch->relay = nullptr;
     std::snprintf(g_probe_status, sizeof(g_probe_status), "relay_mmap_failed");
@@ -428,6 +474,25 @@ bool ClaimFirstVtable(
 }
 
 KnownLayout CommandLayout(std::uintptr_t vptr_offset) {
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  if (vptr_offset == kAddBuildableToQueueCommandVptrOffset) {
+    // The owning Buildable is captured separately only after its runtime
+    // vtable proves the ordinary-new subtype. Its object is fully bounded at
+    // 0x20 bytes; other buildable subtypes remain deliberately unsupported.
+    return {.object_size = 0x30,
+            .capture_size = 0x30,
+            .nested_pointer_offset = 0x20};
+  }
+  for (const auto& command : iag::native_runtime::generated::kCommands) {
+    if (command.vtable_rva != vptr_offset || command.factory_rva == 0U ||
+        command.size < kCommonHeaderSize || command.size > 65535U) continue;
+    // Capture inline object bytes only. No owning pointer/container is followed
+    // using an old-build offset. Truncation is explicit in the two size fields.
+    return {.object_size = command.size,
+            .capture_size = command.size < kKnownPayloadCapacity ? command.size : kKnownPayloadCapacity};
+  }
+  return {};
+#else
   switch (vptr_offset) {
     case kFleetFlyCommandVptrOffset:
     case kSendFleetCommandVptrOffset:
@@ -496,9 +561,15 @@ KnownLayout CommandLayout(std::uintptr_t vptr_offset) {
     default:
       return {};
   }
+#endif
 }
 
 std::size_t NestedObjectSize(std::uintptr_t vptr_offset) {
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  if (vptr_offset == kOrdinaryBuildableBuildingVptrOffset) {
+    return kOrdinaryBuildableBuildingSize;
+  }
+#endif
   switch (vptr_offset) {
     case kReturnOrderVptrOffset:
     case kRepairOrderVptrOffset:
@@ -615,8 +686,19 @@ void CaptureKnownFields(ProbeEvent* event, const void* command) {
   std::memcpy(event->known_nested_payload.data(), nested, nested_size);
 }
 
-void CaptureEvent(Phase phase, void* command, std::uintptr_t caller) {
-  if (command == nullptr || g_event_write_fd < 0) {
+void QueueEvent(const ProbeEvent& event) {
+  const ssize_t written = ::write(g_event_write_fd, &event, sizeof(event));
+  if (written != static_cast<ssize_t>(sizeof(event))) {
+    g_drop_total.fetch_add(1U, std::memory_order_relaxed);
+    g_dropped.fetch_add(event.dropped_before + 1U, std::memory_order_relaxed);
+  } else {
+    g_captured_total.fetch_add(1U, std::memory_order_relaxed);
+  }
+}
+
+void CaptureEvent(Phase phase, void* command, std::uintptr_t caller,
+                  ProbeEvent* snapshot = nullptr) {
+  if (command == nullptr || g_event_write_fd < 0 || !g_capture_enabled.load(std::memory_order_relaxed)) {
     return;
   }
   const auto vtable = *reinterpret_cast<const std::uintptr_t*>(command);
@@ -624,6 +706,11 @@ void CaptureEvent(Phase phase, void* command, std::uintptr_t caller) {
     return;
   }
   ProbeEvent event;
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  event.world = *reinterpret_cast<const std::uintptr_t*>(g_module_base + 0x5733568);
+  if (event.world != 0U) std::memcpy(&event.game_date,
+      reinterpret_cast<const unsigned char*>(event.world) + 0xc0, sizeof(event.game_date));
+#endif
   event.sequence = g_sequence.fetch_add(1, std::memory_order_relaxed) + 1U;
   event.monotonic_ns = ClockNanoseconds(CLOCK_MONOTONIC);
   event.realtime_ns = ClockNanoseconds(CLOCK_REALTIME);
@@ -674,10 +761,8 @@ void CaptureEvent(Phase phase, void* command, std::uintptr_t caller) {
     CaptureVtableFingerprint(
         event.nested_vtable, &event.nested_vtable_methods);
   }
-  const ssize_t written = ::write(g_event_write_fd, &event, sizeof(event));
-  if (written != static_cast<ssize_t>(sizeof(event))) {
-    g_dropped.fetch_add(event.dropped_before + 1U, std::memory_order_relaxed);
-  }
+  if (snapshot != nullptr) *snapshot = event;
+  QueueEvent(event);
 }
 
 void CaptureExecuteEventBridge(void* command, std::uintptr_t caller) {
@@ -693,13 +778,7 @@ bool PrepareExecuteHook(HookPatch* patch, std::uintptr_t address) {
 
 bool ApplyExecuteHook(HookPatch* patch) {
   constexpr std::size_t kRelayCapacity = 192;
-  patch->relay = ::mmap(
-      nullptr,
-      kRelayCapacity,
-      PROT_READ | PROT_WRITE | PROT_EXEC,
-      MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
-      -1,
-      0);
+  patch->relay = AllocateRelayNear(reinterpret_cast<std::uintptr_t>(patch->target), kRelayCapacity);
   if (patch->relay == MAP_FAILED) {
     patch->relay = nullptr;
     std::snprintf(
@@ -785,12 +864,26 @@ bool ApplyExecuteHook(HookPatch* patch) {
 bool SessionPostHook(void* session, void* command) {
   const auto caller = reinterpret_cast<std::uintptr_t>(
       __builtin_extract_return_addr(__builtin_return_address(0)));
+  ProbeEvent before;
   if (!g_inside_session_post) {
     g_inside_session_post = true;
-    CaptureEvent(Phase::kSessionPost, command, caller);
+    CaptureEvent(Phase::kSessionPost, command, caller, &before);
     g_inside_session_post = false;
   }
-  return g_original_session_post(session, command);
+  const bool accepted = g_original_session_post(session, command);
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  // Post may synchronously consume/destroy a Command. Only use the entry copy
+  // after the call, never dereference the possibly transferred object again.
+  if (before.command && g_capture_enabled.load(std::memory_order_relaxed)) {
+    before.phase = accepted ? Phase::kSessionAccepted : Phase::kSessionRejected;
+    before.sequence = g_sequence.fetch_add(1U, std::memory_order_relaxed) + 1U;
+    before.monotonic_ns = ClockNanoseconds(CLOCK_MONOTONIC);
+    before.realtime_ns = ClockNanoseconds(CLOCK_REALTIME);
+    before.dropped_before = g_dropped.exchange(0U, std::memory_order_relaxed);
+    QueueEvent(before);
+  }
+#endif
+  return accepted;
 }
 
 void DispatchOrderHook(void* server, void* command) {
@@ -919,10 +1012,17 @@ std::string SerializeEvent(
     output += "session_post";
   } else if (event.phase == Phase::kDispatchOrder) {
     output += "dispatch_order";
+  } else if (event.phase == Phase::kSessionAccepted) {
+    output += "session_accepted";
+  } else if (event.phase == Phase::kSessionRejected) {
+    output += "session_rejected";
   } else {
     output += "execute_sync";
   }
   output += "\",\"monotonic_ns\":" + std::to_string(event.monotonic_ns);
+  output += ",\"world_identity\":" + std::to_string(event.world);
+  output += ",\"game_date\":" + std::to_string(event.game_date);
+  output += ",\"inline_payload_truncated\":" + std::string(event.known_command_object_size > event.known_command_size ? "true" : "false");
   output += ",\"realtime_ns\":" + std::to_string(event.realtime_ns);
   output += ",\"thread_id\":" + std::to_string(event.thread_id);
   output += ",\"dropped_before\":" + std::to_string(event.dropped_before);
@@ -1023,6 +1123,7 @@ void* WriterThread(void*) {
         writer_dropped = 0;
       } else {
         ++writer_dropped;
+        g_writer_drop_total.fetch_add(1U, std::memory_order_relaxed);
       }
       continue;
     }
@@ -1036,6 +1137,32 @@ void* WriterThread(void*) {
   return nullptr;
 }
 
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+struct EventPipeBuffer {
+  int capacity = -1;
+  int resize_error = 0;
+};
+
+EventPipeBuffer ReserveEventPipeBuffer(int descriptor) {
+  EventPipeBuffer result;
+  result.capacity = ::fcntl(descriptor, F_GETPIPE_SZ);
+  if (result.capacity < 0) {
+    result.resize_error = errno;
+    return result;
+  }
+  constexpr int desired = 1024 * 1024;
+  if (result.capacity < desired) {
+    const int enlarged = ::fcntl(descriptor, F_SETPIPE_SZ, desired);
+    if (enlarged < 0) {
+      result.resize_error = errno;
+    } else {
+      result.capacity = enlarged;
+    }
+  }
+  return result;
+}
+#endif
+
 bool OpenEventStream() {
   const char* configured_path = std::getenv("IAG_COMMAND_PROBE_LOG");
   const char* log_path = configured_path != nullptr && configured_path[0] != '\0'
@@ -1048,6 +1175,11 @@ bool OpenEventStream() {
   }
   g_event_read_fd = descriptors[0];
   g_event_write_fd = descriptors[1];
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  // Reserve burst capacity once at startup; permission failure keeps the
+  // original nonblocking stream and is reported instead of changing sysctls.
+  const auto pipe_buffer = ReserveEventPipeBuffer(g_event_write_fd);
+#endif
   const int write_flags = ::fcntl(g_event_write_fd, F_GETFL, 0);
   if (write_flags < 0 ||
       ::fcntl(g_event_write_fd, F_SETFL, write_flags | O_NONBLOCK) != 0) {
@@ -1061,7 +1193,16 @@ bool OpenEventStream() {
   header += std::to_string(static_cast<unsigned long>(::getpid()));
   header += ",\"build_id\":\"";
   header += kExpectedBuildId;
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+  header += "\",\"payload_scope\":\"inline_plus_exact_ordinary_new_buildable\",\"sdk_fingerprint\":\"";
+  header += iag::native_runtime::generated::kRecoveredSdk.metadata_fingerprint;
+  header += "\",\"event_pipe_capacity_bytes\":" + std::to_string(pipe_buffer.capacity);
+  header += ",\"event_pipe_resize_errno\":" + std::to_string(pipe_buffer.resize_error);
+  header += ",\"event_record_size_bytes\":" + std::to_string(sizeof(ProbeEvent));
+  header += ",\"session_post_offset\":\"" + Hex(kSessionPostOffset);
+#else
   header += "\",\"session_post_offset\":\"" + Hex(kSessionPostOffset);
+#endif
   header += "\",\"dispatch_order_offset\":\"" + Hex(kDispatchOrderOffset);
   header += "\",\"execute_sync_offset\":\"" + Hex(kExecuteSyncOffset);
   header += "\"}\n";
@@ -1174,4 +1315,17 @@ __attribute__((constructor)) void InitializeProbe() {
 
 extern "C" const char* iag_stellaris_command_probe_status() {
   return g_probe_status;
+}
+
+// Stopping capture never unpatches a live instruction stream. The original
+// functions continue to run; only the bounded recording path is disabled.
+extern "C" void iag_stellaris_command_probe_set_enabled(bool enabled) {
+  g_capture_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" std::uint64_t iag_stellaris_command_probe_records() {
+  return g_captured_total.load(std::memory_order_relaxed);
+}
+extern "C" std::uint64_t iag_stellaris_command_probe_dropped() {
+  return g_drop_total.load(std::memory_order_relaxed) + g_writer_drop_total.load(std::memory_order_relaxed);
 }

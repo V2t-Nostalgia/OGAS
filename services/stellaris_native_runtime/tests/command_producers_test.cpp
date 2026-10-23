@@ -20,6 +20,7 @@ constexpr std::uint32_t kColony = 0x04000004U;
 constexpr std::uint32_t kZone = 0x05000005U;
 constexpr std::uint32_t kDistrict = 0x06000006U;
 constexpr std::uint32_t kQueue = 0x07000007U;
+constexpr std::uint32_t kOtherQueue = 0x08000008U;
 
 template <typename T> void Put(void* at, std::size_t offset, T value) {
   std::memcpy(static_cast<unsigned char*>(at) + offset, &value, sizeof(value));
@@ -37,15 +38,53 @@ std::array<unsigned char, 6> g_token{0xb8, 0x34, 0x12, 0, 0, 0xc3};
 std::uintptr_t g_buildable_vtable = 0;
 int g_factories = 0, g_value_dtors = 0, g_deleting_dtors = 0;
 int g_children = 0, g_child_dtors = 0, g_validators = 0, g_producers = 0, g_queries = 0;
+int g_research_posts = 0;
 bool g_rule = true, g_bad_zone = false, g_bad_producer = false, g_throw_producer = false;
 bool g_capture_i64 = false;
 std::array<std::int64_t, 2> g_populated_i64{};
+struct ReferenceArray {
+  std::uintptr_t vtable = 0U;
+  std::uint32_t* data = nullptr;
+  std::int32_t capacity = 0;
+  std::int32_t count = 0;
+};
+static_assert(sizeof(ReferenceArray) == 24U);
+struct ExtendedFields {
+  std::string text;
+  std::string native_text;
+  ReferenceArray refs;
+  std::uint32_t date = 0U;
+  ~ExtendedFields() { delete[] refs.data; }
+};
+constexpr std::size_t kExtendedOffset = 0x40U;
+bool g_extended_fields = false;
+std::string g_populated_text, g_populated_native_text;
+std::vector<std::uint32_t> g_populated_refs;
+std::uint32_t g_populated_date = 0U;
+int g_native_text_constructed = 0, g_native_text_destroyed = 0;
+void* g_change_date_on_validate = nullptr;
 std::size_t g_factory_size = 0x30U;
 void* g_last_allocation = nullptr;
 std::array<unsigned char, 0x2800> g_country{};
 std::array<unsigned char, 0xa0> g_colony{};
 std::array<unsigned char, 0x40> g_district{};
 std::array<unsigned char, 0x20> g_zone{}, g_queue{}, g_null_building{};
+std::array<unsigned char, 0x20> g_other_queue{};
+const void* g_scoped_country = nullptr;
+const void* g_scoped_object = nullptr;
+std::uint32_t g_scoped_id = 0;
+int g_scoped_lookups = 0;
+bool g_scoped_mismatch = false, g_scoped_mutate = false;
+
+const void* ScopedLookup(const void* country, std::uint32_t id) {
+  ++g_scoped_lookups;
+  if (g_scoped_mutate) Put(g_country.data(), 0x10cU, std::int32_t{0});
+  return !g_scoped_mismatch && country == g_scoped_country && id == g_scoped_id ? g_scoped_object : nullptr;
+}
+
+ExtendedFields& Extra(void* object) {
+  return *reinterpret_cast<ExtendedFields*>(static_cast<unsigned char*>(object) + kExtendedOffset);
+}
 
 void DestroyValue(void* object) {
   ++g_value_dtors;
@@ -55,8 +94,14 @@ void DestroyValue(void* object) {
 }
 void Delete(void* object) {
   ++g_deleting_dtors; DestroyValue(object);
+  if (g_extended_fields) Extra(object).~ExtendedFields();
   if (g_last_allocation == object) g_last_allocation = nullptr;
   ::operator delete(object);
+}
+void TestPost(void* object, bool network_bypass) {
+  if (network_bypass) throw std::runtime_error("research bypassed normal PostCommand policy");
+  ++g_research_posts;
+  Delete(object);
 }
 void* Factory() {
   ++g_factories;
@@ -64,11 +109,21 @@ void* Factory() {
   g_last_allocation = object;
   std::memset(object, 0, g_factory_size);
   Put(object, 0U, reinterpret_cast<std::uintptr_t>(g_table.data()));
+  if (g_extended_fields) new (static_cast<unsigned char*>(object) + kExtendedOffset) ExtendedFields;
   return object;
 }
 bool Validate(const void* object, void*) {
   ++g_validators;
   if (g_capture_i64) g_populated_i64 = {Read<std::int64_t>(object, 0x30U), Read<std::int64_t>(object, 0x38U)};
+  if (g_extended_fields) {
+    const auto& extra = Extra(const_cast<void*>(object));
+    g_populated_text = extra.text;
+    g_populated_native_text = extra.native_text;
+    g_populated_refs.clear();
+    if (extra.refs.count > 0) g_populated_refs.assign(extra.refs.data, extra.refs.data + extra.refs.count);
+    g_populated_date = extra.date;
+  }
+  if (g_change_date_on_validate) Put(g_change_date_on_validate, 8U, std::uint32_t{12346});
   return Read<std::uint32_t>(object, 0x28U) == kCountry && g_rule;
 }
 
@@ -102,6 +157,38 @@ bool CanResearch(const void* status, const void* technology, void*) {
 }
 void TextConstruct(void* value, const char* text) { new (value) std::string(text); }
 void TextDestroy(void* value) { static_cast<std::string*>(value)->~basic_string(); }
+void TextAssign(void* value, const char* text) { *static_cast<std::string*>(value) = text; }
+void NativeTextConstruct(void* value, const char* text, bool literal) {
+  if (!literal) throw std::runtime_error("native text literal mode was lost");
+  new (value) std::string(text);
+  ++g_native_text_constructed;
+}
+void NativeTextMove(void* value, void* source) {
+  *static_cast<std::string*>(value) = std::move(*static_cast<std::string*>(source));
+}
+void NativeTextDestroy(void* value) {
+  ++g_native_text_destroyed;
+  TextDestroy(value);
+}
+void* InsertReference(void* value, int index) {
+  auto& refs = *static_cast<ReferenceArray*>(value);
+  if (index != refs.count || index < 0 || index >= 16) return nullptr;
+  auto* next = new std::uint32_t[static_cast<std::size_t>(index + 1)];
+  for (int i = 0; i < index; ++i) next[i] = refs.data[i];
+  delete[] refs.data;
+  refs.data = next;
+  refs.capacity = refs.count = index + 1;
+  return &refs.data[index];
+}
+std::string TextWire(std::string_view text) {
+  constexpr char hex[] = "0123456789abcdef";
+  std::string result = "hex:";
+  for (const unsigned char c : text) {
+    result += hex[c >> 4U];
+    result += hex[c & 0x0fU];
+  }
+  return result;
+}
 const char* TextData(const void* value) { return static_cast<const std::string*>(value)->data(); }
 int TextSize(const void* value) { return static_cast<int>(static_cast<const std::string*>(value)->size()); }
 
@@ -131,14 +218,14 @@ int ConstraintWireFixture(const GameApi& game, const RecoveredSdk& sdk, const vo
       start = end + 1U;
     }
     if (fields.size() != 14U || fields[0] != "IAG1" || fields[2] != "validate_recovered_command" ||
-        fields[4] != "coordinate_fixture" || fields[7] != "constraint_plan") return 2;
+        fields[4] != sdk.commands.front().name || fields[7] != "constraint_plan") return 2;
     auto candidate = ParseRecoveredConstraintCandidate(std::span<const std::string>(fields).subspan(8U));
     if (!candidate || candidate->expected_instance != 99U) return 2;
     RecoveredProbeOptions options{}; options.constraint_candidate = &*candidate;
     const int before = g_factories;
     const auto result = ProbeRecoveredCommand(game, sdk, fields[4], options);
     for (const auto& binding : candidate->bindings) {
-      if (binding.storage_kind == "i64") {
+      if (g_capture_i64 && binding.storage_kind == "i64") {
         const auto index = binding.field == "point.x" ? 0U : 1U;
         if (g_populated_i64[index] != std::stoll(binding.value)) return 3;
       }
@@ -154,6 +241,175 @@ int ConstraintWireFixture(const GameApi& game, const RecoveredSdk& sdk, const vo
 
 int main(int argc, char** argv) {
   bool ok = true;
+  {
+    BuildProfile p{};
+    p.platform_id="linux-x86_64";p.build_id="121ecb516cbc5f1d39917fbcc36620534384e2c2";
+    std::vector<unsigned char> image(0x5800000U);
+    p.core.image_size=image.size();p.core.text_size=image.size();
+    p.move_fleet.fleet_get_controller_ref=0x2916560U;
+    constexpr unsigned char fleet_getter[]={0x8b,0x87,0x48,0x04,0,0,0xc3};
+    std::memcpy(image.data()+0x2916560U,fleet_getter,sizeof(fleet_getter));
+    constexpr unsigned char leader[] = {0x8b,0x87,0xd8,0x00,0x00,0x00,0xc3};
+    std::memcpy(image.data()+0x1d088a0U, leader, sizeof(leader));
+    constexpr unsigned char army[] = {0x48,0x8b,0x05,0xf1,0x54,0x50,0x03,0x48,0x85,0xc0,0x74,0x2a,0x8b,0x8f,0x6c,0x01,0x00,0x00,0x89,0xca,0x81,0xe2,0xff,0xff,0xff,0x00,0x3b,0x50,0x20,0x73,0x17,0x48,0x8b,0x40,0x18,0x48,0xc1,0xe2,0x04,0x48,0x8b,0x44,0x10,0x08,0x48,0x85,0xc0,0x74,0x05,0x39,0x48,0x20,0x74,0x07,0x48,0x8b,0x05,0x4b,0x01,0x50,0x03,0xc3};
+    std::memcpy(image.data()+0x222d090U, army, sizeof(army));
+    constexpr unsigned char faction[] = {0x89,0x77,0x20,0xc3};
+    std::memcpy(image.data()+0x1e8e810U, faction, sizeof(faction));
+    constexpr unsigned char ship[] = {0x48,0x8b,0x0d,0x81,0x10,0xc6,0x02,0x48,0x85,0xc9,0x74,0x2a,0x8b,0x87,0xc0,0x09,0x00,0x00,0x89,0xc2,0x81,0xe2,0xff,0xff,0xff,0x00,0x3b,0x51,0x20,0x73,0x17,0x48,0x8b,0x49,0x18,0x48,0xc1,0xe2,0x04,0x48,0x8b,0x7c,0x11,0x08,0x48,0x85,0xff,0x74,0x05,0x39,0x47,0x30,0x74,0x07,0x48,0x8b,0x3d,0x53,0x10,0xc6,0x02,0xe9,0x2e,0xa5,0xe4,0xff};
+    std::memcpy(image.data()+0x2acbff0U, ship, sizeof(ship));
+    constexpr unsigned char planet[] = {0x8b,0x87,0xa8,0x04,0x00,0x00,0xc3};
+    std::memcpy(image.data()+0x1a4e830U, planet, sizeof(planet));
+    constexpr std::uint32_t country=0x03000000U, ref=0x04000000U;
+    std::array<unsigned char,0x1000> object{},fleet{},colony{},starbase{};
+    std::array<unsigned char,0x2800> actor{},other_actor{};
+    Put(object.data(),0x10U,ref);Put(fleet.data(),0x10U,ref);Put(actor.data(),0x10U,country);
+    Put(fleet.data(),0x448U,country);
+    std::array<Entry,1> object_entries{{{0U,object.data()}}},fleet_entries{{{0U,fleet.data()}}},
+        colony_entries{{{0U,colony.data()}}},starbase_entries{{{0U,starbase.data()}}};
+    std::array<Entry,2> actor_entries{{{0U,actor.data()},{0U,other_actor.data()}}};
+    ObjectDb object_db{{},object_entries.data(),1U},fleet_db{{},fleet_entries.data(),1U},actor_db{{},actor_entries.data(),2U},
+        colony_db{{},colony_entries.data(),1U},starbase_db{{},starbase_entries.data(),1U};
+    Put(image.data(),0x1000U,&object_db);Put(image.data(),0x1020U,&fleet_db);Put(image.data(),0x1040U,&actor_db);
+    Put(image.data(),0x1060U,&colony_db);Put(image.data(),0x10a0U,&starbase_db);
+    const RecoveredObjectDatabase databases[]={
+      {"CLeader",0x1000U,0x1080U,0x10U},{"CArmy",0x1000U,0x1080U,0x10U},
+      {"CPopFaction",0x1000U,0x1080U,0x10U},{"CShip",0x1000U,0x1080U,0x10U},
+      {"CPlanet",0x1000U,0x1080U,0x10U},{"CFleet",0x1020U,0x1080U,0x10U},
+      {"CCountry",0x1040U,0x1080U,0x10U},{"CColony",0x1060U,0x1080U,0x10U},
+      {"CStarbase",0x10a0U,0x1080U,0x10U}};
+    RecoveredSdk actor_sdk{};actor_sdk.build_id=p.build_id;actor_sdk.object_databases=databases;
+    GameApi game(reinterpret_cast<std::uintptr_t>(image.data()),p);
+    const std::pair<std::string_view,std::size_t> projections[]={
+      {"CLeader",0xd8U},{"CArmy",0x16cU},{"CPopFaction",0x20U},{"CPlanet",0x4a8U},{"CShip",0x9c0U}};
+    for(const auto& [type,offset]:projections) {
+      Put(object.data(),offset,type=="CShip"?ref:country);
+      ok &= Expect(NativeObjectCountryRef(game,actor_sdk,type,ref)==std::optional<std::uint32_t>{country},
+                   "Recovered object Country discarded generation or relationship");
+      ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,type,ref+0x01000000U),"Stale object generation accepted");
+      Put(object.data(),offset,type=="CShip"?ref+0x01000000U:country+0x01000000U);
+      ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,type,ref),"Stale Country/intermediate Fleet generation accepted");
+      Put(object.data(),offset,type=="CShip"?ref:country);
+    }
+    const auto code = [&](std::uintptr_t rva, std::string_view hex) {
+      for (std::size_t i = 0U; i < hex.size(); i += 2U)
+        image[rva+i/2U] = static_cast<unsigned char>(std::stoul(std::string(hex.substr(i,2U)),nullptr,16));
+    };
+    code(42353264U,"50488bbf700f0000e833190700488b084889c758ff6160");
+    code(42818480U,"4883ec184889f848897c241048c1e81d25f8070000488d0d2c5e9902488d7c2408488d742410ff14084883c418c3");
+    code(42840736U,"488b0d6187e5024885c974268b0689c281e2ffffff003b51207317488b491848c1e204488b4c11084885c974053941187407488b0d0f1de502488d41204885c9480f44c1c3");
+    code(42840816U,"488b0d8976e5024885c974268b0689c281e2ffffff003b51207317488b491848c1e204488b4c11084885c974053941187407488b0d371de502488d41404885c9480f44c1c3");
+    code(27494128U,"8b87b0000000c3");
+    code(27594496U,"488b0d71c1cd034885c9742a8b878009000089c281e2ffffff003b51207317488b491848c1e204488b7c11084885ff74053947307407488b3d43c1cd03e9fe69ec00");
+    code(0x2917940U,"8b874c040000c3");
+    code(33697424U,"488b0de9fa70034885c9742a8b879800000089c281e2ffffff003b51207317488b491848c1e204488b7c11084885ff74053947187407488b3d93a17003488b07ffa0b0000000");
+    const auto address = [&](std::uintptr_t rva) { return reinterpret_cast<std::uintptr_t>(image.data()+rva); };
+    Put(image.data(),86424056U,address(42840736U));
+    Put(image.data(),86424064U,address(42840816U));
+    Put(image.data(),86462576U+912U+0x60U,address(27494128U));
+    Put(image.data(),86468016U+992U+0x60U,address(27594496U));
+    Put(object.data(),0x20U,address(86462576U+912U));
+    Put(object.data(),0x40U,address(86468016U+992U));
+    Put(object.data(),0xd0U,country);
+    Put(colony.data(),0x10U,ref);Put(starbase.data(),0x10U,ref);
+    Put(colony.data(),0xf70U,std::uint64_t{ref});
+    std::array<std::uint32_t,2> owned{ref,ref};
+    p.producer_queries.owned_colonies_data_offset=0x2690U;
+    p.producer_queries.owned_colonies_count_offset=0x269cU;
+    Put(actor.data(),0x2690U,owned.data());Put(actor.data(),0x269cU,std::int32_t{1});
+    const auto colony_country = [&]() { return NativeObjectCountryRef(game,actor_sdk,"CColony",ref); };
+    ok &= Expect(colony_country()==std::optional<std::uint32_t>{country},"Planet-carried Colony owner not resolved");
+    ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CColony",ref+0x01000000U),"Stale Colony generation accepted");
+    Put(actor.data(),0x269cU,std::int32_t{0});
+    ok &= Expect(!colony_country(),"Colony absent from current Country membership accepted");
+    Put(actor.data(),0x269cU,std::int32_t{2});
+    ok &= Expect(!colony_country(),"Duplicate Country Colony membership accepted");
+    Put(actor.data(),0x269cU,std::int32_t{4097});
+    ok &= Expect(!colony_country(),"Unbounded Country Colony membership accepted");
+    Put(actor.data(),0x269cU,std::int32_t{1});owned[0]=ref+0x01000000U;
+    ok &= Expect(!colony_country(),"Stale membership full reference accepted");
+    owned[0]=ref;Put(actor.data(),0x2690U,static_cast<const void*>(nullptr));
+    ok &= Expect(!colony_country(),"Null membership storage accepted");
+    Put(actor.data(),0x2690U,owned.data());
+    Put(colony.data(),0xf70U,std::uint64_t{ref+0x01000000U});
+    ok &= Expect(!colony_country(),"Stale Colony carrier generation accepted");
+    Put(colony.data(),0xf70U,(std::uint64_t{2}<<32U)|ref);
+    ok &= Expect(!colony_country(),"Unknown Colony carrier variant accepted");
+    Put(colony.data(),0xf70U,std::uint64_t{ref});
+    Put(object.data(),0x20U,address(86462576U));
+    ok &= Expect(!colony_country(),"Wrong Colony carrier secondary vptr accepted");
+    Put(object.data(),0x20U,address(86462576U+912U));
+    Put(image.data(),86462576U+912U+0x60U,address(27494128U)+1U);
+    ok &= Expect(!colony_country(),"Wrong Colony owner virtual target accepted");
+    Put(image.data(),86462576U+912U+0x60U,address(27494128U));
+    Put(image.data(),86424056U,address(42840816U));
+    ok &= Expect(!colony_country(),"Wrong Colony carrier dispatch accepted");
+    Put(image.data(),86424056U,address(42840736U));
+    image[42353264U]=0;
+    ok &= Expect(!colony_country(),"Changed Colony getter signature accepted");
+    image[42353264U]=0x50;
+    Put(object.data(),0xd0U,country+0x01000000U);
+    ok &= Expect(!colony_country(),"Stale carrier owner Country accepted");
+    Put(object.data(),0xd0U,country);
+    constexpr std::uint32_t controller=0x05000001U;
+    Put(other_actor.data(),0x10U,controller);
+    Put(fleet.data(),0x44cU,country);Put(fleet.data(),0x448U,controller);
+    Put(colony.data(),0xf70U,(std::uint64_t{1}<<32U)|ref);
+    ok &= Expect(colony_country()==std::optional<std::uint32_t>{country},"Ship-carried Colony confused owner with controller");
+    Put(object.data(),0x9c0U,ref+0x01000000U);
+    ok &= Expect(!colony_country(),"Stale carrier Fleet generation accepted");
+    Put(object.data(),0x9c0U,ref);
+    Put(fleet.data(),0x44cU,country+0x01000000U);
+    ok &= Expect(!colony_country(),"Stale Fleet owner generation accepted");
+    Put(fleet.data(),0x44cU,country);
+    Put(starbase.data(),0x98U,ref);Put(object.data(),0U,address(0x1200U));
+    Put(image.data(),0x1200U+0xb0U,address(0x2acbff0U));
+    const auto starbase_country = [&]() { return NativeObjectCountryRef(game,actor_sdk,"CStarbase",ref); };
+    ok &= Expect(starbase_country()==std::optional<std::uint32_t>{controller},"Starbase station Ship controller not resolved");
+    Put(image.data(),0x1200U+0xb0U,address(0x2acbff0U)+1U);
+    ok &= Expect(!starbase_country(),"Wrong station Ship virtual target accepted");
+    Put(image.data(),0x1200U+0xb0U,address(0x2acbff0U));
+    Put(starbase.data(),0x98U,ref+0x01000000U);
+    ok &= Expect(!starbase_country(),"Stale station Ship full reference accepted");
+    Put(starbase.data(),0x98U,ref);image[33697424U]=0;
+    ok &= Expect(!starbase_country(),"Changed Starbase getter signature accepted");
+    image[33697424U]=0x48;
+    image[0x1d088a0U]=0;
+    ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CLeader",ref),"Changed object getter accepted");
+    ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CArchaeologicalSite",ref),"Historical excavator treated as current actor");
+    p.build_id="unreviewed";
+    ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CArmy",ref),"Unreviewed object query build accepted");
+    const auto ids=DecodeRecoveredReferenceIds("16777217,33554434");
+    ok &= Expect(ids && ids->size()==2U && ids->back()==33554434U,"Shared actor array parser lost generation");
+    for(const auto bad:{"","1,1","1,","-1","4294967295","01","1 2"})
+      ok &= Expect(!DecodeRecoveredReferenceIds(bad),"Malformed actor reference array accepted");
+  }
+  {
+    BuildProfile fleet_profile{};
+    fleet_profile.platform_id = "linux-x86_64";
+    fleet_profile.build_id = "121ecb516cbc5f1d39917fbcc36620534384e2c2";
+    std::array<unsigned char, 32> image{};
+    constexpr unsigned char getter[] = {0x8b, 0x87, 0x48, 0x04, 0, 0, 0xc3};
+    std::memcpy(image.data() + 8, getter, sizeof(getter));
+    fleet_profile.core.text_rva = 8U; fleet_profile.core.text_size = sizeof(getter);
+    fleet_profile.move_fleet.fleet_get_controller_ref = 8U;
+    std::array<unsigned char, 0x450> fleet{};
+    Put(fleet.data(), 0x448U, kCountry);
+    GameApi fleet_game(reinterpret_cast<std::uintptr_t>(image.data()), fleet_profile);
+    ok &= Expect(fleet_game.FleetControllerRef(fleet.data()) == std::optional<std::uint32_t>{kCountry},
+                 "Fleet controller getter discarded reference generation");
+    ok &= Expect(!fleet_game.FleetControllerRef(nullptr), "Null Fleet accepted");
+    Put(fleet.data(), 0x448U, UINT32_MAX);
+    ok &= Expect(!fleet_game.FleetControllerRef(fleet.data()), "Null controller accepted");
+    Put(fleet.data(), 0x448U, kCountry);
+    image[8] = 0U;
+    ok &= Expect(!fleet_game.FleetControllerRef(fleet.data()), "Changed getter signature accepted");
+    image[8] = getter[0];
+    fleet_profile.build_id = "different-build";
+    ok &= Expect(!fleet_game.FleetControllerRef(fleet.data()), "Unreviewed build actor projection accepted");
+    fleet_profile.build_id = "121ecb516cbc5f1d39917fbcc36620534384e2c2";
+    fleet_profile.platform_id = "windows-x64";
+    ok &= Expect(!fleet_game.FleetControllerRef(fleet.data()), "Unreviewed platform actor projection accepted");
+  }
   BuildProfile profile{};
   profile.platform_id = "linux-x86_64"; profile.build_id = "producer-fixture";
   profile.claim_war_commands.current_game_date_offset = 8U;
@@ -188,9 +444,10 @@ int main(int argc, char** argv) {
       reinterpret_cast<std::uintptr_t>(g_table.data()), reinterpret_cast<std::uintptr_t>(&Factory), 0x30U,
       g_table[9], g_table[1], g_table[11], 9U, 1U, 11U, fields, false, false, 0U, true, false}}};
   RecoveredSdk sdk{"linux-x86_64", "producer-fixture", "fixture", commands, {}, {}};
-  std::array<Entry, 8> entries{};
+  std::array<Entry, 16> entries{};
   entries[3].object = g_country.data(); entries[4].object = g_colony.data(); entries[5].object = g_zone.data();
   entries[6].object = g_district.data(); entries[7].object = g_queue.data();
+  entries[8].object = g_other_queue.data();
   ObjectDb db{{}, entries.data(), static_cast<std::uint32_t>(entries.size())};
   const void* database = &db;
   const void* null_object = nullptr;
@@ -207,19 +464,44 @@ int main(int argc, char** argv) {
   profile.core.current_game_state = reinterpret_cast<std::uintptr_t>(&state);
   Put(g_country.data(), 0x20U, kCountry); Put(g_colony.data(), 0x10U, kColony);
   Put(g_zone.data(), 8U, kZone); Put(g_district.data(), 8U, kDistrict); Put(g_queue.data(), 8U, kQueue);
+  Put(g_other_queue.data(), 8U, kOtherQueue);
   Put(g_null_building.data(), 8U, UINT32_MAX);
   const void* empty_building = g_null_building.data();
   b.null_building_instance = reinterpret_cast<std::uintptr_t>(&empty_building);
-  std::array<std::uint32_t, 1> colonies{kColony}, districts{kDistrict}, zones{kZone};
+  std::array<std::uint32_t, 1> colonies{kColony};
+  std::array<std::uint32_t, 2> districts{kDistrict, UINT32_MAX}, zones{kZone, UINT32_MAX};
   Put(g_country.data(), 0x2690U, colonies.data()); Put(g_country.data(), 0x269cU, std::int32_t{1});
-  Put(g_colony.data(), 0x88U, districts.data()); Put(g_colony.data(), 0x94U, std::int32_t{1});
-  Put(g_district.data(), 0x30U, zones.data()); Put(g_district.data(), 0x3cU, std::int32_t{1});
+  Put(g_colony.data(), 0x88U, districts.data()); Put(g_colony.data(), 0x94U, std::int32_t{2});
+  Put(g_district.data(), 0x30U, zones.data()); Put(g_district.data(), 0x3cU, std::int32_t{2});
   std::array<const void*, 1> building_types{&g_building}, technologies{&g_tech};
   DefinitionDb types{{}, building_types.data(), 1U, 1}; const void* types_ptr = &types;
   b.building_types_database = reinterpret_cast<std::uintptr_t>(&types_ptr);
   GameApi game(0U, profile);
   const std::array<RecoveredField, 4> coordinate_fields{{
       fields[0], fields[1], {"point.x", "i64", "", 0x30U, 8U, true}, {"point.y", "i64", "", 0x38U, 8U, true}}};
+  const std::array<RecoveredField, 6> extended_fields{{
+      fields[0], fields[1],
+      {"name", "string", "", kExtendedOffset + offsetof(ExtendedFields, text), sizeof(std::string), true,
+       "CString", reinterpret_cast<std::uintptr_t>(&TextAssign)},
+      {"native_name", "native_text_value", "", kExtendedOffset + offsetof(ExtendedFields, native_text),
+       sizeof(std::string), true, "CTestNativeText", reinterpret_cast<std::uintptr_t>(&NativeTextMove)},
+      {"queues", "reference_array", "CConstructionQueue", kExtendedOffset + offsetof(ExtendedFields, refs),
+       sizeof(ReferenceArray), true, "", reinterpret_cast<std::uintptr_t>(&InsertReference)},
+      {"date", "game_date32", "", kExtendedOffset + offsetof(ExtendedFields, date), 4U, true}}};
+  const std::array<RecoveredNativeTextValue, 1> text_types{{{"CTestNativeText", sizeof(std::string),
+      reinterpret_cast<std::uintptr_t>(&NativeTextConstruct), reinterpret_cast<std::uintptr_t>(&NativeTextMove),
+      reinterpret_cast<std::uintptr_t>(&NativeTextDestroy)}}};
+  if (argc == 3 && std::string_view(argv[1]) == "--expanded-wire") {
+    const std::string fingerprint(64U, 'a');
+    profile.build_id = argv[2]; sdk.build_id = argv[2]; sdk.metadata_fingerprint = fingerprint;
+    sdk.native_text_values = text_types;
+    commands[0].name = "expanded_fixture";
+    commands[0].fields = extended_fields;
+    commands[0].size = g_factory_size = kExtendedOffset + sizeof(ExtendedFields);
+    commands[0].population_layout_complete = true;
+    g_extended_fields = true;
+    return ConstraintWireFixture(game, sdk, state);
+  }
   if (argc == 3 && std::string_view(argv[1]) == "--i64-wire") {
     const std::string fingerprint(64U, 'a');
     profile.build_id = argv[2];
@@ -243,6 +525,16 @@ int main(int argc, char** argv) {
   const auto repeated = ProbeRecoveredCommand(game, sdk, "building", options);
   ok &= Expect(repeated.payload.find("building=building_fixture;mode=new") != std::string::npos &&
       g_children == g_child_dtors, "same state repeated construction lost semantic identity or ownership");
+  const int before_missing_zones = g_factories;
+  zones[1] = kZone ^ 0x01000000U;
+  const auto stale_zone = ProbeRecoveredCommand(game, sdk, "building", options);
+  ok &= Expect(stale_zone.payload.find("no_owned_colony_with_bounded_zone_lists") != std::string::npos &&
+      g_factories == before_missing_zones, "non-null stale zone was silently skipped");
+  zones[0] = zones[1] = UINT32_MAX;
+  const auto empty_zones = ProbeRecoveredCommand(game, sdk, "building", options);
+  ok &= Expect(empty_zones.payload.find("no_owned_colony_with_bounded_zone_lists") != std::string::npos &&
+      g_factories == before_missing_zones, "empty zone list reached native building slot query");
+  zones[0] = kZone;
   // A generated constraint plan uses the exact same factory/field setters/
   // IsValid/destructor lane. No native producer or session submission is used.
   const std::string fingerprint(64U, 'a');
@@ -290,6 +582,143 @@ int main(int argc, char** argv) {
   ok &= Expect(unproven_lifecycle.payload.find("constraint_plan_lifecycle_not_proven_safe") != std::string::npos &&
       g_factories == constraint_factory_before + 1, "unproven lifecycle reached a factory");
   commands[0].lifecycle_probe_safe = true;
+  {
+    const auto original = commands[0];
+    // Reversed wire/metadata order and neutral field names: only the exact
+    // generated country_field_offset establishes this non-TPdxRef ID's scope.
+    std::array<RecoveredField, 2> scoped_fields{{
+        {"member", "u32", "", 0x2cU, 4U, true},
+        {"scope", "ref", "CCountry", 0x28U, 4U, true}}};
+    std::array<RecoveredScopedIdBinding, 1> scoped{{{
+        commands[0].class_name, 0x2cU, 0x28U, "CScopedFixture", ScopedIdKind::member_u32,
+        reinterpret_cast<std::uintptr_t>(&ScopedLookup), reinterpret_cast<std::uintptr_t>(&null_object),
+        0x100U, 0x10cU, 0x10U, false}}};
+    std::array<std::array<unsigned char, 0x20>, 257> members{};
+    std::array<const void*, 257> pointers{};
+    for (std::size_t i = 0; i < members.size(); ++i) {
+      pointers[i] = members[i].data();
+      Put(members[i].data(), 0x10U, static_cast<std::uint32_t>(i));
+    }
+    g_scoped_country = g_country.data();
+    g_scoped_object = members[24].data();
+    g_scoped_id = 0xfe000123U;
+    Put(members[24].data(), 0x10U, g_scoped_id);
+    Put(g_country.data(), 0x100U, pointers.data());
+    Put(g_country.data(), 0x10cU, std::int32_t{25});
+    sdk.scoped_id_bindings = scoped;
+    commands[0].fields = scoped_fields;
+    auto input = constraint_fields;
+    input[4] = "member~u32~" + std::to_string(g_scoped_id) + "|scope~ref~" + std::to_string(kCountry);
+    auto parsed = ParseRecoveredConstraintCandidate(input);
+    if (!Expect(parsed.has_value(), "scoped constraint did not parse")) return 1;
+    RecoveredProbeOptions scoped_options{};
+    scoped_options.constraint_candidate = &*parsed;
+    const auto probe = [&]() { return ProbeRecoveredCommand(game, sdk, "building", scoped_options); };
+    const auto rejected = [&](std::string_view reason) {
+      const int factories = g_factories, validators = g_validators;
+      const auto result = probe();
+      return result.payload.find(reason) != std::string::npos && g_factories == factories && g_validators == validators;
+    };
+    const auto accepted = probe();
+    ok &= Expect(accepted.payload.find("\"native_is_valid\":true") != std::string::npos &&
+        accepted.payload.find(std::to_string(g_scoped_id)) != std::string::npos &&
+        accepted.payload.find("\"scoped_lookup_calls\":1") != std::string::npos,
+        "current scoped ID beyond the enumeration candidate limit was not resolved intact");
+    std::array<unsigned char, 0x120> other_country{};
+    constexpr std::uint32_t other_country_ref = 0x08000009U;
+    Put(other_country.data(), 0x20U, other_country_ref);
+    Put(other_country.data(), 0x100U, pointers.data());
+    Put(other_country.data(), 0x10cU, std::int32_t{25});
+    entries[9].object = other_country.data();
+    parsed->bindings[1].value = std::to_string(other_country_ref);
+    g_scoped_country = other_country.data();
+    const auto other_scope = probe();
+    ok &= Expect(other_scope.payload.find("\"native_is_valid\":false") != std::string::npos &&
+        other_scope.payload.find("\"scoped_lookup_calls\":1") != std::string::npos,
+        "scoped lookup used the local Country instead of the recovered bound Country field");
+    entries[9].object = nullptr;
+    parsed->bindings[1].value = std::to_string(kCountry);
+    g_scoped_country = g_country.data();
+    int transfer_checks = 0;
+    scoped_options.country_id = kCountry;
+    scoped_options.transfer_validated = [&](NativeCommandBuilder&, std::uint32_t, std::string_view, std::string& error) {
+      ++transfer_checks;
+      error = "fixture_not_posted";
+      return false;
+    };
+    ok &= Expect(probe().payload.find("fixture_not_posted") != std::string::npos && transfer_checks == 1,
+        "valid scoped candidate did not reach the shared guarded transfer boundary");
+    Put(g_country.data(), 0x10cU, std::int32_t{0});
+    ok &= Expect(rejected("constraint_plan_scoped_member_unresolved") && transfer_checks == 1,
+        "previous scoped approval survived removal at a later transfer attempt");
+    Put(g_country.data(), 0x10cU, std::int32_t{25});
+    scoped_options.transfer_validated = {};
+    parsed->bindings[0].value = std::to_string(g_scoped_id & 0x00ffffffU);
+    ok &= Expect(rejected("constraint_plan_scoped_member_unresolved"), "scoped ID was treated as a masked TPdxRef");
+    parsed->bindings[0].value = std::to_string(g_scoped_id);
+    parsed->bindings[1].value = "3";
+    const int lookups = g_scoped_lookups;
+    ok &= Expect(rejected("constraint_plan_reference_generation_unresolved") && g_scoped_lookups == lookups,
+        "stale Country generation reached a scoped native query");
+    parsed->bindings[1].value = std::to_string(kCountry);
+    g_scoped_mismatch = true;
+    ok &= Expect(rejected("constraint_plan_scoped_member_unresolved"), "lookup/member pointer disagreement reached Factory");
+    g_scoped_mismatch = false;
+    Put(g_country.data(), 0x10cU, std::int32_t{0});
+    ok &= Expect(rejected("constraint_plan_scoped_member_unresolved"), "old ID survived removal from the current Country");
+    Put(g_country.data(), 0x10cU, std::int32_t{-1});
+    ok &= Expect(rejected("scoped_array_bounds_invalid"), "invalid scoped count reached Factory");
+    Put(g_country.data(), 0x10cU, std::int32_t{25});
+    g_scoped_mutate = true;
+    ok &= Expect(rejected("scoped_membership_changed_during_lookup"), "mutated membership reached Factory");
+    g_scoped_mutate = false;
+    Put(g_country.data(), 0x10cU, std::int32_t{257});
+    g_scoped_id = 100000U;
+    Put(members[256].data(), 0x10U, g_scoped_id);
+    parsed->bindings[0].value = std::to_string(g_scoped_id);
+    ok &= Expect(rejected("constraint_plan_scoped_member_not_proven_within_budget"), "scoped scan escaped its 256-member bound");
+    scoped[0].reverse = true;
+    g_scoped_object = members[256].data();
+    ok &= Expect(probe().payload.find("\"native_is_valid\":true") != std::string::npos, "recovered reverse lookup order was lost");
+    scoped[0].reverse = false;
+    Put(g_country.data(), 0x10cU, std::int32_t{25});
+    g_scoped_object = members[24].data();
+    g_scoped_id = 60000U;
+    Put(members[24].data(), 0x10U, g_scoped_id | 0x12340000U);
+    parsed->bindings[0].value = std::to_string(g_scoped_id);
+    scoped[0].kind = ScopedIdKind::member_u16;
+    ok &= Expect(probe().payload.find("\"native_is_valid\":true") != std::string::npos, "scoped u16 identity recipe was not reused");
+    // Definition-index scoped identities use the same generated native lookup,
+    // not independent definition IDs treated as globally owned objects.
+    const std::array<const void*, 2> definitions{nullptr, &g_tech};
+    DefinitionDb definition_db{{}, definitions.data(), 2U, 2};
+    const void* definition_ptr = &definition_db;
+    scoped[0].kind = ScopedIdKind::definition_index;
+    scoped[0].member_offset = 0x18U;
+    scoped[0].definition_database_rva = reinterpret_cast<std::uintptr_t>(&definition_ptr);
+    scoped[0].definition_null_rva = reinterpret_cast<std::uintptr_t>(&null_object);
+    scoped[0].definition_data_offset = 0x50U;
+    scoped[0].definition_count_offset = 0x5cU;
+    Put(members[24].data(), 0x18U, static_cast<const void*>(&g_tech));
+    g_scoped_id = 1U;
+    parsed->bindings[0].value = "1";
+    ok &= Expect(probe().payload.find("\"native_is_valid\":true") != std::string::npos, "scoped definition-index recipe was not reused");
+    const std::array<std::int64_t, 1> restricted_domain{2};
+    scoped_fields[0].scalar_candidates = restricted_domain;
+    ok &= Expect(rejected("constraint_plan_scalar_without_recovered_domain"), "scoped membership bypassed an additional recovered scalar domain");
+    scoped_fields[0].scalar_candidates = {};
+    scoped[0].country_field_offset = 0x2cU;
+    ok &= Expect(rejected("constraint_plan_scoped_recipe_invalid_or_ambiguous"), "invalid scoped Country field supplied a scalar domain");
+    scoped[0].country_field_offset = 0x28U;
+    const std::array<RecoveredScopedIdBinding, 2> duplicates{scoped[0], scoped[0]};
+    sdk.scoped_id_bindings = duplicates;
+    ok &= Expect(rejected("constraint_plan_scoped_recipe_invalid_or_ambiguous"), "ambiguous scoped recipe reached Factory");
+    sdk.scoped_id_bindings = {};
+    ok &= Expect(rejected("constraint_plan_scalar_without_recovered_domain"), "unproven u32 became an arbitrary write domain");
+    commands[0] = original;
+    ok &= Expect(g_factories == g_deleting_dtors && g_research_posts == 0,
+        "scoped guarded probe leaked a command or submitted gameplay");
+  }
   {
     const auto original = commands[0];
     commands[0].fields = coordinate_fields;
@@ -352,6 +781,184 @@ int main(int argc, char** argv) {
     g_factory_size = original.size;
     g_capture_i64 = false;
   }
+  {
+    const auto original = commands[0];
+    commands[0].fields = extended_fields;
+    commands[0].size = g_factory_size = kExtendedOffset + sizeof(ExtendedFields);
+    commands[0].flat_layout_complete = false;
+    commands[0].population_layout_complete = true;
+    sdk.native_text_values = text_types;
+    g_extended_fields = true;
+    const std::string complex_text = "OGAS |~\t\n\"\\ \xc3\xa9 \xe4\xb8\xad \xf0\x9f\x8c\x8d";
+    const std::string native_text(200U, 'n');
+    const auto wire = [&](std::string_view text) {
+      auto input = constraint_fields;
+      input[4] += "|name~string~" + TextWire(text) + "|native_name~native_text_value~" + TextWire(native_text) +
+          "|queues~reference_array~" + std::to_string(kQueue) + "," + std::to_string(kOtherQueue) +
+          "|date~game_date32~12345";
+      return input;
+    };
+    RecoveredProbeOptions expanded_options{};
+    expanded_options.country_id = kCountry;
+    for (const auto& text : {std::string{}, complex_text, std::string(512U, 'x')}) {
+      const auto parsed = ParseRecoveredConstraintCandidate(wire(text));
+      if (!Expect(parsed.has_value(), "bounded text/array/date wire did not parse")) return 1;
+      expanded_options.constraint_candidate = &*parsed;
+      const int factories_before = g_factories, validators_before = g_validators;
+      const auto result = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+      ok &= Expect(g_factories == factories_before + 1 && g_factories == g_deleting_dtors &&
+          g_validators == validators_before + 1 && g_populated_text == text &&
+          g_populated_native_text == native_text && g_populated_date == 12345U &&
+          g_populated_refs == std::vector<std::uint32_t>{kQueue, kOtherQueue} &&
+          g_native_text_constructed == g_native_text_destroyed &&
+          result.payload.find("\"native_is_valid\":true") != std::string::npos &&
+          result.payload.find("\"producer_relationship_proven\":false") != std::string::npos &&
+          result.payload.find("\"parameter_source\":\"external_constraint_plan\"") != std::string::npos,
+          "expanded constraint lost text/generation/date/lifecycle or overstated producer proof");
+      if (text == complex_text) {
+        ok &= Expect(result.payload.find("\\u0009\\u000a\\\"\\\\") != std::string::npos &&
+            result.payload.find("\xe4\xb8\xad") != std::string::npos,
+            "constraint report dropped delimiters, JSON controls or UTF-8");
+      }
+    }
+    for (const auto* bad : {"text", "hex:0", "hex:gg", "HEX:41", "hex:4A", "hex:00", "hex:410042",
+                           "hex:80", "hex:c080", "hex:e08080", "hex:eda080", "hex:f0808080",
+                           "hex:f4908080", "hex:f5808080", "hex:c2", "hex:e4b8", "hex:f09f8c",
+                           "hex:c241", "hex:41~evil", "hex:41|evil"}) {
+      auto input = wire(complex_text);
+      input[4] = "name~string~" + std::string(bad);
+      ok &= Expect(!ParseRecoveredConstraintCandidate(input), "unsafe text encoding parsed");
+      input[4] = "native_name~native_text_value~" + std::string(bad);
+      ok &= Expect(!ParseRecoveredConstraintCandidate(input), "unsafe native text encoding parsed");
+    }
+    ok &= Expect(!ParseRecoveredConstraintCandidate(wire(std::string(513U, 'x'))),
+        "513-byte decoded text escaped Builder bound");
+    for (const auto* bad : {"", "1,", ",1", "1,,2", "1,1", "01", "-1", "+1", "4294967295",
+                           "4294967296", "1, 2", "0x01", "1.0"}) {
+      auto input = constraint_fields;
+      input[4] = "queues~reference_array~" + std::string(bad);
+      ok &= Expect(!ParseRecoveredConstraintCandidate(input), "invalid, duplicate or unbounded reference array parsed");
+    }
+    {
+      auto input = constraint_fields;
+      input[4] = "queues~reference_array~0";
+      for (int i = 1; i < 16; ++i) input[4] += "," + std::to_string(i);
+      ok &= Expect(ParseRecoveredConstraintCandidate(input).has_value(), "16-reference wire bound was rejected");
+      input[4] += ",16";
+      ok &= Expect(!ParseRecoveredConstraintCandidate(input), "17-reference wire escaped Builder bound");
+      input[4] = "date~game_date32~4294967296";
+      ok &= Expect(!ParseRecoveredConstraintCandidate(input), "overflowing date parsed");
+      input[4] = "date~game_date32~-1";
+      ok &= Expect(!ParseRecoveredConstraintCandidate(input), "negative date parsed");
+    }
+    auto parsed = ParseRecoveredConstraintCandidate(wire(complex_text));
+    if (!parsed) return 1;
+    expanded_options.constraint_candidate = &*parsed;
+    const auto pristine = *parsed;
+    const int factories_before = g_factories;
+    parsed->bindings[4].value = std::to_string(kQueue) + "," + std::to_string(kOtherQueue ^ 0x01000000U);
+    const auto stale_array = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(stale_array.payload.find("constraint_plan_reference_generation_unresolved") != std::string::npos &&
+        g_factories == factories_before, "one stale array generation reached construction");
+    *parsed = pristine;
+    parsed->bindings[4].value = std::to_string(kQueue) + "," + std::to_string(kQueue);
+    const auto duplicate_array = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(duplicate_array.payload.find("constraint_plan_invalid_reference_array") != std::string::npos &&
+        g_factories == factories_before, "direct C++ binding bypassed reference-list parser");
+    *parsed = pristine;
+    parsed->bindings[2].value = "hex:00";
+    const auto nul_text = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(nul_text.payload.find("constraint_plan_invalid_text_encoding") != std::string::npos &&
+        g_factories == factories_before, "direct C++ binding bypassed text parser");
+    *parsed = pristine;
+    parsed->bindings[5].value = "12346";
+    const auto future_date = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(future_date.payload.find("constraint_plan_game_date_not_current_fixture_date") != std::string::npos &&
+        g_factories == factories_before, "arbitrary game date reached construction");
+    *parsed = pristine;
+    parsed->sdk_fingerprint[0] = 'c';
+    const auto different_sdk = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(different_sdk.payload.find("constraint_plan_stale_world_date_or_sdk") != std::string::npos &&
+        g_factories == factories_before, "expanded fields bypassed exact SDK fingerprint");
+    *parsed = pristine;
+    auto wrong_fields = extended_fields;
+    commands[0].fields = wrong_fields;
+    wrong_fields[4].reference_type = "CUnrecoveredQueueType";
+    const auto wrong_array_type = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(wrong_array_type.payload.find("constraint_plan_reference_generation_unresolved") != std::string::npos &&
+        g_factories == factories_before, "reference array guessed an object database");
+    wrong_fields = extended_fields;
+    wrong_fields[5].width = 8U;
+    const auto wrong_date_width = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(wrong_date_width.payload.find("constraint_plan_game_date_not_current_fixture_date") != std::string::npos &&
+        g_factories == factories_before, "game date ignored SDK field width");
+    const std::array<std::int64_t, 1> date_domain{{12344}};
+    wrong_fields = extended_fields; wrong_fields[5].scalar_candidates = date_domain;
+    const auto date_outside_domain = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(date_outside_domain.payload.find("constraint_plan_game_date_not_current_fixture_date") != std::string::npos &&
+        g_factories == factories_before, "game date bypassed recovered scalar domain");
+    wrong_fields = extended_fields; wrong_fields[2].writable = false;
+    const auto read_only_text = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(read_only_text.payload.find("constraint_plan_field_or_type_mismatch") != std::string::npos &&
+        g_factories == factories_before, "read-only text reached construction");
+    commands[0].fields = extended_fields;
+    sdk.native_text_values = {};
+    const int validators_before = g_validators;
+    const auto unresolved_text = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(unresolved_text.payload.find("native_text_value_lifecycle_unresolved") != std::string::npos &&
+        g_validators == validators_before && g_factories == g_deleting_dtors,
+        "unknown native text lifecycle was called or leaked its command");
+    sdk.native_text_values = text_types;
+    profile.core.post_command_to_session = reinterpret_cast<std::uintptr_t>(&TestPost);
+    bool post = false;
+    int transfers = 0;
+    const int posts_before = g_research_posts;
+    expanded_options.transfer_validated = [&](NativeCommandBuilder& builder, std::uint32_t country,
+                                              std::string_view identity, std::string& transfer_error) {
+      ++transfers;
+      ok &= Expect(builder.evidence_identity() == reinterpret_cast<std::uintptr_t>(g_last_allocation) &&
+          country == kCountry && identity == pristine.identity && g_populated_text == complex_text &&
+          Extra(g_last_allocation).refs.data[1] == kOtherQueue,
+          "transfer received a different command or different populated values");
+      if (!post) {
+        transfer_error = "research_candidate_approved_not_posted";
+        return false;
+      }
+      game.PostCommand(builder.ReleaseForSubmission());
+      return true;
+    };
+    const auto approved = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(approved.payload.find("\"status\":\"candidate_approved\"") != std::string::npos &&
+        transfers == 1 && g_research_posts == posts_before && g_factories == g_deleting_dtors,
+        "approval lane submitted or lost its validation-only ownership");
+    post = true;
+    const auto posted = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(posted.payload.find("\"post_invoked\":true") != std::string::npos &&
+        posted.payload.find("\"execution_verified\":false") != std::string::npos &&
+        posted.payload.find("\"destroyed\":false") != std::string::npos &&
+        transfers == 2 && g_research_posts == posts_before + 1 && g_factories == g_deleting_dtors,
+        "expanded Post lane diverged from shared Builder, leaked or claimed execution proof");
+    g_rule = false;
+    const auto invalid = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(invalid.payload.find("\"native_is_valid\":false") != std::string::npos && transfers == 2,
+        "invalid expanded candidate reached transfer");
+    g_rule = true; commands[0].context_free_validator = true;
+    const auto constant = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(constant.payload.find("research_context_free_validator_cannot_authorize_submission") != std::string::npos &&
+        constant.payload.find("\"validation_scope\":\"context_free_constant_only\"") != std::string::npos && transfers == 2,
+        "context-free constant was allowed to authorize transfer");
+    commands[0].context_free_validator = false;
+    g_change_date_on_validate = world.data();
+    const auto changed = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
+    ok &= Expect(changed.payload.find("constraint_plan_fixture_changed_during_validation") != std::string::npos &&
+        changed.payload.find("\"native_is_valid\":null") != std::string::npos && transfers == 2 &&
+        g_research_posts == posts_before + 1 && g_factories == g_deleting_dtors,
+        "fixture mutation reached transfer before shared validation invalidated it");
+    g_change_date_on_validate = nullptr; Put(world.data(), 8U, std::uint32_t{12345});
+    commands[0] = original; g_factory_size = original.size;
+    sdk.native_text_values = {}; g_extended_fields = false;
+    ok &= Expect(g_native_text_constructed == g_native_text_destroyed, "native text temporary ownership leaked");
+  }
   commands[0].flat_layout_complete = false;
   const int before = g_factories;
   g_bad_zone = true;
@@ -410,6 +1017,7 @@ int main(int argc, char** argv) {
   std::array<RecoveredDefinitionDatabase, 1> definitions{{{"CTechnology", reinterpret_cast<std::uintptr_t>(&tech_db_ptr),
       reinterpret_cast<std::uintptr_t>(&null_object), 0x50U, 0x5cU, 0x10U}}};
   sdk.definition_databases = definitions;
+  const auto building_metadata = commands[0];
   commands[0].name = "research"; commands[0].class_name = "CResearchTechnologyCommand";
   const auto candidate = ResolveNativeProducerCandidate(game, sdk, commands[0], kCountry, 0U);
   ok &= Expect(candidate.definition == &g_tech && candidate.definition_key == "tech_fixture" &&
@@ -426,5 +1034,40 @@ int main(int argc, char** argv) {
   ok &= Expect(owner_mismatch.reason == "technology_status_country_mismatch", "foreign country status accepted");
   ok &= Expect(g_children == g_child_dtors && g_deleting_dtors + 1 == g_factories,
       "producer tests leaked or double deleted a command outside the explicit quarantine");
+  commands[0] = building_metadata;
+  sdk.definition_databases = {};
+  profile.core.post_command_to_session = reinterpret_cast<std::uintptr_t>(&TestPost);
+  int transfers = 0;
+  const int final_posts_before = g_research_posts;
+  options.transfer_validated = [&](NativeCommandBuilder& builder, std::uint32_t country,
+                                   std::string_view identity, std::string&) {
+    ++transfers;
+    if (country != kCountry || identity.empty()) return false;
+    game.PostCommand(builder.ReleaseForSubmission());
+    return true;
+  };
+  const auto posted = ProbeRecoveredCommand(game, sdk, "building", options);
+  ok &= Expect(posted.payload.find("\"post_invoked\":true") != std::string::npos &&
+      posted.payload.find("\"submitted\":false") != std::string::npos &&
+      posted.payload.find("\"destroyed\":false") != std::string::npos && transfers == 1 && g_research_posts == final_posts_before + 1 &&
+      g_children == g_child_dtors && g_deleting_dtors + 1 == g_factories,
+      "shared native provider transfer leaked/double-destroyed or claimed unproven acceptance");
+  g_rule = false;
+  const auto no_post = ProbeRecoveredCommand(game, sdk, "building", options);
+  ok &= Expect(no_post.payload.find("\"post_invoked\":false") != std::string::npos &&
+      transfers == 1 && g_research_posts == final_posts_before + 1 && g_children == g_child_dtors,
+      "native IsValid=false reached the transfer callback");
+  const auto calls_before_roundtrip = g_factories;
+  options.serialization_roundtrip = true;
+  const auto no_roundtrip_post = ProbeRecoveredCommand(game, sdk, "building", options);
+  ok &= Expect(no_roundtrip_post.payload.find("serialization_probe_cannot_transfer_or_post") != std::string::npos &&
+      g_factories == calls_before_roundtrip && transfers == 1,
+      "serialization comparison entered a submitting invocation");
+  options.transfer_validated = {};
+  commands[0].lifecycle_probe_safe = false;
+  const auto no_roundtrip_lifecycle = ProbeRecoveredCommand(game, sdk, "building", options);
+  ok &= Expect(no_roundtrip_lifecycle.payload.find("serialization_probe_factory_lifecycle_unresolved") != std::string::npos &&
+      g_factories == calls_before_roundtrip,
+      "serialization comparison bypassed an unresolved Factory lifecycle");
   return ok ? 0 : 1;
 }

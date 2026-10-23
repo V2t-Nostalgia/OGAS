@@ -33,6 +33,7 @@ class VerificationState(StrEnum):
     """Evidence level currently attached to an action implementation."""
 
     LIVE_VERIFIED = "live_verified"
+    NATIVE_VALID = "native_valid"
     BUILD_VALIDATION_PENDING = "build_validation_pending"
     PAIRED_CAPTURE = "paired_capture"
 
@@ -240,6 +241,15 @@ class CreateFleetTemplateTarget(SemanticTarget):
     pass
 
 
+class OwnedFleetTemplateTarget(SemanticTarget):
+    fleet_template_id: int = Field(ge=0, lt=0xFFFFFFFF)
+
+
+class SystemRestrictionTarget(SemanticTarget):
+    system_id: int = Field(ge=0, lt=0xFFFFFFFF)
+    restricted: bool
+
+
 class FleetTemplateShipTarget(SemanticTarget):
     fleet_template_id: int = Field(ge=0)
     design_id: int = Field(ge=0)
@@ -314,6 +324,8 @@ class ActionSpec(FrozenContract):
         states = {item.verification_state for item in self.backend_verification}
         if VerificationState.LIVE_VERIFIED in states:
             aggregate = VerificationState.LIVE_VERIFIED
+        elif VerificationState.NATIVE_VALID in states:
+            aggregate = VerificationState.NATIVE_VALID
         elif VerificationState.BUILD_VALIDATION_PENDING in states:
             aggregate = VerificationState.BUILD_VALIDATION_PENDING
         else:
@@ -657,6 +669,30 @@ BUILTIN_ACTION_SPECS: tuple[ActionSpec, ...] = (
         CreateFleetTemplateTarget,
         ActionRisk.STATE_CHANGE_REQUIRES_FRESH_SAVE,
         VerificationState.PAIRED_CAPTURE,
+    ),
+    _spec(
+        "copy_fleet_template",
+        OwnedFleetTemplateTarget,
+        ActionRisk.STATE_CHANGE_REQUIRES_FRESH_SAVE,
+        VerificationState.BUILD_VALIDATION_PENDING,
+        supported_backends=(BackendId.NATIVE_RUNTIME,),
+        migration_note="Empty, currently owned templates only; activation requires exact-build native evidence.",
+    ),
+    _spec(
+        "destroy_fleet_template",
+        OwnedFleetTemplateTarget,
+        ActionRisk.DESTRUCTIVE_STATE_CHANGE,
+        VerificationState.BUILD_VALIDATION_PENDING,
+        supported_backends=(BackendId.NATIVE_RUNTIME,),
+        migration_note="Empty, currently owned templates only; logical retirement is not physical deallocation.",
+    ),
+    _spec(
+        "set_system_restriction",
+        SystemRestrictionTarget,
+        ActionRisk.STATE_CHANGE,
+        VerificationState.BUILD_VALIDATION_PENDING,
+        supported_backends=(BackendId.NATIVE_RUNTIME,),
+        migration_note="Current native system references and explicit desired membership; not a blind toggle.",
     ),
     _spec(
         "add_fleet_template_ship",

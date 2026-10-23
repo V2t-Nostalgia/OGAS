@@ -294,7 +294,7 @@ bool NativeCommandBuilder::SetText(
     std::string_view name, std::string_view value, std::string& error) {
   const auto* field = FindField(name, error);
   if (field == nullptr) return false;
-  if (value.size() > 512U || value.find('\0') != std::string_view::npos) {
+  if (value.size() > kMaximumTextBytes || value.find('\0') != std::string_view::npos) {
     error = "native_text_value_invalid";
     return false;
   }
@@ -314,6 +314,9 @@ bool NativeCommandBuilder::SetText(
     }
     std::vector<unsigned char> temporary(type->size);
     const std::string text(value);
+    // Native assignment can mutate and then throw. Never retain an earlier
+    // IsValid result across a mutation attempt, including failed attempts.
+    native_validated_ = false;
     game_.FunctionAt<void (*)(void*, const char*, bool)>(type->construct_text_rva)(temporary.data(), text.c_str(), true);
     try {
       game_.FunctionAt<void (*)(void*, void*)>(type->move_assign_rva)(
@@ -328,12 +331,12 @@ bool NativeCommandBuilder::SetText(
   }
   if (field->storage_kind != "string" || field->native_type != "CString" ||
       field->width != game_.profile().c_string.object_size || field->assignment_rva == 0U ||
-      !game_.IsTextPointer(reinterpret_cast<const void*>(game_.Address(field->assignment_rva))) ||
-      value.size() > 512U || value.find('\0') != std::string_view::npos) {
+      !game_.IsTextPointer(reinterpret_cast<const void*>(game_.Address(field->assignment_rva)))) {
     error = "native_string_assignment_unavailable_or_invalid";
     return false;
   }
   const std::string terminated(value);
+  native_validated_ = false;
   game_.FunctionAt<void (*)(void*, const char*)>(field->assignment_rva)(
       static_cast<unsigned char*>(command_) + field->offset, terminated.c_str());
   native_validated_ = false;
@@ -464,7 +467,7 @@ bool NativeCommandBuilder::SetReferenceList(
   const auto* field = FindField(name, error);
   if (field == nullptr) return false;
   if (field->storage_kind != "reference_array" || field->reference_type != type ||
-      field->width != 24U || field->assignment_rva == 0U || ids.empty() || ids.size() > 16U ||
+      field->width != 24U || field->assignment_rva == 0U || ids.empty() || ids.size() > kMaximumReferenceCount ||
       !game_.IsTextPointer(reinterpret_cast<const void*>(game_.Address(field->assignment_rva)))) {
     error = "recovered_reference_array_type_or_assignment_mismatch";
     return false;
@@ -474,6 +477,7 @@ bool NativeCommandBuilder::SetReferenceList(
     error = "native_array_not_empty";
     return false;
   }
+  native_validated_ = false;
   for (std::size_t i = 0; i < ids.size(); ++i) {
     void* reference = game_.FunctionAt<void* (*)(void*, int)>(field->assignment_rva)(array, static_cast<int>(i));
     const auto* data = Read<const unsigned char*>(array, 8U);
@@ -489,10 +493,12 @@ bool NativeCommandBuilder::SetReferenceList(
 }
 
 bool NativeCommandBuilder::IsValid(std::string* reason) {
+  native_validated_ = false;
   NativeReason text(game_, reason != nullptr);
-  native_validated_ = command_ != nullptr &&
+  const bool valid = command_ != nullptr &&
       game_.FunctionAt<IsValidFn>(metadata_.is_valid_rva)(command_, reason != nullptr ? text.get() : nullptr);
   if (reason != nullptr) *reason = text.text();
+  native_validated_ = valid;
   return native_validated_;
 }
 

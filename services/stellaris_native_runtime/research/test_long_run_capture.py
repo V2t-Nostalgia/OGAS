@@ -35,6 +35,14 @@ def write_jsonl(path: Path, values: list[dict[str, object]]) -> None:
 
 
 class SegmentArchiverTests(unittest.TestCase):
+    def test_current_build_does_not_inherit_old_ai_caller_attribution(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = CaptureCatalog(Path(directory) / "catalog.json")
+            catalog.observe("commands", {"schema":"iag.stellaris.command_probe.v4",
+                "kind":"command", "command_type":"CFixtureCommand", "phase":"session_post",
+                "first_seen_stack":["stellaris+0x238ebc5"]})
+            self.assertFalse(catalog.data["command_types"]["CFixtureCommand"]["ai_origin_observed"])
+
     def test_layout_signature_tracks_structure_not_parameter_bytes(self) -> None:
         first = layout_signature(
             {

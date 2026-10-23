@@ -8,6 +8,7 @@
 #include <new>
 
 #include "iag_native_runtime/command_builder.h"
+#include "iag_native_runtime/research_session.h"
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/sdk_probe.h"
 
@@ -61,12 +62,17 @@ int g_posted = 0;
 bool g_allow_valid = true;
 bool g_throw_validator = false;
 bool g_reason_enabled = false;
+bool g_throw_text_assign = false;
+bool g_throw_text_move = false;
+bool g_throw_text_size = false;
+int g_fail_reference_index = -1;
 std::uint32_t g_validated_country = UINT32_MAX;
 std::uint32_t g_validated_scoped_id = UINT32_MAX;
 
 void* InsertReference(void* object, int index) {
   auto& array = *static_cast<NativeRefArray*>(object);
   if (index != array.count || index < 0 || index >= 16) return nullptr;
+  if (index == g_fail_reference_index) return nullptr;
   auto* replacement = new std::uint32_t[static_cast<std::size_t>(index + 2)];
   for (int i = 0; i < index; ++i) replacement[i] = array.data[i];
   delete[] array.data;
@@ -78,15 +84,22 @@ void* InsertReference(void* object, int index) {
 
 void TextConstruct(void* value, const char* text) { new (value) std::string(text); }
 void TextDestroy(void* value) { static_cast<std::string*>(value)->~basic_string(); }
-void TextAssign(void* value, const char* text) { *static_cast<std::string*>(value) = text; }
+void TextAssign(void* value, const char* text) {
+  *static_cast<std::string*>(value) = text;
+  if (g_throw_text_assign) throw std::runtime_error("fixture mutated CString then threw");
+}
 void TextValueConstruct(void* value, const char* text, bool literal) {
   new (value) std::string(literal ? text : "wrong literal flag");
 }
 void TextValueMove(void* value, void* from) {
   *static_cast<std::string*>(value) = std::move(*static_cast<std::string*>(from));
+  if (g_throw_text_move) throw std::runtime_error("fixture moved native text then threw");
 }
 const char* TextData(const void* value) { return static_cast<const std::string*>(value)->data(); }
-int TextSize(const void* value) { return static_cast<int>(static_cast<const std::string*>(value)->size()); }
+int TextSize(const void* value) {
+  if (g_throw_text_size) throw std::runtime_error("fixture reason accessor threw");
+  return static_cast<int>(static_cast<const std::string*>(value)->size());
+}
 
 void* MakeCommand() {
   ++g_constructed;
@@ -309,6 +322,9 @@ int main() {
                "automatic database-backed probe did not validate");
   ok &= Expect(valid_report.payload.find("\"run_game_update\":false") != std::string::npos,
                "paused probe did not retain scheduler evidence");
+  ok &= Expect(valid_report.payload.find("\"producer_relationship_proven\":false") != std::string::npos &&
+                   valid_report.payload.find("\"validation_scope\":\"native_predicate_for_exact_candidate\"") != std::string::npos,
+               "legacy independent-pool IsValid was confused with producer relationship proof");
   g_allow_valid = false;
   const auto invalid_report = ProbeRecoveredCommand(game, sdk, "hire_leader", automatic);
   ok &= Expect(invalid_report.payload.find("\"status\":\"native_invalid\"") != std::string::npos,
@@ -611,5 +627,82 @@ int main() {
   ok &= Expect(g_destroyed == g_constructed && g_posted == 1 &&
                    g_validated == before_coordinate_validations,
                "coordinate construction test submitted, validated or leaked a command");
+  const int research_factories_before = g_constructed;
+  RecoveredProbeOptions forbidden_transfer;
+  forbidden_transfer.transfer_validated = [](NativeCommandBuilder&, std::uint32_t, std::string_view, std::string&) -> bool {
+    throw std::runtime_error("unreviewed mapping reached transfer callback");
+  };
+  const auto forbidden = ProbeRecoveredCommand(game, sdk, "hire_leader", forbidden_transfer);
+  ok &= Expect(forbidden.payload.find("research_submission_requires_reviewed_native_provider") != std::string::npos &&
+      g_constructed == research_factories_before && g_posted == 1,
+      "legacy independent-pool probe gained submission capability");
+  ResearchSession research;
+  const auto denied = research.Control(game, sdk, "bind", 7U, 123U, 1U, 1U, 1U, std::string(64U, 'a'));
+  ok &= Expect(denied.outcome == "rejected" && g_constructed == research_factories_before && g_posted == 1,
+      "unverified build reached research session functions or a post");
+  // A previous IsValid cannot survive a partial native mutation or exception.
+  // These fixture functions deliberately mutate first, so checking only a
+  // successful setter return would leave a stale submission authorization.
+  std::array<RecoveredField, 4> mutation_fields{{fields[0], fields[1], complex_fields[0], complex_fields[1]}};
+  commands[0].fields = mutation_fields;
+  const auto validated_builder = [&]() {
+    auto builder = NativeCommandBuilder::Create(game, sdk, "hire_leader", error);
+    if (!builder || !builder->SetObjectId("country", "CCountry", 7U, error) ||
+        !builder->SetObjectId("leader", "CLeader", 42U, error) || !builder->IsValid()) {
+      throw std::runtime_error("mutation test could not establish initial validation");
+    }
+    return builder;
+  };
+  {
+    auto builder = validated_builder();
+    g_throw_text_assign = true;
+    bool threw = false;
+    try { (void)builder->SetText("name", "changed", error); }
+    catch (const std::runtime_error&) { threw = true; }
+    g_throw_text_assign = false;
+    ok &= Expect(threw && g_last_command->text == "changed" && builder->ReleaseForSubmission() == nullptr,
+        "throwing CString assignment retained previous native validation");
+  }
+  mutation_fields[3] = native_value_fields[1];
+  {
+    auto builder = validated_builder();
+    g_throw_text_move = true;
+    bool threw = false;
+    try { (void)builder->SetText("name", std::string(200U, 'm'), error); }
+    catch (const std::runtime_error&) { threw = true; }
+    g_throw_text_move = false;
+    ok &= Expect(threw && g_last_command->text.size() == 200U && builder->ReleaseForSubmission() == nullptr,
+        "throwing native text move retained previous validation");
+  }
+  {
+    auto builder = validated_builder();
+    g_fail_reference_index = 1;
+    const std::array<std::uint32_t, 2> refs{{0x03000001U, 0x05000002U}};
+    ok &= Expect(!builder->SetReferenceList("ships", "CShip", refs, error) &&
+        g_last_command->refs.count == 1 && builder->ReleaseForSubmission() == nullptr,
+        "partially populated array retained previous native validation");
+    g_fail_reference_index = -1;
+  }
+  {
+    auto builder = validated_builder();
+    g_throw_validator = true;
+    bool threw = false;
+    try { (void)builder->IsValid(); } catch (const std::runtime_error&) { threw = true; }
+    g_throw_validator = false;
+    ok &= Expect(threw && builder->ReleaseForSubmission() == nullptr,
+        "throwing revalidation retained previous native validation");
+  }
+  {
+    auto builder = validated_builder();
+    g_throw_text_size = true;
+    bool threw = false;
+    std::string reason;
+    try { (void)builder->IsValid(&reason); } catch (const std::runtime_error&) { threw = true; }
+    g_throw_text_size = false;
+    ok &= Expect(threw && builder->ReleaseForSubmission() == nullptr,
+        "throwing native reason accessor retained a partially completed validation");
+  }
+  ok &= Expect(g_destroyed == g_constructed && g_posted == 1,
+      "failed native mutation leaked, double-deleted or submitted its command");
   return ok ? 0 : 1;
 }

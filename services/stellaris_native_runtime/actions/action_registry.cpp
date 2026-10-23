@@ -7,6 +7,8 @@
 #include <utility>
 
 #include "iag_native_runtime/version_profile.h"
+#include "iag_native_runtime/sdk_metadata.h"
+#include "iag_native_runtime/command_producers.h"
 
 namespace iag::native_runtime {
 namespace {
@@ -201,7 +203,7 @@ bool ValidateActionDescriptors(std::string& error_detail) {
   return true;
 }
 
-std::string BuildToolManifestJson(const BuildProfile& profile) {
+std::string BuildToolManifestJson(const BuildProfile& profile, const RecoveredSdk* recovered_sdk) {
   std::ostringstream output;
   output << "{\"schema_version\":\"iag.native_tool_manifest.v1\","
          << "\"platform\":\"" << JsonEscape(profile.platform_id) << "\","
@@ -260,7 +262,32 @@ std::string BuildToolManifestJson(const BuildProfile& profile) {
     }
     output << "]}";
   }
-  output << "]}";
+  output << ']';
+  // This advertises the existing shared Builder lane, not 351 executable
+  // Actions. Broker registration still requires candidate-bound evidence.
+  if (recovered_sdk != nullptr && recovered_sdk->build_id == profile.build_id &&
+      recovered_sdk->metadata_fingerprint.size() == 64U) {
+    const bool object_actor = profile.platform_id == std::string_view{"linux-x86_64"} &&
+        profile.build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} &&
+        profile.move_fleet.fleet_get_controller_ref != 0U;
+    output << ",\"recovered_capabilities\":{\"sdk_fingerprint\":\""
+           << JsonEscape(recovered_sdk->metadata_fingerprint)
+           << "\",\"command_count\":" << recovered_sdk->commands.size()
+           << ",\"validation_action\":\"validate_recovered_command\","
+           << "\"submission_action\":\"post_recovered_candidate\","
+           << "\"game_thread\":\"CGameIdler\",\"candidate_bound\":true,"
+           << "\"single_player_only\":true,\"actor_binding\":\""
+           << (object_actor ? "command_parameter_or_object_country" : "command_parameter")
+           << "\",\"object_country_types\":[";
+    if (object_actor) {
+      for (std::size_t i = 0U; i < kNativeObjectCountryTypes.size(); ++i) {
+        if (i) output << ',';
+        output << '"' << JsonEscape(kNativeObjectCountryTypes[i]) << '"';
+      }
+    }
+    output << "]}";
+  }
+  output << '}';
   return output.str();
 }
 

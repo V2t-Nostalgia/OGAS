@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "iag_native_runtime/action.h"
+#include "iag_native_runtime/sdk_metadata.h"
 #include "iag_native_runtime/version_profile.h"
 
 namespace {
@@ -527,6 +528,35 @@ int main(int argument_count, char** arguments) {
       FindActionDescriptor("unknown_action") == nullptr,
       "unknown action descriptor accepted");
   const std::string manifest = BuildToolManifestJson(profile);
+  const iag::native_runtime::RecoveredSdk sdk{
+      .platform = profile.platform_id,
+      .build_id = profile.build_id,
+      .binary_sha256 = "",
+      .commands = {},
+      .functions = {},
+      .globals = {},
+      .metadata_fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
+  const auto candidate_manifest = BuildToolManifestJson(profile, &sdk);
+  ok &= Expect(candidate_manifest.find("\"recovered_capabilities\"") != std::string::npos &&
+                   candidate_manifest.find("\"candidate_bound\":true") != std::string::npos &&
+                   candidate_manifest.find("\"submission_action\":\"post_recovered_candidate\"") != std::string::npos,
+               "shared SDK submission transport is not discoverable");
+  auto actor_profile = profile;
+  actor_profile.platform_id = "linux-x86_64";
+  actor_profile.build_id = "121ecb516cbc5f1d39917fbcc36620534384e2c2";
+  actor_profile.move_fleet.fleet_get_controller_ref = 0x2916560U;
+  auto actor_sdk = sdk;
+  actor_sdk.platform = actor_profile.platform_id;
+  actor_sdk.build_id = actor_profile.build_id;
+  const auto actor_manifest = BuildToolManifestJson(actor_profile, &actor_sdk);
+  ok &= Expect(actor_manifest.find("\"object_country_types\":[\"CFleet\",\"CShip\",\"CLeader\",\"CArmy\",\"CPopFaction\",\"CPlanet\",\"CColony\",\"CStarbase\"]") != std::string::npos,
+               "compiled object actor types not explicitly advertised");
+  actor_profile.build_id = "unreviewed";
+  actor_sdk.build_id = actor_profile.build_id;
+  ok &= Expect(BuildToolManifestJson(actor_profile, &actor_sdk).find("\"object_country_types\":[]") != std::string::npos,
+               "unreviewed build advertised object actor support");
+  ok &= Expect(manifest.find("\"recovered_capabilities\"") == std::string::npos,
+               "missing SDK must not advertise generic submission");
   ok &= Expect(
       manifest.find("\"application_id\":\"fleet_operations\"") !=
           std::string::npos,

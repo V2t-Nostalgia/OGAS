@@ -1,0 +1,1535 @@
+#!/usr/bin/env python3
+"""Bounded real-engine scenarios over the production capability Broker.
+
+No command constructors, registry or native queue live here. The loaded engine
+is reused; saves/progression only supply missing candidate preconditions.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+import sqlite3
+import sys
+import time
+from types import SimpleNamespace
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+import headless_experiment as headless
+from incremental_recovered_commands import write_new
+from phase2_capabilities import (
+    PhaseTwoCapabilityProvider,
+    ResearchNativeDomainProvider,
+    capability_broker,
+    dispatch_via_broker,
+    effect_already_satisfied,
+    has_effect_query,
+    ownership_and_snapshot,
+    register_candidate,
+)
+from phase2_operations import PhaseTwoOperator
+from phase2_research import check_process
+from phase2_operations import CaptureWindow
+from iag.stellaris.execution.action_registry import ActionRisk
+from iag.stellaris.execution.broker import CandidateIdentity, ExecutionAuthority, PreparedAction, SourceSnapshot
+from iag.stellaris.execution.native_capabilities import NativeCapabilityContext, NativeCapabilityStore, canonical
+from iag.stellaris.execution.native_runtime import NativeRuntimeClient
+from iag.stellaris.state.extract_game_state import construction_item_profile, load_gamestate, load_save_metadata
+from iag.stellaris.state.state_index import WorldStateIndex
+from iag.stellaris.state.research_profiles import RESEARCH_AREAS, extract_research_profile
+from iag.stellaris.state.planet_profiles import integer_list
+
+START = "research_technology_command"
+CANCEL = "cancel_research_technology_command"
+BUILD = "add_buildable_to_queue_command"
+
+
+def recoverable_watch_read_failure(error):
+    if isinstance(error, TimeoutError):
+        return True
+    detail = str(error)
+    return detail in {
+        "No current single-player research status: runtime_response_timeout",
+        "No current single-player research status: runtime_request_active",
+        "Headless step confirmation unavailable; no automatic step replay",
+    }
+
+
+class Measurements:
+    def __init__(self, output):
+        self.output, self.rows = output, []
+
+    @contextmanager
+    def stage(self, name, **labels):
+        start = time.perf_counter()
+        row = {"stage": name, **labels}
+        try:
+            yield row
+        except Exception as error:
+            row["error"] = type(error).__name__ + ": " + str(error)
+            raise
+        finally:
+            row["seconds"] = time.perf_counter() - start
+            self.rows.append(row)
+            with (self.output / "timings.jsonl").open("a") as stream:
+                stream.write(json.dumps(row) + "\n")
+
+
+class MeasuredClient(NativeRuntimeClient):
+    def __init__(self, endpoint, measurements):
+        super().__init__(endpoint, timeout_seconds=30)
+        self.measurements = measurements
+
+    def _request(self, **kwargs):
+        action = kwargs["action"]
+        stage = {"validate_recovered_command": "candidate_generation_and_native_validation",
+                 "submit_recovered_command": "session_post_with_native_revalidation",
+                 "research_session": "state_observation"}.get(action, "runtime_catalog")
+        with self.measurements.stage(stage, request_id=kwargs["request_id"]) as timing:
+            response = super()._request(**kwargs)
+            # Session tokens remain in the private context, not the trace.
+            value = response.model_dump(mode="json")
+            if response.target_echo.startswith("{"):
+                payload = json.loads(response.target_echo)
+                timing["native_us"] = {k: payload[k] for k in
+                    ("elapsed_us", "create_us", "populate_us", "validate_us", "destroy_us") if k in payload}
+            write_new(self.measurements.output / "responses" / (kwargs["request_id"] + ".json"), value)
+            return response
+
+
+class ScenarioPlanner:
+    """Only known, bounded legitimate prerequisites; no synthetic state."""
+    def __init__(self, steps=(30, 180, 180), saves=()):
+        self.steps, self.saves = list(steps), list(saves)
+
+    @staticmethod
+    def prerequisite(command, reason):
+        return START if command == CANCEL and reason == "no_country_research_candidate" else None
+
+    def next_scenario(self):
+        if self.steps:
+            return "advance", self.steps.pop(0)
+        if self.saves:
+            return "load", self.saves.pop(0)
+        return None
+
+
+class Engine:
+    def __init__(self, run, output, metrics):
+        self.run, self.output, self.metrics = Path(run), output, metrics
+        self.reload_count = 0
+        self.refresh()
+
+    def refresh(self):
+        self.manifest = json.loads((self.run / "session.json").read_text())
+
+    def control(self, command, timeout=60):
+        with self.metrics.stage("headless_control", command=command) as row:
+            with redirect_stdout(io.StringIO()):
+                receipt = headless.command(SimpleNamespace(run_dir=self.run, command=command, timeout=timeout))
+            row["reply"] = receipt["reply"]
+        return json.loads(receipt["reply"][3:]) if receipt["reply"].startswith("ok {") else receipt["reply"]
+
+    def ready(self):
+        deadline = time.monotonic() + 900
+        while time.monotonic() < deadline:
+            headless.check_process(self.manifest["game"])
+            try: log = (self.run / "headless.log").read_text(errors="replace")
+            except FileNotFoundError: log = ""  # exec precedes the preload constructor's log open.
+            if "view: in game" in log:
+                break
+            time.sleep(2)
+        else:
+            raise TimeoutError("Headless did not load within startup budget")
+        state = self.control("state", timeout=180)
+        if state.get("screen") != "game":
+            raise RuntimeError("Engine has not loaded a real world")
+        if not state["clock"]["paused"]:
+            self.control("key space"); self.control("tick 2")
+            state = self.control("state")
+        if not state["clock"]["paused"]:
+            raise RuntimeError("Native pause was not established")
+        return self.establish_galaxy_view(state)
+
+    def establish_galaxy_view(self, before):
+        """Avoid the observed system-view RenderShip loop without native patches."""
+        if before.get("view") == "galaxy":
+            return before
+        if not str(before.get("view", "")).startswith("system ") or not before["clock"]["paused"]:
+            raise RuntimeError("Headless render-view setup requires a known frozen game view")
+        directory = self.output/("render-view-"+uuid.uuid4().hex)
+        directory.mkdir()
+        write_new(directory/"started.json", {"before":before,"command":"view galaxy","game":self.manifest["game"]})
+        replies = [self.control("view galaxy")]
+        after = self.control("state")
+        observations = [after]
+        def frozen(state):
+            return (all(state.get(key)==before.get(key) for key in ("screen","days","date","ticks"))
+                    and state.get("clock")==before.get("clock"))
+        if frozen(after) and str(after.get("view", "")).startswith("system "):
+            # A restored native focus can immediately re-enter its system.
+            # Use the existing Headless camera input, never a guessed field write.
+            # This is one bounded visual setup, not a gameplay Post/Step retry.
+            inputs = after.get("input") or {}
+            if inputs.get("keys") or inputs.get("buttons"):
+                write_new(directory/"unconfirmed.json", {"after":after,"reason":"existing_input_held","automatic_retry":False})
+                raise RuntimeError("Headless render-view setup found existing held input")
+            replies.append(self.control("hold Right 2f"))
+            after = self.control("state")
+            observations.append(after)
+            if frozen(after) and not (after.get("input") or {}).get("keys") and not (after.get("input") or {}).get("buttons"):
+                replies.append(self.control("view galaxy"))
+                after = self.control("state")
+                observations.append(after)
+        if (after.get("view") != "galaxy" or after.get("days") != before.get("days")
+                or not frozen(after)):
+            write_new(directory/"unconfirmed.json", {"after":after,"observations":observations,
+                "replies":replies,"automatic_retry":False})
+            raise RuntimeError("Headless render-view change not confirmed without clock changes")
+        write_new(directory/"completed.json", {"after":after,"observations":observations,"replies":replies,
+            "simulation_steps":0,"runtime_replaced":False})
+        return after
+
+    def resources(self):
+        headless.check_process(self.manifest["game"])
+        values = Path(f"/proc/{self.manifest['game']['pid']}/stat").read_text().rsplit(")",1)[1].split()
+        return {"pid":self.manifest["game"]["pid"], "unix_time":time.time(),
+            "cpu_seconds":(int(values[11])+int(values[12]))/os.sysconf("SC_CLK_TCK"),
+            "rss_bytes":int(values[21])*os.sysconf("SC_PAGE_SIZE")}
+
+    def startup_timings(self):
+        markers = {}
+        for line in (self.run/"headless.log").read_text(errors="replace").splitlines():
+            match = re.match(r"\[headless\s+([0-9.]+)\] (.*)",line)
+            if not match: continue
+            elapsed,text = float(match[1]),match[2]
+            for name,pattern in (("main_menu","main menu after"),("load_enter","LaunchSave("),
+                ("load_return","LaunchSave returned"),("in_game","view: in game"),("first_state","state -> ok")):
+                if text.startswith(pattern): markers.setdefault(name,elapsed)
+        if "load_enter" in markers and "load_return" in markers:
+            markers["native_load_seconds"]=markers["load_return"]-markers["load_enter"]
+        return markers
+
+    def snapshot(self, label):
+        directory = self.run / "saves" / (label + "-" + uuid.uuid4().hex[:8])
+        directory.mkdir()
+        with self.metrics.stage("save_persistence", label=label):
+            self.control("save " + str(directory))
+            files = list(directory.glob("*.sav"))
+            if len(files) != 1:
+                raise RuntimeError("Native save reply did not produce one save")
+            meta = load_save_metadata(files[0])
+            record = {"path": str(files[0]), "sha256": headless.sha256(files[0]), "metadata": meta}
+            write_new(directory / "snapshot.json", record)
+        return files[0]
+
+    def advance(self, days, *, persist=True):
+        before = self.control("state")
+        intent = self.output/("step-"+uuid.uuid4().hex)
+        intent.mkdir()
+        write_new(intent/"started.json", {"before":before,"days":days,"process":self.manifest["game"],
+            "step_retries_allowed":False})
+        step_error = None
+        try:
+            with self.metrics.stage("scenario_preparation", days=days):
+                self.control("step " + str(days), timeout=180)
+        except (TimeoutError, OSError, RuntimeError) as error:
+            step_error = type(error).__name__+": "+str(error)
+        observations = []
+        after = None
+        # Only read-only confirmation is retried. A lost step reply is not
+        # evidence that the side effect did not happen.
+        for _ in range(3):
+            try:
+                after = self.control("state",timeout=15)
+                observations.append({"state":after})
+                break
+            except (TimeoutError, OSError, RuntimeError) as error:
+                observations.append({"error":type(error).__name__+": "+str(error)})
+        if after is None or after["days"]-before["days"] != days or not after["clock"]["paused"]:
+            write_new(intent/"uncertain.json", {"step_error":step_error,"observations":observations,
+                "classification":"runtime_unresponsive" if after is None else
+                    "step_not_observed_no_retry" if after["days"]==before["days"] else "unexpected_progress",
+                "step_replayed":False})
+            raise RuntimeError("Headless step confirmation unavailable; no automatic step replay")
+        write_new(intent/"completed.json", {"after":after,"step_error":step_error,
+            "confirmation_recovered":step_error is not None or len(observations)>1,
+            "observations":observations,"step_replayed":False})
+        if persist:
+            self.snapshot("after-" + str(days))
+        return {"before":before, "after":after,"journal":str(intent),
+                "confirmation_recovered":step_error is not None or len(observations)>1}
+
+    def reload(self, save, *, continuation_sha256=None):
+        """Pinned upstream supports one load/run. Restart only for an alternate save."""
+        try: headless.check_process(self.manifest["game"])
+        except FileNotFoundError: pass  # Resume a transition that already stopped its owned PID.
+        libraries = {Path(p).name: Path(p) for p in self.manifest["libraries"]}
+        self.reload_count += 1
+        next_run = self.run.parent / (self.run.name + "-s" + str(self.reload_count))
+        with self.metrics.stage("scenario_load_and_startup", save=str(save)):
+            headless.stop(SimpleNamespace(run_dir=self.run))
+            # Wait only for the exact prior game to exit before another allocation.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                try: headless.check_process(self.manifest["game"])
+                except FileNotFoundError: break
+                time.sleep(.2)
+            else:
+                if continuation_sha256 is None or headless.sha256(Path(save)) != continuation_sha256:
+                    raise RuntimeError("Old owned engine has not exited; no verified continuation for escalation")
+                # Only unattended recovery from an exact persisted checkpoint
+                # may retire an unresponsive owned experiment after SIGTERM.
+                # Ordinary scenario reloads never acquire this permission.
+                headless.check_process(self.manifest["game"])
+                write_new(self.output/("unresponsive-retirement-"+uuid.uuid4().hex+".json"), {
+                    "game":self.manifest["game"],"save":str(save),"sha256":continuation_sha256,
+                    "sigterm_wait_seconds":30,"signal":"SIGKILL","unsaved_progress_restored":False})
+                os.kill(self.manifest["game"]["pid"],signal.SIGKILL)
+                deadline = time.monotonic()+15
+                while time.monotonic()<deadline:
+                    try:headless.check_process(self.manifest["game"])
+                    except FileNotFoundError:break
+                    time.sleep(.2)
+                else:raise RuntimeError("Exact unresponsive experiment still present; no replacement")
+            # A terminated game's established control connections can outlive
+            # its PID. A new isolated scenario does not require the old port.
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                next_port = listener.getsockname()[1]
+            with redirect_stdout(io.StringIO()):
+                headless.start(SimpleNamespace(game=Path(self.manifest["game"]["exe"]).parent,
+                    headless_library=libraries["headless.so"], runtime_library=libraries["ogas.so"],
+                    probe_library=libraries["command-probe.so"], save=Path(save), run_dir=next_run,
+                    port=next_port, timeout=14400))
+            self.run = next_run; self.refresh(); self.ready()
+
+
+def building_effect(before, after, target):
+    previous = {row["item_id"] for row in before["items"]}
+    added = [row for row in after["items"] if row["item_id"] not in previous]
+    return len(added) == 1 and all(str(added[0].get(k)) == str(target[k])
+        for k in ("colony_id", "zone_id", "building_id")) and added[0]["queued"]
+
+
+class MeasuredCaptureWindow(CaptureWindow):
+    def __init__(self, log, world, metrics):
+        super().__init__(log, world)
+        self.metrics = metrics
+
+    def finish(self, *args, **kwargs):
+        with self.metrics.stage("execution_dispatch_observation"):
+            return super().finish(*args, **kwargs)
+
+
+class HeadlessDayOperator(PhaseTwoOperator):
+    """An owned launch's exact frozen clock, not an override of user pauses."""
+    def __init__(self, validator, output):
+        super().__init__(validator.client, validator.context, validator.sdk, output)
+        self.validator = validator
+
+    def owns_frozen_fixture(self, state):
+        validator = self.validator
+        if not getattr(validator.args, "launch_game", None):
+            return False
+        check_process(self.context)
+        manifest = validator.engine.manifest
+        if (manifest["game"]["pid"] != self.context["pid"]
+                or str(manifest["game"]["start_ticks"]) != str(self.context["start_ticks"])
+                or state.get("world_identity") != self.context["world_identity"]
+                or state.get("instance_id") != self.context["instance_id"]
+                or state.get("single_player") is not True or state.get("paused") is not True):
+            return False
+        clock = validator.engine.control("state")
+        return clock.get("screen") == "game" and clock["clock"]["paused"] is True
+
+
+class Validator:
+    def __init__(self, args):
+        checkpoint = getattr(args, "discovery_checkpoint", None)
+        history = getattr(args, "frontier_history", None)
+        if checkpoint and history:
+            raise ValueError("Full discovery checkpoint and search-only history are mutually exclusive")
+        from headless_frontier import read_search_history
+        self.search_history = read_search_history(history) if history else None
+        self.args = args
+        self.output = args.output.resolve(); self.output.mkdir(parents=True, exist_ok=False, mode=0o700)
+        self.metrics = Measurements(self.output)
+        self.engine = Engine(args.run_dir, self.output, self.metrics)
+        self.sdk = json.loads(args.sdk.read_text())
+        self.log = self.engine.run / "commands.jsonl"
+        self.planner = ScenarioPlanner(args.step_days, args.scenario_save)
+        self.results, self.gaps, self.areas = [], [], {}
+        self.discovery_state = {"sdk_position":0,"source_offsets":{},"attempts":{}}
+        self.frontier = None
+        if args.restore_save:
+            if args.session: raise ValueError("A new loaded world requires a new runtime session")
+            self.engine.reload(args.restore_save)
+            self.log = self.engine.run / "commands.jsonl"
+        self.engine.ready()
+        self.knowledge = None
+        if getattr(args, "rule_knowledge", None):
+            self.load_rule_knowledge()
+        self.resources_before = self.engine.resources()
+        self.bind(json.loads(args.session.read_text()) if args.session else None)
+        if checkpoint:
+            prior = json.loads(checkpoint.read_text())
+            if (prior["process_id"] != self.context["pid"]
+                    or prior["world_identity"] != self.context["world_identity"]
+                    or prior["instance_id"] != self.context["instance_id"]
+                    or prior["sdk_fingerprint"] != self.catalog.sdk_fingerprint):
+                raise ValueError("Discovery checkpoint belongs to another engine")
+            self.discovery_state = prior["discovery"]
+
+    def load_rule_knowledge(self):
+        from script_candidates.knowledge import RuleKnowledge
+        manifest = self.engine.manifest
+        declared = manifest["environment"].get("HEADLESS_DLCS", "").split(";")
+        declared = [name for name in declared if name]
+        observed = [match[1] for line in (self.engine.run/"headless.log").read_text().splitlines()
+                    if (match := re.match(r"^\[headless\s+[0-9.]+\] DLC on  (.+)$", line))]
+        config = self.engine.run/"home/.local/share/Paradox Interactive/Stellaris/dlc_load.json"
+        if sorted(observed) != sorted(declared) or config.exists():
+            raise ValueError("Effective content requires a confirmed launcher/DLC/Mod context")
+        context = {"confirmed":True, "enabled_dlcs":sorted(declared), "mods":[]}
+        self.knowledge = RuleKnowledge.load(self.args.rule_knowledge, self.sdk,
+            binary_sha256=manifest["game_sha256"], load_context=context,
+            content_roots=(Path(manifest["game"]["exe"]).parent,))
+        write_new(self.output/"rule-knowledge.json", {
+            "source":str(self.args.rule_knowledge), "sha256":headless.sha256(self.args.rule_knowledge),
+            "effective_content":context, "commands":len(self.knowledge.document["commands"]),
+            "content_fingerprint":self.knowledge.content.fingerprint})
+
+    def probe(self, name, index=0):
+        return self.client.validate_recovered_command(request_id="probe-" + uuid.uuid4().hex,
+            command_name=name, country_id=self.args.country, candidate_index=index, candidate_source="native_domain")
+
+    def bind(self, context=None):
+        self.client = MeasuredClient(self.engine.run / "runtime.sock", self.metrics)
+        self.catalog = self.client.describe_recovered_commands(request_id="catalog-" + uuid.uuid4().hex)
+        sample = self.probe(START)
+        self.context = context or {"pid": self.engine.manifest["game"]["pid"],
+            "start_ticks": str(self.engine.manifest["game"]["start_ticks"]),
+            "executable": self.engine.manifest["game"]["exe"], "country_id": self.args.country,
+            "world_identity": sample.world_identity, "instance_id": self.catalog.instance_id,
+            "game_date": sample.game_date_before, "token": secrets.token_hex(32)}
+        if self.context["pid"] != self.catalog.process_id or self.context["world_identity"] != sample.world_identity:
+            raise ValueError("Session context does not belong to this Headless PID/world")
+        if (str(self.context["start_ticks"]) != str(self.engine.manifest["game"]["start_ticks"])
+                or self.context["instance_id"] != self.catalog.instance_id):
+            raise ValueError("Session process lifetime or runtime instance changed")
+        self.context["game_date"] = sample.game_date_before
+        self.context.update(binary_sha256=self.engine.manifest["game_sha256"],
+                            sdk_fingerprint=self.catalog.sdk_fingerprint,
+                            endpoint=str(self.engine.run / "runtime.sock"),
+                            command_log=str(self.log),
+                            control_lock_path=str(self.engine.run / "research-control.lock"),
+                            save_root=str(self.engine.run / "saves"))
+        if (getattr(self.args, "generic_rounds", 0) or getattr(self.args, "catalog_rounds", 0)
+                or getattr(self.args, "mode", "discover") == "playable"):
+            # Yama permits an ancestor to read its own descendant. Fail before
+            # binding a grant if the caller launched this engine separately.
+            descriptor = os.open(Path(f"/proc/{self.context['pid']}/mem"), os.O_RDONLY)
+            os.close(descriptor)
+        if context is None: self.status("bind")
+        else: self.status()
+        # Persist the grant before any save/provider initialization can fail.
+        # A bound Runtime cannot be rebound, and its token must not be lost.
+        self.session_path = self.output / ("session-" + uuid.uuid4().hex + ".json")
+        write_new(self.session_path, self.context)
+        baseline = self.engine.snapshot("scenario-baseline")
+        research = extract_research_profile(load_gamestate(baseline), self.args.country)
+        for area, details in research["fields"].items():
+            for technology in details["legal_candidate_ids"]:
+                self.areas[technology] = area
+            if details["current"]:
+                self.areas[details["current"]["technology_id"]] = area
+        self.configure_store()
+
+        if not getattr(self.args,"no_human_ai",False):
+            self.ensure_human_ai()
+
+    def ensure_human_ai(self):
+        """The existing console producer, never direct Execute or a raw write."""
+        from phase2_state import ReadOnlyWorld
+        directory = self.output/("human-ai-"+uuid.uuid4().hex)
+        directory.mkdir(mode=0o700)
+        try:
+            world = getattr(self.provider,"world",None) or ReadOnlyWorld(self.context,self.sdk)
+            before = world.human_ai_state()
+        except (ValueError,RuntimeError,OSError) as error:
+            write_new(directory/"unconfirmed.json",{"error":str(error),"native_write_attempted":False})
+            self.gaps.append({"reason":"human_ai_state_unavailable","detail":str(error)})
+            return
+        write_new(directory/"before.json",before)
+        if before["enabled"]:
+            write_new(directory/"result.json",{"enabled_verified":True,"changed":False,"state":before})
+            return
+        intent = self.engine.run/"human-ai-activation.json"
+        if intent.exists():
+            self.gaps.append({"reason":"existing_human_ai_intent_unconfirmed_no_replay","intent":str(intent)})
+            return
+        operator = PhaseTwoOperator(self.client,self.context,self.sdk,directory/"control")
+        try:
+            state = self.engine.control("state")
+            if not state["clock"]["paused"]:
+                raise RuntimeError("Human AI setup requires a frozen dedicated Headless fixture")
+            write_new(directory/"started.json",{"command":"console ToggleHumanAI","before":before,
+                "world":self.context["world_identity"],"date":self.context["game_date"],
+                "uncertain_outcome_replay_allowed":False})
+            write_new(intent,{"evidence":str(directory),"world":self.context["world_identity"],
+                              "automatic_replay":False})
+            reply = self.engine.control("console ToggleHumanAI")
+            write_new(directory/"completed.json",{"reply":reply})
+            self.engine.control("tick 2")
+            after = world.human_ai_state()
+            write_new(directory/"result.json",{"enabled_verified":after["enabled"],"changed":True,"state":after,
+                "behavior_verified":False})
+            if not after["enabled"]:
+                self.gaps.append({"reason":"human_ai_console_not_yet_effective_no_automatic_toggle_retry"})
+        except (ValueError,RuntimeError,OSError) as error:
+            write_new(directory/"unconfirmed.json",{"error":str(error),"automatic_toggle_retry":False})
+            self.gaps.append({"reason":"human_ai_setup_unconfirmed","detail":str(error)})
+        finally:
+            operator.close()
+
+    def configure_store(self):
+        context = NativeCapabilityContext(build_id=self.catalog.build_id, sdk_fingerprint=self.catalog.sdk_fingerprint,
+            process_id=self.context["pid"], process_start_ticks=str(self.context["start_ticks"]),
+            world_identity=self.context["world_identity"], instance_id=self.context["instance_id"],
+            country_id=self.args.country)
+        # All invocations against this PID share durable unknown-outcome truth.
+        # Changing an output/report directory must never create a replay lane.
+        ledger = getattr(self.args, "capability_ledger", None) or self.engine.run / "capabilities.sqlite"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        seed = getattr(self.args, "seed_ledger", None)
+        if seed is not None and not ledger.exists():
+            # Transfer generic contracts/evidence, never replay concrete refs or
+            # unresolved requests from the other process/world.
+            with sqlite3.connect(f"file:{seed.resolve()}?mode=ro", uri=True) as source:
+                with sqlite3.connect(ledger) as target:
+                    source.backup(target)
+            write_new(self.output / "seed-ledger.json", {"source":str(seed),
+                "sha256":headless.sha256(seed), "destination":str(ledger),
+                "concrete_candidates_replayed":False})
+        self.store = NativeCapabilityStore(ledger, context)
+        if self.store.pending():
+            self.gaps.append({"reason":"unresolved_effects_retained_validation_only",
+                              "request_ids":[p["request_id"] for p in self.store.pending()]})
+        self.domain_provider = ResearchNativeDomainProvider(self.client, self.store, operator=self,
+            token=self.context["token"], area_for=self.area_for,
+            effect_reader=self.effect_snapshot, effect_checker=self.effect_check)
+        self.provider = self.domain_provider
+        if (getattr(self.args, "generic_rounds", 0) or getattr(self.args, "catalog_rounds", 0)
+                or getattr(self.args, "mode", "discover") == "playable"):
+            self.provider = PhaseTwoCapabilityProvider(self.client, self.context, self.sdk,
+                self.store, self.output / "capability-operations")
+            self.provider.attach_native_domain(self.domain_provider)
+        self.broker = capability_broker(self.provider)
+
+    def status(self, operation="status"):
+        check_process(self.context)
+        response = self.client.research_session(request_id="state-" + uuid.uuid4().hex,
+            operation=operation, country_id=self.args.country, world_identity=self.context["world_identity"],
+            instance_id=self.context["instance_id"], game_date=self.context["game_date"], token=self.context["token"])
+        state = json.loads(response.target_echo)
+        if response.outcome != "confirmed" or state.get("authorized") is not True:
+            raise RuntimeError("Native session state rejected: " + response.detail)
+        return state
+
+    def area_for(self, technology, reason, state):
+        sources = []
+        if technology in self.areas:
+            sources.append({"area":self.areas[technology], "source":"bound_save_or_prior_observation"})
+        for area in set(re.findall(r"\b(engineering|physics|society)\b", reason)):
+            sources.append({"area":area, "source":"native_candidate_reason"})
+        # ResearchSession::ResearchState emits the native area's array index.
+        # New technologies can appear long after the initial save was indexed.
+        for row in state.get("research_state") or ():
+            if row.get("technology") != technology:
+                continue
+            index = row.get("area")
+            if type(index) is not int or not 0 <= index < len(RESEARCH_AREAS):
+                raise ValueError("Current native research area is unknown")
+            sources.append({"area":RESEARCH_AREAS[index], "source":"current_native_research_state",
+                            "native_area_index":index, "game_date":state.get("game_date")})
+        knowledge = getattr(self,"knowledge",None)
+        if knowledge is not None:
+            definition = knowledge.content.family("technology").get(technology)
+            if definition is not None:
+                area = definition.scalar("area")
+                if area not in RESEARCH_AREAS:
+                    raise ValueError("Verified technology definition has an ambiguous research area")
+                sources.append({"area":area, "source":"verified_effective_script_definition",
+                                "content_fingerprint":knowledge.content.fingerprint})
+        areas = {source["area"] for source in sources}
+        if not areas:
+            raise ValueError("No observed research area for technology")
+        if len(areas) != 1 or not areas <= set(RESEARCH_AREAS):
+            raise ValueError("Research area sources disagree")
+        area = next(iter(areas))
+        self.areas[technology] = area
+        if not hasattr(self,"area_evidence"):
+            self.area_evidence = {}
+        self.area_evidence[technology] = sources
+        return area
+
+    def effect_snapshot(self, candidate):
+        if candidate.command_name != BUILD:
+            with self.metrics.stage("effect_state_observation", command=candidate.command_name):
+                return self.status()
+        with self.metrics.stage("effect_state_observation", command=BUILD):
+            save = self.engine.snapshot("building-effect")
+            index = WorldStateIndex(load_gamestate(save))
+            queues = {qid: set(integer_list(block or "", "items")) for qid, block in index.construction_queues().items()}
+            items = []
+            for iid, block in index.construction_items().items():
+                row = construction_item_profile(iid, block)
+                if str(row.get("colony_id")) != str(candidate.target["colony_id"]): continue
+                row["queued"] = iid in queues.get(int(row["queue_id"]), set()) if row["queue_id"] is not None else False
+                items.append(row)
+            return {"save": str(save), "sha256": headless.sha256(save), "items": items}
+
+    def effect_check(self, candidate, before, after):
+        with self.metrics.stage("postcondition_verification", command=candidate.command_name):
+            if candidate.command_name == BUILD: return building_effect(before, after, candidate.target)
+            return ResearchNativeDomainProvider.effect_matches(candidate, before, after)
+
+    def capture_window(self, world_identity):
+        return MeasuredCaptureWindow(self.log, world_identity, self.metrics)
+
+    def dispatch(self, validation, *, prerequisite=False):
+        candidate = self.domain_provider.register(validation)
+        previously_verified = bool(candidate.effect_evidence)
+        frame = self.status()
+        digest = hashlib.sha256(canonical(frame).encode()).hexdigest()
+        self.provider._fixtures.add(digest)
+        try:
+            self.broker.refresh_native_capabilities()
+            target = self.broker.registry.get(candidate.tool.action_type).validate_target(candidate.target)
+            app = candidate.tool.application_id
+            request_id = "headless-" + uuid.uuid4().hex
+            prepared = PreparedAction(request_id=request_id, action_intent_id=candidate.candidate_id,
+                application_id=app, action_type=candidate.tool.action_type, target=target,
+                candidate=CandidateIdentity.for_target(candidate.candidate_id, target),
+                source_snapshot=SourceSnapshot(campaign_id="headless-"+str(self.context["world_identity"]),
+                    revision=frame["game_date"], game_date=str(frame["game_date"]), source_kind="native_state",
+                    native_state_sha256=digest, world_identity=self.context["world_identity"],
+                    runtime_instance_id=self.context["instance_id"]),
+                authority=ExecutionAuthority(application_id=app, execution_authorized=True,
+                    granted_action_types=(candidate.tool.action_type,),
+                    allowed_risk_classes=(ActionRisk(candidate.tool.risk_class),), actor_country_id=self.args.country))
+            with self.metrics.stage("broker_execution_and_effect", command=validation.command_name):
+                result = self.broker.execute(prepared)
+            promoted = self.store.get(candidate.candidate_id)
+            row = {"command": validation.command_name, "candidate_id": candidate.candidate_id,
+                   "native_identity": validation.candidate_identity, "prerequisite": prerequisite,
+                   "previously_verified": previously_verified,
+                   "phase": promoted.phase.value, "result": result.model_dump(mode="json")}
+            self.results.append(row); write_new(self.output/"executions"/(request_id+".json"), row)
+            print(json.dumps({k:row[k] for k in ("command","native_identity","phase")}), flush=True)
+            return promoted.phase.value == "live_verified"
+        finally:
+            self.provider._fixtures.discard(digest)
+
+    def valid(self, command, index=0):
+        result = self.probe(command, index)
+        if result.status == "call_exception": raise RuntimeError("Native call exception; stop affected engine")
+        if result.native_is_valid is True: return result
+        self.gaps.append({"command":command,"index":index,"reason":result.reason,
+            "native_reason":result.native_reason,"date":result.game_date_before})
+        return None
+
+    def generic_capabilities(self):
+        """Reuse type contracts on current native objects through the Broker.
+
+        The seed's instance refs and pending requests are never submitted.
+        Public parameters are rebound and natively checked before each Post.
+        """
+        rounds = max(getattr(self.args, "generic_rounds", 0), getattr(self.args, "catalog_rounds", 0))
+        if not rounds:
+            return
+        from itertools import islice, product
+
+        tried = set()
+        completed_types = {c.command_name for grade, c in self.store.contracts() if grade == "live_verified"}
+        for round_index in range(rounds):
+            stop_root = getattr(self.args,"stop_root",self.output)
+            if (stop_root/"STOP").exists():
+                break
+            if self.provider.native_suspended:
+                break
+            directory = self.output / ("generic-round-" + str(round_index))
+            self.next_scene = None
+            with self.metrics.stage("generic_capability_expansion", round=round_index):
+                operator = PhaseTwoOperator(self.client, self.context, self.sdk, directory)
+                try:
+                    state = operator.status()
+                    if state["paused"] and not state["pause_owned"]:
+                        # This dedicated engine is owned by this experiment.
+                        # Its Headless pause is separate from the native named
+                        # pause acquired below. No normal game is controlled.
+                        self.engine.control("key space")
+                        self.engine.control("tick 2")
+                        sample = self.probe(START)
+                        self.context["game_date"] = sample.game_date_before
+                        operator.context["game_date"] = sample.game_date_before
+                    if not operator.status()["pause_owned"] and not operator.pause():
+                        raise RuntimeError("Unable to acquire Headless research pause")
+                    self.context["game_date"] = operator.status()["game_date"]
+                    world = self.provider.world
+                    if getattr(self.args, "catalog_rounds", 0):
+                        self.discover_catalog(operator, directory)
+                    else:
+                        self.discover_generic(operator, directory)
+                    # Unknown effects retain their durable reservation. Native
+                    # read-only construction can continue, but never replay Post.
+                    if self.store.pending():
+                        continue
+                    ready_inputs = {(c.tool.action_type,c.actor_country_id,canonical(c.target)):c
+                                    for c in self.store.candidates() if c.validation or c.effect_evidence}
+                    for actor in self.provider.submission_actor_domain()[:8]:
+                        for grade, prototype in self.store.contracts():
+                            if (prototype.command_name in completed_types
+                                    or prototype.construction_source != "constraint_plan"
+                                    or not has_effect_query(prototype)):
+                                continue
+                            key = (actor, self.store.contract_identity(prototype), self.context["game_date"])
+                            if key in tried:
+                                continue
+                            tried.add(key)
+                            try:
+                                domains = []
+                                for parameter in prototype.tool.parameters:
+                                    field = prototype.parameter_fields[parameter.name]
+                                    binding = next(b for b in prototype.bindings if b.field == field)
+                                    if binding.storage_kind == "definition_pointer":
+                                        values = sorted(world.definitions(binding.reference_type))[:4]
+                                    elif binding.storage_kind == "ref":
+                                        if binding.reference_type == "CColony":
+                                            values = world.country_colonies(actor)
+                                        elif binding.reference_type == "CFleetTemplate":
+                                            values = world.fleet_templates(actor)
+                                        else:
+                                            values = world.references(binding.reference_type, limit=4)
+                                    elif binding.storage_kind == "bool":
+                                        values = (bool(binding.value), not bool(binding.value))
+                                    else:
+                                        values = (prototype.target[parameter.name],)
+                                    domains.append([(parameter.name, value) for value in values])
+                                for pairs in islice(product(*domains), 2):
+                                    target = dict(pairs)
+                                    candidate = ready_inputs.get((prototype.tool.action_type,actor,canonical(target)))
+                                    if candidate is None:
+                                        candidate = self.provider.prepare(action_type=prototype.tool.action_type,
+                                            country_id=actor, target=target, operator=operator)
+                                        ready_inputs[(candidate.tool.action_type,actor,canonical(target))] = candidate
+                                    if not has_effect_query(candidate):
+                                        continue  # Registered native_valid remains callable.
+                                    before = ownership_and_snapshot(world, candidate)
+                                    if effect_already_satisfied(candidate, before):
+                                        continue
+                                    result = dispatch_via_broker(self.broker, self.provider, operator,
+                                        candidate, request_id="headless-generic-" + uuid.uuid4().hex)
+                                    current = self.store.get(candidate.candidate_id)
+                                    row = {"command":candidate.command_name, "candidate_id":candidate.candidate_id,
+                                        "native_identity":candidate.candidate_id, "actor_country_id":actor,
+                                        "phase":current.phase.value, "result":result.model_dump(mode="json"),
+                                        "previously_verified":False, "prerequisite":False}
+                                    self.results.append(row)
+                                    write_new(self.output/"executions"/(result.run_id+".json"),row)
+                                    if self.store.pending():
+                                        return
+                                    if current.phase.value == "live_verified":
+                                        completed_types.add(candidate.command_name)
+                                        break
+                            except (ValueError, KeyError, OSError) as error:
+                                self.gaps.append({"command":prototype.command_name,"country":actor,
+                                    "reason":str(error),"date":self.context["game_date"]})
+                finally:
+                    if not self.provider.native_suspended and operator.status()["pause_owned"]:
+                        operator.resume()
+                    operator.close()
+            # Bounded legitimate progression supplies new state without
+            # reloading the fixture or changing its speed setting.
+            self.engine.ready()
+            if self.next_scene is not None and not self.store.pending():
+                self.apply_scene(self.next_scene)
+                continue
+            if round_index + 1 < rounds and not getattr(self.args, "catalog_rounds", 0):
+                self.engine.advance(30)
+                sample = self.probe(START)
+                self.context["game_date"] = sample.game_date_before
+
+    def apply_scene(self, scene):
+        kind,value = scene
+        if kind == "advance":
+            if not self.planner.steps or value != self.planner.steps[0]:
+                raise ValueError("Scene progression is not the pending bounded step")
+            self.engine.advance(value)
+            self.planner.steps.pop(0)
+            scene_state=self.discovery_state.setdefault("scene",{})
+            scene_state["advanced_days"]=scene_state.get("advanced_days",0)+value
+            scene_state["advanced_steps"]=scene_state.get("advanced_steps",0)+1
+            self.context["game_date"]=self.probe(START).game_date_before
+        elif kind == "load":
+            target=Path(value)
+            selected=next((p for p in self.planner.saves if Path(p).resolve()==target.resolve()),None)
+            if selected is None:
+                raise ValueError("Scene fixture is not in the pending inspected alternatives")
+            fixture_hash=headless.sha256(target)
+            self.engine.reload(target)
+            self.planner.saves.remove(selected)
+            self.log=self.engine.run/"commands.jsonl"
+            self.frontier=None
+            self.bind()
+            tried=self.discovery_state.setdefault("scene",{}).setdefault("tried_fixtures",[])
+            if fixture_hash not in tried:
+                tried.append(fixture_hash)
+        else:
+            raise ValueError("Unsupported automatic scene transition")
+
+    def discover_catalog(self, operator, directory):
+        """Complete SDK traversal using the existing native bounded resolver.
+
+        All native calls and Broker contracts remain in their existing lanes.
+        Native-pool truth is retained separately from understood callable input.
+        """
+        from headless_frontier import CatalogFrontier, plan_constraints, probe_frontier_round, scenario_fingerprint
+        from headless_scenarios import ScenePlanner, NativeObservation, Provenance, inspect_fixture
+
+        if self.frontier is None:
+            self.frontier = CatalogFrontier(self.sdk, operator.catalog,
+                contracts=self.store.contracts(),
+                worker_index=getattr(self.args, "worker_index", 0),
+                worker_count=getattr(self.args, "worker_count", 1),
+                state=self.discovery_state.get("frontier"), history=getattr(self, "search_history", None))
+            self.search_history = None
+        self.frontier.refresh_coverage(self.store.contracts())
+        snapshot = self.engine.snapshot("frontier-state")
+        fixture = inspect_fixture(snapshot, self.sdk)
+        actors = self.provider.submission_actor_domain()
+        actor_position = self.discovery_state.get("actor_position", 0)
+        actor = actors[actor_position % len(actors)] if actors else self.context["country_id"]
+        self.discovery_state["actor_position"] = actor_position + 1
+        invocation = {**self.context, "country_id":actor}
+        # Date-only changes must not reset exhausted parameter searches. The
+        # persisted snapshot is evidence, while facts determine the retry key.
+        scenario = {"actor_country_id":actor, "facts":{
+            item.native_type:{"state":item.state, "count":item.available,
+                              "references":list(item.references)} for item in fixture.objects}}
+        try:
+            scenario["resources"]=self.provider.world.resources(actor)
+        except (ValueError,KeyError,OSError):
+            pass  # Unsupported economy modules are not fabricated state changes.
+        if not scenario["facts"]:
+            scenario["fixture_sha256"] = fixture.sha256
+        from script_candidates.constraints import World
+        plans, domain_cache, script_world = {}, {}, World()
+        for name in self.frontier.constraint_plan_names(scenario,limit=16):
+            try:
+                plans[name] = plan_constraints(self.frontier,name,scenario,invocation,
+                    world=self.provider.world,candidate_limit=self.args.candidates,
+                    caller_text="OGAS capability probe",domain_cache=domain_cache,
+                    knowledge=getattr(self,"knowledge",None),script_world=script_world)
+            except (ValueError,KeyError,OSError) as error:
+                plans[name] = {"sdk_fingerprint":self.frontier.fingerprint,
+                    "scenario_key":scenario_fingerprint(scenario),"candidates":[],
+                    "blockers":["constraint_planning_gap:"+str(error)],"query_gaps":[]}
+        write_new(directory/"constraint-plans.json",plans)
+        events = []
+        def started(item):
+            write_new(directory/(item["request_id"]+"-started.json"),
+                      {"selection":item, "context":invocation, "fixture_sha256":fixture.sha256})
+        def completed(item, result):
+            write_new(directory/(item["request_id"]+"-completed.json"),result.model_dump(mode="json"))
+        def integrate(item, result):
+            if not item["provenance"]["can_register"]:
+                return
+            try:
+                if result.candidate_source == "native_domain":
+                    candidate = self.domain_provider.register(result)
+                else:
+                    row = {"command":result.command_name, "class":result.class_name,
+                           "bindings":[b.model_dump(mode="json") for b in result.bindings]}
+                    registration = {"world":self.provider.world, "actor_binding":self.provider.actor_binding(),
+                                    "actor_types":self.provider.actor_types()}
+                    candidate = register_candidate(self.store, self.sdk, row, **registration)
+                    if result.candidate_source == "legacy_bounded" or result.country_id != candidate.actor_country_id:
+                        # Legacy results do not attest native pause state. Reuse
+                        # the same exact typed inputs on the guarded codec lane.
+                        request = "frontier-contract-"+uuid.uuid4().hex
+                        write_new(directory/(request+"-started.json"),
+                                  {"candidate_id":candidate.candidate_id,"source_request":item["request_id"]})
+                        result = self.client.validate_constraint_candidate(request_id=request,
+                            command_name=candidate.command_name, catalog=operator.catalog,
+                            expected_world=self.context["world_identity"], expected_date=self.context["game_date"],
+                            candidate_identity=candidate.candidate_id, bindings=candidate.bindings,
+                            country_id=candidate.actor_country_id)
+                        write_new(directory/(request+"-completed.json"),result.model_dump(mode="json"))
+                    candidate = register_candidate(self.store, self.sdk, row, result, **registration)
+                events.append({"command":candidate.command_name,"candidate_id":candidate.candidate_id,
+                               "phase":candidate.phase.value,"broker_registered":True})
+                self.frontier.refresh_coverage(self.store.contracts())
+            except (ValueError, KeyError) as error:
+                self.frontier.state["types"][item["command_name"]].pop("coverage",None)
+                events.append({"command":item["command_name"],"broker_registered":False,
+                               "reason":str(error)})
+        report = probe_frontier_round(self.frontier, self.client, invocation, scenario,
+            command_limit=16, candidate_limit=self.args.candidates, call_budget=64,
+            max_seconds=120, constraint_plans=plans,
+            on_result=integrate, on_started=started, on_completed=completed)
+        self.discovery_state["frontier"] = self.frontier.checkpoint()
+        write_new(directory/"catalog-frontier.json",report)
+        write_new(directory/"capability-registrations.json",events)
+        if report["aborted"]:
+            self.provider.native_suspended = True
+            raise RuntimeError("Catalog native work isolated: "+report["aborted"])
+        # Plan missing scenes over real snapshots; plans never fabricate IDs or
+        # execute a console effect. The existing scheduler consumes choices.
+        fixtures = [inspect_fixture(path,self.sdk) for path in self.planner.saves[:32]]
+        scenes = ScenePlanner(self.sdk, fixtures, scenario_planner=self.planner)
+        plans = []
+        scene_state=self.discovery_state.setdefault("scene",{})
+        tried_fixtures=scene_state.setdefault("tried_fixtures",[])
+        if fixture.sha256 not in tried_fixtures:
+            tried_fixtures.append(fixture.sha256)
+        for observation in report["observations"]:
+            value = observation["result"]
+            if value["status"] in {"native_invalid", "missing_parameters"}:
+                native = NativeObservation.from_validation(value,sdk_fingerprint=self.catalog.sdk_fingerprint,
+                    fixture_sha256=fixture.sha256,provenance=Provenance("current_native_response",
+                    str(directory/(observation["request_id"]+"-completed.json"))))
+                plan = scenes.plan(value["command_name"],fixture,observations=[native],
+                    available_capabilities=[c.command_name for _,c in self.store.contracts()],
+                    advanced_days=scene_state.get("advanced_days",0),
+                    advanced_steps=scene_state.get("advanced_steps",0),tried_fixtures=tried_fixtures)
+                plans.append(plan.to_dict())
+        if not report["selected"]:
+            # Exhausting this shard's current inputs is a reason to inspect a
+            # new proven scene, not to rerun the same 351 entries.
+            for name,entry in self.frontier.state["types"].items():
+                last=entry.get("last_result",{})
+                if last.get("status") not in {"native_invalid","missing_parameters"}:
+                    continue
+                plan=scenes.plan(name,fixture,available_capabilities=[c.command_name for _,c in self.store.contracts()],
+                    advanced_days=scene_state.get("advanced_days",0),advanced_steps=scene_state.get("advanced_steps",0),
+                    tried_fixtures=tried_fixtures)
+                plans.append(plan.to_dict())
+        if not report["selected"] or not any(o["result"].get("native_is_valid") is True for o in report["observations"]):
+            choice=next((a for plan in plans for a in plan["alternatives"]
+                         if a["kind"] in {"load","advance"}),None)
+            if choice:
+                self.next_scene=(choice["kind"],choice["fixture_path"] if choice["kind"]=="load" else choice["days"])
+        write_new(directory/"scene-plans.json",plans)
+        capture_directory = directory/"natural-candidates"
+        capture_directory.mkdir(mode=0o700)
+        self.discover_generic(operator,capture_directory,include_sdk=False)
+
+    def discover_generic(self, operator, directory, *, include_sdk=True):
+        from phase2_capture_candidates import SourceCursor, decode_candidate, sdk_candidates, select_validation_batch
+        world = self.provider.world
+        definitions = {}
+        def definition_key(kind, pointer):
+            if kind not in definitions:
+                definitions[kind] = {p:k for k,p in world.definitions(kind).items()}
+            if pointer not in definitions[kind]:
+                raise ValueError("Captured definition is not in the current native database")
+            return definitions[kind][pointer]
+        covered={c.command_name for _,c in self.store.contracts()}
+        rows, position, gaps = sdk_candidates(self.sdk, world, self.context,
+            start=self.discovery_state["sdk_position"],limit=16,exclude=covered) if include_sdk else ([],self.discovery_state["sdk_position"],{})
+        self.discovery_state["sdk_position"] = position
+        cursor = SourceCursor(); cursor.offsets = self.discovery_state["source_offsets"]
+        def observe(event):
+            if event.get("world_identity") != self.context["world_identity"]:
+                return
+            try:
+                row = decode_candidate(self.sdk,event,definition_key,sdk_fingerprint=self.catalog.sdk_fingerprint)
+                if len(rows) < 48 and row["command"] not in covered:
+                    rows.append(row)
+            except (KeyError,ValueError,OSError):
+                pass
+        cursor.poll([self.log,*self.log.parent.glob(self.log.name+".*.ready")],observe,budget=2*1024**2)
+        self.discovery_state["source_offsets"] = cursor.offsets
+        selected,_ = select_validation_batch(rows,limit=8)
+        outcomes = []
+        for row in selected:
+            try:
+                candidate = register_candidate(self.store,self.sdk,row,
+                    world=world,actor_binding=self.provider.actor_binding(),actor_types=self.provider.actor_types())
+            except (ValueError,KeyError) as error:
+                outcomes.append({"command":row["command"],"status":"construction_gap","reason":str(error)})
+                continue
+            if candidate.validation or candidate.effect_evidence:
+                continue
+            previous = self.discovery_state["attempts"].get(candidate.candidate_id)
+            if previous is not None and self.context["game_date"]-previous < 180*24:
+                continue
+            self.discovery_state["attempts"][candidate.candidate_id] = self.context["game_date"]
+            request_id="headless-discovery-"+uuid.uuid4().hex
+            write_new(directory/(request_id+"-started.json"),row)
+            result=self.client.validate_constraint_candidate(request_id=request_id,
+                command_name=row["command"],catalog=operator.catalog,
+                expected_world=self.context["world_identity"],expected_date=self.context["game_date"],
+                candidate_identity=candidate.candidate_id,bindings=candidate.bindings,
+                country_id=candidate.actor_country_id)
+            write_new(directory/(request_id+"-completed.json"),result.model_dump(mode="json"))
+            outcomes.append({"command":row["command"],"status":result.status,"reason":result.reason})
+            if result.status == "call_exception":
+                self.provider.native_suspended=True
+                raise RuntimeError("Native discovery raised; isolate this engine")
+            if result.native_is_valid is True:
+                try:
+                    register_candidate(self.store,self.sdk,row,result,
+                        world=world,actor_binding=self.provider.actor_binding(),actor_types=self.provider.actor_types())
+                except ValueError as error:
+                    outcomes.append({"command":row["command"],"status":"evidence_gap","reason":str(error)})
+        write_new(directory/"discovery.json",{"outcomes":outcomes,"planner_gaps":gaps})
+
+    def checkpoint_discovery(self):
+        write_new(self.output/"discovery-checkpoint.json", {
+            "process_id": self.context["pid"], "world_identity": self.context["world_identity"],
+            "instance_id": self.context["instance_id"], "sdk_fingerprint": self.catalog.sdk_fingerprint,
+            "discovery": self.discovery_state})
+        exported = {"available": False, "reason": "catalog_frontier_not_used"}
+        if self.frontier is not None:
+            if self.frontier.state["suspended"] or self.provider.native_suspended or self.store.pending():
+                exported["reason"] = "native_work_suspended_or_effect_pending"
+            else:
+                history = self.frontier.search_history()
+                if len(json.dumps(history, indent=2).encode()) + 1 > 16 * 1024**2:
+                    exported["reason"] = "search_history_exceeds_bounded_input_size"
+                else:
+                    path = self.output/"frontier-search-history.json"
+                    write_new(path, history)
+                    exported = {"available": True, "path": str(path), "search_only": True}
+        return exported
+
+    def resolve_watch(self, watch, directory, tick):
+        row = self.watch_frontier.rows[watch["command_name"]]
+        if (watch["command_name"] not in {START, CANCEL, BUILD}
+                and not row["routes"]["constraint_plan"]["available"]):
+            return {"assessment":{"status":"construction_gap",
+                "reason":row["routes"]["constraint_plan"]["gap"], "gaps":row["gaps"],
+                "native_is_valid_calls":0, "static_plan_reused":True}}
+        before = dict(self.provider.world.query_metrics)
+        start = time.perf_counter()
+        from script_candidates.constraints import World
+        self.watch_cache.clear()
+        self.watch_facts = World()
+        # Natural AI dispatch can also change a paused world. File growth or
+        # rotation conservatively expires the shared dependency-read epoch;
+        # no parsing or native hook is needed on this observation path.
+        try:
+            capture = Path(self.context["command_log"]).stat()
+            capture_revision = capture.st_ino,capture.st_size,capture.st_mtime_ns
+        except FileNotFoundError:
+            capture_revision = None
+        epoch = (self.context["world_identity"], self.context["game_date"], self.watch_revision,
+                 capture_revision)
+        with self.provider.world.discovery_window(epoch):
+            result = self._resolve_watch(watch, directory, tick)
+        if capture_revision is None:
+            result["execute"] = False
+            result["assessment"]["effect_gap"] = "capture_temporarily_unavailable_no_post"
+        result["assessment"]["read_only_queries"] = {
+            k:v-before[k] for k,v in self.provider.world.query_metrics.items()}
+        result["assessment"]["resolve_seconds"] = time.perf_counter()-start
+        return result
+
+    def _resolve_watch(self, watch, directory, tick):
+        """Current invocation sources; never old manifest example arguments."""
+        from headless_frontier import bindings_fingerprint, plan_constraints
+        from script_candidates.planner import Candidate
+        from script_candidates.pipeline import native_bindings
+
+        name = watch["command_name"]
+        row = self.watch_frontier.rows[name]
+        assessment = {"status":"resolver_gap", "reason":"current_parameter_source_not_recovered"}
+        directory = directory/name
+        directory.mkdir(mode=0o700)
+        candidate = None
+        calls = 0
+        cursor = self.watch_search.setdefault(name, {"search_offset":0,"domain_offset":0,"provider_offset":0})
+        stage_seconds = {}
+        if name in {START, CANCEL, BUILD} and row["routes"]["native_domain"]["available"]:
+            provider_state = self.watch_operator.status()
+            for offset in range(min(4, self.args.candidates)):
+                index = (cursor["provider_offset"]+offset) % 16
+                calls += 1
+                validation = self.watch_operator.probe_provider(name, index, before_state=provider_state)
+                if validation.native_is_valid is True:
+                    try:
+                        current = self.domain_provider.register(validation)
+                    except (ValueError, KeyError, OSError) as error:
+                        gap = {"status":"resolver_gap", "reason":str(error),
+                               "candidate_identity":validation.candidate_identity,
+                               "candidate_index":index, "native_is_valid":True,
+                               "source":"native_domain_semantic_registration"}
+                        write_new(directory/f"registration-gap-{index}.json",gap)
+                        assessment = gap
+                        if index+1 >= validation.candidate_count:
+                            break
+                        continue
+                    candidate = current
+                    if self.watch_runner.intent_allowed(current, name):
+                        candidate = current
+                        break
+                    assessment = {"status":"parameter_resolvable", "reason":"exact_intent_already_completed_or_pending"}
+                assessment = {"status":"rule_not_satisfied", "reason":validation.reason}
+                if index+1 >= validation.candidate_count:
+                    break
+            cursor["provider_offset"] = (index+1) % max(1,min(16,validation.candidate_count))
+        elif not row["routes"]["constraint_plan"]["available"]:
+            assessment = {"status":"construction_gap", "reason":row["routes"]["constraint_plan"]["gap"],
+                          "gaps":row["gaps"]}
+        else:
+            try:
+                started = time.perf_counter()
+                plan = plan_constraints(self.watch_frontier, name,
+                    {"actor_country_id":self.args.country, "facts":{"daily_watch":True}}, self.context,
+                    world=self.provider.world, candidate_limit=self.args.candidates,
+                    domain_cache=self.watch_cache, knowledge=self.knowledge, script_world=self.watch_facts,
+                    search_offset=cursor["search_offset"],domain_offset=cursor["domain_offset"],
+                    search_state=self.watch_domains.setdefault(name,{}))
+                stage_seconds["parameter_and_rule_planning"] = time.perf_counter()-started
+                cursor["search_offset"] = plan["next_search_offset"]
+                if not plan["search_truncated"]:
+                    cursor["domain_offset"] = (cursor["domain_offset"]+8) % 4096
+                started = time.perf_counter()
+                write_new(directory/"current-plan.json", plan)
+                stage_seconds["plan_evidence_write"] = time.perf_counter()-started
+                assessment["reason"] = ";".join(plan["blockers"]) or "parameter_relationship_or_current_object_gap"
+                assessment["query_gaps"] = plan["query_gaps"]
+                # An empty recovered object domain is a normal scene condition;
+                # an unknown scalar/definition/owning source is an engineering gap.
+                empty = [d for d in plan["domains"] if not d["available"]]
+                if empty and not plan["query_gaps"] and all(d["kind"] in {"ref", "reference_array"}
+                        and d["reference_type"] in self.provider.actor_types()+(
+                            "CColony","CFleetTemplate") for d in empty):
+                    assessment["status"] = "rule_not_satisfied"
+                for index, value in enumerate(plan["candidates"]):
+                    proof = plan["parameter_proofs"].get(str(index))
+                    if not proof:
+                        continue
+                    bindings = native_bindings(Candidate.model_validate_json(json.dumps(value)))
+                    if proof["bindings_sha256"] != bindings_fingerprint(bindings):
+                        raise RuntimeError("Watch tuple provenance does not match its exact bindings")
+                    data = {"command":name, "class":row["class_name"],
+                            "bindings":[b.model_dump(mode="json") for b in bindings]}
+                    registration = {"world":self.provider.world,"actor_binding":self.provider.actor_binding(),
+                                    "actor_types":self.provider.actor_types()}
+                    started = time.perf_counter()
+                    current = register_candidate(self.store, self.sdk, data, persist=False, **registration)
+                    stage_seconds["typed_parameters_and_relationships"] = stage_seconds.get("typed_parameters_and_relationships",0)+time.perf_counter()-started
+                    if current.actor_country_id != self.args.country:
+                        raise ValueError("Resolved actor differs from this invocation Country")
+                    if not self.watch_runner.intent_allowed(current, name):
+                        candidate = current
+                        assessment.update(status="parameter_resolvable",reason="exact_intent_already_completed_or_pending")
+                        continue
+                    # Keep current parameter discovery for all contracts. A
+                    # missing effect observer is not a reason to repeatedly run
+                    # the same native construction as an acceptance experiment.
+                    if not has_effect_query(current):
+                        candidate = current
+                        assessment.update(status="parameter_resolvable",reason="current_effect_observer_gap",
+                            effect_gap="current_postcondition_query_not_recovered")
+                        continue
+                    effect_before = ownership_and_snapshot(self.provider.world,current)
+                    if effect_already_satisfied(current,effect_before):
+                        assessment.update(status="rule_not_satisfied",reason="requested_state_already_present")
+                        continue
+                    request = "watch-valid-"+uuid.uuid4().hex
+                    write_new(directory/(request+"-started.json"), {"candidate_id":current.candidate_id,
+                        "bindings":data["bindings"],"proof":proof,"context":self.context})
+                    calls += 1
+                    started = time.perf_counter()
+                    try:
+                        validation = self.client.validate_constraint_candidate(request_id=request,
+                            command_name=name, catalog=self.catalog, expected_world=self.context["world_identity"],
+                            expected_date=self.context["game_date"], candidate_identity=current.candidate_id,
+                            bindings=bindings, country_id=self.args.country)
+                    except Exception as error:
+                        self.provider.native_suspended = True
+                        write_new(directory/(request+"-uncertain.json"),{
+                            "error":type(error).__name__,"detail":str(error),"submitted":False,"retry":False})
+                        raise RuntimeError("Native Watch completion uncertain; isolate engine") from error
+                    write_new(directory/(request+"-completed.json"),validation.model_dump(mode="json"))
+                    stage_seconds["native_validation_and_evidence"] = stage_seconds.get("native_validation_and_evidence",0)+time.perf_counter()-started
+                    if validation.status == "call_exception":
+                        self.provider.native_suspended = True
+                        raise RuntimeError("Native Watch validation exception; isolate engine")
+                    if validation.native_is_valid is True:
+                        candidate = register_candidate(self.store,self.sdk,data,validation,**registration)
+                        if has_effect_query(candidate) and not effect_already_satisfied(candidate,
+                                ownership_and_snapshot(self.provider.world,candidate)):
+                            break
+                    assessment = {"status":"rule_not_satisfied", "reason":validation.reason}
+            except (ValueError, KeyError, OSError) as error:
+                assessment = {"status":"resolver_gap", "reason":str(error)}
+        assessment["native_is_valid_calls"] = calls
+        assessment["stage_seconds"] = stage_seconds
+        if candidate is None:
+            return {"assessment":assessment}
+        if candidate.phase.value == "candidate_generated":
+            return {"assessment":assessment, "candidate":candidate, "execute":False}
+        assessment.pop("effect_gap",None)
+        assessment.update(status="native_valid", reason="current_tuple_native_valid")
+        technology = candidate.target.get("technology_id") if candidate.construction_source == "native_domain" else None
+        if technology and technology in getattr(self,"area_evidence",{}):
+            assessment["research_area_sources"] = self.area_evidence[technology]
+        ready = candidate.construction_source == "native_domain" or has_effect_query(candidate)
+        if not ready:
+            assessment["effect_gap"] = "current_postcondition_query_not_recovered"
+        if candidate.construction_source != "native_domain":
+            gap = self.provider.submission_gap(candidate)
+            if gap:
+                assessment.update(status="resolver_gap",reason=gap)
+                ready = False
+            elif ready:
+                before = ownership_and_snapshot(self.provider.world,candidate)
+                if effect_already_satisfied(candidate,before):
+                    ready = False
+                    assessment.update(status="rule_not_satisfied",reason="requested_state_already_present")
+        return {"assessment":assessment,"candidate":candidate,"execute":ready,
+                "request_id":"watch-"+uuid.uuid4().hex}
+
+    def dispatch_watch(self, candidate, request_id):
+        result = dispatch_via_broker(self.broker,self.provider,self.watch_operator,candidate,request_id=request_id)
+        history = next((r for r in self.store.request_history() if r["request_id"] == request_id), None)
+        receipt = ((history or {}).get("result") or {}).get("evidence",{}).get("execution_receipt",{})
+        status = "effect_unverified"
+        if history and history["phase"] == "live_verified":
+            status = "playable_verified"
+        elif history and history["phase"] == "rejected_before_post":
+            status = "rule_not_satisfied"
+        self.watch_cache.clear()
+        self.provider.world.invalidate_observations()
+        self.watch_revision += 1
+        from script_candidates.constraints import World
+        self.watch_facts = World()
+        value = {"request_id":request_id,"status":status,"submitted":receipt.get("submitted") is True,
+            "execution_dispatch_observed":receipt.get("execution_dispatch_observed") is True,
+            "postcondition_verified":receipt.get("postcondition_verified") is True,
+            "broker_result":result.model_dump(mode="json")}
+        write_new(self.output/"executions"/(request_id+".json"), value)
+        if self.provider.native_suspended or self.domain_provider.native_suspended:
+            raise RuntimeError("Broker isolated native work; retain receipt and stop this Watch engine")
+        return value
+
+    def watch_request_history(self):
+        # A successful scenario prerequisite or ordinary Application request is
+        # not this Watch's completed intent. Unknown outcomes from every caller
+        # still fence the same operation; all original rows stay in the Store.
+        return tuple(row for row in self.store.request_history() if
+            row["request_id"].startswith("watch-") or row["phase"] in {
+                "execution_pending","accepted_unverified","indeterminate","watch_dispatch_intent"})
+
+    def run_playable(self):
+        original_output = self.output
+        desired = self.args.watch_days
+        first_tick = (getattr(self.args,"watch_intent_history",None) or {}).get("next_tick",0)
+        recoveries = []
+        for attempt in range(4):
+            try:
+                result = self._run_playable_once()
+                if recoveries:
+                    write_new(original_output/"recovery-summary.json", {"recoveries":recoveries,
+                        "final_output":str(self.output),"result":result,"unknown_operations_replayed":False})
+                return result
+            except (TimeoutError, OSError, RuntimeError) as error:
+                text = str(error)
+                runner = getattr(self,"watch_runner",None)
+                checkpoint = getattr(runner,"last_checkpoint",None)
+                recoverable = recoverable_watch_read_failure(error)
+                if not recoverable or not checkpoint or attempt == 3:
+                    raise
+                from headless_watch import read_watch_history
+                saved = json.loads((checkpoint/"continuation-save.json").read_text())
+                path = Path(saved["path"])
+                digest = headless.sha256(path)
+                if digest != saved["sha256"]:
+                    raise RuntimeError("Continuation save changed; automatic recovery refused") from error
+                history = read_watch_history(checkpoint/"intent-history.json",digest)
+                known = set(saved.get("observed_request_ids",())) | {
+                    r for item in history["intents"] for r in item["request_ids"]}
+                # Any request after the exact saved-world boundary remains
+                # suppressed. Even a known old-world effect is not claimed to
+                # exist in the restored save.
+                for request in self.store.request_history():
+                    if request["request_id"] in known or request["phase"] == "rejected_before_post":
+                        continue
+                    key = request["acceptance_intent_key"]
+                    item = next((item for item in history["intents"] if item["intent_key"] == key
+                                 and item["command_name"] == request["command_name"]), None)
+                    if item is None:
+                        item = {"command_name":request["command_name"],"phase":"pending",
+                                "intent_key":key,"request_ids":[]}
+                        history["intents"].append(item)
+                    item["phase"] = "pending"
+                    item["request_ids"].append(request["request_id"])
+                directory = original_output/("recovery-"+str(attempt+1))
+                directory.mkdir(mode=0o700)
+                write_new(directory/"intent-history.json",history)
+                record = {"failure":type(error).__name__+": "+text,"old_context":self.context,
+                    "checkpoint":str(checkpoint),"save":saved,"step_or_post_replayed":False,
+                    "restored_boundary":"exact_pre_step_save_not_unsaved_progress"}
+                write_new(directory/"started.json",record)
+                self.watch_operator.close()
+                self.engine.reload(path,continuation_sha256=digest)
+                self.output = directory/"validation"
+                self.output.mkdir(mode=0o700)
+                self.metrics = Measurements(self.output)
+                self.engine.output, self.engine.metrics = self.output, self.metrics
+                self.log = self.engine.run/"commands.jsonl"
+                self.args.watch_intent_history = history
+                self.args.watch_days = max(1,desired-(history["next_tick"]-first_tick))
+                self.load_rule_knowledge()
+                self.bind()
+                record["new_context"] = self.context
+                write_new(directory/"completed.json",record)
+                recoveries.append(record)
+
+    def _run_playable_once(self):
+        from headless_frontier import CatalogFrontier
+        from headless_watch import DailyCommandWatches, compile_watch_plan
+        from script_candidates.constraints import World
+        if self.knowledge is None or not getattr(self.args,"launch_game",None):
+            raise ValueError("Daily gameplay requires confirmed rule knowledge and an owned isolated launch")
+        self.watch_frontier = CatalogFrontier(self.sdk,self.catalog)
+        self.watch_cache, self.watch_facts = {}, World()
+        self.watch_search = dict((getattr(self.args,"watch_intent_history",None) or {}).get("search_cursors",{}))
+        self.watch_domains = {}
+        self.watch_revision = 0
+        self.watch_date = None
+        self.watch_operator = HeadlessDayOperator(self,self.output/"watch-control")
+        def state():
+            value = self.watch_operator.status()
+            if not self.watch_operator.owns_frozen_fixture(value):
+                raise RuntimeError("Dedicated Headless frozen-fixture ownership no longer matches")
+            self.context["game_date"] = value["game_date"]
+            if self.watch_date != value["game_date"]:
+                self.watch_cache.clear()
+                self.watch_facts = World()
+                self.watch_date = value["game_date"]
+            return value
+        def advance():
+            # One driver call, exactly one day, no implicit UI ticks or coarse steps.
+            result = self.engine.advance(1,persist=False)
+            state()
+            return result
+        def checkpoint():
+            path = self.engine.snapshot("watch-before-advance")
+            return {"path":str(path), "sha256":headless.sha256(path),
+                    "source_date":self.context["game_date"], "phase":"after_submissions_before_step",
+                    "observed_request_ids":[r["request_id"] for r in self.store.request_history()]}
+        def begin_day(before, tick):
+            self.watch_tick = tick
+            self.watch_metrics_before = dict(self.provider.world.query_metrics)
+        def metrics():
+            return {k:v-self.watch_metrics_before[k] for k,v in self.provider.world.query_metrics.items()}
+        runner = DailyCommandWatches(self.output/"watches",self.context,
+            compile_plan=lambda:compile_watch_plan(self.watch_frontier,self.knowledge,self.store.contracts(),
+                                                  actor_country_id=self.args.country),
+            state=state,resolve=self.resolve_watch,dispatch=self.dispatch_watch,advance=advance,
+            request_history=self.watch_request_history,
+            intent_history=getattr(self.args,"watch_intent_history",None),
+            checkpoint=checkpoint,
+            begin_day=begin_day, metrics=metrics, search_cursors=lambda:self.watch_search,
+            stopped=lambda:(self.args.stop_root/"STOP").exists())
+        self.watch_runner = runner
+        try:
+            result = runner.run(self.args.watch_days)
+            final = self.engine.snapshot("playable-final")
+            continuation = self.output/"final-continuation"
+            continuation.mkdir(mode=0o700)
+            next_tick = runner.total_days+runner.first_tick
+            runner.persist_intents(runner._plan(next_tick),next_tick,continuation,
+                {"path":str(final),"sha256":headless.sha256(final),
+                 "source_date":self.context["game_date"],"phase":"after_confirmed_final_step",
+                 "observed_request_ids":[r["request_id"] for r in self.store.request_history()]})
+            write_new(self.output/"summary.json", {"mode":"playable","watch_result":result,
+                "final_save":str(final),"statistics_current_state":self.store.statistics(),
+                "timings":self.metrics.rows,"resources_after":self.engine.resources()})
+            return result
+        finally:
+            self.watch_operator.close()
+
+    def run(self):
+        if getattr(self.args,"mode","discover") == "playable":
+            return self.run_playable()
+        # A missing cancellation candidate triggers a legitimate prerequisite.
+        selected = set(self.args.commands) & set(self.catalog.native_candidate_commands)
+        if getattr(self.args, "catalog_rounds", 0):
+            selected = set()  # Known provider proofs are not the full-catalog search.
+        write_new(self.output/"discovery.json", {"sdk_command_types":len(self.catalog.commands),
+            "native_provider_commands":list(self.catalog.native_candidate_commands),
+            "selected_commands":sorted(selected),
+            "unsupported_provider_commands": sorted(set(self.catalog.native_candidate_commands)-{START,CANCEL,BUILD}),
+            "sdk_fingerprint":self.catalog.sdk_fingerprint})
+        if CANCEL in selected:
+            cancel = self.valid(CANCEL)
+            if cancel is None and ScenarioPlanner.prerequisite(CANCEL,self.gaps[-1]["reason"]):
+                start = self.valid(START)
+                if start and self.dispatch(start,prerequisite=True): cancel = self.valid(CANCEL)
+            if cancel: self.dispatch(cancel)
+        # Reuse the same date and engine for other independent technology keys.
+        baseline = self.probe(START)
+        for index in range(1 if CANCEL in selected else 0,
+                           min(baseline.candidate_count,self.args.candidates) if START in selected else 0):
+            if self.store.pending(): break
+            start = self.valid(START,index)
+            if start and self.dispatch(start):
+                for ci in range(3):
+                    cancel = self.valid(CANCEL,ci)
+                    if cancel and cancel.candidate_identity == start.candidate_identity:
+                        self.dispatch(cancel); break
+        self.engine.snapshot("research-cycle-complete")
+        # Building parameters are sought in the loaded state before paying to
+        # advance or select another native save. Known gaps remain explicit.
+        while BUILD in selected and not self.store.pending():
+            building = None
+            for index in range(min(16,self.args.candidates)):
+                building = self.valid(BUILD,index)
+                if building: break
+                if self.gaps[-1]["reason"] in {"candidate_index_exhausted","no_owned_colony_with_bounded_zone_lists"}: break
+            if building:
+                self.dispatch(building); break
+            scenario = self.planner.next_scenario()
+            if scenario is None: break
+            kind,value = scenario
+            if kind == "advance":
+                self.engine.advance(value)
+                sample=self.probe(START); self.context["game_date"]=sample.game_date_before
+                self.configure_store()
+            else:
+                self.engine.reload(value); self.log=self.engine.run/"commands.jsonl"; self.bind()
+        self.generic_capabilities()
+        history_export = self.checkpoint_discovery()
+        final_save = self.engine.snapshot("final")
+        summary = {"schema":"ogas.headless.validation.v1", "sdk_command_types":len(self.catalog.commands),
+            "frontier_search_history": history_export,
+            "provider_command_types":list(self.catalog.native_candidate_commands),
+            "executions":self.results,"gaps":self.gaps,"statistics_current_state":self.store.statistics(),
+            "execution_statistics": {"effect_verified_requests":sum(r["phase"]=="live_verified" for r in self.results),
+                "previously_verified_candidates":sum(r["previously_verified"] for r in self.results),
+                "pending_requests":len(self.store.pending())},
+            "unique_effect_verified_commands":sorted({r["command"] for r in self.results if r["phase"]=="live_verified"}),
+            "unique_effect_verified_scopes":len({(r["command"],r["native_identity"]) for r in self.results if r["phase"]=="live_verified"}),
+            "final_save":str(final_save),"timing_note":"Nested wall-time measurements are not additive; native_us are engine call timings.",
+            "timings":self.metrics.rows,"engine_manifest":self.engine.manifest,
+            "startup_timings":self.engine.startup_timings(), "resources_before":self.resources_before,
+            "resources_after":self.engine.resources(), "capability_ledger":str(self.store.path)}
+        write_new(self.output/"summary.json",summary)
+        return summary
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir",type=Path,required=True)
+    parser.add_argument("--mode",choices=("discover","playable"),default="discover")
+    parser.add_argument("--watch-days",type=int,default=30,metavar="DAYS")
+    parser.add_argument("--watch-history",type=Path,
+                        help="Exact-save completed/pending intent suppression, never old parameters or qualification")
+    parser.add_argument("--rule-knowledge",type=Path,help="Exact-build CWTools/ELF content knowledge artifact")
+    parser.add_argument("--sdk",type=Path,required=True)
+    parser.add_argument("--output",type=Path,required=True)
+    parser.add_argument("--session",type=Path,help="Continue an already bound session; never invent its token")
+    checkpoint_args = parser.add_mutually_exclusive_group()
+    checkpoint_args.add_argument("--discovery-checkpoint",type=Path)
+    checkpoint_args.add_argument("--frontier-history",type=Path,
+        help="SDK-bound search hints only; never old requests, bindings or capture offsets")
+    parser.add_argument("--seed-ledger",type=Path,help="Read-only seed of generic contracts and retained evidence")
+    parser.add_argument("--generic-rounds",type=int,default=4,choices=range(0,33),
+                        help="Bounded current-state expansion using shared generic contracts")
+    parser.add_argument("--catalog-rounds",type=int,default=0,choices=range(0,65))
+    parser.add_argument("--worker-index",type=int,default=0)
+    parser.add_argument("--worker-count",type=int,default=1,choices=range(1,17))
+    parser.add_argument("--capability-ledger",type=Path,help="Shared existing capability store for isolated SDK shards")
+    parser.add_argument("--no-human-ai",action="store_true",help="Explicitly keep a passive human country fixture")
+    parser.add_argument("--country",type=int,default=0)
+    parser.add_argument("--candidates",type=int,default=16,choices=range(1,17))
+    parser.add_argument("--commands",nargs="+",choices=(START,CANCEL,BUILD),default=[START,CANCEL,BUILD])
+    parser.add_argument("--step-days",type=int,nargs="*",default=[30,180,180])
+    parser.add_argument("--scenario-save",type=Path,action="append",default=[])
+    parser.add_argument("--restore-save",type=Path,help="Restore a snapshot before discovery, including an interrupted load transition")
+    parser.add_argument("--launch-game",type=Path,help="Use the existing launcher in this parent process (Yama-safe native reads)")
+    parser.add_argument("--headless-library",type=Path)
+    parser.add_argument("--runtime-library",type=Path)
+    parser.add_argument("--probe-library",type=Path)
+    parser.add_argument("--input-save",type=Path)
+    parser.add_argument("--port",type=int,default=18815)
+    parser.add_argument("--timeout",type=int,default=43200)
+    parser.add_argument("--cycles",type=int,default=1,choices=range(1,129))
+    parser.add_argument("--advance-days",type=int,default=30,choices=range(1,361))
+    args=parser.parse_args()
+    if not 1 <= args.watch_days <= 3660:
+        parser.error("watch-days must be between 1 and 3660")
+    if args.mode == "playable" and (not args.rule_knowledge or not args.launch_game or args.cycles != 1
+            or args.session or args.restore_save or args.discovery_checkpoint or args.frontier_history):
+        parser.error("Daily gameplay requires one owned launch, rule knowledge and no old session/checkpoint")
+    args.watch_intent_history = None
+    if args.watch_history:
+        from headless_watch import read_watch_history
+        if args.mode != "playable" or not args.input_save:
+            parser.error("Watch history requires a dedicated playable continuation save")
+        try:
+            args.watch_intent_history=read_watch_history(args.watch_history,headless.sha256(args.input_save))
+        except (ValueError,OSError) as error:
+            parser.error("Invalid Watch intent history: " + str(error))
+    if not 0 <= args.worker_index < args.worker_count:
+        parser.error("worker-index must identify one isolated worker shard")
+    if any(not 1 <= n <= 360 for n in args.step_days) or len(args.step_days)>4:
+        parser.error("At most four bounded 1..360-day progressions")
+    if args.frontier_history:
+        from headless_frontier import CatalogFrontier, read_search_history
+        try:
+            CatalogFrontier(json.loads(args.sdk.read_text()), worker_index=args.worker_index,
+                worker_count=args.worker_count, history=read_search_history(args.frontier_history))
+        except (ValueError, OSError) as error:
+            parser.error("Invalid frontier search history: " + str(error))
+    if args.launch_game:
+        if args.session or args.restore_save or not all((args.headless_library,args.runtime_library,args.input_save)):
+            parser.error("Owned launch needs input save and libraries, with no existing session or reload")
+        headless.start(SimpleNamespace(game=args.launch_game,run_dir=args.run_dir,
+            headless_library=args.headless_library,runtime_library=args.runtime_library,
+            probe_library=args.probe_library,save=args.input_save,port=args.port,timeout=args.timeout))
+    root_output = args.output
+    args.stop_root = root_output
+    for cycle in range(args.cycles):
+        if (root_output / "STOP").exists():
+            break
+        args.output = root_output / f"cycle-{cycle:04d}" if args.cycles > 1 else root_output
+        try:
+            validator=Validator(args)
+            validator.run()
+        except Exception as error:
+            if args.output.exists():
+                write_new(args.output/("failure-"+uuid.uuid4().hex+".json"),
+                    {"error":type(error).__name__+": "+str(error),
+                     "native_operation_retried":False})
+            raise
+        if cycle + 1 < args.cycles:
+            validator.engine.ready()
+            validator.engine.advance(args.advance_days)
+            args.run_dir = validator.engine.run
+            args.session = validator.session_path
+            args.discovery_checkpoint = args.output/"discovery-checkpoint.json"
+            args.frontier_history = None
+            # Provider integration is already proved. Later cycles discover
+            # new native/state candidates rather than repeat these three types.
+            args.commands = []
+
+
+if __name__ == "__main__": main()

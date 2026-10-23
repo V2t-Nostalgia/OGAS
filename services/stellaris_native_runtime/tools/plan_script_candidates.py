@@ -27,7 +27,7 @@ from script_candidates.feedback import Feedback
 from script_candidates.native_guards import extract_guards
 from script_candidates.native_rules import Discovery
 from script_candidates.native_predicates import discover_predicates
-from script_candidates.planner import DEFINITION_FAMILIES, discover_definition_families, plan_command, summarize
+from script_candidates.planner import discover_definition_families, plan_command, summarize
 from script_candidates.snapshot import load_snapshot, restore_world_cache, world_cache
 from script_candidates.syntax import CwtoolsParser
 from script_candidates.semantic_audit import audit_command, audit_summary, native_neighborhood, search_game_sources
@@ -126,7 +126,9 @@ def main():
     args.add_argument("--parser-bridge", type=Path, required=True)
     args.add_argument("--game-root", type=Path, required=True)
     args.add_argument("--content-layers", type=Path, help="Optional JSON array of {root, replace_paths}, in confirmed load order, after base game")
-    args.add_argument("--save", type=Path, required=True, help="An immutable, already archived save; never the current autosave")
+    args.add_argument("--save", type=Path, help="An immutable, already archived save; never the current autosave")
+    args.add_argument('--knowledge-only', action='store_true', help='Compile reusable CWTools/ELF inputs without world objects or candidates')
+    args.add_argument('--engine-content', type=Path, help='Confirmed effective DLC/Mod load context for rule knowledge')
     args.add_argument("--output", type=Path, required=True)
     args.add_argument("--objects-per-type", type=int, default=512)
     args.add_argument("--candidates", type=int, default=16)
@@ -138,6 +140,10 @@ def main():
     args.add_argument("--search-game-sources", action="store_true", help="Batch reference search in original scripts, English localization and GUI files; never an ABI proof")
     args.add_argument("--spatial-model-root", type=Path, help="Explicit existing save-map source directory; reuse its API for this exact frozen save")
     values = args.parse_args()
+    if not values.knowledge_only and values.save is None:
+        args.error('--save is required unless --knowledge-only is specified')
+    if values.knowledge_only and values.engine_content is None:
+        args.error('--knowledge-only requires a confirmed --engine-content manifest')
     started = time.monotonic()
     sdk = json.loads(values.sdk.read_text(encoding="utf-8"))
     parser_sha256 = hashlib.sha256(values.parser_bridge.read_bytes()).hexdigest()
@@ -174,6 +180,21 @@ def main():
                   "ambiguous_definitions": sorted(content.ambiguous), "fingerprint": content.fingerprint,
                   "definition_families": content.definition_families,
                   "engine_loaded": False, "layers": [{"root": str(l.root), "replace_paths": l.replace_paths} for l in layers]})
+        if values.knowledge_only:
+            from script_candidates.knowledge import compile_knowledge
+            registry = json.loads(values.tokens.read_text()) if values.tokens else {'tokens': {}}
+            knowledge = compile_knowledge(image, sdk, content, parser_sha256=parser_sha256,
+                load_context=json.loads(values.engine_content.read_text()),
+                tokens={int(key, 0): name for key, name in registry['tokens'].items()})
+            write_new(values.output/'rule-knowledge.json', knowledge)
+            print(json.dumps({'knowledge':str(values.output/'rule-knowledge.json'),
+                'commands':len(knowledge['commands']), 'content_files':len(content.files),
+                'content_fingerprint':content.fingerprint,
+                'effective_content_identity':knowledge['effective_content_identity'],
+                'native_rule_paths':sum(bool(row['rules']['rules']) for row in knowledge['commands'].values()),
+                'native_guards':sum(len(row['native']['guards']) for row in knowledge['commands'].values()),
+                'world_objects_or_native_calls':False}), flush=True)
+            return
         print("Reading frozen save (no process or runtime connection)", flush=True)
         if values.fact_cache:
             world, snapshot = restore_world_cache(json.loads(values.fact_cache.read_text(encoding="utf-8")), values.save, content, parser_sha256,

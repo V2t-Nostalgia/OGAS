@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -12,6 +13,9 @@ namespace iag::native_runtime {
 
 class GameApi;
 class NativeCommandBuilder;
+
+inline constexpr std::array<std::string_view, 8> kNativeObjectCountryTypes = {
+    "CFleet", "CShip", "CLeader", "CArmy", "CPopFaction", "CPlanet", "CColony", "CStarbase"};
 
 // Game-thread-local correlated inputs. Native pointers never leave this scope
 // or become model-facing targets. These providers do not score AI decisions.
@@ -36,6 +40,11 @@ struct NativeProducerCandidate {
     const GameApi& game, const RecoveredSdk& sdk);
 // Observes the exact-build native pause state; unknown never authorizes a probe.
 [[nodiscard]] std::optional<bool> NativeProducerFixturePaused(const GameApi& game);
+// Resolve the execution Country from a current typed object. Unknown types or
+// changed exact-build query signatures never yield an actor.
+[[nodiscard]] std::optional<std::uint32_t> NativeObjectCountryRef(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view type,
+    std::uint32_t identity);
 [[nodiscard]] NativeProducerCandidate ResolveNativeProducerCandidate(
     const GameApi& game, const RecoveredSdk& sdk, const RecoveredCommand& command,
     std::uint32_t country_id, std::uint32_t candidate_index);

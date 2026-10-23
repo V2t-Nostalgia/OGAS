@@ -20,6 +20,18 @@ from iag.stellaris.execution.native_runtime import (
 
 
 class NativeRuntimeClientTests(unittest.TestCase):
+    def test_serialization_roundtrip_is_not_effect_or_submission_evidence(self) -> None:
+        from pydantic import ValidationError
+        from iag.stellaris.execution.native_runtime import NativeSerializationComparison
+
+        comparison = NativeSerializationComparison(status="roundtrip_complete", bytes_equal=True,
+            decoded_type_matches=True, destroyed=True, native_is_valid=True)
+        self.assertFalse(comparison.submitted)
+        self.assertFalse(comparison.effects_verified)
+        for field in ("submitted", "effects_verified"):
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                NativeSerializationComparison.model_validate({"status":"roundtrip_complete",field:True})
+
     def test_scoped_probe_evidence_is_typed_and_never_execution(self) -> None:
         from pydantic import ValidationError
 

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 #include "iag_native_runtime/command_builder.h"
@@ -68,6 +69,101 @@ bool Array(const void* object, std::size_t data_offset, std::size_t count_offset
   if (size < 0 || static_cast<std::size_t>(size) > maximum || (size && !data)) return false;
   count = static_cast<std::size_t>(size);
   return true;
+}
+
+bool BytesMatch(const GameApi& game, std::uintptr_t rva,
+                std::span<const unsigned char> signature) {
+  const auto* first = reinterpret_cast<const unsigned char*>(game.Address(rva));
+  return !signature.empty() && signature.size() <= 128U && game.IsTextPointer(first) &&
+      game.IsTextPointer(first + signature.size() - 1U) &&
+      std::memcmp(first, signature.data(), signature.size()) == 0;
+}
+
+bool VirtualMatches(const GameApi& game, const void* object, std::size_t slot,
+                    std::uintptr_t expected, std::optional<std::uintptr_t> vtable = std::nullopt) {
+  const auto pointer = Read<std::uintptr_t>(object, 0U);
+  if ((vtable && pointer != game.Address(*vtable)) ||
+      !game.IsModulePointer(reinterpret_cast<const void*>(pointer)) ||
+      !game.IsModulePointer(reinterpret_cast<const void*>(pointer + slot + sizeof(void*) - 1U))) return false;
+  return Read<std::uintptr_t>(reinterpret_cast<const void*>(pointer), slot) == game.Address(expected) &&
+      game.IsTextPointer(reinterpret_cast<const void*>(game.Address(expected)));
+}
+
+std::optional<std::uint32_t> ColonyCountryRef(
+    const GameApi& game, const RecoveredSdk& sdk, const void* colony, std::uint32_t identity) {
+  // Reuse the typed Planet/Ship carrier projection. The Ship carrier's owner
+  // is its Fleet owner, not the Fleet's possibly different controller.
+  static constexpr unsigned char getter[] = {0x50,0x48,0x8b,0xbf,0x70,0x0f,0x00,0x00,0xe8,0x33,0x19,0x07,0x00,0x48,0x8b,0x08,0x48,0x89,0xc7,0x58,0xff,0x61,0x60};
+  static constexpr unsigned char lookup[] = {0x48,0x83,0xec,0x18,0x48,0x89,0xf8,0x48,0x89,0x7c,0x24,0x10,0x48,0xc1,0xe8,0x1d,0x25,0xf8,0x07,0x00,0x00,0x48,0x8d,0x0d,0x2c,0x5e,0x99,0x02,0x48,0x8d,0x7c,0x24,0x08,0x48,0x8d,0x74,0x24,0x10,0xff,0x14,0x08,0x48,0x83,0xc4,0x18,0xc3};
+  static constexpr unsigned char planet_visitor[] = {0x48,0x8b,0x0d,0x61,0x87,0xe5,0x02,0x48,0x85,0xc9,0x74,0x26,0x8b,0x06,0x89,0xc2,0x81,0xe2,0xff,0xff,0xff,0x00,0x3b,0x51,0x20,0x73,0x17,0x48,0x8b,0x49,0x18,0x48,0xc1,0xe2,0x04,0x48,0x8b,0x4c,0x11,0x08,0x48,0x85,0xc9,0x74,0x05,0x39,0x41,0x18,0x74,0x07,0x48,0x8b,0x0d,0x0f,0x1d,0xe5,0x02,0x48,0x8d,0x41,0x20,0x48,0x85,0xc9,0x48,0x0f,0x44,0xc1,0xc3};
+  static constexpr unsigned char ship_visitor[] = {0x48,0x8b,0x0d,0x89,0x76,0xe5,0x02,0x48,0x85,0xc9,0x74,0x26,0x8b,0x06,0x89,0xc2,0x81,0xe2,0xff,0xff,0xff,0x00,0x3b,0x51,0x20,0x73,0x17,0x48,0x8b,0x49,0x18,0x48,0xc1,0xe2,0x04,0x48,0x8b,0x4c,0x11,0x08,0x48,0x85,0xc9,0x74,0x05,0x39,0x41,0x18,0x74,0x07,0x48,0x8b,0x0d,0x37,0x1d,0xe5,0x02,0x48,0x8d,0x41,0x40,0x48,0x85,0xc9,0x48,0x0f,0x44,0xc1,0xc3};
+  static constexpr unsigned char planet_owner[] = {0x8b,0x87,0xb0,0x00,0x00,0x00,0xc3};
+  static constexpr unsigned char ship_owner[] = {0x48,0x8b,0x0d,0x71,0xc1,0xcd,0x03,0x48,0x85,0xc9,0x74,0x2a,0x8b,0x87,0x80,0x09,0x00,0x00,0x89,0xc2,0x81,0xe2,0xff,0xff,0xff,0x00,0x3b,0x51,0x20,0x73,0x17,0x48,0x8b,0x49,0x18,0x48,0xc1,0xe2,0x04,0x48,0x8b,0x7c,0x11,0x08,0x48,0x85,0xff,0x74,0x05,0x39,0x47,0x30,0x74,0x07,0x48,0x8b,0x3d,0x43,0xc1,0xcd,0x03,0xe9,0xfe,0x69,0xec,0x00};
+  static constexpr unsigned char fleet_owner[] = {0x8b,0x87,0x4c,0x04,0x00,0x00,0xc3};
+  struct Variant {
+    std::string_view type;
+    std::size_t interface_offset;
+    std::uintptr_t vtable, visitor, owner;
+    std::span<const unsigned char> visitor_signature, owner_signature;
+  };
+  const Variant variants[] = {
+      {"CPlanet", 0x20U, 86462576U + 912U, 42840736U, 27494128U, planet_visitor, planet_owner},
+      {"CShip", 0x40U, 86468016U + 992U, 42840816U, 27594496U, ship_visitor, ship_owner}};
+  if (!BytesMatch(game, 42353264U, getter) || !BytesMatch(game, 42818480U, lookup)) return std::nullopt;
+  const auto raw = Read<std::uint64_t>(colony, 0xf70U);
+  const auto reference = static_cast<std::uint32_t>(raw);
+  const auto tag = static_cast<unsigned char>(raw >> 32U);
+  if (tag >= std::size(variants)) return std::nullopt;
+  const auto& variant = variants[tag];
+  const auto dispatch = game.Address(86424056U + tag * sizeof(void*));
+  if (!game.IsModulePointer(reinterpret_cast<const void*>(dispatch)) ||
+      !game.IsModulePointer(reinterpret_cast<const void*>(dispatch + sizeof(void*) - 1U)) ||
+      Read<std::uintptr_t>(reinterpret_cast<const void*>(dispatch), 0U) != game.Address(variant.visitor) ||
+      !BytesMatch(game, variant.visitor, variant.visitor_signature) ||
+      !BytesMatch(game, variant.owner, variant.owner_signature)) return std::nullopt;
+  const auto* carrier = Object(game, sdk, variant.type, reference);
+  if (carrier == nullptr) return std::nullopt;
+  const auto* interface = static_cast<const unsigned char*>(carrier) + variant.interface_offset;
+  if (!VirtualMatches(game, interface, 0x60U, variant.owner, variant.vtable)) return std::nullopt;
+  const void* fleet = nullptr;
+  std::uint32_t fleet_ref = UINT32_MAX;
+  const void* owner_source = interface;
+  std::size_t owner_offset = 0xb0U;
+  if (tag == 1U) {
+    if (!BytesMatch(game, 0x2917940U, fleet_owner)) return std::nullopt;
+    fleet_ref = Read<std::uint32_t>(carrier, 0x9c0U);
+    fleet = Object(game, sdk, "CFleet", fleet_ref);
+    if (fleet == nullptr) return std::nullopt;
+    owner_source = fleet;
+    owner_offset = 0x44cU;
+  }
+  const auto country = Read<std::uint32_t>(owner_source, owner_offset);
+  const auto* actor = Object(game, sdk, "CCountry", country);
+  const auto& bindings = game.profile().producer_queries;
+  const unsigned char* data = nullptr;
+  std::size_t count = 0U;
+  if (actor == nullptr || bindings.owned_colonies_data_offset != 0x2690U ||
+      bindings.owned_colonies_count_offset != 0x269cU ||
+      !Array(actor, bindings.owned_colonies_data_offset, bindings.owned_colonies_count_offset, 4096U, data, count)) return std::nullopt;
+  std::vector<std::uint32_t> refs;
+  std::unordered_set<std::uint32_t> seen;
+  bool member = false;
+  for (std::size_t i = 0U; i < count; ++i) {
+    const auto ref = Read<std::uint32_t>(data, i * sizeof(std::uint32_t));
+    if (!seen.insert(ref).second || Object(game, sdk, "CColony", ref) == nullptr) return std::nullopt;
+    refs.push_back(ref);
+    member = member || ref == identity;
+  }
+  if (!member || Object(game, sdk, "CCountry", country) != actor ||
+      Read<const void*>(actor, bindings.owned_colonies_data_offset) != data ||
+      Read<std::int32_t>(actor, bindings.owned_colonies_count_offset) != static_cast<std::int32_t>(count) ||
+      std::memcmp(data, refs.data(), count * sizeof(std::uint32_t)) != 0 ||
+      Object(game, sdk, "CColony", identity) != colony || Read<std::uint64_t>(colony, 0xf70U) != raw ||
+      Object(game, sdk, variant.type, reference) != carrier ||
+      !VirtualMatches(game, interface, 0x60U, variant.owner, variant.vtable) ||
+      Read<std::uint32_t>(owner_source, owner_offset) != country ||
+      (tag == 1U && (Object(game, sdk, "CFleet", fleet_ref) != fleet || Read<std::uint32_t>(carrier, 0x9c0U) != fleet_ref))) return std::nullopt;
+  return country;
 }
 
 std::string BuildingKey(const GameApi& game, const void* object) {
@@ -144,19 +240,25 @@ bool ColonyZones(const GameApi& game, const RecoveredSdk& sdk, const void* colon
   std::size_t count = 0;
   if (!Array(colony, 0x88U, 0x94U, 256U, districts, count)) return false;
   for (std::size_t i = 0; i < count; ++i) {
-    const auto* district = Object(game, sdk, "CDistrict", Read<std::uint32_t>(districts, i * 4U));
+    const auto district_id = Read<std::uint32_t>(districts, i * 4U);
+    if (district_id == UINT32_MAX) continue;
+    const auto* district = Object(game, sdk, "CDistrict", district_id);
     if (district == nullptr) return false;
     const unsigned char* data = nullptr;
     std::size_t size = 0;
     if (!Array(district, 0x30U, 0x3cU, 64U, data, size)) return false;
     for (std::size_t j = 0; j < size; ++j) {
-      const auto* zone = Object(game, sdk, "CZone", Read<std::uint32_t>(data, j * 4U));
+      const auto zone_id = Read<std::uint32_t>(data, j * 4U);
+      // CDistrict::RemoveZone (4.5.2 ELF, 0x24cc4ec) writes this empty-slot
+      // sentinel. A non-null stale reference still invalidates the traversal.
+      if (zone_id == UINT32_MAX) continue;
+      const auto* zone = Object(game, sdk, "CZone", zone_id);
       if (zone == nullptr) return false;
       zones.emplace_back(district, zone);
       if (zones.size() > 1024U) return false;
     }
   }
-  return true;
+  return !zones.empty();
 }
 
 NativeProducerCandidate BuildingCandidate(
@@ -246,6 +348,68 @@ NativeProducerCandidate BuildingCandidate(
 }
 
 }  // namespace
+
+std::optional<std::uint32_t> NativeObjectCountryRef(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view type,
+    std::uint32_t identity) {
+  if (game.profile().platform_id == nullptr || game.profile().build_id == nullptr ||
+      game.profile().platform_id != std::string_view{"linux-x86_64"} ||
+      game.profile().build_id != std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} ||
+      sdk.build_id != game.profile().build_id) return std::nullopt;
+  const auto* object = Object(game, sdk, type, identity);
+  if (object == nullptr) return std::nullopt;
+  if (type == "CColony") return ColonyCountryRef(game, sdk, object, identity);
+  if (type == "CFleet") {
+    const auto country = game.FleetControllerRef(object);
+    if (!country || Object(game, sdk, "CCountry", *country) == nullptr ||
+        Object(game, sdk, type, identity) != object ||
+        game.FleetControllerRef(object) != country) return std::nullopt;
+    return country;
+  }
+  // Direct Country fields have getter/setter and typed serializer evidence.
+  // CShip instead resolves its typed Fleet and tail-calls GetControllerRef.
+  static constexpr unsigned char leader[] = {0x8b,0x87,0xd8,0x00,0x00,0x00,0xc3};
+  static constexpr unsigned char army[] = {0x48,0x8b,0x05,0xf1,0x54,0x50,0x03,0x48,0x85,0xc0,0x74,0x2a,0x8b,0x8f,0x6c,0x01,0x00,0x00,0x89,0xca,0x81,0xe2,0xff,0xff,0xff,0x00,0x3b,0x50,0x20,0x73,0x17,0x48,0x8b,0x40,0x18,0x48,0xc1,0xe2,0x04,0x48,0x8b,0x44,0x10,0x08,0x48,0x85,0xc0,0x74,0x05,0x39,0x48,0x20,0x74,0x07,0x48,0x8b,0x05,0x4b,0x01,0x50,0x03,0xc3};
+  static constexpr unsigned char faction[] = {0x89,0x77,0x20,0xc3};
+  static constexpr unsigned char ship[] = {0x48,0x8b,0x0d,0x81,0x10,0xc6,0x02,0x48,0x85,0xc9,0x74,0x2a,0x8b,0x87,0xc0,0x09,0x00,0x00,0x89,0xc2,0x81,0xe2,0xff,0xff,0xff,0x00,0x3b,0x51,0x20,0x73,0x17,0x48,0x8b,0x49,0x18,0x48,0xc1,0xe2,0x04,0x48,0x8b,0x7c,0x11,0x08,0x48,0x85,0xff,0x74,0x05,0x39,0x47,0x30,0x74,0x07,0x48,0x8b,0x3d,0x53,0x10,0xc6,0x02,0xe9,0x2e,0xa5,0xe4,0xff};
+  static constexpr unsigned char planet[] = {0x8b,0x87,0xa8,0x04,0x00,0x00,0xc3};
+  static constexpr unsigned char starbase[] = {0x48,0x8b,0x0d,0xe9,0xfa,0x70,0x03,0x48,0x85,0xc9,0x74,0x2a,0x8b,0x87,0x98,0x00,0x00,0x00,0x89,0xc2,0x81,0xe2,0xff,0xff,0xff,0x00,0x3b,0x51,0x20,0x73,0x17,0x48,0x8b,0x49,0x18,0x48,0xc1,0xe2,0x04,0x48,0x8b,0x7c,0x11,0x08,0x48,0x85,0xff,0x74,0x05,0x39,0x47,0x18,0x74,0x07,0x48,0x8b,0x3d,0x93,0xa1,0x70,0x03,0x48,0x8b,0x07,0xff,0xa0,0xb0,0x00,0x00,0x00};
+  struct Projection {
+    std::string_view type;
+    std::size_t offset;
+    std::uintptr_t rva;
+    std::span<const unsigned char> signature;
+    std::string_view through_type;
+    std::size_t virtual_slot = 0U;
+    std::uintptr_t virtual_target = 0U;
+  };
+  const Projection projections[] = {
+      {"CLeader", 0xd8U, 0x1d088a0U, leader, {}},
+      {"CArmy", 0x16cU, 0x222d090U, army, {}},
+      {"CPopFaction", 0x20U, 0x1e8e810U, faction, {}},
+      {"CShip", 0x9c0U, 0x2acbff0U, ship, "CFleet"},
+      {"CPlanet", 0x4a8U, 0x1a4e830U, planet, {}},
+      {"CStarbase", 0x98U, 33697424U, starbase, "CShip", 0xb0U, 44875760U}
+  };
+  for (const auto& projection : projections) {
+    if (projection.type != type) continue;
+    if (!BytesMatch(game, projection.rva, projection.signature)) return std::nullopt;
+    const auto reference = Read<std::uint32_t>(object, projection.offset);
+    const auto* child = projection.through_type.empty() ? nullptr : Object(game, sdk, projection.through_type, reference);
+    if (!projection.through_type.empty() && (child == nullptr ||
+        (projection.virtual_target && !VirtualMatches(game, child, projection.virtual_slot, projection.virtual_target)))) return std::nullopt;
+    const auto country = !projection.through_type.empty()
+        ? NativeObjectCountryRef(game, sdk, projection.through_type, reference)
+        : std::optional<std::uint32_t>{reference};
+    if (!country || Object(game, sdk, "CCountry", *country) == nullptr ||
+        Object(game, sdk, type, identity) != object ||
+        Read<std::uint32_t>(object, projection.offset) != reference ||
+        (!projection.through_type.empty() && Object(game, sdk, projection.through_type, reference) != child) ||
+        (projection.virtual_target && !VirtualMatches(game, child, projection.virtual_slot, projection.virtual_target))) return std::nullopt;
+    return country;
+  }
+  return std::nullopt;
+}
 
 std::optional<bool> NativeProducerFixturePaused(const GameApi& game) {
   const auto& b = game.profile().producer_queries;

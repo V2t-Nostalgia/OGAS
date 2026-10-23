@@ -13,6 +13,7 @@
 #include "iag_native_runtime/command_builder.h"
 #include "iag_native_runtime/command_producers.h"
 #include "iag_native_runtime/game_api.h"
+#include "iag_native_runtime/serialization_probe.h"
 
 namespace iag::native_runtime {
 namespace {
@@ -36,6 +37,76 @@ bool ConstraintToken(std::string_view value, std::size_t maximum) {
   });
 }
 
+bool ValidUtf8Text(std::string_view text) {
+  for (std::size_t i = 0; i < text.size();) {
+    const auto lead = static_cast<unsigned char>(text[i++]);
+    if (lead == 0U) return false;
+    if (lead < 0x80U) continue;
+    const std::size_t count = lead >= 0xc2U && lead <= 0xdfU ? 1U :
+        lead >= 0xe0U && lead <= 0xefU ? 2U : lead >= 0xf0U && lead <= 0xf4U ? 3U : 0U;
+    if (count == 0U || count > text.size() - i) return false;
+    std::uint32_t point = lead & (count == 1U ? 0x1fU : count == 2U ? 0x0fU : 0x07U);
+    for (std::size_t n = 0; n < count; ++n) {
+      const auto next = static_cast<unsigned char>(text[i++]);
+      if ((next & 0xc0U) != 0x80U) return false;
+      point = (point << 6U) | (next & 0x3fU);
+    }
+    const std::uint32_t minimum = count == 1U ? 0x80U : count == 2U ? 0x800U : 0x10000U;
+    if (point < minimum || point > 0x10ffffU || (point >= 0xd800U && point <= 0xdfffU)) return false;
+  }
+  return true;
+}
+
+std::optional<std::string> ConstraintText(std::string_view wire) {
+  if (!wire.starts_with("hex:")) return std::nullopt;
+  wire.remove_prefix(4U);
+  if (wire.size() % 2U != 0U || wire.size() / 2U > NativeCommandBuilder::kMaximumTextBytes) return std::nullopt;
+  const auto digit = [](char c) -> int {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+  };
+  std::string text;
+  text.reserve(wire.size() / 2U);
+  for (std::size_t i = 0; i < wire.size(); i += 2U) {
+    const int high = digit(wire[i]), low = digit(wire[i + 1U]);
+    if (high < 0 || low < 0) return std::nullopt;
+    text += static_cast<char>((high << 4) | low);
+  }
+  return ValidUtf8Text(text) ? std::optional<std::string>{std::move(text)} : std::nullopt;
+}
+
+std::optional<std::vector<std::uint32_t>> ConstraintReferences(std::string_view wire) {
+  std::vector<std::uint32_t> ids;
+  while (!wire.empty()) {
+    if (ids.size() == NativeCommandBuilder::kMaximumReferenceCount) return std::nullopt;
+    const auto end = wire.find(',');
+    const auto value = wire.substr(0U, end);
+    const auto id = Number<std::uint32_t>(value);
+    if (!id || *id == UINT32_MAX || value != std::to_string(*id) ||
+        std::find(ids.begin(), ids.end(), *id) != ids.end()) return std::nullopt;
+    ids.push_back(*id);
+    if (end == std::string_view::npos) return ids;
+    wire.remove_prefix(end + 1U);
+  }
+  return std::nullopt;  // Empty lists and trailing separators are not supported.
+}
+
+bool ConstraintValueSupported(std::string_view kind, std::string_view value) {
+  if (kind == "string" || kind == "native_text_value") return ConstraintText(value).has_value();
+  if (kind == "reference_array") return ConstraintReferences(value).has_value();
+  if (kind == "definition_pointer") return ConstraintToken(value, 128U);
+  if (kind == "i64") return Number<std::int64_t>(value).has_value();
+  if (kind == "i32") return Number<std::int32_t>(value).has_value();
+  if (kind == "bool") {
+    const auto number = Number<std::uint32_t>(value);
+    return number && *number <= 1U;
+  }
+  if (kind == "ref" || kind == "u32" || kind == "game_date32") {
+    const auto number = Number<std::uint32_t>(value);
+    return number && (kind != "ref" || *number != UINT32_MAX);
+  }
+  return false;
+}
+
 template <typename T>
 T Read(const void* object, std::size_t offset) {
   T value{};
@@ -45,9 +116,16 @@ T Read(const void* object, std::size_t offset) {
 
 std::string Quote(std::string_view value) {
   std::string result = "\"";
+  constexpr char hex[] = "0123456789abcdef";
   for (const unsigned char c : value) {
-    if (c == '"' || c == '\\') result += '\\';
-    if (c >= 0x20U) result += static_cast<char>(c);
+    if (c < 0x20U) {
+      result += "\\u00";
+      result += hex[c >> 4U];
+      result += hex[c & 0x0fU];
+    } else {
+      if (c == '"' || c == '\\') result += '\\';
+      result += static_cast<char>(c);
+    }
   }
   return result + '"';
 }
@@ -96,7 +174,8 @@ const RecoveredScopedIdBinding* ScopedBindingFor(
 
 Candidates EnumerateScoped(
     const GameApi& game, const RecoveredScopedIdBinding& binding, const void* country,
-    std::size_t& lookup_calls, std::string& error) {
+    std::size_t& lookup_calls, std::string& error,
+    std::optional<std::uint32_t> required_id = std::nullopt) {
   constexpr std::size_t kMemberScanLimit = 256U;
   Candidates result;
   const auto global = [&](std::uintptr_t rva) -> const void* {
@@ -166,7 +245,8 @@ Candidates EnumerateScoped(
       error = "scoped_identity_kind_unsupported";
       return {};
     }
-    if (std::find(result.ids.begin(), result.ids.end(), id) != result.ids.end()) continue;
+    if ((required_id && id != *required_id) ||
+        std::find(result.ids.begin(), result.ids.end(), id) != result.ids.end()) continue;
     if (lookup_calls >= kMemberScanLimit) {
       result.truncated = true;
       break;
@@ -178,6 +258,11 @@ Candidates EnumerateScoped(
       result.truncated = result.truncated || i + 1U < scan;
       break;
     }
+  }
+  if (Read<std::int32_t>(country, binding.count_offset) != count ||
+      Read<const unsigned char*>(country, binding.data_offset) != objects) {
+    error = "scoped_membership_changed_during_lookup";
+    return {};
   }
   return result;
 }
@@ -233,6 +318,9 @@ struct Binding {
 };
 
 struct Report {
+  std::string serialization_comparison = "null";
+  bool transferred = false;
+  std::uintptr_t command_identity = 0U;
   std::string status = "not_tested";
   std::string reason;
   bool structure_checked = false;
@@ -296,6 +384,36 @@ bool PlanConstraintCandidate(
         return false;
       }
       binding.value = *id;
+    } else if (field->storage_kind == "reference_array") {
+      const auto ids = ConstraintReferences(value.value);
+      const auto database = DatabaseFor(game.profile(), sdk, field->reference_type);
+      if (!ids) {
+        report.reason = "constraint_plan_invalid_reference_array";
+        return false;
+      }
+      if (!database || std::any_of(ids->begin(), ids->end(), [&](const auto id) {
+            return game.ResolvePdxObject(*database, id) == nullptr;
+          })) {
+        report.reason = "constraint_plan_reference_generation_unresolved";
+        return false;
+      }
+      binding.ids = *ids;
+    } else if (field->storage_kind == "string" || field->storage_kind == "native_text_value") {
+      const auto text = ConstraintText(value.value);
+      if (!text) {
+        report.reason = "constraint_plan_invalid_text_encoding";
+        return false;
+      }
+      binding.text = *text;
+    } else if (field->storage_kind == "game_date32") {
+      const auto date = Number<std::uint32_t>(value.value);
+      if (!date || field->width != sizeof(std::uint32_t) || *date != candidate.expected_date ||
+          (!field->scalar_candidates.empty() && std::find(field->scalar_candidates.begin(),
+              field->scalar_candidates.end(), *date) == field->scalar_candidates.end())) {
+        report.reason = "constraint_plan_game_date_not_current_fixture_date";
+        return false;
+      }
+      binding.value = *date;
     } else if (field->storage_kind == "definition_pointer") {
       if (!ConstraintToken(value.value, 128U)) {
         report.reason = "constraint_plan_invalid_definition_key";
@@ -316,24 +434,84 @@ bool PlanConstraintCandidate(
       binding.signed_value = *number;
     } else if (field->storage_kind == "i32" || field->storage_kind == "u32" || field->storage_kind == "bool") {
       const auto number = Number<std::int64_t>(value.value);
+      const auto* scoped = ScopedBindingFor(sdk, command, *field);
+      if (scoped == nullptr && std::any_of(sdk.scoped_id_bindings.begin(), sdk.scoped_id_bindings.end(), [&](const auto& b) {
+            return b.command_class == command.class_name && b.field_offset == field->offset;
+          })) {
+        report.reason = "constraint_plan_scoped_recipe_invalid_or_ambiguous";
+        return false;
+      }
       if (!number || (field->storage_kind == "i32" && (*number < INT32_MIN || *number > INT32_MAX)) ||
           (field->storage_kind == "u32" && (*number < 0 || *number > UINT32_MAX)) ||
           (field->storage_kind == "bool" && (*number < 0 || *number > 1)) ||
-          (field->storage_kind != "bool" && std::find(field->scalar_candidates.begin(), field->scalar_candidates.end(), *number) == field->scalar_candidates.end())) {
+          (field->storage_kind != "bool" && (scoped == nullptr || !field->scalar_candidates.empty()) &&
+           std::find(field->scalar_candidates.begin(), field->scalar_candidates.end(), *number) == field->scalar_candidates.end())) {
         report.reason = "constraint_plan_scalar_without_recovered_domain";
         return false;
       }
       binding.value = static_cast<std::uint32_t>(*number);
+      binding.signed_value = *number;
     } else {
       report.reason = "constraint_plan_field_kind_not_supported";
       return false;
     }
     report.bindings.push_back(std::move(binding));
   }
+  // Scope is recovered from the recipe's exact Country field, not wire order,
+  // a field name, or the local player. Reuse discovery's bounded native lookup
+  // to prove this ID still denotes a current member before Factory/Populate.
+  for (const auto& binding : report.bindings) {
+    const auto* scoped = ScopedBindingFor(sdk, command, *binding.field);
+    if (scoped == nullptr) continue;
+    const auto country = std::find_if(report.bindings.begin(), report.bindings.end(), [&](const auto& b) {
+      return b.field->offset == scoped->country_field_offset && b.field->storage_kind == "ref" &&
+          b.field->reference_type == "CCountry";
+    });
+    const auto database = DatabaseFor(game.profile(), sdk, "CCountry");
+    const void* actor = country == report.bindings.end() || !database ? nullptr :
+        game.ResolvePdxObject(*database, country->value);
+    if (actor == nullptr) {
+      report.reason = "constraint_plan_scoped_country_unresolved";
+      return false;
+    }
+    std::string error;
+    const auto members = EnumerateScoped(game, *scoped, actor, report.scoped_lookup_calls, error, binding.value);
+    report.scan_truncated = report.scan_truncated || members.truncated;
+    if (!error.empty() || members.ids.empty()) {
+      report.reason = !error.empty() ? error : members.truncated ?
+          "constraint_plan_scoped_member_not_proven_within_budget" : "constraint_plan_scoped_member_unresolved";
+      return false;
+    }
+  }
   report.candidate_count = 1U;
   report.status = "not_tested";
   report.reason.clear();
   return true;
+}
+
+bool PopulateBindings(NativeCommandBuilder& builder, std::span<const Binding> bindings,
+                      std::string& error) {
+  for (const auto& b : bindings) {
+    const auto kind = b.field->storage_kind;
+    const bool populated =
+        kind == "ref" ? builder.SetObjectId(b.field->name, b.field->reference_type, b.value, error) :
+        kind == "reference_array" ? builder.SetReferenceList(b.field->name, b.field->reference_type, b.ids, error) :
+        kind == "definition_pointer" ? builder.SetDefinitionKey(b.field->name, b.field->native_type, b.text, error) :
+        kind == "string" || kind == "native_text_value" ? builder.SetText(b.field->name, b.text, error) :
+        kind == "i64" ? builder.SetSigned(b.field->name, b.signed_value, error) :
+        kind == "i32" ? builder.SetSigned(b.field->name, b.signed_value, error) :
+        builder.SetUnsigned(b.field->name, b.value, error);
+    if (!populated) return false;
+  }
+  return true;
+}
+
+bool ConstraintFixtureUnchanged(const GameApi& game, const RecoveredConstraintCandidate& candidate) {
+  const void* world = game.CurrentGameState();
+  const auto offset = game.profile().claim_war_commands.current_game_date_offset;
+  return world != nullptr && reinterpret_cast<std::uintptr_t>(world) == candidate.expected_world &&
+      offset != 0U && Read<std::uint32_t>(world, offset) == candidate.expected_date &&
+      NativeProducerFixturePaused(game) == true;
 }
 
 std::int64_t Elapsed(Clock::time_point start) {
@@ -436,11 +614,11 @@ bool PlanBindings(
     }
     if (field.storage_kind == "i32" && !field.scalar_candidates.empty()) {
       const auto value = field.scalar_candidates[(options.candidate_index + report.bindings.size()) % field.scalar_candidates.size()];
-      if (value < 0 || value > UINT32_MAX) {
+      if (value < INT32_MIN || value > INT32_MAX) {
         report.reason = "enum_candidate_out_of_supported_range";
         return false;
       }
-      report.bindings.push_back({&field, static_cast<std::uint32_t>(value)});
+      report.bindings.push_back({&field, static_cast<std::uint32_t>(value), {}, {}, value});
       combinations = std::min(kCandidateLimit, combinations * field.scalar_candidates.size());
       continue;
     }
@@ -562,6 +740,7 @@ StateQueryResult Serialize(
     std::string_view name, const RecoveredProbeOptions& options,
     const Report& r, Clock::time_point start) {
   std::ostringstream out;
+  const bool relationship_proven = r.producer && r.populated && r.producer->reason.empty();
   out << "{\"schema_version\":\"iag.native_command_validation.v2\","
       << "\"command_name\":" << Quote(name)
       << ",\"class_name\":" << Quote(command == nullptr ? "" : command->class_name)
@@ -571,17 +750,22 @@ StateQueryResult Serialize(
       << ",\"constructed_from_generated_metadata\":" << (r.constructed ? "true" : "false")
       << ",\"destroyed\":" << (r.destroyed ? "true" : "false")
       << ",\"parameters_populated\":" << (r.populated ? "true" : "false")
+      << ",\"serialization_comparison\":" << r.serialization_comparison
       << ",\"native_is_valid\":" << (r.valid ? (*r.valid ? "true" : "false") : "null")
       << ",\"native_reason\":" << Quote(r.native_reason)
       << ",\"validator_kind\":" << Quote(command != nullptr && command->context_free_validator
           ? "context_free_constant" : "native_predicate")
+      << ",\"validation_scope\":" << Quote(!r.valid ? "not_evaluated" :
+          command != nullptr && command->context_free_validator ? "context_free_constant_only" :
+          "native_predicate_for_exact_candidate")
+      << ",\"producer_relationship_proven\":" << (relationship_proven ? "true" : "false")
       << ",\"country_id\":" << (r.country ? std::to_string(*r.country) : "null")
       << ",\"world_identity\":" << r.world_identity
       << ",\"candidate_index\":" << options.candidate_index
       << ",\"candidate_count\":" << r.candidate_count
       << ",\"candidate_scan_truncated\":" << (r.scan_truncated ? "true" : "false")
       << ",\"candidate_source\":" << Quote(options.constraint_candidate ? "constraint_plan" : options.native_domain ? "native_domain" : "legacy_bounded")
-      << ",\"parameter_source\":" << Quote(options.constraint_candidate ? "offline_script_native_producer_constraints" : r.producer ? r.producer->source : "legacy_independent_pools")
+      << ",\"parameter_source\":" << Quote(options.constraint_candidate ? "external_constraint_plan" : r.producer ? r.producer->source : "legacy_independent_pools")
       << ",\"candidate_identity\":" << Quote(options.constraint_candidate ? options.constraint_candidate->identity : r.producer ? r.producer->identity : "")
       << ",\"domain_query_calls\":" << (r.producer ? r.producer->query_calls : 0U)
       << ",\"native_rule_valid\":" << (r.producer && r.producer->native_rule_valid
@@ -597,7 +781,11 @@ StateQueryResult Serialize(
       << ",\"factory_rva\":" << (command == nullptr ? 0U : command->factory_rva)
       << ",\"vtable_rva\":" << (command == nullptr ? 0U : command->vtable_rva)
       << ",\"object_size\":" << (command == nullptr ? 0U : command->size)
-      << ",\"submitted\":false,\"execution_verified\":false,\"bindings\":[";
+      << ",\"submitted\":false,\"execution_verified\":false";
+  if (options.transfer_validated) out << ",\"post_invoked\":" << (r.transferred ? "true" : "false")
+      << ",\"ownership_transferred\":" << (r.transferred ? "true" : "false")
+      << ",\"command_identity\":" << r.command_identity;
+  out << ",\"bindings\":[";
   bool first = true;
   for (const auto& b : r.bindings) {
     if (!first) out << ',';
@@ -617,10 +805,15 @@ StateQueryResult Serialize(
     out << "]}";
   }
   out << "]}";
-  return {"confirmed", out.str(), "native_validation_only_no_submission"};
+  return {r.transferred ? "pending" : "confirmed", out.str(),
+          r.transferred ? "research_post_returned_await_capture_and_postcondition" : "native_validation_only_no_submission"};
 }
 
 }  // namespace
+
+std::optional<std::vector<std::uint32_t>> DecodeRecoveredReferenceIds(std::string_view wire) {
+  return ConstraintReferences(wire);
+}
 
 std::optional<RecoveredConstraintCandidate> ParseRecoveredConstraintCandidate(std::span<const std::string> fields) {
   if (fields.size() != 6U || fields[4].size() > 8192U) return std::nullopt;
@@ -645,9 +838,7 @@ std::optional<RecoveredConstraintCandidate> ParseRecoveredConstraintCandidate(st
     const auto name = entry.substr(0U, first);
     const auto kind = entry.substr(first + 1U, second - first - 1U);
     const auto value = entry.substr(second + 1U);
-    if (!ConstraintToken(name, 96U) || value.empty() || value.size() > 128U ||
-        (kind != "ref" && kind != "i32" && kind != "i64" && kind != "u32" && kind != "bool" && kind != "definition_pointer")) return std::nullopt;
-    if (kind == "definition_pointer" ? !ConstraintToken(value, 128U) : !Number<std::int64_t>(value)) return std::nullopt;
+    if (!ConstraintToken(name, 96U) || !ConstraintValueSupported(kind, value)) return std::nullopt;
     if (std::any_of(candidate.bindings.begin(), candidate.bindings.end(), [&](const auto& b) { return b.field == name; })) return std::nullopt;
     candidate.bindings.push_back({std::string(name), std::string(kind), std::string(value)});
     if (end == std::string_view::npos) break;
@@ -664,7 +855,18 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":7,\"native_candidate_commands\":[";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":13";
+  if (game != nullptr && game->profile().platform_id == std::string_view{"linux-x86_64"} &&
+      game->profile().build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"}) {
+    out << ",\"serialization_probe\":\"native_writer_reader_roundtrip_non_submitting\"";
+  }
+  out << ",\"constraint_codec_version\":" << kRecoveredConstraintCodecVersion
+      << ",\"constraint_storage_kinds\":[";
+  for (std::size_t i = 0; i < kRecoveredConstraintStorageKinds.size(); ++i) {
+    if (i) out << ',';
+    out << Quote(kRecoveredConstraintStorageKinds[i]);
+  }
+  out << "],\"native_candidate_commands\":[";
   bool first_provider = true;
   if (game != nullptr) {
     for (const auto name : NativeProducerCommands(*game, sdk)) {
@@ -698,10 +900,17 @@ StateQueryResult ProbeRecoveredCommand(
     if (date_offset) report.date_before = Read<std::uint32_t>(initial_world, date_offset);
   }
   std::string error;
-  if (options.native_domain || options.constraint_candidate) report.fixture_paused = NativeProducerFixturePaused(game);
+  if (options.native_domain || options.constraint_candidate || options.serialization_roundtrip)
+    report.fixture_paused = NativeProducerFixturePaused(game);
   if (options.candidate_index >= kCandidateLimit) {
     report.reason = "candidate_index_out_of_range";
-  } else if ((options.native_domain || options.constraint_candidate) && report.fixture_paused != true) {
+  } else if (options.transfer_validated && !options.native_domain && !options.constraint_candidate) {
+    report.reason = "research_submission_requires_reviewed_native_provider";
+  } else if (options.serialization_roundtrip && options.transfer_validated) {
+    report.reason = "serialization_probe_cannot_transfer_or_post";
+  } else if (options.serialization_roundtrip && command != nullptr && !command->lifecycle_probe_safe) {
+    report.reason = "serialization_probe_factory_lifecycle_unresolved";
+  } else if ((options.native_domain || options.constraint_candidate || options.serialization_roundtrip) && report.fixture_paused != true) {
     report.reason = report.fixture_paused ? "native_domain_requires_paused_fixture"
                                           : "native_domain_pause_state_unavailable";
   } else if (!NativeCommandBuilder::Preflight(game, sdk, command_name, error)) {
@@ -741,26 +950,38 @@ StateQueryResult ProbeRecoveredCommand(
           if (options.native_domain && report.producer) {
             populated = PopulateNativeProducerCandidate(game, sdk, *report.producer, *builder, error);
           }
-          for (const auto& b : report.bindings) {
-            if (!population_ready) break;
-            if (b.field->storage_kind == "ref") populated = builder->SetObjectId(b.field->name, b.field->reference_type, b.value, error);
-            else if (b.field->storage_kind == "reference_array") populated = builder->SetReferenceList(b.field->name, b.field->reference_type, b.ids, error);
-            else if (b.field->storage_kind == "definition_pointer") populated = builder->SetDefinitionKey(b.field->name, b.field->native_type, b.text, error);
-            else if (b.field->storage_kind == "string" || b.field->storage_kind == "native_text_value") populated = builder->SetText(b.field->name, b.text, error);
-            else if (b.field->storage_kind == "i64") populated = builder->SetSigned(b.field->name, b.signed_value, error);
-            else if (b.field->storage_kind == "i32") populated = builder->SetSigned(b.field->name,
-                options.constraint_candidate ? static_cast<std::int32_t>(b.value) : static_cast<std::int64_t>(b.value), error);
-            else populated = builder->SetUnsigned(b.field->name, b.value, error);
-            if (!populated) break;
-          }
+          if (populated) populated = PopulateBindings(*builder, report.bindings, error);
           report.populate_us = Elapsed(stage);
           report.populated = populated;
+          if (options.serialization_roundtrip && !populated) {
+            report.serialization_comparison = "{\"status\":\"source_parameter_gap\",\"submitted\":false,"
+                "\"reason\":\"native_writer_requires_semantically_populated_source_not_unsafe_factory_defaults\"}";
+          }
           if (populated) {
             stage = Clock::now();
             report.valid = builder->IsValid(&report.native_reason);
             report.validate_us = Elapsed(stage);
             report.status = *report.valid ? "native_valid" : "native_invalid";
             report.reason = *report.valid ? "native_is_valid_true" : "native_is_valid_false_unclassified";
+            if (options.serialization_roundtrip) {
+              report.serialization_comparison = ProbeNativeSerializationRoundtrip(game, *builder, *report.valid);
+            }
+            if (options.constraint_candidate && !ConstraintFixtureUnchanged(game, *options.constraint_candidate)) {
+              report.valid.reset();
+              report.status = "not_tested";
+              report.reason = "constraint_plan_fixture_changed_during_validation";
+            } else if (*report.valid && options.transfer_validated && command->context_free_validator) {
+              report.status = "submission_blocked";
+              report.reason = "research_context_free_validator_cannot_authorize_submission";
+            } else if (*report.valid && options.transfer_validated) {
+              report.command_identity = builder->evidence_identity();
+              const std::string identity = options.constraint_candidate ? options.constraint_candidate->identity :
+                  report.producer ? report.producer->identity : "";
+              report.transferred = options.transfer_validated(*builder, report.country.value_or(UINT32_MAX), identity, error);
+              report.status = report.transferred ? "post_invoked" : "submission_blocked";
+              if (error == "research_candidate_approved_not_posted") report.status = "candidate_approved";
+              report.reason = report.transferred ? "post_returned_acceptance_not_yet_proven" : error;
+            }
           } else if (population_ready) {
             report.status = error == "native_building_subtype_not_covered" ? "not_tested" : "structure_failed";
             report.reason = error;
@@ -768,7 +989,7 @@ StateQueryResult ProbeRecoveredCommand(
           stage = Clock::now();
           builder.reset();
           report.destroy_us = Elapsed(stage);
-          report.destroyed = true;
+          report.destroyed = !report.transferred;
         }
       } catch (const std::exception&) {
         const bool owned = builder != nullptr && builder->owns_command();

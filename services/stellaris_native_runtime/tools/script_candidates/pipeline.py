@@ -25,14 +25,20 @@ def native_bindings(candidate: Candidate) -> tuple[NativeProbeBinding, ...]:
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", binding.field):
             raise ValueError("Field name is outside the bounded research codec")
         kind = binding.storage_kind
-        if kind not in {"ref", "i32", "i64", "u32", "bool", "definition_pointer"}:
+        if kind not in {"ref", "i32", "i64", "u32", "bool", "definition_pointer", "string", "native_text_value", "reference_array", "game_date32"}:
             raise ValueError("Native constraint gate does not support this field kind")
+        references = ()
         if kind == "definition_pointer":
             if not isinstance(binding.value, str):
                 raise ValueError("Definition needs a semantic key")
             if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", binding.value):
                 raise ValueError("Definition key is outside the bounded research codec")
             value, text = 0, binding.value
+        elif kind in {"string", "native_text_value"}:
+            value, text = 0, binding.value
+        elif kind == "reference_array":
+            references = binding.value
+            value, text = 0, ""
         else:
             if type(binding.value) not in {bool, int}:
                 raise ValueError("Scalar/reference needs a typed integer")
@@ -40,8 +46,8 @@ def native_bindings(candidate: Candidate) -> tuple[NativeProbeBinding, ...]:
             if kind == "i32" and -(1 << 31) <= value < 0:
                 value &= 0xFFFFFFFF
         output.append(NativeProbeBinding(field=binding.field, storage_kind=kind,
-                       reference_type=binding.reference_type or "" if kind == "ref" else "",
-                       value=value, text_value=text))
+                       reference_type=binding.reference_type or "" if kind in {"ref", "reference_array"} else "",
+                       value=value, text_value=text, reference_ids=references))
     return tuple(output)
 
 
@@ -84,6 +90,11 @@ def run_validation(report: dict, client, context: dict, output: Path, *, budget=
                     break
                 if catalog.probe_revision < 7 and any(b.storage_kind == "i64" for b in bindings):
                     blocked["native_gate_i64_requires_revision_7"] += 1
+                    break
+                expanded = {b.storage_kind for b in bindings} & {"string", "native_text_value", "reference_array", "game_date32"}
+                if expanded and (catalog.probe_revision < 8 or catalog.constraint_codec_version < 2
+                                 or not expanded.issubset(catalog.constraint_storage_kinds)):
+                    blocked["native_gate_expanded_requires_codec_2"] += 1
                     break
                 if calls >= budget:
                     abort = "native_call_budget_reached"

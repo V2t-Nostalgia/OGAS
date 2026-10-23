@@ -6,6 +6,7 @@ import hashlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 
 from .syntax import CwtoolsParser, Node, ParseError
 
@@ -27,12 +28,27 @@ class Content:
     definition_families: dict[str, str] = field(default_factory=dict)
 
     def family(self, name: str) -> dict[str, Node]:
+        if hasattr(self,"_compiled_families"):
+            return dict(self._compiled_families.get(name,{}))
         return {key: node for (family, key), node in self.entries.items() if family == name and (family, key) not in self.ambiguous}
 
     @property
     def fingerprint(self) -> str:
+        if hasattr(self,"_compiled_fingerprint"):
+            return self._compiled_fingerprint
         import json
         return hashlib.sha256(json.dumps([self.files, self.definition_families], sort_keys=True).encode()).hexdigest()
+
+    def freeze(self):
+        """Compile verified immutable content once; mutable offline loads opt out."""
+        self._compiled_fingerprint = self.fingerprint
+        families = {family for family,_ in self.entries}
+        self._compiled_families = {family:self.family(family) for family in families}
+        self.entries = MappingProxyType(dict(self.entries))
+        self.sources = MappingProxyType(dict(self.sources))
+        self.ambiguous = frozenset(self.ambiguous)
+        self.definition_families = MappingProxyType(dict(self.definition_families))
+        self.files = tuple(MappingProxyType(dict(row)) for row in self.files)
 
 
 def load_content(parser: CwtoolsParser, layers: tuple[ContentLayer, ...], families: tuple[str, ...]) -> Content:

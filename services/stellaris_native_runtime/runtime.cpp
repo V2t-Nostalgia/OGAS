@@ -1,6 +1,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -29,6 +31,7 @@
 #include "iag_native_runtime/action.h"
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/sdk_probe.h"
+#include "iag_native_runtime/research_session.h"
 #include "iag_native_runtime/state_query.h"
 #include "iag_native_runtime/version_profile.h"
 
@@ -52,6 +55,9 @@ using GameIdlerIdleFn = void (*)(void*, bool);
 enum class RequestPhase { kPending, kPosted, kDone };
 enum class RequestKind {
   kAction,
+  kResearchSession,
+  kResearchSubmission,
+  kResearchConstraint,
   kInspectOpenEvents,
   kValidateRecoveredCommand,
   kInspectPendingDiplomaticActions
@@ -68,6 +74,16 @@ struct RuntimeRequest {
   bool probe_auto_country = false;
   std::string probe_command_name;
   bool probe_native_domain = false;
+  bool probe_serialization_roundtrip = false;
+  std::string research_operation;
+  std::string research_token;
+  std::string research_identity;
+  std::string research_actor_field;
+  std::string research_postcondition;
+  std::string research_evidence_digest;
+  std::uint64_t research_world = 0U;
+  std::uint64_t research_instance = 0U;
+  std::uint32_t research_date = 0U;
   std::optional<RecoveredConstraintCandidate> probe_constraint_candidate;
   std::shared_ptr<ActionInvocation> invocation;
   RequestKind kind = RequestKind::kAction;
@@ -88,7 +104,11 @@ std::mutex g_request_mutex;
 std::condition_variable g_request_changed;
 std::optional<RuntimeRequest> g_active_request;
 std::optional<CachedResult> g_last_result;
+// Never evict/replay a research effect ID during this runtime lifetime. The
+// sidecar also journals before sending, surviving uncertain transport results.
+std::map<std::string, CachedResult> g_research_results;
 std::atomic<std::uint64_t> g_generation{0};
+ResearchSession g_research_session;
 std::mutex g_log_mutex;
 char g_runtime_status[256] = "not_initialized";
 thread_local bool g_inside_idle_hook = false;
@@ -97,8 +117,11 @@ const BuildProfile& Profile() { return ActiveStellarisProfile(); }
 
 void Log(const char* format, ...) {
   std::lock_guard lock(g_log_mutex);
-  const int fd = ::open(
-      "/tmp/iag-stellaris-native.log", O_CREAT | O_WRONLY | O_APPEND, 0600);
+  const char* configured = std::getenv("IAG_NATIVE_RUNTIME_LOG");
+  const char* path = configured != nullptr && configured[0] == '/'
+                         ? configured
+                         : "/tmp/iag-stellaris-native.log";
+  const int fd = ::open(path, O_CREAT | O_WRONLY | O_APPEND, 0600);
   if (fd < 0) {
     return;
   }
@@ -278,7 +301,10 @@ std::string SanitizeDetail(std::string detail) {
 
 std::string RequestFingerprint(const RuntimeRequest& request) {
   if (request.kind != RequestKind::kAction &&
-      request.kind != RequestKind::kValidateRecoveredCommand) {
+      request.kind != RequestKind::kValidateRecoveredCommand &&
+      request.kind != RequestKind::kResearchSession &&
+      request.kind != RequestKind::kResearchSubmission &&
+      request.kind != RequestKind::kResearchConstraint) {
     return request.action_type + '\t' + std::to_string(request.country_id);
   }
   return request.action_type + '\t' + std::to_string(request.country_id) + '\t' +
@@ -307,7 +333,7 @@ std::string ImmediateResponse(
 std::string ToolManifestResponse(std::string_view request_id) {
   return std::string(kProtocolVersion) + '\t' + std::string(request_id) + '\t' +
          kDescribeToolsAction + "\tconfirmed\t" + Profile().build_id +
-         "\t0\t" + BuildToolManifestJson(Profile()) +
+         "\t0\t" + BuildToolManifestJson(Profile(), &ActiveRecoveredSdk()) +
          "\truntime_tool_manifest\n";
 }
 
@@ -363,7 +389,54 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
   }
 
   if (!ShouldDispatchPending(
-          run_game_update, request.kind == RequestKind::kValidateRecoveredCommand)) {
+          run_game_update, request.kind == RequestKind::kValidateRecoveredCommand ||
+          request.kind == RequestKind::kResearchSession || request.kind == RequestKind::kResearchSubmission ||
+          request.kind == RequestKind::kResearchConstraint)) {
+    return;
+  }
+  if (request.kind == RequestKind::kResearchSession) {
+    FinishStateQuery(request.generation, g_research_session.Control(*g_game, ActiveRecoveredSdk(),
+        request.research_operation, request.country_id, request.research_world,
+        request.research_instance, reinterpret_cast<std::uintptr_t>(&g_active_request),
+        request.research_date, request.research_token));
+    return;
+  }
+  if (request.kind == RequestKind::kResearchSubmission) {
+    std::string error;
+    if (!g_research_session.AuthorizeSubmission(*g_game, request.probe_command_name,
+        request.country_id, request.research_world, request.research_instance,
+        request.research_date, request.research_token, error)) {
+      FinishRequest(request.generation, "rejected", error);
+      return;
+    }
+    RecoveredProbeOptions options{request.country_id, std::nullopt,
+        request.probe_candidate_index, run_game_update, true, nullptr};
+    options.transfer_validated = [&](NativeCommandBuilder& builder, std::uint32_t country,
+                                     std::string_view identity, std::string& detail) {
+      if (!g_research_session.AuthorizeSubmission(*g_game, request.probe_command_name,
+          country, request.research_world, request.research_instance,
+          request.research_date, request.research_token, detail)) return false;
+      Log("research request=%s command=%s world=%llu country=%u transfer_started\n",
+          request.request_id.c_str(), request.probe_command_name.c_str(),
+          static_cast<unsigned long long>(request.research_world), country);
+      return g_research_session.TransferValidated(*g_game, builder, country, identity, request.research_identity, detail);
+    };
+    FinishStateQuery(request.generation, ProbeRecoveredCommand(
+        *g_game, ActiveRecoveredSdk(), request.probe_command_name, options));
+    return;
+  }
+  if (request.kind == RequestKind::kResearchConstraint) {
+    RecoveredProbeOptions options{request.country_id, std::nullopt, 0U, run_game_update,
+        false, &*request.probe_constraint_candidate};
+    options.transfer_validated = [&](NativeCommandBuilder& builder, std::uint32_t country,
+                                     std::string_view, std::string& detail) {
+      return g_research_session.ConstraintPermit(*g_game, builder, *request.probe_constraint_candidate,
+          country, request.research_token, request.research_actor_field,
+          request.research_postcondition, request.research_evidence_digest,
+          request.research_operation == "post", detail);
+    };
+    FinishStateQuery(request.generation, ProbeRecoveredCommand(*g_game, ActiveRecoveredSdk(),
+        request.probe_command_name, options));
     return;
   }
   if (request.kind == RequestKind::kInspectOpenEvents) {
@@ -382,7 +455,8 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
     const RecoveredProbeOptions options{
         request.probe_auto_country ? std::nullopt : std::optional{request.country_id},
         request.probe_leader_id, request.probe_candidate_index, run_game_update, request.probe_native_domain,
-        request.probe_constraint_candidate ? &*request.probe_constraint_candidate : nullptr};
+        request.probe_constraint_candidate ? &*request.probe_constraint_candidate : nullptr,
+        {}, request.probe_serialization_roundtrip};
     FinishStateQuery(request.generation, ProbeRecoveredCommand(
         *g_game, ActiveRecoveredSdk(), request.probe_command_name, options));
     return;
@@ -554,6 +628,10 @@ std::string HandleRequest(std::string_view line) {
   const bool validate_recovered_command =
       (fields.size() == 6U || fields.size() == 7U || fields.size() == 8U || fields.size() == 14U) && fields[0] == kProtocolVersion &&
       fields[2] == kValidateRecoveredCommandAction;
+  const bool research_session = fields.size() == 9U && fields[2] == "research_session";
+  const bool research_submission = fields.size() == 11U && fields[2] == "submit_recovered_command";
+  const bool research_constraint = fields.size() == 18U &&
+      (fields[2] == "approve_recovered_candidate" || fields[2] == "post_recovered_candidate");
   // Targetless semantic actions still carry the protocol, request, action,
   // and authority fields. Their descriptor receives an empty target span.
   if ((!state_query && fields.size() < 4U) ||
@@ -578,18 +656,66 @@ std::string HandleRequest(std::string_view line) {
   parsed_request.request_id = request_id;
   parsed_request.action_type = action_type;
   parsed_request.country_id = *country_id;
-  if (validate_recovered_command) {
+  if (research_constraint) {
+    const auto candidate = ParseRecoveredConstraintCandidate(std::span<const std::string>(fields).subspan(8U, 6U));
+    if (!candidate || fields[5] != "auto" || fields[6] != "0" || fields[7] != "constraint_plan" ||
+        !IsSemanticToken(fields[4],96U) || fields[14].size() != 64U || !IsSemanticToken(fields[15],96U) ||
+        !IsSemanticToken(fields[16],96U) || fields[17].size() != 64U ||
+        candidate->expected_instance != reinterpret_cast<std::uintptr_t>(&g_active_request))
+      return ImmediateResponse(request_id, action_type, "rejected", "invalid_research_constraint");
+    parsed_request.kind = RequestKind::kResearchConstraint;
+    parsed_request.research_operation = fields[2] == "approve_recovered_candidate" ? "approve" : "post";
+    parsed_request.probe_constraint_candidate = candidate;
+    parsed_request.probe_command_name = fields[4];
+    parsed_request.research_token = fields[14];
+    parsed_request.research_actor_field = fields[15];
+    parsed_request.research_postcondition = fields[16];
+    parsed_request.research_evidence_digest = fields[17];
+    for (std::size_t i = 4U; i < fields.size(); ++i) parsed_request.target_echo += fields[i] + ":";
+  } else if (research_session || research_submission) {
+    const auto number64 = [](const std::string& text) -> std::optional<std::uint64_t> {
+      std::uint64_t value = 0U;
+      const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+      if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return std::nullopt;
+      return value;
+    };
+    const std::size_t start = research_session ? 5U : 6U;
+    const auto world = number64(fields[start]);
+    const auto instance = number64(fields[start + 1U]);
+    const auto date = ParseUint32(fields[start + 2U]);
+    if (!world || !instance || !date || fields[start + 3U].size() != 64U ||
+        !IsSemanticToken(fields[4], 96U)) return ImmediateResponse(request_id, action_type, "rejected", "invalid_research_selector");
+    parsed_request.research_world = *world;
+    parsed_request.research_instance = *instance;
+    parsed_request.research_date = *date;
+    parsed_request.research_token = fields[start + 3U];
+    parsed_request.kind = research_session ? RequestKind::kResearchSession : RequestKind::kResearchSubmission;
+    parsed_request.research_operation = fields[4];
+    if (research_submission) {
+      const auto index = ParseUint32(fields[5]);
+      if (!index || *index >= 16U || fields[10].empty() || fields[10].size() > 512U)
+        return ImmediateResponse(request_id, action_type, "rejected", "invalid_research_candidate");
+      parsed_request.probe_command_name = fields[4];
+      parsed_request.probe_candidate_index = *index;
+      parsed_request.research_identity = fields[10];
+    }
+    for (std::size_t i = 4U; i < fields.size(); ++i) parsed_request.target_echo += fields[i] + ":";
+  } else if (validate_recovered_command) {
     const auto leader_id = fields[5] == "auto" ? std::optional<std::uint32_t>{}
                                               : ParseUint32(fields[5]);
     const auto candidate_index = fields.size() >= 7U ? ParseUint32(fields[6])
                                                      : std::optional<std::uint32_t>{0U};
-    const bool constraint_plan = fields.size() == 14U && fields[7] == "constraint_plan";
+    const bool roundtrip = fields.size() >= 8U && (fields[7] == "serialized_roundtrip" ||
+        fields[7] == "native_roundtrip" || fields[7] == "constraint_roundtrip");
+    const bool constraint_plan = fields.size() == 14U &&
+        (fields[7] == "constraint_plan" || fields[7] == "constraint_roundtrip");
     const auto constraint = constraint_plan
         ? ParseRecoveredConstraintCandidate(std::span<const std::string>(fields).subspan(8U))
         : std::optional<RecoveredConstraintCandidate>{};
     if ((fields[5] != "auto" && !leader_id) ||
         !candidate_index || *candidate_index >= 16U || !IsSemanticToken(fields[4], 96U) ||
-        (fields.size() == 8U && fields[7] != "native_domain") ||
+        (fields.size() == 8U && fields[7] != "native_domain" && fields[7] != "native_roundtrip" &&
+         fields[7] != "serialized_roundtrip") ||
         (fields.size() == 8U && fields[5] != "auto") ||
         (fields.size() == 14U && (!constraint || fields[5] != "auto" ||
          constraint->expected_instance != reinterpret_cast<std::uintptr_t>(&g_active_request)))) {
@@ -600,7 +726,8 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.probe_auto_country = auto_country;
     parsed_request.probe_candidate_index = *candidate_index;
     parsed_request.probe_command_name = fields[4];
-    parsed_request.probe_native_domain = fields.size() == 8U;
+    parsed_request.probe_native_domain = fields.size() == 8U && fields[7] != "serialized_roundtrip";
+    parsed_request.probe_serialization_roundtrip = roundtrip;
     parsed_request.probe_constraint_candidate = constraint;
     parsed_request.target_echo = fields[4] + ":" + fields[5] + ":" +
                                  std::to_string(*candidate_index);
@@ -646,8 +773,35 @@ std::string HandleRequest(std::string_view line) {
         std::shared_ptr<ActionInvocation>(std::move(parsed));
   }
   const std::string fingerprint = RequestFingerprint(parsed_request);
+  const bool research_effect = parsed_request.kind == RequestKind::kResearchSubmission ||
+      parsed_request.kind == RequestKind::kResearchConstraint ||
+      (parsed_request.kind == RequestKind::kResearchSession &&
+       (parsed_request.research_operation == "pause" || parsed_request.research_operation == "resume" ||
+        parsed_request.research_operation == "bind"));
 
   std::unique_lock lock(g_request_mutex);
+  if (g_active_request && g_active_request->phase == RequestPhase::kDone &&
+      (g_active_request->kind == RequestKind::kResearchSession ||
+       g_active_request->kind == RequestKind::kResearchSubmission ||
+       g_active_request->kind == RequestKind::kResearchConstraint)) {
+    // A timed-out connection does not cancel a game-thread request. Harvest
+    // late completion without replaying it or leaving the request lane busy.
+    const auto completed = g_research_results.find(g_active_request->request_id);
+    if (completed != g_research_results.end()) {
+      completed->second.response = BuildResponse(*g_active_request);
+      g_last_result = completed->second;
+    }
+    g_active_request.reset();
+  }
+  if (research_effect) {
+    const auto previous = g_research_results.find(request_id);
+    if (previous != g_research_results.end()) {
+      return previous->second.payload_fingerprint == fingerprint ? previous->second.response :
+          ImmediateResponse(request_id, action_type, "conflict", "research_request_id_payload_conflict");
+    }
+    if (g_research_results.size() >= 4096U) return ImmediateResponse(
+        request_id, action_type, "rejected", "research_idempotency_capacity_reached");
+  }
   if (g_last_result.has_value() && g_last_result->request_id == request_id) {
     if (g_last_result->payload_fingerprint == fingerprint) {
       return g_last_result->response;
@@ -672,6 +826,8 @@ std::string HandleRequest(std::string_view line) {
     }
   } else {
     parsed_request.generation = ++g_generation;
+    if (research_effect) g_research_results.emplace(request_id, CachedResult{request_id, fingerprint,
+        ImmediateResponse(request_id, action_type, "pending", "research_effect_started_never_blindly_replay")});
     g_active_request = std::move(parsed_request);
   }
 
@@ -688,6 +844,7 @@ std::string HandleRequest(std::string_view line) {
   }
   const std::string response = BuildResponse(*g_active_request);
   g_last_result = CachedResult{request_id, fingerprint, response};
+  if (research_effect) g_research_results.at(request_id).response = response;
   g_active_request.reset();
   return response;
 }

@@ -19,7 +19,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-
 SCHEMA = "iag.stellaris.long_run_capture.v1"
 COVERAGE_SCHEMA = "iag.stellaris.capture_coverage.v1"
 AI_STACK_MARKER = "stellaris+0x238ebc5"
@@ -313,7 +312,8 @@ class CaptureCatalog:
         stack = event.get("first_seen_stack")
         if isinstance(stack, list) and stack:
             record["first_seen_stack"] = [str(value) for value in stack[:32]]
-            if AI_STACK_MARKER in stack:
+            # This caller marker was recovered only for the old capture build.
+            if event.get("schema") != "iag.stellaris.command_probe.v4" and AI_STACK_MARKER in stack:
                 record["ai_origin_observed"] = True
         observe_layout_signature(record, event)
         self._observe_bounds(record, event)
