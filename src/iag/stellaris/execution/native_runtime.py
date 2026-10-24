@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Protocol
@@ -49,6 +50,10 @@ _MAX_RESPONSE_BYTES = 65_536
 
 class NativeRuntimeError(RuntimeError):
     """The native runtime was unavailable or violated its private contract."""
+
+
+class NativeValidationNotStarted(NativeRuntimeError):
+    """The client can prove that this validation was never sent to the Runtime."""
 
 
 class NativeRuntimePrePostRejection(NativeRuntimeError):
@@ -307,6 +312,9 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     process_id: int = Field(gt=0)
     instance_id: int = Field(gt=0)
     probe_revision: int = Field(default=1, ge=1)
+    request_lane_capacity: int = Field(default=1, ge=1, le=64)
+    request_pipeline_limit: int = Field(default=1, ge=1, le=8)
+    request_drain_budget_us: int = Field(default=0, ge=0, le=8000)
     constraint_codec_version: int = Field(default=1, ge=1)
     constraint_storage_kinds: tuple[str, ...] = ()
     commands: tuple[str, ...]
@@ -662,6 +670,7 @@ class NativeRuntimeClient:
         )
         self._manifest: NativeRuntimeManifest | None = None
         self._manifest_lock = threading.Lock()
+        self._pipeline_lock = threading.Lock()
         self._capabilities: NativeCapabilityProvider | None = None
 
     def configure_capabilities(self, provider: NativeCapabilityProvider) -> None:
@@ -1246,6 +1255,56 @@ class NativeRuntimeClient:
                 or result.bindings != bindings):
             raise NativeRuntimeError("Constraint-plan state or populated bindings changed.")
         return result
+
+    def validate_constraint_candidates(self, *, catalog: NativeRecoveredCommandCatalog,
+                                       requests: tuple[dict, ...], max_in_flight: int = 8):
+        """Bounded read/validation wave on the existing lane, never a Post batch.
+
+        Results retain input order and per-request exceptions. A failed wave
+        prevents later waves from starting; already admitted requests must be
+        reconciled individually. No transport retry or new request IDs here.
+        """
+        if (type(requests) is not tuple or not 1 <= len(requests) <= 64
+                or type(max_in_flight) is not int or not 1 <= max_in_flight <= 8):
+            raise NativeValidationNotStarted("Invalid validation pipeline bounds.")
+        identities = set()
+        for request in requests:
+            expected = {"request_id", "command_name", "expected_world", "expected_date",
+                        "candidate_identity", "bindings"}
+            if not expected <= set(request) or set(request) - expected - {"country_id"}:
+                raise NativeValidationNotStarted("Invalid validation pipeline fields.")
+            try:
+                identity = _require_token(request["request_id"], maximum=96, label="request id")
+                self._constraint_target_fields(catalog=catalog, **{k: v for k, v in request.items() if k != "request_id"})
+            except (NativeRuntimeError, ValueError, TypeError) as error:
+                raise NativeValidationNotStarted(str(error)) from error
+            if identity in identities:
+                raise NativeValidationNotStarted("Duplicate validation request ID.")
+            identities.add(identity)
+        width = min(max_in_flight, catalog.request_pipeline_limit, catalog.request_lane_capacity)
+        results = []
+        with self._pipeline_lock, ThreadPoolExecutor(max_workers=width) as pool:
+            for offset in range(0, len(requests), width):
+                futures = []
+                for request in requests[offset:offset + width]:
+                    try:
+                        futures.append(pool.submit(self.validate_constraint_candidate, catalog=catalog, **request))
+                    except RuntimeError as error:
+                        futures.append(NativeValidationNotStarted(str(error)))
+                for future in futures:
+                    if isinstance(future, NativeValidationNotStarted):
+                        results.append(future)
+                        continue
+                    try:
+                        results.append(future.result())
+                    except Exception as error:
+                        results.append(error)
+                if any(isinstance(result, Exception) or result.status == "call_exception"
+                       for result in results[-len(futures):]):
+                    results.extend(NativeValidationNotStarted("Validation not started after earlier uncertain wave.")
+                                   for _ in requests[offset + width:])
+                    break
+        return tuple(results)
 
     def inspect_typed_constructor(
         self, *, request_id: str, command_name: str, catalog: NativeRecoveredCommandCatalog,

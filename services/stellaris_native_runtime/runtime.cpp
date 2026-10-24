@@ -36,6 +36,8 @@
 #include "iag_native_runtime/affordance_probe.h"
 #include "iag_native_runtime/state_query.h"
 #include "iag_native_runtime/native_object_query.h"
+#include "iag_native_runtime/lane_telemetry.h"
+#include "iag_native_runtime/request_lane.h"
 #include "iag_native_runtime/version_profile.h"
 
 namespace iag::native_runtime {
@@ -55,7 +57,6 @@ constexpr auto kResponseTimeout = 20s;
 
 using GameIdlerIdleFn = void (*)(void*, bool);
 
-enum class RequestPhase { kPending, kPosted, kDone };
 enum class RequestKind {
   kAction,
   kResearchSession,
@@ -107,26 +108,17 @@ struct RuntimeRequest {
   RuntimeResult result;
 };
 
-struct CachedResult {
-  std::string request_id;
-  std::string payload_fingerprint;
-  std::string response;
-};
-
 GameIdlerIdleFn g_original_game_idler_idle = nullptr;
 std::unique_ptr<GameApi> g_game;
-std::mutex g_request_mutex;
-std::condition_variable g_request_changed;
-std::optional<RuntimeRequest> g_active_request;
-std::optional<CachedResult> g_last_result;
-// Never evict/replay a research effect ID during this runtime lifetime. The
-// sidecar also journals before sending, surviving uncertain transport results.
-std::map<std::string, CachedResult> g_research_results;
-std::atomic<std::uint64_t> g_generation{0};
+RequestLane<RuntimeRequest> g_request_lane;
+constexpr auto kDrainBudget = 8ms;
 ResearchSession g_research_session;
 std::mutex g_log_mutex;
 char g_runtime_status[256] = "not_initialized";
 thread_local bool g_inside_idle_hook = false;
+LaneTelemetry g_lane_telemetry;
+thread_local std::uint64_t g_idle_sequence = 0;
+std::atomic<unsigned> g_connections{0};
 
 const BuildProfile& Profile() { return ActiveStellarisProfile(); }
 
@@ -314,20 +306,6 @@ std::string SanitizeDetail(std::string detail) {
   return detail;
 }
 
-std::string RequestFingerprint(const RuntimeRequest& request) {
-  if (request.kind != RequestKind::kAction &&
-      request.kind != RequestKind::kValidateRecoveredCommand &&
-      request.kind != RequestKind::kResearchSession &&
-      request.kind != RequestKind::kResearchSubmission &&
-      request.kind != RequestKind::kSerializedBodyProbe &&
-      request.kind != RequestKind::kNativeObjectQuery &&
-      request.kind != RequestKind::kResearchConstraint) {
-    return request.action_type + '\t' + std::to_string(request.country_id);
-  }
-  return request.action_type + '\t' + std::to_string(request.country_id) + '\t' +
-         request.target_echo;
-}
-
 std::string BuildResponse(const RuntimeRequest& request) {
   return std::string(kProtocolVersion) + '\t' + request.request_id + '\t' +
          request.action_type + '\t' + request.result.outcome + '\t' +
@@ -358,64 +336,37 @@ void FinishRequest(
     std::uint64_t generation,
     std::string outcome,
     std::string detail) {
-  std::lock_guard lock(g_request_mutex);
-  if (!g_active_request.has_value() ||
-      g_active_request->generation != generation) {
-    return;
-  }
-  g_active_request->result = {std::move(outcome), std::move(detail)};
-  g_active_request->phase = RequestPhase::kDone;
-  g_request_changed.notify_all();
+  g_request_lane.Complete(generation, [&](RuntimeRequest& request) {
+    request.result = {std::move(outcome), std::move(detail)};
+    g_lane_telemetry.Ready(request.request_id);
+  }, BuildResponse);
 }
 
 void FinishStateQuery(
     std::uint64_t generation,
     StateQueryResult result) {
-  std::lock_guard lock(g_request_mutex);
-  if (!g_active_request.has_value() ||
-      g_active_request->generation != generation) {
-    return;
-  }
-  g_active_request->target_echo = std::move(result.payload);
-  g_active_request->result = {
-      std::move(result.outcome), std::move(result.detail)};
-  g_active_request->phase = RequestPhase::kDone;
-  g_request_changed.notify_all();
+  g_request_lane.Complete(generation, [&](RuntimeRequest& request) {
+    request.target_echo = std::move(result.payload);
+    request.result = {std::move(result.outcome), std::move(result.detail)};
+    g_lane_telemetry.Ready(request.request_id);
+  }, BuildResponse);
 }
 
 void FailActiveRequest(std::string detail) {
-  std::lock_guard lock(g_request_mutex);
-  if (!g_active_request.has_value() ||
-      g_active_request->phase == RequestPhase::kDone) {
-    return;
-  }
-  g_active_request->result = {"failed", std::move(detail)};
-  g_active_request->phase = RequestPhase::kDone;
-  g_request_changed.notify_all();
+  const auto active = g_request_lane.Active();
+  if (active) FinishRequest(active->generation, "failed", std::move(detail));
 }
 
-void ProcessPendingBeforeUpdate(bool run_game_update) {
-  RuntimeRequest request;
-  {
-    std::lock_guard lock(g_request_mutex);
-    if (!g_active_request.has_value() ||
-        g_active_request->phase != RequestPhase::kPending) {
-      return;
-    }
-    request = *g_active_request;
-  }
-
-  if (!ShouldDispatchPending(
-          run_game_update, request.kind == RequestKind::kValidateRecoveredCommand ||
-          request.kind == RequestKind::kResearchSession || request.kind == RequestKind::kResearchSubmission ||
-          request.kind == RequestKind::kResearchConstraint || request.kind == RequestKind::kSerializedBodyProbe ||
-          request.kind == RequestKind::kNativeObjectQuery)) {
-    return;
-  }
+void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
+  g_lane_telemetry.Enter(request.request_id);
+  struct ReturnStamp {
+    std::string id;
+    ~ReturnStamp() { g_lane_telemetry.Returned(id); }
+  } stamp{request.request_id};
   if (request.kind == RequestKind::kResearchSession) {
     FinishStateQuery(request.generation, g_research_session.Control(*g_game, ActiveRecoveredSdk(),
         request.research_operation, request.country_id, request.research_world,
-        request.research_instance, reinterpret_cast<std::uintptr_t>(&g_active_request),
+        request.research_instance, reinterpret_cast<std::uintptr_t>(&g_request_lane),
         request.research_date, request.research_token));
     return;
   }
@@ -533,16 +484,12 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
     return;
   }
 
-  {
-    std::lock_guard lock(g_request_mutex);
-    if (!g_active_request.has_value() ||
-        g_active_request->generation != request.generation) {
-      ::operator delete(prepared.command);
-      return;
-    }
-    g_active_request->deadline =
-        std::chrono::steady_clock::now() + kExecutionTimeout;
-    g_active_request->phase = RequestPhase::kPosted;
+  if (!g_request_lane.UpdateActive(request.generation, [](RuntimeRequest& active) {
+      active.deadline = std::chrono::steady_clock::now() + kExecutionTimeout;
+      active.phase = RequestPhase::kPosted;
+    })) {
+    ::operator delete(prepared.command);
+    return;
   }
   g_game->PostCommand(prepared.command);
   Log(
@@ -553,16 +500,32 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
       request.target_echo.c_str());
 }
 
+void ProcessPendingBeforeUpdate(bool run_game_update) {
+  const auto started = std::chrono::steady_clock::now();
+  do {
+    auto request = g_request_lane.Take([&](const RuntimeRequest& queued) {
+      return ShouldDispatchPending(run_game_update,
+          queued.kind == RequestKind::kValidateRecoveredCommand || queued.kind == RequestKind::kResearchSession ||
+          queued.kind == RequestKind::kResearchSubmission || queued.kind == RequestKind::kResearchConstraint ||
+          queued.kind == RequestKind::kSerializedBodyProbe || queued.kind == RequestKind::kNativeObjectQuery);
+    });
+    if (!request) break;
+    g_lane_telemetry.Dequeued(request->request_id, g_idle_sequence);
+    try { ProcessRequest(*request, run_game_update); }
+    catch (...) { FailActiveRequest("action_prepare_exception"); }
+    // Do not let another Post or a state mutation overtake the native dispatch
+    // pass. A single native call cannot be preempted; over-budget calls end this drain.
+    const bool barrier = request->kind == RequestKind::kAction || request->kind == RequestKind::kResearchSubmission ||
+        (request->kind == RequestKind::kResearchConstraint && request->research_operation == "post") ||
+        (request->kind == RequestKind::kResearchSession && request->research_operation != "status");
+    if (barrier) break;
+  } while (std::chrono::steady_clock::now() - started < kDrainBudget);
+}
+
 void VerifyPostedAfterUpdate() {
-  RuntimeRequest request;
-  {
-    std::lock_guard lock(g_request_mutex);
-    if (!g_active_request.has_value() ||
-        g_active_request->phase != RequestPhase::kPosted) {
-      return;
-    }
-    request = *g_active_request;
-  }
+  const auto active = g_request_lane.Active();
+  if (!active || active->phase != RequestPhase::kPosted) return;
+  const RuntimeRequest& request = *active;
 
   const void* local_country = g_game->LocalObservedCountry();
   if (local_country != nullptr &&
@@ -597,12 +560,18 @@ void GameIdlerIdleHook(void* idler, bool run_game_update) {
     return;
   }
   g_inside_idle_hook = true;
+  IdleSample sample;
+  sample.enter = LaneClockNs();
+  sample.sequence = g_idle_sequence = g_lane_telemetry.BeginIdle();
+  sample.update = run_game_update;
   try {
     ProcessPendingBeforeUpdate(run_game_update);
   } catch (...) {
     FailActiveRequest("action_prepare_exception");
   }
+  sample.drained = LaneClockNs();
   g_original_game_idler_idle(idler, run_game_update);
+  sample.original_return = LaneClockNs();
   if (run_game_update) {
     try {
       VerifyPostedAfterUpdate();
@@ -611,6 +580,8 @@ void GameIdlerIdleHook(void* idler, bool run_game_update) {
     }
   }
   g_inside_idle_hook = false;
+  sample.exit = LaneClockNs();
+  g_lane_telemetry.EndIdle(sample);
 }
 
 bool SendAll(int socket, std::string_view data) {
@@ -644,6 +615,33 @@ std::optional<std::string> ReceiveLine(int socket) {
 
 std::string HandleRequest(std::string_view line) {
   const auto fields = SplitTabs(line);
+  if (fields.size() >= 4U && fields[0] == kProtocolVersion && fields[3] == "0" &&
+      (fields[2] == "inspect_runtime_lane" || fields[2] == "inspect_request_lifecycle" ||
+       fields[2] == "inspect_request_result")) {
+    if (!IsSemanticToken(fields[1], 96U))
+      return ImmediateResponse("invalid", fields[2], "rejected", "invalid_request_id");
+    std::string payload;
+    if (fields[2] == "inspect_runtime_lane" && fields.size() == 6U) {
+      const auto after = ParseUint32(fields[4]), limit = ParseUint32(fields[5]);
+      if (after && limit && *limit > 0U && *limit <= 4096U) {
+        payload = g_lane_telemetry.IdleJson(*after, *limit);
+        payload.pop_back();
+        payload += ",\"pending_requests\":" + std::to_string(g_request_lane.PendingCount()) +
+            ",\"queue_capacity\":64,\"drain_budget_us\":8000}";
+      }
+    } else if (fields[2] == "inspect_request_lifecycle" && fields.size() == 5U &&
+               IsSemanticToken(fields[4], 96U)) payload = g_lane_telemetry.RequestJson(fields[4]);
+    else if (fields[2] == "inspect_request_result" && fields.size() == 5U && IsSemanticToken(fields[4], 96U)) {
+      const auto response = g_request_lane.Result(fields[4]);
+      static constexpr char hex[] = "0123456789abcdef";
+      payload = "{\"cached_response_hex\":\"";
+      for (unsigned char c : response) { payload += hex[c >> 4U]; payload += hex[c & 15U]; }
+      payload += "\",\"lifecycle\":" + g_lane_telemetry.RequestJson(fields[4]) + '}';
+    }
+    if (payload.empty()) return ImmediateResponse(fields[1], fields[2], "rejected", "invalid_telemetry_selector");
+    return std::string(kProtocolVersion) + '\t' + fields[1] + '\t' + fields[2] +
+        "\tconfirmed\t" + Profile().build_id + "\t0\t" + payload + "\tlane_telemetry\n";
+  }
   if (fields.size() == 4U && fields[0] == kProtocolVersion &&
       fields[2] == kDescribeToolsAction && fields[3] == "0") {
     if (!IsSemanticToken(fields[1], 96U)) {
@@ -660,7 +658,7 @@ std::string HandleRequest(std::string_view line) {
     return std::string(kProtocolVersion) + '\t' + fields[1] + '\t' + fields[2] +
         "\tconfirmed\t" + Profile().build_id + "\t0\t" +
         DescribeRecoveredCommands(ActiveRecoveredSdk(), static_cast<std::uint32_t>(::getpid()),
-            reinterpret_cast<std::uintptr_t>(&g_active_request), g_game.get()) +
+            reinterpret_cast<std::uintptr_t>(&g_request_lane), g_game.get()) +
         "\trecovered_command_catalog\n";
   }
   const bool inspect_open_events =
@@ -710,7 +708,7 @@ std::string HandleRequest(std::string_view line) {
     if (!candidate || fields[5] != "auto" || fields[6] != "0" || fields[7] != "constraint_plan" ||
         !IsSemanticToken(fields[4],96U) || fields[14].size() != 64U || !IsSemanticToken(fields[15],96U) ||
         !IsSemanticToken(fields[16],96U) || fields[17].size() != 64U ||
-        candidate->expected_instance != reinterpret_cast<std::uintptr_t>(&g_active_request))
+        candidate->expected_instance != reinterpret_cast<std::uintptr_t>(&g_request_lane))
       return ImmediateResponse(request_id, action_type, "rejected", "invalid_research_constraint");
     parsed_request.kind = RequestKind::kResearchConstraint;
     parsed_request.research_operation = fields[2] == "approve_recovered_candidate" ? "approve" : "post";
@@ -813,7 +811,7 @@ std::string HandleRequest(std::string_view line) {
          fields[7] != "serialized_roundtrip") ||
         (fields.size() == 8U && fields[5] != "auto") ||
         (fields.size() == 14U && (!constraint || fields[5] != "auto" ||
-         constraint->expected_instance != reinterpret_cast<std::uintptr_t>(&g_active_request)))) {
+         constraint->expected_instance != reinterpret_cast<std::uintptr_t>(&g_request_lane)))) {
       return ImmediateResponse(request_id, action_type, "rejected", "invalid_probe_selector");
     }
     parsed_request.kind = RequestKind::kValidateRecoveredCommand;
@@ -869,83 +867,31 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.invocation =
         std::shared_ptr<ActionInvocation>(std::move(parsed));
   }
-  const std::string fingerprint = RequestFingerprint(parsed_request);
-  const bool research_effect = parsed_request.kind == RequestKind::kResearchSubmission ||
+  // Bind the entire validated wire request, including selector mode, SDK,
+  // instance and authorization. The response echo may later become state JSON.
+  const std::string fingerprint(line);
+  const bool research_effect = parsed_request.kind == RequestKind::kAction ||
+      parsed_request.kind == RequestKind::kResearchSubmission ||
       parsed_request.kind == RequestKind::kResearchConstraint ||
       parsed_request.kind == RequestKind::kSerializedBodyProbe ||
       (parsed_request.kind == RequestKind::kResearchSession &&
        (parsed_request.research_operation == "pause" || parsed_request.research_operation == "resume" ||
         parsed_request.research_operation == "bind"));
 
-  std::unique_lock lock(g_request_mutex);
-  if (g_active_request && g_active_request->phase == RequestPhase::kDone &&
-      (g_active_request->kind == RequestKind::kResearchSession ||
-       g_active_request->kind == RequestKind::kResearchSubmission ||
-       g_active_request->kind == RequestKind::kResearchConstraint ||
-       g_active_request->kind == RequestKind::kSerializedBodyProbe)) {
-    // A timed-out connection does not cancel a game-thread request. Harvest
-    // late completion without replaying it or leaving the request lane busy.
-    const auto completed = g_research_results.find(g_active_request->request_id);
-    if (completed != g_research_results.end()) {
-      completed->second.response = BuildResponse(*g_active_request);
-      g_last_result = completed->second;
-    }
-    g_active_request.reset();
-  }
-  if (research_effect) {
-    const auto previous = g_research_results.find(request_id);
-    if (previous != g_research_results.end()) {
-      return previous->second.payload_fingerprint == fingerprint ? previous->second.response :
-          ImmediateResponse(request_id, action_type, "conflict", "research_request_id_payload_conflict");
-    }
-    if (g_research_results.size() >= 4096U) return ImmediateResponse(
-        request_id, action_type, "rejected", "research_idempotency_capacity_reached");
-  }
-  if (g_last_result.has_value() && g_last_result->request_id == request_id) {
-    if (g_last_result->payload_fingerprint == fingerprint) {
-      return g_last_result->response;
-    }
-    return ImmediateResponse(
-        request_id,
-        action_type,
-        "conflict",
-        "request_id_payload_conflict");
-  }
-  if (g_active_request.has_value()) {
-    if (g_active_request->request_id != request_id) {
-      return ImmediateResponse(
-          request_id, action_type, "busy", "runtime_request_active");
-    }
-    if (RequestFingerprint(*g_active_request) != fingerprint) {
-      return ImmediateResponse(
-          request_id,
-          action_type,
-          "conflict",
-          "request_id_payload_conflict");
-    }
-  } else {
-    parsed_request.generation = ++g_generation;
-    if (research_effect) g_research_results.emplace(request_id, CachedResult{request_id, fingerprint,
-        ImmediateResponse(request_id, action_type, "pending", "research_effect_started_never_blindly_replay")});
-    g_active_request = std::move(parsed_request);
-  }
-
-  const std::uint64_t generation = g_active_request->generation;
-  const bool completed = g_request_changed.wait_for(
-      lock, kResponseTimeout, [generation] {
-        return g_active_request.has_value() &&
-               g_active_request->generation == generation &&
-               g_active_request->phase == RequestPhase::kDone;
+  const auto admission = g_request_lane.Enqueue(std::move(parsed_request), fingerprint, research_effect,
+      [](const RuntimeRequest& request) {
+        g_lane_telemetry.Enqueue(request.request_id, request.action_type, request.generation);
       });
-  if (!completed) {
-    return ImmediateResponse(
-        request_id, action_type, "pending", "runtime_response_timeout");
-  }
-  const std::string response = BuildResponse(*g_active_request);
-  g_last_result = CachedResult{request_id, fingerprint, response};
-  if (research_effect) g_research_results.at(request_id).response = response;
-  g_active_request.reset();
-  return response;
+  if (!admission.ticket) return ImmediateResponse(request_id, action_type,
+      admission.error == "request_id_payload_conflict" ? "conflict" : "rejected", admission.error);
+  const auto completion = g_request_lane.Wait(admission.ticket, kResponseTimeout,
+      [](RuntimeRequest& request) {
+        request.result = {"rejected", "runtime_queue_timeout_not_started"};
+        g_lane_telemetry.Cancelled(request.request_id);
+        g_lane_telemetry.Ready(request.request_id);
+      }, BuildResponse);
+  return completion.response.empty() ?
+      ImmediateResponse(request_id, action_type, "pending", "runtime_response_timeout") : completion.response;
 }
 
 void SocketServer() {
@@ -967,7 +913,7 @@ void SocketServer() {
   address.sun_family = AF_UNIX;
   std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
   if (::bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-      ::chmod(path.c_str(), 0600) != 0 || ::listen(server, 4) != 0) {
+      ::chmod(path.c_str(), 0600) != 0 || ::listen(server, 32) != 0) {
     Log("socket bind/listen failed: %s\n", path.c_str());
     ::close(server);
     return;
@@ -981,16 +927,37 @@ void SocketServer() {
     if (client < 0) {
       continue;
     }
-    const auto line = ReceiveLine(client);
-    const std::string response = line.has_value()
-                                     ? HandleRequest(*line)
-                                     : ImmediateResponse(
-                                           "invalid",
-                                           "unknown",
-                                           "rejected",
-                                           "request_read_failed");
-    SendAll(client, response);
-    ::close(client);
+    if (g_connections.fetch_add(1) >= 16U) {
+      --g_connections;
+      ::close(client);
+      continue;
+    }
+    const timeval timeout{25, 0};
+    ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    try {
+      std::thread([client] {
+        try {
+          const auto line = ReceiveLine(client);
+          const auto response = line ? HandleRequest(*line) :
+              ImmediateResponse("invalid", "unknown", "rejected", "request_read_failed");
+          const auto reply_fields = SplitTabs(response);
+          if (SendAll(client, response) && line && reply_fields.size() >= 4U &&
+              reply_fields[3] != "pending" && reply_fields[3] != "busy" && reply_fields[3] != "conflict") {
+            const auto fields = SplitTabs(*line);
+            // A diagnostic or rejected payload can reuse an ID. Only an exact
+            // cached lane response proves that ticket's response was written.
+            if (fields.size() >= 2 && g_request_lane.Result(fields[1]) == response)
+              g_lane_telemetry.Written(fields[1]);
+          }
+        } catch (...) { Log("socket request handler exception\n"); }
+        ::close(client);
+        --g_connections;
+      }).detach();
+    } catch (...) {
+      ::close(client);
+      --g_connections;
+    }
   }
 }
 

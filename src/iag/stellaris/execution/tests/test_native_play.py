@@ -106,6 +106,20 @@ class NativePlayTests(unittest.TestCase):
         self.assertEqual(self.client.checks, 2)
         self.assertEqual(self.op.calls, 1)
 
+    def test_advertised_pipeline_uses_same_contract_and_keeps_post_serial(self):
+        self.op.catalog = SimpleNamespace(request_pipeline_limit=8)
+        def validate_many(*, catalog, requests):
+            return tuple(self.client.validate_constraint_candidate(**request) for request in requests)
+        with patch.object(self.client, 'validate_constraint_candidates', side_effect=validate_many, create=True) as batch:
+            value = self.offer()
+        self.assertEqual(batch.call_count, 1)
+        self.assertEqual(self.client.checks, 1)
+        self.assertEqual(self.op.calls, 0)
+        with self.provider.using_operator(self.op):
+            result = self.service.execute_instance(value['instance_id'])
+        self.assertEqual(result.status, 'confirmed_by_packet')
+        self.assertEqual(self.op.calls, 1)
+
     def test_terminal_result_survives_restart_without_status_or_post(self):
         offer = self.offer()
         with self.provider.using_operator(self.op):
@@ -118,6 +132,24 @@ class NativePlayTests(unittest.TestCase):
         repeated = restarted.execute_instance(offer['instance_id'])
         self.assertEqual(repeated, first)
         self.assertEqual(self.op.calls, 1)
+
+    def test_page_preflight_failure_closes_evidence_without_native_isolation(self):
+        from iag.stellaris.execution.native_runtime import NativeValidationNotStarted
+        with patch.object(self.client, 'validate_constraint_candidates',
+                side_effect=NativeValidationNotStarted('invalid page'), create=True):
+            results = self.provider.prepare_many(action_type=self.cap.tool.action_type,
+                country_id=0, targets=[{}, {}], operator=self.op)
+        self.assertTrue(all(isinstance(r, NativeValidationNotStarted) for r in results))
+        self.assertFalse(self.provider.native_suspended)
+        self.assertEqual(self.client.checks, 0)
+        self.assertEqual(self.op.calls, 0)
+        completed = list(self.provider.output.glob('prepare-*/native-completed.json'))
+        self.assertEqual(len(completed), 2)
+        for path in completed:
+            row = json.loads(path.read_text())
+            self.assertEqual(row['result']['status'], 'not_started')
+            self.assertFalse(row['native_request_sent'])
+        self.assertFalse(list(self.provider.output.glob('prepare-*/native-uncertain.json')))
 
     def test_reservation_crash_survives_restart_and_never_posts(self):
         offer = self.offer()

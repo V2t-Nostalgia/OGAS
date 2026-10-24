@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from iag.applications.joint_plan_review import JointPlanReviewer
 from iag.core.application_plan import ApplicationPlanBook
@@ -60,6 +61,39 @@ def runtime_config(path: Path) -> RuntimeConfig:
 
 
 class JointPlanReviewerTests(unittest.TestCase):
+    def test_partial_delivery_reuses_identity_and_does_not_repeat_consumed_directive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            stores={name:ConversationStore(root/(name+".sqlite3")) for name in ("economy_governance","fleet_operations")}
+            books={name:ApplicationPlanBook(store,name,lambda:{"power":7}) for name,store in stores.items()}
+            for name,book in books.items():
+                book.create({"plan_id":name,"title":"Plan","objective":"Keep state","reason":"test",
+                    "nodes":[{"node_id":"n","title":"Node","objective":"Keep state"}]})
+                book.evaluate()
+            calls=[]
+            def completion(*args,**kwargs):
+                calls.append(1)
+                return {"content":json.dumps({"directives":[{"application_id":name,
+                    "reason":"review","instruction":"Check","affected_node_ids":["n"]}
+                    for name in ("fleet_operations","economy_governance")]})}
+            reviewer=JointPlanReviewer(runtime_config(root/"config.json"),completion_fn=completion)
+            common={"main_store":stores["economy_governance"],"application_stores":stores}
+            reviewer.run_if_due(game_date="2200.01.01",**common)
+            original=ApplicationPlanBook.queue_external_review
+            def fail_after_first_delivery(book,directive):
+                if book.application_id=="economy_governance":
+                    raise OSError("Simulated second inbox unavailable")
+                original(book,directive)
+                book.complete_external_reviews([directive["review_id"]])
+            with patch.object(ApplicationPlanBook,"queue_external_review",fail_after_first_delivery):
+                failed=reviewer.run_if_due(game_date="2201.01.01",**common)
+            self.assertEqual(failed["state"],"failed")
+            retried=reviewer.run_if_due(game_date="2201.02.01",**common)
+            self.assertEqual(retried["state"],"completed")
+            self.assertEqual(calls,[1])
+            self.assertEqual(books["fleet_operations"].pending_external_reviews(),[])
+            self.assertEqual(len(books["economy_governance"].pending_external_reviews()),1)
+
     def test_annual_review_queues_local_directive_without_editing_plan(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

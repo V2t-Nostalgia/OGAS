@@ -113,6 +113,16 @@ option(
 )
 if(IAG_NATIVE_RUNTIME_BUILD_TESTS)
   enable_testing()
+  add_executable(iag_native_runtime_lane_test tests/lane_telemetry_test.cpp)
+  target_compile_features(iag_native_runtime_lane_test PRIVATE cxx_std_20)
+  target_include_directories(iag_native_runtime_lane_test PRIVATE include)
+  if(MSVC)
+    target_compile_options(iag_native_runtime_lane_test PRIVATE /W4 /WX /EHsc /permissive-)
+  else()
+    target_compile_options(iag_native_runtime_lane_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_link_libraries(iag_native_runtime_lane_test PRIVATE pthread)
+  endif()
+  add_test(NAME native_runtime_request_lane COMMAND iag_native_runtime_lane_test)
   add_executable(
     iag_native_runtime_action_contract_test
       tests/action_contract_test.cpp

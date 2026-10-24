@@ -236,7 +236,7 @@ class ScenarioTests(unittest.TestCase):
             result.status="native_valid";result.native_is_valid=True;result.model_dump.return_value={"native_is_valid":True}
             candidates=[SimpleNamespace(candidate_id="unobserved",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="candidate_generated")),
                 SimpleNamespace(candidate_id="observed",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid"))]
-            with patch("headless_validation.register_candidate",side_effect=[candidates[0],candidates[1],candidates[1]]), \
+            with patch("headless_validation.register_candidate",side_effect=[candidates[0],candidates[1],candidates[0],candidates[1]]), \
                     patch("headless_frontier.plan_constraints",return_value=plan), \
                     patch("headless_validation.has_effect_query",side_effect=lambda c:c.candidate_id=="observed"), \
                     patch("headless_validation.ownership_and_snapshot",return_value={}), \
@@ -244,7 +244,7 @@ class ScenarioTests(unittest.TestCase):
                 ready=v._resolve_watch({"command_name":"alpha_command"},Path(folder),0)
             self.assertEqual(ready["candidate"].candidate_id,"observed")
             self.assertTrue(ready["execute"])
-            v.client.validate_constraint_candidate.assert_called_once()
+            self.assertEqual(v.client.validate_constraint_candidate.call_count, 2)
     def test_completed_prerequisite_is_not_a_watch_intent_but_unknown_other_callers_still_fence(self):
         validator=Validator.__new__(Validator);validator.store=Mock()
         rows=[{"request_id":"scenario-setup-known","phase":"live_verified"},

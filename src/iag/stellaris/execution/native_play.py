@@ -148,21 +148,38 @@ class NativePlayService:
                     return self._instance_result(action_type, {'status': 'resolver_gap', 'reason': str(error), 'instances': []})
                 instances, rejected = [], []
                 scanned = 0
-                for target in page['targets']:
+                def prepared_targets():
+                    targets = page['targets']
+                    batching = (callable(getattr(self.provider, 'prepare_many', None))
+                        and getattr(op.catalog, 'request_pipeline_limit', 1) > 1)
+                    width = min(limit, 8) if batching else 1
+                    for start in range(0, len(targets), width):
+                        selected = targets[start:start + width]
+                        if batching:
+                            results = self.provider.prepare_many(action_type=action_type,
+                                country_id=self.authority.actor_country_id, targets=selected, operator=op)
+                        else:
+                            try:
+                                results = [self.provider.prepare(action_type=action_type,
+                                    country_id=self.authority.actor_country_id, target=selected[0], operator=op)]
+                            except ValueError as error:
+                                results = [error]
+                        yield from zip(selected, results, strict=True)
+                        if self.provider.native_suspended:
+                            break
+
+                for target, candidate in prepared_targets():
                     scanned += 1
-                    try:
-                        candidate = self.provider.prepare(action_type=action_type,
-                            country_id=self.authority.actor_country_id, target=target, operator=op)
-                    except ValueError as error:
-                        rejected.append({'target': target, 'reason': str(error)[:500],
-                                         'native_rule_false': isinstance(error, NativeRuleRejected)})
+                    if isinstance(candidate, Exception):
+                        rejected.append({'target': target, 'reason': str(candidate)[:500],
+                                         'native_rule_false': isinstance(candidate, NativeRuleRejected)})
                         continue
                     offer_id = uuid.uuid4().hex
                     value = {'instance_id': offer_id, 'candidate_id': candidate.candidate_id,
                         'action_type': action_type, 'parameters': candidate.target,
                         'parameter_sources': page['parameter_sources'],
                         'actor_country_id': candidate.actor_country_id,
-                        'snapshot': self._snapshot(self._frame()).model_dump(mode='json'),
+                        'snapshot': self._snapshot(frame).model_dump(mode='json'),
                         'native_validation': candidate.validation,
                         'evidence_tier': ('live_verified' if tools[action_type]['verification_state'] == 'live_verified'
                             else 'execution_observed' if tools[action_type]['execution_observed'] else 'native_valid')}

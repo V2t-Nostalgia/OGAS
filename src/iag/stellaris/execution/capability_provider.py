@@ -33,6 +33,7 @@ from iag.stellaris.execution.native_capabilities import (
     generated_capability,
 )
 from iag.stellaris.execution.native_runtime import (
+    NativeValidationNotStarted,
     NativeRuntimeOutcome,
     NativeRuntimeResponse,
 )
@@ -436,12 +437,8 @@ class PhaseTwoCapabilityProvider:
             detail=str(detail)[:240],
         )
 
-    def prepare(self, *, action_type, country_id, target, operator=None):
-        """Bind caller inputs to a recovered contract and validate the NEW tuple.
-
-        This cannot reuse an old native_valid for different parameters. The
-        actor is rebound; proven constructor constants stay SDK-checked.
-        """
+    def _bind_target(self, *, action_type, country_id, target):
+        """Bind inputs and retain all admission gates, without a native call."""
         if self.native_suspended:
             raise ValueError("Native operations isolated")
         if type(country_id) is not int or not 0 <= country_id < 0xFFFFFFFF:
@@ -465,8 +462,7 @@ class PhaseTwoCapabilityProvider:
         if template.construction_source == "native_domain":
             if self.native_domain_provider is None:
                 raise ValueError("Native domain Provider is not loaded")
-            return self.native_domain_provider.prepare(
-                action_type=action_type, country_id=country_id, target=target)
+            return None
         if set(target) != {p.name for p in template.tool.parameters}:
             raise ValueError("Incomplete or extra semantic parameters")
         changes = {}
@@ -512,6 +508,89 @@ class PhaseTwoCapabilityProvider:
             raise ValueError(
                 "Unresolved side effect cannot be cleared by preparing another request"
             )
+        return candidate
+
+    def _accept_preparation(self, candidate, result):
+        if result.status == "call_exception":
+            self.native_suspended = True
+            raise UncertainEffect("Native exception during parameter preparation")
+        if result.native_is_valid is not True:
+            self.store.mark_gap(candidate.candidate_id,
+                "Current native rules rejected new parameters: " + result.reason)
+            error_type = NativeRuleRejected if result.native_is_valid is False else ValueError
+            raise error_type("New parameters rejected by current native rules: " + (result.native_reason or result.reason))
+        self.store.validated(candidate, result)
+        return self.store.get(candidate.candidate_id)
+
+    def prepare_many(self, *, action_type, country_id, targets, operator):
+        """One frozen page, with native validations pipelined but never Posts.
+
+        Local parameter binding, relation reads, Store changes and evidence
+        writes remain sequential. Only independent native queries overlap.
+        """
+        if not 1 <= len(targets) <= 16:
+            raise ValueError("Invalid candidate page size")
+        state = operator.status()
+        if not state['paused'] or not owns_frozen_fixture(operator, state):
+            raise ValueError("Candidate page requires an owned frozen window")
+        rows, results, requests = [], [None] * len(targets), []
+        for index, target in enumerate(targets):
+            try:
+                candidate = self._bind_target(action_type=action_type, country_id=country_id, target=target)
+                if candidate is None:
+                    results[index] = self.prepare(action_type=action_type, country_id=country_id,
+                        target=target, operator=operator)
+                    continue
+                ownership_and_snapshot(self.world, candidate)
+                directory = self.output / ('prepare-' + uuid.uuid4().hex)
+                directory.mkdir(mode=0o700, exist_ok=False)
+                request = dict(request_id='capability-prepare-' + uuid.uuid4().hex,
+                    command_name=candidate.command_name, expected_world=candidate.context.world_identity,
+                    expected_date=state['game_date'], candidate_identity=candidate.candidate_id,
+                    bindings=candidate.bindings, country_id=country_id)
+                write_new(directory / 'native-started.json', {
+                    'request_id': request['request_id'], 'command': candidate.command_name,
+                    'candidate_id': candidate.candidate_id, 'world_identity': state['world_identity'],
+                    'game_date': state['game_date'], 'actor_country_id': country_id,
+                    'bindings': [b.model_dump(mode='json') for b in candidate.bindings], 'submitted': False})
+                requests.append(request)
+                rows.append((index, candidate, directory))
+            except ValueError as error:
+                results[index] = error
+        if requests:
+            try:
+                answers = self.client.validate_constraint_candidates(catalog=operator.catalog, requests=tuple(requests))
+            except Exception as error:
+                # Preflight failures prove no send. Other failures do not let
+                # us infer which requests reached the Runtime.
+                answers = (error,) * len(requests)
+            for (index, candidate, directory), request, answer in zip(rows, requests, answers, strict=True):
+                if isinstance(answer, NativeValidationNotStarted):
+                    write_new(directory / 'native-completed.json', {'request_id': request['request_id'],
+                        'result': {'status': 'not_started', 'reason': str(answer), 'native_is_valid': None},
+                        'submitted': False, 'native_request_sent': False})
+                    results[index] = answer
+                    continue
+                if isinstance(answer, Exception):
+                    self.native_suspended = True
+                    write_new(directory / 'native-uncertain.json', {'request_id': request['request_id'],
+                        'detail': str(answer), 'submitted': False, 'replay_permitted': False})
+                    results[index] = answer
+                    continue
+                payload = answer.model_dump(mode='json')
+                write_new(directory / 'native-validation.json', payload)
+                write_new(directory / 'native-completed.json', {'request_id': request['request_id'], 'result': payload})
+                try:
+                    results[index] = self._accept_preparation(candidate, answer)
+                except (ValueError, UncertainEffect) as error:
+                    results[index] = error
+        return results
+
+    def prepare(self, *, action_type, country_id, target, operator=None):
+        """Bind and validate the NEW tuple, never reuse historical legality."""
+        candidate = self._bind_target(action_type=action_type, country_id=country_id, target=target)
+        if candidate is None:
+            return self.native_domain_provider.prepare(action_type=action_type, country_id=country_id, target=target)
         directory = self.output / ("prepare-" + uuid.uuid4().hex)
         op = operator or self._operator
         owns = op is None
@@ -567,18 +646,7 @@ class PhaseTwoCapabilityProvider:
                 },
             )
             native_completed = True
-            if result.status == "call_exception":
-                self.native_suspended = True
-                raise UncertainEffect("Native exception during parameter preparation")
-            if result.native_is_valid is not True:
-                self.store.mark_gap(
-                    candidate.candidate_id,
-                    "Current native rules rejected new parameters: " + result.reason,
-                )
-                error_type = NativeRuleRejected if result.native_is_valid is False else ValueError
-                raise error_type("New parameters rejected by current native rules: " + (result.native_reason or result.reason))
-            self.store.validated(candidate, result)
-            return self.store.get(candidate.candidate_id)
+            return self._accept_preparation(candidate, result)
         except Exception as error:
             if native_started and not native_completed:
                 self.native_suspended = True

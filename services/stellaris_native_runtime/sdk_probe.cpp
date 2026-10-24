@@ -864,7 +864,12 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":20";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":21";
+#if defined(__linux__)
+  out << ",\"request_lane_capacity\":64,\"request_pipeline_limit\":8,\"request_drain_budget_us\":8000";
+#else
+  out << ",\"request_lane_capacity\":1,\"request_pipeline_limit\":1,\"request_drain_budget_us\":0";
+#endif
   if (game && NativeObjectQueriesAvailable(*game, sdk)) {
     out << ",\"native_object_query_types\":[\"CFleet\",\"CPlanet\",\"CColony\",\"CCountry\"]"
         << ",\"native_object_query_max_bytes\":24576,\"native_object_query_batch_max_objects\":8";

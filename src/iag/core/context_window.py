@@ -16,6 +16,10 @@ CJK_RE = re.compile(
 )
 
 
+class ContextBudgetExceeded(ValueError):
+    """The latest instruction cannot fit; replaying stale history is forbidden."""
+
+
 def estimate_text_tokens(value: Any) -> int:
     """Conservative tokenizer-independent estimate for mixed Chinese/JSON text."""
     text = str(value or "")
@@ -216,6 +220,18 @@ def build_context_messages(
     base_tokens = system_tokens + (
         estimate_message_tokens(summary_message) if summary_message else 0
     )
+    newest_cost = segment_tokens(segments[-1]) if segments else 0
+    if summary_message and base_tokens + newest_cost > usable:
+        summary_message = None
+        base_tokens = system_tokens
+    if base_tokens + newest_cost > usable:
+        raise ContextBudgetExceeded(
+            "The system, tools and latest instruction exceed the model context budget. "
+            "Choose a larger context window or shorten the current request."
+        )
+    # Leave room for the history-omission notice, without dropping the new turn.
+    if len(segments) > 1 and base_tokens + newest_cost + 96 <= usable:
+        base_tokens += 96
     selected: list[dict[str, Any]] = []
     selected_tokens = 0
     for segment in reversed(segments):
@@ -223,7 +239,7 @@ def build_context_messages(
         if selected and base_tokens + selected_tokens + cost > usable:
             break
         if not selected and base_tokens + cost > usable:
-            continue
+            raise ContextBudgetExceeded("The latest instruction cannot be omitted.")
         selected.append(segment)
         selected_tokens += cost
     selected.reverse()
@@ -246,6 +262,8 @@ def build_context_messages(
         messages.extend(segment["messages"])
 
     final_estimate = estimate_messages_tokens(messages) + estimate_text_tokens(tool_schemas)
+    if final_estimate > usable:
+        raise ContextBudgetExceeded("Compiled context exceeds the usable input budget.")
     stats = {
         "schema": "iag.context_window.v1",
         "maximum_tokens": maximum,

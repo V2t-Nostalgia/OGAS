@@ -42,7 +42,7 @@ from phase2_operations import CaptureWindow
 from iag.stellaris.execution.action_registry import ActionRisk
 from iag.stellaris.execution.broker import CandidateIdentity, ExecutionAuthority, PreparedAction, SourceSnapshot
 from iag.stellaris.execution.native_capabilities import NativeCapabilityContext, NativeCapabilityStore, canonical
-from iag.stellaris.execution.native_runtime import NativeRuntimeClient
+from iag.stellaris.execution.native_runtime import NativeRuntimeClient, NativeValidationNotStarted
 from iag.stellaris.state.extract_game_state import construction_item_profile, load_gamestate, load_save_metadata
 from iag.stellaris.state.state_index import WorldStateIndex
 from iag.stellaris.state.research_profiles import RESEARCH_AREAS, extract_research_profile
@@ -1201,6 +1201,7 @@ class Validator:
                         and d["reference_type"] in self.provider.actor_types()+(
                             "CColony","CFleetTemplate") for d in empty):
                     assessment["status"] = "rule_not_satisfied"
+                prepared = []
                 for index, value in enumerate(plan["candidates"]):
                     proof = plan["parameter_proofs"].get(str(index))
                     if not proof:
@@ -1228,29 +1229,57 @@ class Validator:
                     request = "watch-valid-"+uuid.uuid4().hex
                     write_new(directory/(request+"-started.json"), {"candidate_id":current.candidate_id,
                         "bindings":data["bindings"],"proof":proof,"context":self.context})
-                    calls += 1
-                    started = time.perf_counter()
+                    prepared.append((request, current, data, bindings))
+                started = time.perf_counter()
+                requests = tuple(dict(request_id=request, command_name=name, expected_world=self.context['world_identity'],
+                    expected_date=self.context['game_date'], candidate_identity=current.candidate_id,
+                    bindings=bindings, country_id=self.args.country) for request, current, data, bindings in prepared)
+                validations = []
+                if requests and getattr(self.catalog, 'request_pipeline_limit', 1) > 1:
                     try:
-                        validation = self.client.validate_constraint_candidate(request_id=request,
-                            command_name=name, catalog=self.catalog, expected_world=self.context["world_identity"],
-                            expected_date=self.context["game_date"], candidate_identity=current.candidate_id,
-                            bindings=bindings, country_id=self.args.country)
+                        validations = self.client.validate_constraint_candidates(catalog=self.catalog, requests=requests)
                     except Exception as error:
-                        self.provider.native_suspended = True
-                        write_new(directory/(request+"-uncertain.json"),{
-                            "error":type(error).__name__,"detail":str(error),"submitted":False,"retry":False})
-                        raise RuntimeError("Native Watch completion uncertain; isolate engine") from error
-                    write_new(directory/(request+"-completed.json"),validation.model_dump(mode="json"))
-                    stage_seconds["native_validation_and_evidence"] = stage_seconds.get("native_validation_and_evidence",0)+time.perf_counter()-started
-                    if validation.status == "call_exception":
-                        self.provider.native_suspended = True
-                        raise RuntimeError("Native Watch validation exception; isolate engine")
-                    if validation.native_is_valid is True:
-                        candidate = register_candidate(self.store,self.sdk,data,validation,**registration)
-                        if not effect_already_satisfied(candidate,
-                                ownership_and_snapshot(self.provider.world,candidate)):
+                        validations = (error,) * len(requests)
+                else:
+                    for request in requests:
+                        try:
+                            validations.append(self.client.validate_constraint_candidate(catalog=self.catalog, **request))
+                        except Exception as error:
+                            validations.append(error)
+                            # Unsubmitted entries are explicit, never silently retried.
+                            validations.extend(NativeValidationNotStarted('not_started_after_uncertain_validation')
+                                               for _ in requests[len(validations):])
                             break
-                    assessment = {"status":"rule_not_satisfied", "reason":validation.reason}
+                uncertain = []
+                for (request, current, data, bindings), validation in zip(prepared, validations, strict=True):
+                    if isinstance(validation, NativeValidationNotStarted):
+                        write_new(directory/(request+'-completed.json'), {'status': 'not_started',
+                            'reason': str(validation), 'native_is_valid': None, 'native_request_sent': False})
+                        assessment = {'status': 'resolver_gap', 'reason': str(validation)}
+                        continue
+                    calls += 1
+                    if isinstance(validation, Exception):
+                        self.provider.native_suspended = True
+                        write_new(directory/(request+'-uncertain.json'), {
+                            'error': type(validation).__name__, 'detail': str(validation), 'submitted': False, 'retry': False})
+                        uncertain.append(validation)
+                        continue
+                    write_new(directory/(request+'-completed.json'), validation.model_dump(mode='json'))
+                    if validation.status == 'call_exception':
+                        self.provider.native_suspended = True
+                        uncertain.append(RuntimeError('Native Watch validation exception'))
+                        continue
+                    if validation.native_is_valid is True:
+                        registered = register_candidate(self.store,self.sdk,data,validation,**registration)
+                        if (candidate is None or candidate.phase.value == 'candidate_generated'
+                                or not self.watch_runner.intent_allowed(candidate, name)) and not effect_already_satisfied(registered,
+                                ownership_and_snapshot(self.provider.world,registered)):
+                            candidate = registered
+                    elif candidate is None:
+                        assessment = {'status':'rule_not_satisfied', 'reason':validation.reason}
+                stage_seconds['native_validation_and_evidence'] = time.perf_counter()-started
+                if uncertain:
+                    raise RuntimeError('Native Watch completion uncertain; isolate engine') from uncertain[0]
             except (ValueError, KeyError, OSError) as error:
                 assessment = {"status":"resolver_gap", "reason":str(error)}
         assessment["native_is_valid_calls"] = calls

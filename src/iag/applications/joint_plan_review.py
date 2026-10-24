@@ -17,6 +17,7 @@ from iag.infrastructure.llm.runtime_config import RuntimeConfig
 
 JOINT_REVIEW_STATE_KEY = "joint_plan_review_schedule"
 JOINT_REVIEW_HISTORY_KEY = "joint_plan_review_history"
+JOINT_REVIEW_OUTBOX_KEY = "joint_plan_review_outbox"
 
 JOINT_REVIEW_SYSTEM_PROMPT = """
 你是 IAG 的跨领域联合审查者。输入只包含舰队、经济和科研计划经压缩后的
@@ -236,7 +237,8 @@ class JointPlanReviewer:
             application_stores,
             maximum_chars=maximum_chars,
         )
-        if not context["domains"]:
+        pending = main_store.get_state(JOINT_REVIEW_OUTBOX_KEY, {})
+        if not context["domains"] and not pending:
             schedule["next_due_month_index"] = self._advance_due(
                 current,
                 due,
@@ -247,8 +249,10 @@ class JointPlanReviewer:
             return {"state": "no_plans", "ran": False}
 
         try:
+            review_id = str(pending.get("review_id") or uuid.uuid4().hex)
+            reviewed_date = pending.get("game_date", game_date)
             model_runtime = ModelPoolRuntime(runtime.model_pool)
-            response = model_runtime.execute(
+            response = {"content": json.dumps(pending["answer"])} if pending else model_runtime.execute(
                 lambda endpoint: self.completion_fn(
                     endpoint,
                     [
@@ -298,8 +302,8 @@ class JointPlanReviewer:
                 ]
                 directive = {
                     "schema": "iag.joint_plan_review_directive.v1",
-                    "review_id": (f"joint-{current}-{index}-{uuid.uuid4().hex[:8]}"),
-                    "reviewed_game_date": game_date,
+                    "review_id": f"joint-{review_id}-{index}",
+                    "reviewed_game_date": reviewed_date,
                     "application_id": application_id,
                     "reason": str(raw.get("reason") or "")[:1000],
                     "affected_node_ids": affected,
@@ -308,24 +312,31 @@ class JointPlanReviewer:
                         str(item)[:500] for item in raw.get("dependencies", [])[:20]
                     ],
                 }
-                ApplicationPlanBook(
-                    store,
-                    application_id,
-                    dict,
-                ).queue_external_review(directive)
                 queued.append(directive)
 
+            # Persist the answer and stable identities before delivering any
+            # directive. A consumed inbox entry must not return after a retry.
+            main_store.set_state(JOINT_REVIEW_OUTBOX_KEY, {
+                "review_id": review_id, "answer": answer, "game_date": reviewed_date,
+            })
+            for directive in queued:
+                ApplicationPlanBook(
+                    application_stores[directive["application_id"]],
+                    directive["application_id"], dict,
+                ).queue_external_review(directive)
             summary = str(answer.get("summary") or "跨领域计划审查已完成。")[:2000]
             record = {
                 "schema": "iag.joint_plan_review.v1",
+                "review_id": review_id,
                 "reviewed_at": now_iso(),
-                "game_date": game_date,
+                "game_date": reviewed_date,
                 "summary": summary,
                 "queued_directives": queued,
             }
             history = main_store.get_state(JOINT_REVIEW_HISTORY_KEY, [])
             history = list(history) if isinstance(history, list) else []
-            main_store.set_state(JOINT_REVIEW_HISTORY_KEY, (history + [record])[-50:])
+            if not any(item.get("review_id") == review_id for item in history):
+                main_store.set_state(JOINT_REVIEW_HISTORY_KEY, (history + [record])[-50:])
             schedule.update(
                 {
                     "interval_months": interval,
@@ -340,6 +351,7 @@ class JointPlanReviewer:
                 }
             )
             main_store.set_state(JOINT_REVIEW_STATE_KEY, schedule)
+            main_store.set_state(JOINT_REVIEW_OUTBOX_KEY, {})
             public_summary = (
                 f"年度跨领域计划审查已完成，向 {len(queued)} 个领域投递了局部复查。"
             )

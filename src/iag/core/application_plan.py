@@ -58,6 +58,10 @@ def _execution_is_provisional(result: dict[str, Any]) -> bool:
     """Return whether a successful tool result still needs game-state confirmation."""
     if result.get('outcome_tier') in {'dispatched', 'accepted_unverified', 'indeterminate'}:
         return True
+    if result.get("awaiting_fresh_save_template_id") is True:
+        return True
+    if result.get("awaiting_fresh_save_design_id") is True:
+        return True
     if result.get("awaiting_fresh_save_confirmation") is True:
         return True
     if result.get("pending_save_confirmation") is True:
@@ -816,7 +820,10 @@ class ApplicationPlanBook:
 
     def pending_external_reviews(self) -> list[dict[str, Any]]:
         value = self.store.get_state(self.inbox_key, [])
-        return copy.deepcopy(list(value)) if isinstance(value, list) else []
+        completed = set(self.store.get_state(self.inbox_key + ":completed_ids", []))
+        return copy.deepcopy([
+            item for item in value if str(item.get("review_id") or "") not in completed
+        ]) if isinstance(value, list) else []
 
     @_synchronized_plan
     def queue_external_review(self, directive: dict[str, Any]) -> None:
@@ -829,11 +836,13 @@ class ApplicationPlanBook:
                 "External plan review targets another Application."
             )
         inbox = self.pending_external_reviews()
+        if review_id in self.store.get_state(self.inbox_key + ":completed_ids", []):
+            return
         if any(str(item.get("review_id") or "") == review_id for item in inbox):
             return
         queued = {**copy.deepcopy(directive), "queued_at": now_iso()}
         inbox.append(queued)
-        self.store.set_state(self.inbox_key, inbox[-20:])
+        self.store.set_state(self.inbox_key, inbox)
         self._audit(
             {
                 "event": "external_review_queued",
@@ -857,6 +866,10 @@ class ApplicationPlanBook:
         )
         if not completed:
             return
+        completed_ids = self.store.get_state(self.inbox_key + ":completed_ids", [])
+        self.store.set_state(
+            self.inbox_key + ":completed_ids", sorted(set(completed_ids) | set(completed))
+        )
         self.store.set_state(self.inbox_key, remaining)
         self._audit(
             {
@@ -1217,7 +1230,10 @@ class ApplicationPlanBook:
                 )
                 for condition in node.get(group, [])
             )
-        } | provisional_nodes
+        } | provisional_nodes | {
+            node_id for node_id, node in nodes.items()
+            if node.get("status") in {"planned", "active"}
+        }
         affected = self._dependents(nodes, directly_affected)
         anomalies: list[dict[str, Any]] = []
         completed: list[str] = []
@@ -1412,7 +1428,7 @@ class ApplicationPlanBook:
                 continue
             action_state = runtime_nodes.get(node_id, {})
             already_ran = action_state.get("last_action_id") == action.get("action_id")
-            changed_since_action = bool(changed_facts) and (
+            changed_since_action = (
                 action_state.get("last_fact_revision") != next_fact_revision
             )
             if action.get("cadence") == "once" and already_ran:
@@ -1496,6 +1512,14 @@ class ApplicationPlanBook:
             }
         context = execution_lock if execution_lock is not None else nullcontext()
         with context:
+            # Saved evaluations are advice. Conditions must still hold under the
+            # execution lock, even when a failed expectation has not changed.
+            refreshed = self.evaluate()
+            fresh_due = refreshed.get("due_nodes", [])
+            if (refreshed.get("decision") != "execute" or not fresh_due
+                    or fresh_due[0]["node_id"] != node["node_id"]):
+                return {"decision": refreshed.get("decision", "continue"),
+                        "executed": False, "node_id": node["node_id"]}
             assert_current = getattr(
                 toolbox,
                 "assert_world_snapshot_current",
@@ -1520,6 +1544,10 @@ class ApplicationPlanBook:
                     execute_arguments = {"run_id": prepared["run_id"]}
                 if callable(assert_current):
                     assert_current()
+                refreshed = self.evaluate()
+                if not any(item["node_id"] == node["node_id"] for item in refreshed.get("due_nodes", [])):
+                    return {"decision": refreshed.get("decision", "continue"),
+                            "executed": False, "node_id": node["node_id"]}
                 executed, execute_summary = toolbox.dispatch(
                     action.execute_tool,
                     execute_arguments,
