@@ -1604,3 +1604,47 @@ See `OGAS_015_CONTINUOUS_ACQUISITION_4_5_2.md` for evidence scope, failed dispos
 Agent setup, tests and still-open acceptance items. Seven actual running days,
 the corrected Qwen27B open-objective gameplay result, native page batching and
 OGAS-004/011 remain independent work, not implied by registration or unit tests.
+
+### OGAS-015 Amendment 2 And OGAS-016 Qualification
+
+The next signed checkpoint is `7b6a80d616fd986433cc98b203c141fbe7f8d898`.
+Source113 / Runtime113 revision18 and unchanged Probe88 are deployed only in the
+new owned `acquisition-113-02` game. Its launch record under
+`/home/nostalgia/ogas-p2d-20261022/evidence/` is authoritative; do not revive an
+old frontier PID or assume worker identity. Source105 stopped normally after
+15 complete all-351 days and 15 confirmed advances, with all 4,151 request pairs
+closed. Its exact 2389.05.19 save and completed/uncertain intents were retained.
+
+The relationship-understanding label no longer vetoes complete nonconstant
+native-valid tuples. Six requested samples actually pass guarded validation and
+this eligibility check, but their ambiguous/unsupported actor transports still
+refuse registration. The authorization policy was not relaxed. A real legacy
+array numeric-echo defect discovered during handoff was corrected at generation,
+not by accepting inconsistent wire input. Startup planning failures and all
+corrected tests remain preserved; none made a gameplay Post or Step.
+
+The native constructor family experiment made 17 calls over four target types,
+with 17 destructions, nine native-valid/byte-identical Writer-Reader round trips
+over three types and eight current native rejections. The fifth target lacks an
+integer source. No constructor trial was promoted or posted. See
+`OGAS_016_NATIVE_CONSTRUCTOR_STAGE1_4_5_2.md` and the shared English delivery.
+
+The 11:32 UTC ordinary-discovery snapshot was 119 types/121 contracts and 117
+implemented public submission paths. At 12:11 UTC it was 129 types/131 contracts
+and 118 implemented paths: twelve missing target-reference queries plus the old
+auto-design quarantine remain unavailable. New log-tracking types must not be
+presented as governance gains. At 12:10 UTC this new process had evaluated all
+351 Watches on eight days, confirmed eight step(1) calls, dispatched seventeen
+types and observed effects for two existing types, with no pending request at
+that observation. Current legal parameters, dispatches and effects remain
+separate measurements. D2/D3, general effect witnesses and production typed
+constructor/Reader integration are still engineering work, not static coverage.
+
+The subsequent bounded-observation correction distinguishes an oversized
+derived report from a native failure. Both discovery and daily Watch retain the
+original report and prior observations, write an explicit budget-deferral record,
+and continue other work. Actual reads are bounded even if a file grows after
+stat. Wrong SDK, malformed JSON and native exceptions still propagate. This is
+not streaming ingestion: deferred reports remain unconsumed. The focused
+regression passed 88 tests and 31 subtests. This Python correction is not loaded
+in the still-running source113 parent; activate only at a normal safe handoff.

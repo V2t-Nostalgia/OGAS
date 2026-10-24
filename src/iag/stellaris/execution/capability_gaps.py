@@ -22,6 +22,15 @@ from .command_classification import operation_domain, gameplay_funnel
 STAGES = {'construction': 0, 'parameters': 1, 'native_valid': 2, 'submitted': 3,
           'execution_observed': 4, 'live_verified': 5}
 CLASSES = {'state_waiting', 'knowledge_gap', 'construction_gap', 'transport_gap', 'authority_gap', 'registered', 'instantiation_gap'}
+MAX_OBSERVATION_BYTES = 32 * 1024**2
+
+
+class ObservationBudgetExceeded(ValueError):
+    """An unconsumed report is too large, not a failed native operation."""
+
+    def __init__(self, observed_bytes, limit_bytes):
+        super().__init__('Observation source exceeds 32 MiB budget')
+        self.observed_bytes, self.limit_bytes = observed_bytes, limit_bytes
 
 
 def dependency_versions(sdk, catalog, *, source_root=None, runtime_sha256=None, probe_sha256=None,
@@ -141,16 +150,21 @@ class CapabilityGapLedger:
     def ingest(self, path, *, expected_sdk=None):
         """Ingest actual Watch/UNE reports, never histories that grant old truth."""
         path = Path(path)
-        if path.stat().st_size > 32*1024**2:
-            raise ValueError('Observation source exceeds 32 MiB budget')
-        data = path.read_bytes()
-        document = json.loads(data)
         expected = expected_sdk or catalog_fingerprint(self.sdk)
+        if expected != catalog_fingerprint(self.sdk):
+            raise ValueError('Observation expected SDK differs')
+        size = path.stat().st_size
+        if size > MAX_OBSERVATION_BYTES:
+            raise ObservationBudgetExceeded(size, MAX_OBSERVATION_BYTES)
+        # A producer may append after stat; the allocation stays bounded too.
+        with path.open('rb') as stream:
+            data = stream.read(MAX_OBSERVATION_BYTES + 1)
+        if len(data) > MAX_OBSERVATION_BYTES:
+            raise ObservationBudgetExceeded(len(data), MAX_OBSERVATION_BYTES)
+        document = json.loads(data)
         declared = document.get('sdk_fingerprint')
         if declared and declared != expected:
             raise ValueError('Observation Build/SDK differs')
-        if expected != catalog_fingerprint(self.sdk):
-            raise ValueError('Observation expected SDK differs')
         provenance = {'source': str(path), 'sha256': hashlib.sha256(data).hexdigest(),
                       'sdk_fingerprint': expected}
         rows = document.get('assessments', document.get('observations', document.get('outcomes', ())))

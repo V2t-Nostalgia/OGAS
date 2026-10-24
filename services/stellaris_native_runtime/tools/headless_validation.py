@@ -834,6 +834,23 @@ class Validator:
         else:
             raise ValueError("Unsupported automatic scene transition")
 
+    def ingest_gap_observation(self, path):
+        from iag.stellaris.execution.capability_gaps import ObservationBudgetExceeded
+
+        try:
+            return self.gap_ledger.ingest(path, expected_sdk=self.catalog.sdk_fingerprint)
+        except ObservationBudgetExceeded as error:
+            write_new(path.with_name(path.name + '.gap-ingestion-deferred.json'), {
+                'status': 'observation_budget_deferred', 'source': str(path),
+                'observed_bytes': error.observed_bytes, 'limit_bytes': error.limit_bytes,
+                'expected_sdk_fingerprint': self.catalog.sdk_fingerprint,
+                'source_sdk_verified': False, 'source_sha256': None,
+                'source_bytes_consumed_as_observations': 0,
+                'prior_observations_retained': True,
+                'native_request_outcome_inferred': False,
+                'reason': str(error)})
+            return 0
+
     def discover_catalog(self, operator, directory):
         """Complete SDK traversal using the existing native bounded resolver.
 
@@ -951,7 +968,7 @@ class Validator:
             on_result=integrate, on_started=started, on_completed=completed)
         self.discovery_state["frontier"] = self.frontier.checkpoint()
         write_new(directory/"catalog-frontier.json",report)
-        self.gap_ledger.ingest(directory/"catalog-frontier.json", expected_sdk=self.catalog.sdk_fingerprint)
+        self.ingest_gap_observation(directory/"catalog-frontier.json")
         self.gap_ledger.refresh(contracts=self.store.contracts())
         write_new(directory/"capability-registrations.json",events)
         if report["aborted"]:
@@ -1433,7 +1450,7 @@ class Validator:
         def checkpoint():
             if hasattr(self, 'gap_ledger'):
                 assessed = self.output/"watches"/f"day-{self.watch_tick:06d}"/"evaluated.json"
-                self.gap_ledger.ingest(assessed, expected_sdk=self.catalog.sdk_fingerprint)
+                self.ingest_gap_observation(assessed)
                 self.gap_ledger.refresh(contracts=self.store.contracts())
             path = self.engine.snapshot("watch-before-advance")
             return {"path":str(path), "sha256":headless.sha256(path),

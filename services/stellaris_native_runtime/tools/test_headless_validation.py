@@ -10,6 +10,38 @@ import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_gap_budget_deferral_records_unknown_without_stopping_other_work(self):
+        from iag.stellaris.execution.capability_gaps import ObservationBudgetExceeded
+        validator = Validator.__new__(Validator)
+        validator.catalog = SimpleNamespace(sdk_fingerprint='exact-sdk')
+        validator.gap_ledger = Mock()
+        validator.gap_ledger.ingest.side_effect = [ObservationBudgetExceeded(65, 64), 2]
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)/'large-report.json'
+            source.write_bytes(b'original evidence')
+            self.assertEqual(validator.ingest_gap_observation(source), 0)
+            evidence = json.loads(source.with_name(source.name+'.gap-ingestion-deferred.json').read_text())
+            self.assertFalse(evidence['source_sdk_verified'])
+            self.assertFalse(evidence['native_request_outcome_inferred'])
+            self.assertIsNone(evidence['source_sha256'])
+            self.assertTrue(evidence['prior_observations_retained'])
+            self.assertEqual(source.read_bytes(), b'original evidence')
+            self.assertEqual(validator.ingest_gap_observation(Path(folder)/'next.json'), 2)
+
+    def test_gap_budget_policy_does_not_swallow_identity_json_or_native_errors(self):
+        validator = Validator.__new__(Validator)
+        validator.catalog = SimpleNamespace(sdk_fingerprint='exact-sdk')
+        validator.gap_ledger = Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)/'refused.json'
+            for error in (ValueError('Observation Build/SDK differs'),
+                    json.JSONDecodeError('incomplete', '{', 0), RuntimeError('native outcome unknown')):
+                with self.subTest(error=str(error)):
+                    validator.gap_ledger.ingest.side_effect = error
+                    with self.assertRaises(type(error)):
+                        validator.ingest_gap_observation(source)
+            self.assertFalse(source.with_name(source.name+'.gap-ingestion-deferred.json').exists())
+
     def test_frozen_non_gameplay_watch_is_logically_evaluated_without_native_calls(self):
         v = Validator.__new__(Validator)
         result = v.resolve_watch({'command_name': 'chat_message', 'operation_domain': 'session'}, None, 1)

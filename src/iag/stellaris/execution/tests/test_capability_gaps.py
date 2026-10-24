@@ -1,8 +1,11 @@
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from iag.stellaris.execution.capability_gaps import CapabilityGapLedger
+from iag.stellaris.execution.capability_gaps import CapabilityGapLedger, ObservationBudgetExceeded
 
 
 def command(name, native_type='CFleet'):
@@ -109,6 +112,31 @@ class GapLedgerTests(unittest.TestCase):
         for key in ('runtime_sha256', 'probe_sha256', 'rule_knowledge_identity', 'loaded_content_identity'):
             changed = dependency_versions(self.sdk, {}, **{**args, key: 'different'})
             self.assertNotEqual(changed, dependency_versions(self.sdk, {}, **args))
+
+    def test_over_budget_input_is_never_opened_and_prior_observations_survive(self):
+        before = self.ledger.refresh()
+        source = Path(self.temp.name)/'large.json'
+        source.write_bytes(b'x' * 65)
+        with patch('iag.stellaris.execution.capability_gaps.MAX_OBSERVATION_BYTES', 64), patch.object(
+                Path, 'open', side_effect=AssertionError('Oversize source must not be read')):
+            with self.assertRaises(ObservationBudgetExceeded) as error:
+                self.ledger.ingest(source)
+        self.assertEqual(error.exception.observed_bytes, 65)
+        self.assertEqual(error.exception.limit_bytes, 64)
+        self.assertEqual(self.ledger.snapshot(), before)
+
+    def test_growing_input_cannot_bypass_read_allocation_budget(self):
+        stream = BytesIO(b'x' * 65)
+        with patch('iag.stellaris.execution.capability_gaps.MAX_OBSERVATION_BYTES', 64), patch.object(
+                Path, 'stat', return_value=SimpleNamespace(st_size=1)), patch.object(
+                Path, 'open', return_value=stream), self.assertRaises(ObservationBudgetExceeded):
+            self.ledger.ingest(Path('growing-report.json'))
+        with self.ledger._db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM source_observations').fetchone()[0], 0)
+
+    def test_wrong_expected_sdk_remains_fatal_before_budget_deferral(self):
+        with self.assertRaisesRegex(ValueError, 'expected SDK differs'):
+            self.ledger.ingest(Path('not-read.json'), expected_sdk='wrong')
 
     def test_independent_native_true_never_becomes_executable(self):
         row = self.ledger.refresh(assessments={'fleet_a': {'status': 'native_valid'}})['commands'][0]

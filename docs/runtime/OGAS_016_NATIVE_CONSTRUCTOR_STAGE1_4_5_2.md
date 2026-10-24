@@ -81,3 +81,47 @@ service, generic post-execute state witness and migration of the special
 research/build providers are not established by this ABI stage. They remain
 OGAS-016 work. Historical registered contracts, current executable instances,
 dispatches and effects must continue to be measured separately.
+
+## Actual Qualification And Corrected Deployment
+
+The successful run is `acquisition-113-02`, source113 / Runtime113 revision18,
+SHA `1c885299278aefcfb3f5e3b57dfea5601f8157ed8aeae61db36958a85c3e1570`.
+It completed 17 constructor calls and 17 native destructions over four types.
+Nine tuples across prepare-war (boolean false only), clear-fleet-flag and
+remove-fleet-variable passed IsValid; all nine Reader validators passed and
+all nine full Writer bodies were byte-identical. The independently recomputed
+member hashes agree. Eight Fleet-orbit tuples, split between the Planet and
+Starbase overloads, were native false and did not call Writer. The diplomacy
+integer-source gap was not filled with a guessed value. There was no Post,
+Step, constructor Action or gameplay effect from this qualification.
+
+An initial rollout exposed an existing legacy-array codec defect: the generator
+echoed the first array ID in its numeric field as well as its actual ID list.
+The shared strict codec correctly refused it. The generator now emits numeric
+zero, retaining the complete reference list; no codec check was relaxed.
+Source112's initial regression fixture mixed in an unrelated unsupported text
+source. The final source113 native and wire fixtures pass with that case scoped
+correctly. The final wire fixture SHA is
+`c7a5436b130312c67c5efff483ff1a92551d638f6fd8cf01fe6f853518fa1312`.
+
+Python bootstrap model omissions were retained as separate planning failures,
+with zero typed-constructor calls or gameplay Posts/Steps. An offline preflight
+now checks all 316 bindings in the 157 supported profiles before starting an
+engine. Only paired planning failures with unchanged world/date/Post counters
+can be skipped; native incidents remain isolating failures.
+
+The main acquisition loop resumed from the exact 2389.05.19 save, preserving
+uncertain intents. At 11:32 UTC its separate discovery had registered three
+log-tracking Token specializations: 119 types/121 contracts and 117 implemented
+public submission paths. That was a historical snapshot, not the final count.
+At 12:11 UTC the read-only Store/public Provider audit measured 129 types/131
+contracts, with 118 implemented promoted submission paths. Twelve missing target
+reference queries and the old auto-design quarantine are explicit. The thirteen
+new types relative to the 116-type baseline are not constructor promotions;
+several are log/UI operations, not new empire-governance capabilities.
+
+At 12:10 UTC the new process had completed eight full all-351 assessments and
+eight confirmed one-day advances, dispatching seventeen existing types with
+effects for two existing types. It had no pending requests at that observation.
+Neither registration nor the static manifest proves current-tuple legality.
+See the English OGAS-016 stage delivery and its raw evidence index.

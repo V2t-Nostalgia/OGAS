@@ -826,3 +826,54 @@ See `OGAS_015_CONTINUOUS_ACQUISITION_4_5_2.md`. Do not count dispatch-only as an
 effect or seven-day acceptance as complete. R730's Qwen27B 256K model service is
 separate from native authority. Application grants must cover the actual assigned
 contract risk classes; an empty grant-filtered catalog is not native illegality.
+
+## Source113 Continuation And Constructor Qualification
+
+Use the actual `acquisition-113-02-launch.json` in
+`/home/nostalgia/ogas-p2d-20261022/evidence/`, not the preceding source105 paths,
+for the current continuous engine. It uses immutable source113, Runtime113
+revision18 (`1c885299278aefcfb3f5e3b57dfea5601f8157ed8aeae61db36958a85c3e1570`)
+and unchanged Probe88. Each is loaded once in a new process. The exact save is
+the audited 2389.05.19 source105 continuation, not a reset to an opening fixture.
+The two old-world uncertain receipts plus all inherited intents stay suppressed.
+
+The bounded startup constructor experiment has completed without a Post or Step.
+It proved native constructor validity for three Command types and nine exact Writer
+round trips, not new production Actions. Ordinary acquisition/Watch proceeds in
+the same game after this experiment and still advances exactly one day only
+after all daily submissions. Read the stage report for the two pre-game/native-
+independent Python failures and reference-array correction; never hot-reload a
+Python parent or native library to conceal them. Offline schema preflight now
+checks 316 bindings before a launch. Unknown native outcomes remain isolating.
+
+The previous `agent-105-01` engine reached its configured 7,200-second watchdog
+during the read-only matrix; its game, parent and Xvfb are absent. Its five Qwen
+Posts remain dispatch evidence, not effects or a completed matrix. New date-
+interleaving Agent runs are independent comparisons, with their own journals,
+worlds and bounded cleanup. A confirmed Step followed by a stale-date status
+error is not a missing Step; the existing PhaseTwoOperator performs current-date
+refresh and must be reused. Do not replay either old Post or Step.
+
+The SDK and constructor profiles are also readable inside shared coordination
+at `deliveries/OGAS-016/stage-20261024-01/native-inputs/`. Keep the Git checkout
+clean; these are explicit, hash-indexed research inputs outside Git, not build
+caches or credentials. Shared source synchronization and actual nostalgia/
+workspacefs read/write receipts accompany the English stage delivery.
+
+The next Python-only source correction records oversized gap-ingestion reports
+as unconsumed budget deferrals rather than terminating acquisition. It does not
+hide wrong-SDK, malformed-JSON or native errors, grant coverage from unread data,
+or retry an unknown request. Both Watch and catalog callers use the same helper.
+Keep source113's active parent immutable; this correction requires a later normal
+exact-save/search/intent handoff, not an in-place import or native reload.
+
+The bounded `agent-date-111-02` experiment completed exactly one confirmed day
+and saved 2306.01.01, but Qwen only inspected/recommended and requested approval:
+zero native request rows. All three owned processes were verified absent. This
+does not dynamically prove date-reprepared submission. Its initial exit-audit
+helper expected `before` in the completed Step envelope; the corrected audit
+reads the immutable started envelope. No Step was repeated to repair the audit.
+`agent-date-113-03` is a separate bounded comparison from that exact final save,
+with an explicit delegated objective, ordinary six-action Fleet grants, unchanged
+production source113 and fresh refs. Do not infer its outcome from a launch PID;
+read its own summary, receipts, date journal and final process cleanup.
