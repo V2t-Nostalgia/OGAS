@@ -31,6 +31,36 @@ class GapLedgerTests(unittest.TestCase):
         self.assertEqual(value['funnel']['primary_gaps']['state_waiting'], 1)
         self.assertEqual(CapabilityGapLedger(self.path, self.sdk).snapshot(), value)
 
+    def test_native_reason_is_consumed_verbatim_without_guessing_cause(self):
+        value = self.ledger.refresh(assessments={'fleet_a': {
+            'status': 'native_invalid', 'reason': 'native_is_valid_false_unclassified',
+            'native_reason': 'Native localized rejection, object 42',
+            'parameter_relationships_understood': False}})
+        row = next(r for r in value['commands'] if r['command_name'] == 'fleet_a')
+        self.assertEqual(row['assessment']['reason'], 'native_is_valid_false_with_reason')
+        self.assertEqual(row['assessment']['native_reason_status'], 'provided')
+        self.assertEqual(row['gap_root'], 'parameter_relationship_unproven')
+        self.assertIn('Native localized rejection, object 42', row['detail'])
+        value = self.ledger.refresh(assessments={'fleet_a': {'status': 'native_invalid'}})
+        row = next(r for r in value['commands'] if r['command_name'] == 'fleet_a')
+        self.assertEqual(row['assessment']['native_reason_status'], 'not_populated_by_native_predicate')
+        self.assertEqual(row['assessment']['reason'], 'native_is_valid_false_reason_empty')
+
+    def test_partial_frozen_gameplay_census_does_not_guess_unknown_or_block_session(self):
+        sdk = {**self.sdk, 'commands': [command('add_monthly_trade_command'),
+            command('chat_message'), command('unclassified_fixture')]}
+        ledger = CapabilityGapLedger(Path(self.temp.name)/'scope.sqlite', sdk)
+        value = ledger.refresh()
+        scope = value['funnel']['gameplay']
+        self.assertEqual(scope['known_gameplay_types'], 1)
+        self.assertEqual(scope['known_non_gameplay_types'], 1)
+        self.assertEqual(scope['unclassified_types'], 1)
+        self.assertFalse(scope['classification_complete'])
+        self.assertEqual(scope['gameplay_technical_blocked'], 1)
+        self.assertFalse(ledger.decision('chat_message', versions={}, state='today')[0])
+        self.assertNotIn('chat_message', [n for row in value['ranked_backlog'] for n in row['types']])
+        self.assertTrue(ledger.decision('unclassified_fixture', versions={}, state='tomorrow')[0])
+
     def test_coarse_complete_inputs_reopen_all_types_without_unproved_narrowing(self):
         self.ledger.refresh(assessments={'waiting': {'status': 'rule_not_satisfied'}})
         versions = {'complete': True, 'complete_identity': 'all-paths-and-native-content-v1'}

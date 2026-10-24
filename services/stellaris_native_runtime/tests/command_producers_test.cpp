@@ -830,6 +830,21 @@ int main(int argc, char** argv) {
     };
     RecoveredProbeOptions expanded_options{};
     expanded_options.country_id = kCountry;
+    {
+      RecoveredProbeOptions legacy_options{};
+      legacy_options.country_id = kCountry;
+      const std::array<RecoveredField, 3> legacy_fields{{fields[0], fields[1], extended_fields[4]}};
+      commands[0].fields = legacy_fields;
+      const int factories_before = g_factories;
+      const auto legacy = ProbeRecoveredCommand(game, sdk, "building", legacy_options);
+      ok &= Expect(legacy.payload.find("\"native_is_valid\":true") != std::string::npos &&
+          legacy.payload.find("\"field\":\"queues\",\"storage_kind\":\"reference_array\","
+                              "\"reference_type\":\"CConstructionQueue\",\"value\":0,") != std::string::npos &&
+          g_populated_refs == std::vector<std::uint32_t>{kQueue, kOtherQueue} &&
+          g_factories == factories_before + 1 && g_factories == g_deleting_dtors,
+          "legacy reference-array report cannot roundtrip the strict binding codec or lost generation/lifecycle");
+      commands[0].fields = extended_fields;
+    }
     for (const auto& text : {std::string{}, complex_text, std::string(512U, 'x')}) {
       const auto parsed = ParseRecoveredConstraintCandidate(wire(text));
       if (!Expect(parsed.has_value(), "bounded text/array/date wire did not parse")) return 1;

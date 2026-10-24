@@ -1,0 +1,194 @@
+#include "iag_native_runtime/typed_constructor.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <vector>
+
+#include "iag_native_runtime/command_builder.h"
+#include "iag_native_runtime/command_producers.h"
+#include "iag_native_runtime/native_reason.h"
+#include "iag_native_runtime/serialization_probe.h"
+
+#if defined(IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER)
+#include IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER
+#endif
+
+namespace iag::native_runtime {
+namespace {
+template <typename T> T Read(const void* object, std::size_t offset) {
+  T result{};
+  std::memcpy(&result, static_cast<const unsigned char*>(object)+offset, sizeof(T));
+  return result;
+}
+std::string Quote(std::string_view text) {
+  constexpr char hex[] = "0123456789abcdef";
+  std::string result = "\"";
+  for (const unsigned char c : text) {
+    if (c == '"' || c == '\\') { result += '\\'; result += static_cast<char>(c); }
+    else if (c < 32U) { result += "\\u00"; result += hex[c >> 4U]; result += hex[c & 15U]; }
+    else result += static_cast<char>(c);
+  }
+  return result+'"';
+}
+template <typename T> std::optional<T> Number(std::string_view text) {
+  T value{};
+  const auto result=std::from_chars(text.data(), text.data()+text.size(), value);
+  if (result.ec != std::errc{} || result.ptr != text.data()+text.size()) return std::nullopt;
+  return value;
+}
+StateQueryResult Gap(std::string_view reason) {
+  return {"confirmed", "{\"status\":\"construction_gap\",\"reason\":"+Quote(reason)+
+      ",\"submitted\":false,\"effects_verified\":false}", "typed_constructor_not_invoked"};
+}
+bool Exact(const GameApi& game, const TypedConstructorProfile& profile) {
+  if (profile.signature.empty() || profile.signature.size()%2U || profile.signature.size()>32768U) return false;
+  const auto* code=reinterpret_cast<const unsigned char*>(game.Address(profile.constructor_rva));
+  const auto nibble=[](char c) { return c>='0' && c<='9' ? c-'0' : c-'a'+10; };
+  if (!game.IsTextPointer(code) || !game.IsTextPointer(code+profile.signature.size()/2U-1U)) return false;
+  for (std::size_t i=0; i<profile.signature.size()/2U; ++i) {
+    if (code[i] != (nibble(profile.signature[i*2U])<<4U | nibble(profile.signature[i*2U+1U]))) return false;
+  }
+  return true;
+}
+bool SinglePlayer(const GameApi& game) {
+  const auto& q=game.profile().producer_queries;
+  if (!q.current_in_game_idler || !q.in_game_idler_vtable) return false;
+  const auto* global=reinterpret_cast<const void*>(game.Address(q.current_in_game_idler));
+  if (!game.IsModulePointer(global)) return false;
+  const auto* idler=Read<const void*>(global,0U);
+  return idler && Read<std::uintptr_t>(idler,0U)==game.Address(q.in_game_idler_vtable)
+      && Read<unsigned char>(idler,0x180U)==0U;
+}
+bool Fixture(const GameApi& game, const RecoveredConstraintCandidate& candidate) {
+  const auto* world=game.CurrentGameState();
+  const auto offset=game.profile().claim_war_commands.current_game_date_offset;
+  return world && offset && reinterpret_cast<std::uintptr_t>(world)==candidate.expected_world
+      && Read<std::uint32_t>(world,offset)==candidate.expected_date
+      && NativeProducerFixturePaused(game)==true && SinglePlayer(game);
+}
+}
+
+std::span<const TypedConstructorProfile> ExperimentalTypedConstructors() {
+#if defined(IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER)
+  return generated_typed::kConstructors;
+#else
+  return {};
+#endif
+}
+
+std::string_view ExperimentalTypedConstructorSdk() {
+#if defined(IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER)
+  return generated_typed::kSdkFingerprint;
+#else
+  return {};
+#endif
+}
+
+StateQueryResult ProbeTypedConstructor(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view command,
+    const RecoveredConstraintCandidate& candidate, std::uintptr_t constructor_rva) {
+  if (!SerializedBodyResearchEnabled() || sdk.platform!="linux-x86_64" ||
+      sdk.build_id!="121ecb516cbc5f1d39917fbcc36620534384e2c2" ||
+      sdk.metadata_fingerprint!=ExperimentalTypedConstructorSdk() ||
+      sdk.metadata_fingerprint!=candidate.sdk_fingerprint || !Fixture(game,candidate))
+    return Gap("typed_constructor_exact_armed_singleplayer_fixture_required");
+  const TypedConstructorProfile* profile=nullptr;
+  for (const auto& item : ExperimentalTypedConstructors()) {
+    if (item.command==command && item.constructor_rva==constructor_rva) {
+      if (profile) return Gap("typed_constructor_overload_selection_unresolved");
+      profile=&item;
+    }
+  }
+  const auto* metadata=FindRecoveredCommand(sdk,command);
+  if (!profile || !metadata || profile->class_name!=metadata->class_name || !profile->invoke ||
+      profile->parameters.empty() || profile->parameters.size()>5U ||
+      candidate.bindings.size()!=profile->parameters.size() || !Exact(game,*profile))
+    return Gap("typed_constructor_profile_arguments_or_signature_unavailable");
+  std::vector<TypedConstructorValue> arguments(profile->parameters.size());
+  std::vector<std::unique_ptr<NativeReason>> strings;
+  std::string error, native_reason, comparison;
+  std::unique_ptr<NativeCommandBuilder> builder;
+  bool constructed=false, valid=false, destroyed=false;
+  const auto begin=std::chrono::steady_clock::now();
+  try {
+    for (std::size_t i=0; i<arguments.size(); ++i) {
+      const auto& parameter=profile->parameters[i];
+      const auto name="arg_"+std::to_string(i);
+      const auto binding=std::find_if(candidate.bindings.begin(),candidate.bindings.end(),
+          [&](const auto& row){return row.field==name;});
+      if (binding==candidate.bindings.end()) return Gap("typed_constructor_argument_missing");
+      auto& value=arguments[i];
+      if (parameter.kind=="reference_value" || parameter.kind=="reference_const" || parameter.kind=="object_const") {
+        const auto id=Number<std::uint32_t>(binding->value);
+        const RecoveredObjectDatabase* db=nullptr;
+        for (const auto& row : sdk.object_databases) if (row.class_name==parameter.native_type) {
+          if (db) return Gap("typed_constructor_reference_database_ambiguous");
+          db=&row;
+        }
+        if (binding->storage_kind!="ref" || !id || *id==UINT32_MAX || !db)
+          return Gap("typed_constructor_current_full_reference_required");
+        value.object=game.ResolvePdxObject({db->database_rva,db->null_rva,db->id_offset},*id);
+        if (!value.object) return Gap("typed_constructor_current_full_reference_required");
+        value.reference.id=*id;
+      } else if (parameter.kind=="text_const") {
+        const auto text=DecodeRecoveredConstraintText(binding->value);
+        if (binding->storage_kind!="string" || !text) return Gap("typed_constructor_text_argument_invalid");
+        strings.push_back(std::make_unique<NativeReason>(game,true,text->c_str()));
+        value.text=strings.back()->get();
+        if (!value.text) return Gap("typed_constructor_native_cstring_unavailable");
+      } else if (parameter.kind=="bool") {
+        if (binding->storage_kind!="bool" || (binding->value!="0" && binding->value!="1"))
+          return Gap("typed_constructor_bool_argument_invalid");
+        value.boolean=binding->value=="1";
+      } else if (parameter.kind=="int32") {
+        const auto number=Number<std::int32_t>(binding->value);
+        if (binding->storage_kind!="i32" || !number) return Gap("typed_constructor_int32_argument_invalid");
+        value.integer=*number;
+      } else return Gap("typed_constructor_argument_binder_not_implemented");
+    }
+    if (!Fixture(game,candidate)) return Gap("typed_constructor_fixture_changed_before_factory");
+    builder=NativeCommandBuilder::Create(game,sdk,command,error);
+    if (!builder || !builder->ReconstructFromProducer(profile->value_destructor_rva,
+          [&](void* destination){profile->invoke(game,profile->constructor_rva,destination,arguments);},error))
+      return Gap(error);
+    constructed=true;
+    const auto token=game.FunctionAt<int (*)(const void*)>(metadata->token_getter_rva)(
+        reinterpret_cast<const void*>(builder->evidence_identity()));
+    const auto expected_token=metadata->token_global_rva ?
+        Read<std::uint32_t>(reinterpret_cast<const void*>(game.Address(metadata->token_global_rva)),0U) : metadata->token;
+    if (token!=static_cast<int>(expected_token)) throw std::runtime_error("typed_constructor_token_changed");
+    valid=builder->IsValid(&native_reason);
+    // External semantic args are not Writer provenance. IsValid-first remains
+    // mandatory even though the constructor itself is native.
+    if (valid) comparison=ProbeNativeSerializationRoundtrip(game,*builder,true);
+    builder.reset();
+    destroyed=true;
+  } catch (const std::exception& exception) {
+    const bool owned=builder && builder->owns_command();
+    builder.reset();
+    return {"confirmed", "{\"status\":\"call_exception\",\"reason\":"+Quote(exception.what())+
+        ",\"constructed\":"+(constructed?"true":"false")+",\"destroyed\":"+(owned?"true":"false")+
+        ",\"allocation_quarantine_possible\":true,\"submitted\":false}", "typed_constructor_native_exception"};
+  }
+  const bool stable=Fixture(game,candidate);
+  std::ostringstream out;
+  out << "{\"status\":\"typed_constructor_probe_complete\",\"construction_source\":\"native_typed_constructor\""
+      << ",\"command_name\":" << Quote(command) << ",\"class_name\":" << Quote(metadata->class_name)
+      << ",\"candidate_identity\":" << Quote(candidate.identity)
+      << ",\"constructor_rva\":" << profile->constructor_rva
+      << ",\"world_identity\":" << candidate.expected_world << ",\"game_date\":" << candidate.expected_date
+      << ",\"fixture_unchanged\":" << (stable?"true":"false")
+      << ",\"native_is_valid\":" << (stable?(valid?"true":"false"):"null")
+      << ",\"native_reason\":" << Quote(native_reason) << ",\"constructed\":" << (constructed?"true":"false")
+      << ",\"destroyed\":" << (destroyed?"true":"false")
+      << ",\"serialization_comparison\":" << (comparison.empty()?"null":comparison)
+      << ",\"elapsed_us\":" << std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count()
+      << ",\"submitted\":false,\"effects_verified\":false}";
+  return {"confirmed",out.str(),"typed_constructor_validation_only_no_submission"};
+}
+}  // namespace iag::native_runtime

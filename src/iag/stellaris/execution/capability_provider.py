@@ -576,7 +576,7 @@ class PhaseTwoCapabilityProvider:
                     "Current native rules rejected new parameters: " + result.reason,
                 )
                 error_type = NativeRuleRejected if result.native_is_valid is False else ValueError
-                raise error_type("New parameters rejected by current native rules: " + result.reason)
+                raise error_type("New parameters rejected by current native rules: " + (result.native_reason or result.reason))
             self.store.validated(candidate, result)
             return self.store.get(candidate.candidate_id)
         except Exception as error:

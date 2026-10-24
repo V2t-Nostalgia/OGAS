@@ -27,6 +27,7 @@ add_library(
     sdk_probe.cpp
     serialization_probe.cpp
     affordance_probe.cpp
+    typed_constructor.cpp
     research_session.cpp
     state_query.cpp
     ${IAG_NATIVE_RUNTIME_ACTION_SOURCES}
@@ -48,6 +49,16 @@ if(IAG_NATIVE_RUNTIME_RECOVERED_SDK_HEADER)
   endif()
   target_compile_definitions(iag_stellaris_native_runtime PRIVATE
     IAG_NATIVE_RUNTIME_RECOVERED_SDK_HEADER="${IAG_NATIVE_RUNTIME_RECOVERED_SDK_HEADER}")
+endif()
+set(IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER "" CACHE FILEPATH
+    "Optional exact-ELF constructor ABI metadata for disposable validation")
+if(IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER)
+  if(NOT IS_ABSOLUTE "${IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER}" OR
+     NOT EXISTS "${IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER}")
+    message(FATAL_ERROR "Constructor profile must be an existing absolute generated header")
+  endif()
+  target_compile_definitions(iag_stellaris_native_runtime PRIVATE
+    IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER="${IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER}")
 endif()
 if(MSVC)
   target_compile_definitions(
@@ -152,6 +163,7 @@ if(IAG_NATIVE_RUNTIME_BUILD_TESTS)
       sdk_probe.cpp
       serialization_probe.cpp
       affordance_probe.cpp
+      typed_constructor.cpp
       game_api.cpp
       ${IAG_NATIVE_RUNTIME_VERSION_SOURCE}
   )
@@ -169,7 +181,7 @@ if(IAG_NATIVE_RUNTIME_BUILD_TESTS)
   )
   add_executable(iag_native_runtime_command_producers_test
     tests/command_producers_test.cpp command_builder.cpp command_producers.cpp
-    sdk_metadata.cpp sdk_probe.cpp serialization_probe.cpp affordance_probe.cpp game_api.cpp ${IAG_NATIVE_RUNTIME_VERSION_SOURCE})
+    sdk_metadata.cpp sdk_probe.cpp serialization_probe.cpp affordance_probe.cpp typed_constructor.cpp game_api.cpp ${IAG_NATIVE_RUNTIME_VERSION_SOURCE})
   target_compile_features(iag_native_runtime_command_producers_test PRIVATE cxx_std_20)
   target_include_directories(iag_native_runtime_command_producers_test PRIVATE include)
   if(MSVC)
@@ -178,6 +190,21 @@ if(IAG_NATIVE_RUNTIME_BUILD_TESTS)
     target_compile_options(iag_native_runtime_command_producers_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
   add_test(NAME native_runtime_domain_command_producers COMMAND iag_native_runtime_command_producers_test)
+  add_executable(iag_native_runtime_typed_constructor_abi_test
+    tests/typed_constructor_abi_test.cpp game_api.cpp)
+  target_compile_features(iag_native_runtime_typed_constructor_abi_test PRIVATE cxx_std_20)
+  target_include_directories(iag_native_runtime_typed_constructor_abi_test PRIVATE include)
+  if(MSVC)
+    target_compile_options(iag_native_runtime_typed_constructor_abi_test PRIVATE /W4 /WX /EHsc /permissive-)
+  else()
+    target_compile_options(iag_native_runtime_typed_constructor_abi_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  if(IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER)
+    target_compile_definitions(iag_native_runtime_typed_constructor_abi_test PRIVATE
+      IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER="${IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER}")
+  endif()
+  add_test(NAME native_runtime_typed_constructor_abi COMMAND iag_native_runtime_typed_constructor_abi_test)
+  set_tests_properties(native_runtime_typed_constructor_abi PROPERTIES SKIP_RETURN_CODE 77)
   if(IAG_NATIVE_RUNTIME_RECOVERED_SDK_HEADER)
     foreach(target iag_native_runtime_command_builder_test iag_native_runtime_command_producers_test)
       target_compile_definitions(${target} PRIVATE

@@ -48,6 +48,7 @@ struct RecoveredConstraintCandidate {
     std::span<const std::string> fields);
 [[nodiscard]] std::optional<std::vector<std::uint32_t>> DecodeRecoveredReferenceIds(
     std::string_view wire);
+[[nodiscard]] std::optional<std::string> DecodeRecoveredConstraintText(std::string_view wire);
 
 struct RecoveredProbeOptions {
   std::optional<std::uint32_t> country_id;
@@ -64,6 +65,8 @@ struct RecoveredProbeOptions {
   bool serialization_roundtrip = false;
   // Independent native Writer receipt, filled by the ownership-transfer lane.
   const std::string* submission_writer = nullptr;
+  bool typed_constructor_probe = false;
+  std::uintptr_t typed_constructor_rva = 0U;
 };
 
 // Bounded research mapping, not an Action descriptor. Runs on the existing

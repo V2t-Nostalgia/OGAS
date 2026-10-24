@@ -327,7 +327,9 @@ std::string ProbeNativeSerializationRoundtrip(
     throw std::runtime_error("serialization_source_type_changed");
   }
   const auto token = game.FunctionAt<int (*)(const void*)>(metadata.token_getter_rva)(original);
-  if (token != static_cast<int>(metadata.token)) throw std::runtime_error("serialization_source_token_changed");
+  const auto expected_token=metadata.token_global_rva ?
+      Read<std::uint32_t>(reinterpret_cast<const void*>(game.Address(metadata.token_global_rva)),0U) : metadata.token;
+  if (token != static_cast<int>(expected_token)) throw std::runtime_error("serialization_source_token_changed");
   const auto body = NativeWriter(game).Write(original, token);
   void* decoded = Creator(game)(
       body.data(), static_cast<unsigned int>(body.size()));

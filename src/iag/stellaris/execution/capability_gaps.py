@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .native_capabilities import canonical
 from .native_sdk import catalog_fingerprint, population_layout_complete, recovered_command_name
+from .command_classification import operation_domain, gameplay_funnel
 
 
 STAGES = {'construction': 0, 'parameters': 1, 'native_valid': 2, 'submitted': 3,
@@ -46,11 +47,23 @@ def _plain(value):
     return value.model_dump(mode='json') if hasattr(value, 'model_dump') else value
 
 
+def rejection_observation(assessment):
+    value = dict(assessment)
+    if value.get('status') == 'native_invalid':
+        text = value.get('native_reason', '')
+        value['native_reason_status'] = 'provided' if text else 'not_populated_by_native_predicate'
+        value['original_reason'] = value.get('original_reason', value.get('reason', ''))
+        value['reason'] = 'native_is_valid_false_with_reason' if text else 'native_is_valid_false_reason_empty'
+    return value
+
+
 def primary_gap(command, *, contract=None, assessment=None, quarantine=None):
     """Deterministic precedence: safety > contract > construction > specific gap."""
     assessment = assessment or {}
     status = assessment.get('status', '')
     reason = assessment.get('reason', '')
+    native_reason = assessment.get('native_reason', '')
+    rejection = canonical({'reason': reason, 'native_reason': native_reason}) if native_reason else reason
     if quarantine:
         return 'authority_gap', 'execution_quarantine', str(quarantine.get('reason', 'native incident'))
     if contract:
@@ -77,9 +90,9 @@ def primary_gap(command, *, contract=None, assessment=None, quarantine=None):
     if 'ownership' in reason or 'authority' in reason or 'role' in reason:
         return 'authority_gap', 'current_reference_role', reason
     if status == 'native_invalid' and assessment.get('parameter_relationships_understood') is not True:
-        return 'knowledge_gap', 'parameter_relationship_unproven', reason
+        return 'knowledge_gap', 'parameter_relationship_unproven', rejection
     if status in {'rule_not_satisfied', 'native_invalid'}:
-        return 'state_waiting', 'current_native_rules', reason
+        return 'state_waiting', 'current_native_rules', rejection
     if status == 'parameter_resolvable':
         return 'state_waiting', 'native_validation_required', reason
     if status == 'construction_gap':
@@ -117,6 +130,7 @@ class CapabilityGapLedger:
     def observe(self, name, assessment, *, provenance, observed_ns=None):
         if name not in self.commands or not provenance.get('source') or not provenance.get('sha256'):
             raise ValueError('Observation requires an exact-SDK command and immutable source identity')
+        assessment = rejection_observation(assessment)
         body = canonical(assessment)
         identity = hashlib.sha256(canonical([self.identity, name, provenance, assessment]).encode()).hexdigest()
         with self._db() as db:
@@ -183,7 +197,8 @@ class CapabilityGapLedger:
                 grade = max((grade for grade, _ in entries), key=lambda g: STAGES[g], default='construction')
                 observed = db.execute('SELECT body,source FROM source_observations WHERE command=? '
                     'ORDER BY observed_ns DESC,identity DESC LIMIT 1', (name,)).fetchone()
-                assessment = assessments.get(name, json.loads(observed[0]) if observed else previous.get('assessment', {}))
+                assessment = rejection_observation(assessments.get(name,
+                    json.loads(observed[0]) if observed else previous.get('assessment', {})))
                 if assessment.get('origin') == 'play_root':
                     scope = assessment.get('world_identity'), assessment.get('game_date')
                     actors = {}
@@ -201,6 +216,7 @@ class CapabilityGapLedger:
                 stage = grade if entries else ('parameters' if assessment.get('status') in {
                     'parameter_resolvable', 'native_invalid', 'rule_not_satisfied'} else 'construction')
                 row = {'command_name': name, 'class_name': command['class'], 'furthest_stage': stage,
+                    'operation_domain': operation_domain(name),
                     'primary_gap': category, 'gap_root': root, 'detail': detail,
                     'provenance': provenance or previous.get('provenance', {}), 'contract_count': len(entries),
                     'assessment': assessment,
@@ -222,12 +238,15 @@ class CapabilityGapLedger:
             raise ValueError('Gap projection must cover the complete SDK exactly once')
         backlog = defaultdict(list)
         for row in rows:
-            if row['primary_gap'] in {'knowledge_gap', 'transport_gap', 'authority_gap', 'instantiation_gap'}:
+            if (operation_domain(row['command_name']) not in {'session', 'script'}
+                    and row['primary_gap'] in {'knowledge_gap', 'transport_gap', 'authority_gap', 'instantiation_gap'}):
                 backlog[row['gap_root']].append(row['command_name'])
         return {'schema': 'iag.capability_gap_funnel.v1', 'build_sdk_identity': self.identity, 'commands': rows,
             'funnel': {'types': len(rows), 'primary_gaps': dict(Counter(r['primary_gap'] for r in rows)),
+                       'primary_gaps_scope': 'all_SDK_inventory_not_gameplay_blocked_denominator',
                        'assessment_basis': dict(Counter(r['assessment_basis'] for r in rows)),
-                       'stages': dict(Counter(r['furthest_stage'] for r in rows))},
+                       'stages': dict(Counter(r['furthest_stage'] for r in rows)),
+                       'gameplay': gameplay_funnel(rows)},
             'ranked_backlog': sorted(({'root': root, 'fan_out': len(names), 'types': sorted(names),
                 'observed_types': sum(r['assessment_basis'] == 'observed' for r in rows if r['command_name'] in names),
                 'prior_types': sum(r['assessment_basis'] == 'prior' for r in rows if r['command_name'] in names),
@@ -241,6 +260,8 @@ class CapabilityGapLedger:
                           'dependencies': versions})
 
     def decision(self, name, *, versions, state):
+        if operation_domain(name) in {'session', 'script'}:
+            return False, 'frozen_non_gameplay_not_an_acquisition_target'
         inputs = self.relevant_inputs(name, versions)
         with self._db() as db:
             row = db.execute('SELECT body FROM gaps WHERE command=?', (name,)).fetchone()

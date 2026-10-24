@@ -45,6 +45,7 @@ include = ["iag*"]
 "iag.applications.research_strategy" = ["*.toml", "*.md", "prompts/*.md"]
 "iag.applications.etc" = ["*.toml"]
 "iag.infrastructure.llm" = ["*.json"]
+"iag.stellaris.execution" = ["gameplay_classification.json"]
 
 [tool.ruff]
 target-version = "py311"

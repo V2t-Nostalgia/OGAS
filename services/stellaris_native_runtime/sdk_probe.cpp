@@ -14,6 +14,7 @@
 #include "iag_native_runtime/command_producers.h"
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/serialization_probe.h"
+#include "iag_native_runtime/typed_constructor.h"
 
 namespace iag::native_runtime {
 namespace {
@@ -675,6 +676,7 @@ bool PlanBindings(
     const auto selected = ids[selection];
     Binding binding{&field, selected};
     if (field.storage_kind == "reference_array") {
+      binding.value = 0U;
       binding.ids.push_back(selected);
       if (ids.size() > 1U) binding.ids.push_back(ids[(selection + 1U) % ids.size()]);
     }
@@ -817,6 +819,10 @@ std::optional<std::vector<std::uint32_t>> DecodeRecoveredReferenceIds(std::strin
   return ConstraintReferences(wire);
 }
 
+std::optional<std::string> DecodeRecoveredConstraintText(std::string_view wire) {
+  return ConstraintText(wire);
+}
+
 std::optional<RecoveredConstraintCandidate> ParseRecoveredConstraintCandidate(std::span<const std::string> fields) {
   if (fields.size() != 6U || fields[4].size() > 8192U) return std::nullopt;
   const auto world = Number<std::uint64_t>(fields[0]);
@@ -857,12 +863,28 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":17";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":18";
   if (game != nullptr && game->profile().platform_id == std::string_view{"linux-x86_64"} &&
       game->profile().build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"}) {
     out << ",\"serialization_probe\":\"native_writer_reader_roundtrip_non_submitting\"";
     out << ",\"serialized_body_inspection\":" << (SerializedBodyResearchEnabled() ? "true" : "false");
     out << ",\"qualified_affordance_families\":[\"economy_can_buy\",\"tradition_is_possible\"]";
+    out << ",\"typed_constructor_experiments\":[";
+    bool first_constructor=true;
+    for (const auto& profile : ExperimentalTypedConstructors()) {
+      if (!first_constructor) out << ',';
+      first_constructor=false;
+      out << Quote(profile.command);
+    }
+    out << ']';
+    out << ",\"typed_constructor_profiles\":{";
+    first_constructor=true;
+    for (const auto& profile : ExperimentalTypedConstructors()) {
+      if (!first_constructor) out << ',';
+      first_constructor=false;
+      out << Quote(std::to_string(profile.constructor_rva)) << ':' << Quote(profile.command);
+    }
+    out << '}';
   }
   out << ",\"constraint_codec_version\":" << kRecoveredConstraintCodecVersion
       << ",\"constraint_storage_kinds\":[";
@@ -893,6 +915,11 @@ std::string DescribeRecoveredCommands(
 StateQueryResult ProbeRecoveredCommand(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
     const RecoveredProbeOptions& options) {
+  if (options.typed_constructor_probe) {
+    if (!options.constraint_candidate || options.transfer_validated || options.serialization_roundtrip)
+      return {"rejected", "", "typed_constructor_validation_only"};
+    return ProbeTypedConstructor(game,sdk,command_name,*options.constraint_candidate,options.typed_constructor_rva);
+  }
   const auto start = Clock::now();
   const auto* command = FindRecoveredCommand(sdk, command_name);
   Report report;

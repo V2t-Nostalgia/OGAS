@@ -10,7 +10,7 @@ namespace iag::native_runtime {
 // The engine constructs and destroys its CString; no owning layout is forged.
 class NativeReason final {
  public:
-  explicit NativeReason(const GameApi& game, bool enabled = true) : game_(game) {
+  explicit NativeReason(const GameApi& game, bool enabled = true, const char* initial_text = "") : game_(game) {
     if (!enabled) return;
     const auto& c = game.profile().c_string;
     if (c.object_size == 0U || c.object_size > 256U || c.construct == 0U ||
@@ -19,7 +19,7 @@ class NativeReason final {
       if (!game.IsTextPointer(reinterpret_cast<const void*>(game.Address(rva)))) return;
     }
     storage_.resize(c.object_size);
-    game.FunctionAt<void (*)(void*, const char*)>(c.construct)(storage_.data(), "");
+    game.FunctionAt<void (*)(void*, const char*)>(c.construct)(storage_.data(), initial_text);
     constructed_ = true;
   }
   ~NativeReason() {

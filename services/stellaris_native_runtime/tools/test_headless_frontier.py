@@ -514,7 +514,9 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         item['parameter_proof']=plan['parameter_proofs']['1']
         self.assertTrue(validation_provenance(frontier.rows['alpha_command'],response,item=item)['can_register'])
         item['parameter_proof']=plan['parameter_proofs']['0']
-        self.assertFalse(validation_provenance(frontier.rows['alpha_command'],response,item=item)['can_register'])
+        provenance = validation_provenance(frontier.rows['alpha_command'],response,item=item)
+        self.assertTrue(provenance['can_register'])
+        self.assertFalse(provenance['parameter_relationships_understood'])
 
     def test_owned_reference_array_domain_is_typed_cached_and_bounded(self):
         fields=[field(),field("fleets","reference_array",32,"CFleet",assignment_rva=144,native_size=24)]
@@ -613,7 +615,9 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
             changed = copy.deepcopy(item)
             changed["parameter_proof"][key] = "f" * 64
             with self.subTest(key=key):
-                self.assertFalse(validation_provenance(row, value, item=changed)["can_register"])
+                provenance = validation_provenance(row, value, item=changed)
+                self.assertFalse(provenance["parameter_relationships_understood"])
+                self.assertTrue(provenance["can_register"])
 
     def test_constructed_object_must_match_sdk_before_registration(self):
         document = sdk()
@@ -632,7 +636,7 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         self.assertFalse(proof["execution_verified"])
         self.assertEqual(frontier.select(dict(SCENARIO, actor_country_id=888)), [])
 
-    def test_independent_pools_and_constant_validators_are_not_capabilities(self):
+    def test_native_valid_independent_pools_can_register_but_constant_predicate_cannot(self):
         fields = [field(), field("planet", "ref", 32, "CPlanet")]
         document = sdk(command(fields=fields))
         frontier = CatalogFrontier(document, catalog(document))
@@ -642,10 +646,33 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         item = frontier.select(SCENARIO)[0]
         frontier.record_result(item, value)
         row = frontier.report()["commands"][0]
-        self.assertFalse(row["primary_search_excluded"])
+        self.assertTrue(row["primary_search_excluded"])
+        provenance = row["observation"]["last_result"]["provenance"]
+        self.assertTrue(provenance["can_register"])
+        self.assertFalse(provenance["parameter_relationships_understood"])
         self.assertIn("independent_parameter_pools_or_unknown_relationships", row["observation"]["last_result"]["provenance"]["gaps"])
         constant = result(document, status="native_valid", validator_kind="context_free_constant")
         self.assertFalse(validation_provenance(row, constant)["can_register"])
+
+    def test_native_true_array_tuple_registers_without_separate_relationship_proof(self):
+        fields = [field(), field('ships', 'reference_array', 32, 'CShip', assignment_rva=144, native_size=24)]
+        document = sdk(command(fields=fields))
+        frontier = CatalogFrontier(document, catalog(document))
+        bindings = [
+            {'field': 'country', 'storage_kind': 'ref', 'reference_type': 'CCountry', 'value': 0},
+            {'field': 'ships', 'storage_kind': 'reference_array', 'reference_type': 'CShip',
+             'reference_ids': [16777219], 'value': 0},
+        ]
+        value = result(document, status='native_valid', bindings=bindings)
+        provenance = validation_provenance(frontier.rows['alpha_command'], value)
+        self.assertTrue(provenance['can_register'])
+        self.assertFalse(provenance['parameter_relationships_understood'])
+        for invalid in (value.model_copy(update={'native_is_valid': False}),
+                        value.model_copy(update={'destroyed': False}),
+                        value.model_copy(update={'object_size': 999}),
+                        value.model_copy(update={'bindings': value.bindings[:1]})):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(validation_provenance(frontier.rows['alpha_command'], invalid)['can_register'])
 
     def test_native_provider_provenance_requires_advertised_correlated_source(self):
         document = sdk()

@@ -314,6 +314,46 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     serialization_probe: Literal["native_writer_reader_roundtrip_non_submitting"] | None = None
     serialized_body_inspection: bool = False
     qualified_affordance_families: tuple[str, ...] = ()
+    typed_constructor_experiments: tuple[str, ...] = ()
+    typed_constructor_profiles: Mapping[str, str] = Field(default_factory=dict)
+
+
+class NativeTypedConstructorProbe(FrozenContract):
+    """Research evidence, deliberately not a NativeCommandValidation or Action."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    status: Literal["construction_gap", "typed_constructor_probe_complete", "call_exception"]
+    reason: str = ""
+    construction_source: Literal["native_typed_constructor"] | None = None
+    command_name: str = ""
+    class_name: str = ""
+    candidate_identity: str = ""
+    constructor_rva: int | None = Field(default=None, gt=0)
+    world_identity: int | None = Field(default=None, gt=0)
+    game_date: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
+    fixture_unchanged: bool = False
+    native_is_valid: bool | None = None
+    native_reason: str = ""
+    constructed: bool = False
+    destroyed: bool = False
+    allocation_quarantine_possible: bool = False
+    serialization_comparison: Mapping[str, Any] | None = None
+    elapsed_us: int = Field(default=0, ge=0)
+    submitted: Literal[False] = False
+    effects_verified: Literal[False] = False
+
+    @model_validator(mode="after")
+    def lifecycle(self):
+        if self.status == "typed_constructor_probe_complete":
+            if not (self.constructed and self.destroyed and self.command_name and self.class_name
+                    and self.candidate_identity and self.constructor_rva and self.world_identity
+                    and self.game_date is not None and self.construction_source):
+                raise ValueError("Incomplete typed-constructor evidence")
+            if not self.fixture_unchanged and self.native_is_valid is not None:
+                raise ValueError("Changed constructor fixture cannot attest native legality")
+        elif self.native_is_valid is not None or self.serialization_comparison is not None:
+            raise ValueError("Failed constructor probe claims validation or Writer evidence")
+        return self
 
 
 class NativeAffordanceObservation(FrozenContract):
@@ -1201,6 +1241,48 @@ class NativeRuntimeClient:
                 or result.game_date_after != expected_date or result.fixture_paused is not True
                 or result.bindings != bindings):
             raise NativeRuntimeError("Constraint-plan state or populated bindings changed.")
+        return result
+
+    def inspect_typed_constructor(
+        self, *, request_id: str, command_name: str, catalog: NativeRecoveredCommandCatalog,
+        expected_world: int, expected_date: int, candidate_identity: str,
+        bindings: tuple[NativeProbeBinding, ...], country_id: int | None = None,
+        constructor_rva: int | None = None,
+    ) -> NativeTypedConstructorProbe:
+        """Exact-profile, IsValid-first constructor ABI experiment; never Post.
+
+        Bindings identify constructor argument ordinals, not recovered object
+        offsets. Native Writer comparison establishes field semantics later.
+        This result cannot be imported as a generic flat capability contract.
+        """
+        if (catalog.probe_revision < 18 or not catalog.serialized_body_inspection
+                or command_name not in catalog.typed_constructor_experiments):
+            raise NativeRuntimeError("Mapped Runtime does not advertise this constructor experiment.")
+        profiles = [int(rva) for rva, name in catalog.typed_constructor_profiles.items()
+                    if name == command_name and rva.isdecimal() and 0 < int(rva) <= 0xFFFFFFFF]
+        if constructor_rva is None and len(profiles) == 1:
+            constructor_rva = profiles[0]
+        if type(constructor_rva) is not int or constructor_rva not in profiles:
+            raise NativeRuntimeError("Select one explicitly advertised constructor overload.")
+        if tuple(b.field for b in bindings) != tuple(f"arg_{n}" for n in range(len(bindings))):
+            raise NativeRuntimeError("Constructor arguments must be complete and ordered.")
+        fields = self._constraint_target_fields(command_name=command_name, catalog=catalog,
+            expected_world=expected_world, expected_date=expected_date, candidate_identity=candidate_identity,
+            bindings=bindings, country_id=country_id)
+        response = self._request(request_id=request_id, action="validate_recovered_command",
+            country_id=0xFFFFFFFF if country_id is None else country_id,
+            target_fields=(*fields[:3], "typed_constructor_" + str(constructor_rva), *fields[4:]))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id:
+            raise NativeRuntimeError("Constructor experiment failed: " + response.detail)
+        try:
+            result = NativeTypedConstructorProbe.model_validate_json(response.target_echo)
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError("Invalid constructor experiment response") from error
+        if result.status == "typed_constructor_probe_complete" and (
+                result.command_name != command_name or result.candidate_identity != candidate_identity
+                or result.world_identity != expected_world or result.game_date != expected_date
+                or result.constructor_rva != constructor_rva):
+            raise NativeRuntimeError("Constructor experiment identity changed")
         return result
 
     def inspect_serialized_command(

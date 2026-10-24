@@ -78,6 +78,8 @@ struct RuntimeRequest {
   std::string probe_command_name;
   bool probe_native_domain = false;
   bool probe_serialization_roundtrip = false;
+  bool probe_typed_constructor = false;
+  std::uint32_t probe_constructor_rva = 0U;
   std::string probe_serialized_body;
   std::string probe_serialized_sdk;
   std::string probe_body_provenance;
@@ -476,11 +478,13 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
     return;
   }
   if (request.kind == RequestKind::kValidateRecoveredCommand) {
-    const RecoveredProbeOptions options{
+    RecoveredProbeOptions options{
         request.probe_auto_country ? std::nullopt : std::optional{request.country_id},
         request.probe_leader_id, request.probe_candidate_index, run_game_update, request.probe_native_domain,
         request.probe_constraint_candidate ? &*request.probe_constraint_candidate : nullptr,
         {}, request.probe_serialization_roundtrip};
+    options.typed_constructor_probe=request.probe_typed_constructor;
+    options.typed_constructor_rva=request.probe_constructor_rva;
     FinishStateQuery(request.generation, ProbeRecoveredCommand(
         *g_game, ActiveRecoveredSdk(), request.probe_command_name, options));
     return;
@@ -750,8 +754,17 @@ std::string HandleRequest(std::string_view line) {
                                                      : std::optional<std::uint32_t>{0U};
     const bool roundtrip = fields.size() >= 8U && (fields[7] == "serialized_roundtrip" ||
         fields[7] == "native_roundtrip" || fields[7] == "constraint_roundtrip");
+    constexpr std::string_view constructor_prefix="typed_constructor_";
+    const bool constructor_probe=fields.size()==14U && fields[7].starts_with(constructor_prefix);
+    std::uint32_t constructor_rva=0U;
+    if (constructor_probe) {
+      const auto parsed=ParseUint32(std::string_view(fields[7]).substr(constructor_prefix.size()));
+      if (!parsed || *parsed==0U)
+        return ImmediateResponse(request_id,action_type,"rejected","invalid_probe_selector");
+      constructor_rva=*parsed;
+    }
     const bool constraint_plan = fields.size() == 14U &&
-        (fields[7] == "constraint_plan" || fields[7] == "constraint_roundtrip");
+        (fields[7] == "constraint_plan" || fields[7] == "constraint_roundtrip" || constructor_probe);
     const auto constraint = constraint_plan
         ? ParseRecoveredConstraintCandidate(std::span<const std::string>(fields).subspan(8U))
         : std::optional<RecoveredConstraintCandidate>{};
@@ -771,6 +784,8 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.probe_command_name = fields[4];
     parsed_request.probe_native_domain = fields.size() == 8U && fields[7] != "serialized_roundtrip";
     parsed_request.probe_serialization_roundtrip = roundtrip;
+    parsed_request.probe_typed_constructor = constructor_probe;
+    parsed_request.probe_constructor_rva = constructor_rva;
     parsed_request.probe_constraint_candidate = constraint;
     parsed_request.target_echo = fields[4] + ":" + fields[5] + ":" +
                                  std::to_string(*candidate_index);

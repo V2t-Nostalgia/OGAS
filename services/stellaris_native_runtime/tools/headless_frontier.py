@@ -285,9 +285,9 @@ def classify_catalog(sdk, catalog=None):
 def validation_provenance(row, result, *, item=None):
     """Separate native truth from parameter/relationship understanding.
 
-    A generic store is the authority for admission. This flag tells that caller
-    whether immediate registration is justified, without promoting anything.
-    Caller proof must cover the exact SDK, scenario and every generated field.
+    A generic store is the authority for admission. Relationship understanding
+    is a diagnostic label, not another gate after a complete native-valid tuple.
+    Caller proof is labelled only when it covers the exact SDK/scenario/fields.
     """
     result = _plain(result)
     native_true = result.get("status") == "native_valid" and result.get("native_is_valid") is True
@@ -367,7 +367,7 @@ def validation_provenance(row, result, *, item=None):
             "complete_typed_parameters": complete, "parameter_relationships_understood": understood,
             "construction_matches_sdk": construction_matches,
             "candidate_source": source, "parameter_source": result.get("parameter_source"),
-            "can_register": native_true and nonconstant and complete and understood and construction_matches and values_valid,
+            "can_register": native_true and nonconstant and complete and construction_matches and values_valid,
             "gaps": gaps, "execution_verified": False}
 
 
@@ -624,9 +624,10 @@ class CatalogFrontier:
         provenance = validation_provenance(self.rows[name], value, item=item)
         prior["attempts"][-1]["provenance"] = provenance
         entry["last_result"] = {"status": value["status"], "reason": value["reason"], "source": source,
+                                "native_reason": value.get("native_reason", ""),
                                 "scenario_key": item["scenario_key"], "provenance": provenance}
         if provenance["can_register"]:
-            entry["coverage"] = "native_valid_understood_parameters"
+            entry["coverage"] = "native_valid_typed_parameters"
         elif value["status"] == "native_valid":
             # Keep this type in the frontier, but require better parameter proof
             # or a new route rather than repeating its same pool indefinitely.
@@ -636,6 +637,7 @@ class CatalogFrontier:
         if self.gap_ledger is not None:
             self.gap_ledger.refresh(contracts=self._gap_contracts, assessments={name: {
                 'status': value['status'], 'reason': value['reason'],
+                'native_reason': value.get('native_reason', ''),
                 'parameter_relationships_understood': provenance['parameter_relationships_understood']}},
                 quarantines=self.gap_quarantines,
                 provenance={'source': 'catalog_native_result', 'worker': self.worker_index,

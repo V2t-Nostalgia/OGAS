@@ -10,6 +10,12 @@ import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_frozen_non_gameplay_watch_is_logically_evaluated_without_native_calls(self):
+        v = Validator.__new__(Validator)
+        result = v.resolve_watch({'command_name': 'chat_message', 'operation_domain': 'session'}, None, 1)
+        self.assertEqual(result['assessment']['status'], 'not_gameplay')
+        self.assertEqual(result['assessment']['native_is_valid_calls'], 0)
+
     def test_daily_discovery_reuses_watch_operator_and_never_applies_scene(self):
         state = dict(world_identity=1, instance_id=2, game_date=3, country_id=4, paused=True)
         v = Validator.__new__(Validator)

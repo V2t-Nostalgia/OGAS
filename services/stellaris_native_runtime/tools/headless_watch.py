@@ -14,6 +14,7 @@ import time
 
 from incremental_recovered_commands import write_new
 from iag.stellaris.execution.native_capabilities import canonical, operation_identity
+from iag.stellaris.execution.command_classification import operation_domain
 
 
 SCHEMA = "ogas.command_watch_plan.v1"
@@ -83,6 +84,7 @@ def compile_watch_plan(frontier, knowledge, contracts, *, actor_country_id):
     for name, row in sorted(frontier.rows.items()):
         rules, guards = knowledge.inputs(name)
         watches.append({"command_name":name, "class_name":row["class_name"],
+            "operation_domain":operation_domain(name),
             "actor_source":"current_invocation_country_and_proven_object_relationships",
             "parameters":row["parameters"], "routes":row["routes"], "gaps":row["gaps"],
             "script_rules":rules, "native_guards":guards, "contracts":by_name.get(name, []),

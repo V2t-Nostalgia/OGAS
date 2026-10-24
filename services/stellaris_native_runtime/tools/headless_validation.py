@@ -1079,6 +1079,9 @@ class Validator:
         return exported
 
     def resolve_watch(self, watch, directory, tick):
+        if watch.get('operation_domain') in {'session', 'script'}:
+            return {'assessment': {'status': 'not_gameplay', 'reason': 'architect_frozen_non_gameplay_scope',
+                'native_is_valid_calls': 0, 'operation_domain': watch['operation_domain'], 'static_plan_reused': True}}
         row = self.watch_frontier.rows[watch["command_name"]]
         if (watch["command_name"] not in {START, CANCEL, BUILD}
                 and not row["routes"]["constraint_plan"]["available"]):
