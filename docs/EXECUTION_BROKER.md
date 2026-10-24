@@ -1,5 +1,19 @@
 # Execution Broker
 
+## 4.5.2 Production Composition Update
+
+The historical baseline below is retained for traceability. The current native
+composition root is `iag.stellaris.execution.native_play`: acquisition and play
+reuse the shared Store, Provider, client, Builder and Broker. Specialist tools
+can discover current server-resolved instances and submit a handle with fresh
+native validation. Native Broker reservations/results persist in the capability
+database; an unknown reserved operation is never replayed after restart.
+
+Native-valid admission remains distinct from dispatch and attributable effects.
+See [OGAS-002 Stage 1](runtime/OGAS_002_NATIVE_PLAY_STAGE1_4_5_2.md) for the two
+real Agent Posts, configuration/authority boundaries and remaining integration
+limitations. This is not yet a claim of Windows GUI or all-Application readiness.
+
 ## 目的
 
 Execution Broker 是 Application 与 Stellaris 副作用实现之间唯一稳定边界。

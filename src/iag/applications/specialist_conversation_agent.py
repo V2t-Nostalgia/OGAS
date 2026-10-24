@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from iag.applications.plan_advisor import PlanExceptionAdvisor
+from iag.applications.native_tools import attach_native_tools
 from iag.core.application_plan import (
     ApplicationPlanBook,
     tool_requires_execution_lock,
@@ -341,6 +342,8 @@ class SpecialistConversationAgent:
             self.action_store,
             **toolbox_kwargs,
         )
+        toolbox = attach_native_tools(toolbox, config, self.action_store, self.application_id,
+                                      allow_execute=allow_execute)
         plan_fact_provider = getattr(toolbox, "inspect", None)
         if not callable(plan_fact_provider):
             plan_fact_provider = lambda: {
@@ -774,7 +777,8 @@ class SpecialistConversationAgent:
                     if is_plan_tool:
                         result, summary = plan_book.dispatch(name, arguments)
                     else:
-                        if not tool_is_read_only(name, toolbox):
+                        if (name not in getattr(toolbox, 'native_tool_names', ())
+                                and not tool_is_read_only(name, toolbox)):
                             assert_current = getattr(
                                 toolbox,
                                 "assert_world_snapshot_current",
@@ -911,7 +915,7 @@ class SpecialistConversationAgent:
                         summary,
                     )
                 success = dispatch_succeeded and result.get("success") is not False
-                if name in self.execute_tool_names:
+                if name in self.execute_tool_names or name == 'execute_native_instance':
                     fact = self._execution_fact(name, result)
                     confirmed_steps = int(result.get("confirmed_protocol_steps") or 0)
                     if result.get("success") is True:

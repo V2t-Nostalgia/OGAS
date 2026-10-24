@@ -480,6 +480,7 @@ class ScenarioTests(unittest.TestCase):
             validator.sdk = document; validator.catalog = catalog; validator.frontier = None
             validator.search_history = old.search_history()
             validator.store = Mock(); validator.store.contracts.return_value = []
+            validator.store.path = Path(folder) / 'capabilities.sqlite'
             validator.engine = Mock(); validator.provider = Mock()
             validator.provider.submission_actor_domain.return_value = (0,)
             validator.provider.world.resources.return_value = {}
@@ -506,6 +507,7 @@ class ScenarioTests(unittest.TestCase):
             validator=Validator.__new__(Validator)
             validator.sdk=document;validator.catalog=catalog;validator.frontier=CatalogFrontier(document,catalog)
             validator.store=Mock();validator.store.contracts.return_value=[]
+            validator.store.path = Path(folder) / 'capabilities.sqlite'
             validator.engine=Mock();validator.provider=Mock();validator.provider.submission_actor_domain.return_value=(0,)
             validator.provider.world.resources.return_value={}
             validator.args=SimpleNamespace(candidates=4)

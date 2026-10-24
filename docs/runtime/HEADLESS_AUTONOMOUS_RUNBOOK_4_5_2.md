@@ -783,3 +783,24 @@ gate, widget/observer invocation or synthesized-body production GO. The broader
 OGAS-010/012 work and ordinary Application/Harness readiness are not complete.
 All temporary games, parents and Xvfb are stopped before this stage's handoff;
 do not describe these experiments as a continuing discovery deployment.
+
+## OGAS-002 Production Composition Stage 1
+
+The shared Provider, native World, controlled operator and Reader/Clone receipt
+logic now reside under `src/iag/stellaris/execution`; tools import that platform
+implementation. The normal FleetConversationAgent made two real current-instance
+Posts through the production toolbox: one execution_observed and one live_verified.
+All229 older receipts remain unchanged. The temporary engine is stopped; there
+is no continuing UNE/CoM deployment in this stage.
+
+The actual Agent run used source101, Runtime93/revision17 and Probe88, all once
+per isolated game. Subsequent tests and gap-scheduling fixes are not retroactive
+claims about loaded source101. No C++/SDK or native library was changed.
+See `OGAS_002_NATIVE_PLAY_STAGE1_4_5_2.md` for exact evidence and open items.
+
+A separate R730 loopback inference service now has an actual262144-token model
+context across the22GiB2080Ti and20GiB3080, using layer distribution and Q8 KV.
+A56037-token input and structured tool call passed. The two gameplay Posts
+preceded this server switch. Keep model-service configuration separate from
+native-session identity and trusted Application grants; never reuse stopped
+game references merely because an inference endpoint remains healthy.

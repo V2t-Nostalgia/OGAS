@@ -281,6 +281,7 @@ class ExecutionToolDescriptor(FrozenContract):
     candidate_ids: tuple[str, ...] = ()
     verification_scope: str = "implementation"
     candidate_validation_required: bool = False
+    execution_observed: bool = False
 
 
 class BrokerCapabilities(FrozenContract):
@@ -456,6 +457,7 @@ class NativeRuntimeBackend:
         capabilities=None,
     ) -> None:
         self._enabled = bool(config.get("native_runtime_enabled", False))
+        self.durable_store = getattr(capabilities, "store", None)
         endpoint = config.get("native_runtime_endpoint") or config.get(
             "native_runtime_socket_path"
         )
@@ -586,6 +588,7 @@ class NativeRuntimeBackend:
                     candidate_ids=tool.candidate_ids,
                     verification_scope=tool.verification_scope,
                     candidate_validation_required=tool.candidate_validation_required,
+                    execution_observed=tool.execution_observed,
                 )
             )
         return tuple(result)
@@ -616,7 +619,9 @@ class NativeRuntimeBackend:
             status=status,
             evidence={
                 "native_runtime_result": response.model_dump(mode="json"),
-                "confirmation_kind": "native_runtime_postcondition",
+                "confirmation_kind": ('native_execution_dispatch'
+                    if getattr(response, 'evidence', {}).get('capability_phase') == 'execution_observed'
+                    else 'native_runtime_postcondition'),
                 **({"execution_outcome":"indeterminate","automatic_retry_permitted":False}
                    if response.outcome==NativeRuntimeOutcome.FAILED else {}),
                 **getattr(response, "evidence", {}),
@@ -870,6 +875,20 @@ class ExecutionBroker:
 
         fingerprint = self._fingerprint(action)
         with _SIDE_EFFECT_LOCK:
+            for backend in self.backends:
+                store = getattr(backend, 'durable_store', None)
+                if store is None:
+                    continue
+                try:
+                    found, saved = store.broker_result(action.request_id, fingerprint)
+                except ValueError as error:
+                    raise IdempotencyConflict(str(error)) from error
+                if found:
+                    if saved is not None:
+                        return ExecutionResult.model_validate_json(json.dumps(saved))
+                    return self._result(action, 'provisional_pending_save',
+                        error='Existing durable Broker reservation; reconcile without replay',
+                        evidence={'execution_outcome': 'indeterminate', 'automatic_retry_permitted': False})
             if action.request_id in _COMPLETED_SEQUENCES:
                 raise IdempotencyConflict(
                     f"request_id {action.request_id!r} was already used by an "
@@ -889,6 +908,16 @@ class ExecutionBroker:
             except Exception as error:  # noqa: BLE001 - rejected pre-dispatch
                 result = self._result(action, "rejected", error=str(error))
             else:
+                durable = getattr(backend, 'durable_store', None)
+                if durable is not None:
+                    try:
+                        reserved = durable.reserve_broker(action.request_id, fingerprint)
+                    except ValueError as error:
+                        raise IdempotencyConflict(str(error)) from error
+                    if not reserved:
+                        return self._result(action, 'provisional_pending_save',
+                            error='Concurrent durable Broker reservation; no replay',
+                            evidence={'execution_outcome': 'indeterminate', 'automatic_retry_permitted': False})
                 try:
                     backend_result = backend.execute(action)
                 except Exception as error:  # noqa: BLE001 - uncertain backend failure
@@ -904,6 +933,8 @@ class ExecutionBroker:
                         },
                         error=backend_result.error,
                     )
+                if durable is not None:
+                    durable.finish_broker(action.request_id, fingerprint, result.model_dump(mode='json'))
             _COMPLETED_REQUESTS[action.request_id] = (fingerprint, result)
             _COMPLETED_REQUESTS.move_to_end(action.request_id)
             while len(_COMPLETED_REQUESTS) > _IDEMPOTENCY_LIMIT:

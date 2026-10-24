@@ -7,10 +7,8 @@ Preparation binds a paused fixture and tests construction without posting.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import re
 import secrets
 import signal
 import sys
@@ -30,138 +28,10 @@ from incremental_recovered_commands import (
 
 from iag.stellaris.execution.native_runtime import NativeRuntimeClient
 
-REVIEWED = (
-    "research_technology_command",
-    "cancel_research_technology_command",
-    "add_buildable_to_queue_command",
+from iag.stellaris.execution.native_process import check_process  # noqa: F401
+from iag.stellaris.execution.native_session import (  # noqa: F401
+    REVIEWED, fields_for, request, journaled_request, constraint_request,
 )
-
-
-def fields_for(context: dict, operation: str, *, command=None, index=0, identity="") -> tuple[str, ...]:
-    for key in ("world_identity", "instance_id", "game_date", "country_id"):
-        maximum = 0xFFFFFFFF if key in {"country_id", "game_date"} else 0xFFFFFFFFFFFFFFFF
-        if type(context.get(key)) is not int or not 0 <= context[key] <= maximum:
-            raise ValueError(f"Missing typed session field: {key}")
-    if not context["world_identity"] or not context["instance_id"] or context["country_id"] == 0xFFFFFFFF:
-        raise ValueError("Unbound session identity")
-    token = context.get("token", "")
-    if len(token) != 64 or any(c not in "0123456789abcdef" for c in token):
-        raise ValueError("Session token must be 256 bits")
-    if operation == "submit":
-        if command not in REVIEWED or type(index) is not int or not 0 <= index < 16:
-            raise ValueError("Unreviewed command or out-of-bounds selector")
-        if not identity or len(identity) > 512 or any(c in identity for c in "\t\r\n\0"):
-            raise ValueError("Missing bounded, correlated native candidate identity")
-        prefix = (command, str(index))
-    else:
-        if operation not in {"bind", "status", "check_pause_constructor", "pause", "resume", "capture_stop", "capture_resume"}:
-            raise ValueError("Unknown research operation")
-        prefix = (operation,)
-    suffix = tuple(str(context[k]) for k in ("world_identity", "instance_id", "game_date")) + (token,)
-    return prefix + suffix + ((identity,) if operation == "submit" else ())
-
-
-def request(client, context: dict, output: Path, operation: str, *, request_id=None, refresh_context=None, **kwargs) -> dict:
-    """Reserve an immutable ID before transport; uncertain effects are never retried."""
-    fields = fields_for(context, operation, **kwargs)
-    if refresh_context is not None and operation not in {"status", "pause", "resume"}:
-        raise ValueError("Late date refresh is restricted to time-control/status, never gameplay payloads")
-    request_id = request_id or "phase2-" + uuid.uuid4().hex
-    action = "submit_recovered_command" if operation == "submit" else "research_session"
-    return journaled_request(client, context, output, request_id, action, fields, operation, kwargs,
-        refresh_context=refresh_context)
-
-
-def journaled_request(client, context, output, request_id, action, fields, operation, selector, artifacts=None,
-                      refresh_context=None):
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", request_id):
-        raise ValueError("Invalid research request identity")
-    directory = output / "requests" / request_id
-    directory.mkdir(parents=True, exist_ok=False)
-    write_new(directory / "started.json", {"operation": operation, "request_id": request_id,
-        "action": action, "context": {k:v for k,v in context.items() if k != "token"},
-        "selector": selector, "monotonic_ns": time.monotonic_ns()})
-    for name, value in (artifacts or {}).items():
-        write_new(directory/name, value)
-    dispatch_attempted = False
-    try:
-        if refresh_context is not None:
-            reserved_identity = {k:v for k,v in context.items() if k != "game_date"}
-            fresh = refresh_context()
-            if ({k:v for k,v in fresh.items() if k != "game_date"}
-                    != reserved_identity):
-                raise ValueError("Late control refresh changed authority/world identity")
-            fields = fields_for(fresh,operation)
-            # The immutable reservation is durable before refreshing. Persist
-            # the actual date before transport without another disk barrier
-            # that could itself make a fast-running simulation's date stale.
-            with (directory/"dispatch.json").open("x",encoding="utf-8") as stream:
-                json.dump({"context":{k:v for k,v in fresh.items() if k != "token"},
-                    "date_source":"live_after_durable_reservation","reservation_fsynced":True},stream)
-                stream.flush()
-            context = fresh
-        dispatch_attempted = True
-        response = client._request(request_id=request_id, action=action,
-            country_id=context["country_id"], target_fields=fields)
-        raw = response.model_dump(mode="json")
-        result = {"response": raw, "payload": json.loads(response.target_echo) if response.target_echo.startswith("{") else None}
-        write_new(directory / "completed.json", result)
-        return result
-    except Exception as error:
-        write_new(directory / "uncertain.json", {"error": type(error).__name__, "detail": str(error),
-            "replay_permitted": False,"native_dispatch_attempted":dispatch_attempted})
-        raise
-
-
-def constraint_request(client, context, output, *, catalog, command_name,
-                       candidate_identity, bindings, actor_field, proof: Path, post=False, request_id=None,
-                       execution_country_id=None):
-    """Candidate-bound construction contract, then a distinct single-use Post.
-
-    A pipeline may produce this artifact from SDK, native validation and state
-    queries. It is not human approval and does not itself prove an effect.
-    """
-    fields_for(context, "status")  # common strict identity/token bounds
-    actor=context["country_id"] if execution_country_id is None else execution_country_id
-    if type(actor) is not int or not 0<=actor<0xffffffff:raise ValueError("Invalid execution Country reference")
-    if catalog.instance_id != context["instance_id"] or catalog.sdk_fingerprint != context["sdk_fingerprint"]:
-        raise ValueError("Review belongs to another runtime/SDK")
-    review = json.loads(proof.read_text(encoding="utf-8"))
-    if (review.get("kind") != "source_effect_review" or review.get("command_name") != command_name
-            or review.get("build_id") != catalog.build_id or review.get("sdk_fingerprint") != catalog.sdk_fingerprint
-            or review.get("actor_field") != actor_field or not review.get("native_evidence")
-            or not review.get("parameter_sources") or not review.get("postcondition_query")):
-        raise ValueError("Missing exact-build actor/parameter/effect review")
-    contract = review.get("postcondition_contract")
-    if contract not in {"research_state", "fleet_order", "state_delta", "object_lifecycle"}:
-        raise ValueError("Missing observable postcondition contract")
-    fields = client._constraint_target_fields(command_name=command_name, catalog=catalog,
-        expected_world=context["world_identity"], expected_date=context["game_date"],
-        candidate_identity=candidate_identity, bindings=bindings, country_id=actor)
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", actor_field):
-        raise ValueError("Invalid reviewed actor field")
-    sha = hashlib.sha256(proof.read_bytes()).hexdigest()
-    fields += (context["token"], actor_field, contract, sha)
-    action = "post_recovered_candidate" if post else "approve_recovered_candidate"
-    execution_context=dict(context,country_id=actor,control_country_id=context["country_id"])
-    return journaled_request(client, execution_context, output, request_id or "phase2-"+uuid.uuid4().hex, action,
-        fields, "post_candidate" if post else "approve_candidate",
-        {"command":command_name, "candidate_identity":candidate_identity, "review_sha256":sha},
-        {"source-effect-review.json":review})
-
-
-def check_process(context: dict) -> None:
-    process = Path("/proc") / str(context["pid"])
-    # The parenthesized comm can contain spaces; start ticks is field 22.
-    try:
-        fields = (process / "stat").read_text().rsplit(")", 1)[1].split()
-        executable = (process / "exe").resolve(strict=True)
-    except FileNotFoundError as error:
-        raise SessionChanged("Bound game process exited") from error
-    if fields[19] != str(context["start_ticks"]):
-        raise SessionChanged("PID start identity changed; native operations stopped")
-    if str(executable) != context["executable"]:
-        raise SessionChanged("Mapped executable changed")
 
 
 def prepare(client, context: dict, output: Path) -> dict:

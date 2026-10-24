@@ -38,7 +38,7 @@ UNSAFE_NATIVE_REASONS = frozenset({
     "native_building_producer_branch_or_identity_mismatch",
 })
 CONSTRAINT_KINDS = frozenset({"ref", "i32", "u32", "i64", "bool", "definition_pointer", "string", "native_text_value", "reference_array", "game_date32"})
-GRADES = {"native_valid": 1, "live_verified": 2}
+GRADES = {"native_valid": 1, "execution_observed": 2, "live_verified": 3}
 NATIVE_RELATIONSHIP_SOURCES = frozenset({
     "country_research_alternatives", "country_current_research", "owned_colony_native_building_slot",
 })
@@ -388,6 +388,7 @@ class CatalogFrontier:
         _bound(scenario_window_seconds, 1, 86400, "scenario_window_seconds")
         if not math.isfinite(backoff_seconds) or not 0 <= backoff_seconds <= 3600:
             raise ValueError("invalid backoff_seconds")
+        contracts = tuple(contracts)
         self.sdk, self.catalog = sdk, catalog
         self.document = classify_catalog(sdk, catalog)
         self.fingerprint = self.document["sdk_fingerprint"]
@@ -407,13 +408,44 @@ class CatalogFrontier:
                 or not set(self.state.get("types", {})).issubset(self.rows)):
             raise ValueError("frontier checkpoint SDK/shard mismatch")
         self.decisions = {}
+        self.gap_ledger = None
+        self.gap_versions = {}
+        self.gap_tick = None
+        self.gap_quarantines = {}
+        self._gap_contracts = tuple(contracts)
         if history is not None:
             self._restore_search_history(history)
 
     def refresh_coverage(self, contracts):
-        for name, grade in generic_coverage(contracts, self.sdk).items():
+        self._gap_contracts = tuple(contracts)
+        for name, grade in generic_coverage(self._gap_contracts, self.sdk).items():
             if GRADES[grade] > GRADES.get(self.covered.get(name), 0):
                 self.covered[name] = grade
+
+    def configure_gap_schedule(self, ledger, versions, *, tick=None, quarantines=None):
+        if ledger.identity != json.dumps([self.sdk['build_id'], self.fingerprint], separators=(',', ':')):
+            raise ValueError('Gap schedule belongs to another SDK')
+        self.gap_ledger, self.gap_versions, self.gap_tick = ledger, dict(versions), tick
+        self.gap_quarantines = dict(quarantines or {})
+        ledger.refresh(contracts=self._gap_contracts,
+            quarantines=self.gap_quarantines,
+            provenance={'source': 'existing_catalog_frontier', 'sdk': self.fingerprint})
+
+    def _gap_state(self, scenario_key):
+        return _digest([scenario_key, self.gap_tick])
+
+    def _gap_decision(self, name, scenario_key):
+        if self.gap_ledger is None:
+            return True, 'legacy_schedule'
+        return self.gap_ledger.decision(name, versions=self.gap_versions, state=self._gap_state(scenario_key))
+
+    def record_gap(self, name, assessment, scenario):
+        if self.gap_ledger is not None:
+            self.gap_ledger.refresh(contracts=self._gap_contracts, assessments={name: assessment},
+                quarantines=self.gap_quarantines,
+                provenance={'source': 'catalog_frontier', 'worker': self.worker_index, 'tick': self.gap_tick})
+            self.gap_ledger.evaluated(name, versions=self.gap_versions,
+                                      state=self._gap_state(scenario_fingerprint(scenario)))
 
     def _covered(self, name):
         return self.covered.get(name) or self.state["types"].get(name, {}).get("coverage")
@@ -453,11 +485,15 @@ class CatalogFrontier:
         names,_ = self._ordered_names()
         ready=[]
         for name in names:
+            allowed, reason = self._gap_decision(name, key)
+            if not allowed:
+                continue
             if self._covered(name) or not self.rows[name]["routes"]["constraint_plan"]["available"]:
                 continue
             history=self.state["types"].get(name,{}).get("scenarios",{})
             prior=history.get(key,{}).get("constraint_plan",{})
-            if (prior.get("closed") or prior.get("retry_after",0)>now or
+            reopened = reason in {'relevant_input_changed', 'native_state_changed'}
+            if ((not reopened and (prior.get("closed") or prior.get("retry_after",0)>now)) or
                     self._scenario_budget_exhausted(history, "constraint_plan", key, now)):
                 continue
             ready.append(name)
@@ -484,6 +520,12 @@ class CatalogFrontier:
         for name in names:
             considered += 1
             row = self.rows[name]
+            gap_allowed, gap_reason = self._gap_decision(name, scenario_key)
+            if not gap_allowed:
+                self.decisions[name] = 'gap_schedule:' + gap_reason
+                continue
+            if gap_reason == 'relevant_input_changed' and name not in self.covered:
+                self.state['types'].get(name, {}).pop('coverage', None)
             if self._covered(name):
                 self.decisions[name] = "generic_type_already_native_valid_or_live_verified"
                 continue
@@ -508,19 +550,20 @@ class CatalogFrontier:
                     reasons.append("per_type_scenario_budget_exhausted")
                     continue
                 prior = attempts.get(source, {})
-                if prior.get("closed"):
+                reopened = gap_reason in {'relevant_input_changed', 'native_state_changed'}
+                if prior.get("closed") and not reopened:
                     reasons.append(source + ":scenario_exhausted:" + prior["reason"])
                     continue
-                if prior.get("retry_after", 0) > now:
+                if prior.get("retry_after", 0) > now and not reopened:
                     reasons.append(source + ":backoff")
                     continue
-                count = min(16, prior.get("candidate_count", 16))
+                count = 16 if reopened else min(16, prior.get("candidate_count", 16))
                 if source == "constraint_plan":
                     plan = plans[name]
                     if plan.get("scenario_key") != scenario_key or plan.get("sdk_fingerprint") != self.fingerprint:
                         raise ValueError("constraint plan belongs to another SDK/scenario")
                     count = min(count, len(plan["candidates"]))
-                attempted = {a["candidate_index"] for a in prior.get("attempts", [])}
+                attempted = {a["candidate_index"] for a in prior.get("attempts", [])} if not reopened else set()
                 indices = [i for i in range(count) if i not in attempted][:min(candidate_limit, call_budget - spent)]
                 if not indices:
                     reasons.append(source + ":candidate_budget_exhausted")
@@ -528,6 +571,9 @@ class CatalogFrontier:
                 item = {"command_name": name, "class_name": row["class_name"], "source": source,
                         "sdk_fingerprint": self.fingerprint, "scenario_key": scenario_key,
                         "worker_index": self.worker_index, "candidate_indices": indices}
+                if self.gap_ledger is not None:
+                    item['gap_input_key'] = self.gap_ledger.relevant_inputs(name, self.gap_versions)
+                    item['gap_evaluation_state'] = self._gap_state(scenario_key)
                 if source == "constraint_plan":
                     item["plan"] = plans[name]
                     if plans[name].get("parameter_proof"):
@@ -560,9 +606,14 @@ class CatalogFrontier:
             raise ValueError("result time must be finite")
         entry = self.state["types"].setdefault(name, {"scenarios": {}})
         prior = entry["scenarios"].setdefault(item["scenario_key"], {}).setdefault(source, {"attempts": []})
-        if any(a["candidate_index"] == index for a in prior["attempts"]):
+        if any(a["candidate_index"] == index and (not item.get('gap_input_key') or
+                a.get('gap_input_key') == item['gap_input_key'] and
+                a.get('gap_evaluation_state') == item['gap_evaluation_state']) for a in prior["attempts"]):
             raise ValueError("candidate already observed in this substantive scenario")
         prior["attempts"].append({"candidate_index": index, "result": value, "at": now})
+        if item.get('gap_input_key'):
+            prior['attempts'][-1].update(gap_input_key=item['gap_input_key'],
+                gap_evaluation_state=item['gap_evaluation_state'])
         prior.update(status=value["status"], reason=value["reason"],
                      retry_after=now + min(3600, self.backoff_seconds * 2 ** min(len(prior["attempts"]) - 1, 7)))
         if source != "constraint_plan":
@@ -582,6 +633,14 @@ class CatalogFrontier:
             prior["closed"] = True
         if value["status"] == "call_exception" or value["reason"] in UNSAFE_NATIVE_REASONS:
             self.suspend(item, "unsafe_native_result:" + value["reason"])
+        if self.gap_ledger is not None:
+            self.gap_ledger.refresh(contracts=self._gap_contracts, assessments={name: {
+                'status': value['status'], 'reason': value['reason'],
+                'parameter_relationships_understood': provenance['parameter_relationships_understood']}},
+                quarantines=self.gap_quarantines,
+                provenance={'source': 'catalog_native_result', 'worker': self.worker_index,
+                            'world': value['world_identity'], 'tick': self.gap_tick})
+            self.gap_ledger.evaluated(name, versions=self.gap_versions, state=self._gap_state(item['scenario_key']))
         return value
 
     def suspend(self, item, reason):

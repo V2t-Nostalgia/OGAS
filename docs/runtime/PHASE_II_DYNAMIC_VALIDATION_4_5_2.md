@@ -1558,3 +1558,30 @@ All temporary processes are stopped for the Architect handoff. Historical
 failures, the cancelled Python-preflight startup and corrected reports remain
 preserved. The closed null census/quarantine is not reopened; broader Reader,
 affordance and normal Application acceptance work remains explicit.
+
+## OGAS-002 Production Play Stage 1
+
+The shared native implementations have moved into the execution platform;
+research imports that implementation rather than production importing tools.
+`NativePlayService` supplies trusted Application/Country grants, lazy current
+instances, fresh native validation, controlled Broker submission and durable
+request reservations. A real FleetConversationAgent made two current-instance
+Posts in the isolated source101 experiment: ground-support stance reached
+execution_observed, and the station-needs toggle reached live_verified. All229
+old receipts were unchanged. Neither type is a new recovered or new live type.
+
+The shared ledger snapshot reports116 promoted Command types/118 contracts,
+61 types with execution evidence and15 live types. This Agent experiment grants
+two actions and exercises two types, not118 current legal tools. The model's
+second final narrative contradicts its successful tool receipt; preserve both
+and treat structured execution evidence as authoritative.
+
+The bounded game/parent/Xvfb were stopped. Runtime93 and Probe88 were unchanged,
+loaded once; no native hot replacement or replay occurred. The separate R730
+inference service now has262144 actual context tokens on the22GiB2080Ti and
+20GiB3080; structured tool calling and a56037-token request passed. The earlier
+two gameplay Posts used the temporary4B32K laptop model, not this later server.
+See `OGAS_002_NATIVE_PLAY_STAGE1_4_5_2.md` for exact paths, Linux-parent query
+limitations, uncomposed domain/economy integrations, provisional reconciliation
+gap and the derived gap-ledger scheduling prototype. Do not describe this
+partial stage as full OGAS-002/003 acceptance or a continuing discovery worker.

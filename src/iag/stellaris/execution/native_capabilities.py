@@ -426,6 +426,9 @@ class NativeCapabilityStore:
                 CREATE TABLE IF NOT EXISTS native_capability_contracts (
                     id TEXT PRIMARY KEY, build_id TEXT NOT NULL, sdk TEXT NOT NULL,
                     grade TEXT NOT NULL, body TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS native_broker_requests (
+                    request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                    context TEXT NOT NULL, result TEXT);
             """)
 
     @contextmanager
@@ -468,6 +471,41 @@ class NativeCapabilityStore:
         if candidate.context != self.context:
             raise ValueError("Capability belongs to another process/world/SDK")
         return candidate
+
+    def broker_result(self, request_id, fingerprint):
+        """Read durable Broker truth before touching a potentially stale world."""
+        with self._connect() as db:
+            row = db.execute('SELECT fingerprint,result FROM native_broker_requests WHERE request_id=?',
+                             (request_id,)).fetchone()
+        if row is None:
+            return False, None
+        if row[0] != fingerprint:
+            raise ValueError('Broker request ID belongs to a different semantic action')
+        return True, json.loads(row[1]) if row[1] else None
+
+    def reserve_broker(self, request_id, fingerprint):
+        """Claim once before entering any backend, including across processes."""
+        with self._connect() as db:
+            row = db.execute('SELECT fingerprint FROM native_broker_requests WHERE request_id=?',
+                             (request_id,)).fetchone()
+            if row:
+                if row[0] != fingerprint:
+                    raise ValueError('Broker request ID belongs to a different semantic action')
+                return False
+            db.execute('INSERT INTO native_broker_requests VALUES(?,?,?,NULL)',
+                       (request_id, fingerprint, self.context.model_dump_json()))
+        return True
+
+    def finish_broker(self, request_id, fingerprint, result):
+        with self._connect() as db:
+            row = db.execute('SELECT fingerprint,result FROM native_broker_requests WHERE request_id=?',
+                             (request_id,)).fetchone()
+            if not row or row[0] != fingerprint:
+                raise ValueError('Missing matching durable Broker reservation')
+            encoded = canonical(result)
+            if row[1] is not None and row[1] != encoded:
+                raise ValueError('Cannot overwrite durable Broker truth')
+            db.execute('UPDATE native_broker_requests SET result=? WHERE request_id=?', (encoded, request_id))
 
     def candidates(self) -> tuple[NativeCapability, ...]:
         with self._connect() as db:

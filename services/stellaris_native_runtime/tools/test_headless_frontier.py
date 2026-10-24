@@ -87,6 +87,16 @@ def generic(document, name="alpha_command", grade="native_valid", **context):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_execution_observed_contract_exits_structure_search_without_claiming_effect(self):
+        document = sdk(command())
+        contracts = [generic(document, grade='execution_observed')]
+        frontier = CatalogFrontier(document, catalog(document), contracts=contracts)
+        self.assertEqual(generic_coverage(contracts, document), {'alpha_command': 'execution_observed'})
+        self.assertFalse(frontier.select(SCENARIO))
+        self.assertEqual(frontier.covered['alpha_command'], 'execution_observed')
+        frontier.refresh_coverage([generic(document, grade='live_verified')])
+        self.assertEqual(frontier.covered['alpha_command'], 'live_verified')
+
     def test_all_rows_survive_layout_lifecycle_and_unknown_parameter_gaps(self):
         document = sdk(command(), command("layout", [field("unknown", "other")]),
                        command("lifecycle", lifecycle_probe_safe=False),

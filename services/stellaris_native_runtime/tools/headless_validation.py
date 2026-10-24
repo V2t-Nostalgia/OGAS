@@ -851,6 +851,21 @@ class Validator:
                 state=self.discovery_state.get("frontier"), history=getattr(self, "search_history", None))
             self.search_history = None
         self.frontier.refresh_coverage(self.store.contracts())
+        from iag.stellaris.execution.capability_gaps import CapabilityGapLedger, dependency_versions
+        if not hasattr(self, 'gap_ledger'):
+            ledger = getattr(self.args, 'capability_ledger', None) or getattr(self.store, 'path', None)
+            path = (Path(ledger).with_name(Path(ledger).stem + '.gaps-' + self.frontier.fingerprint + '.sqlite')
+                    if ledger else directory / 'capability-gaps.sqlite')
+            self.gap_ledger = CapabilityGapLedger(path, self.sdk)
+            self.gap_versions = dependency_versions(self.sdk, operator.catalog)
+        quarantines = self.store.execution_quarantines()
+        by_name = {}
+        for _, candidate in self.store.contracts():
+            by_name.setdefault(candidate.command_name, []).append(
+                quarantines.get(self.store.contract_identity(candidate)))
+        self.frontier.configure_gap_schedule(self.gap_ledger, self.gap_versions,
+            tick=self.context['game_date'],
+            quarantines={name: incidents[0] for name, incidents in by_name.items() if all(incidents)})
         snapshot = self.engine.snapshot("frontier-state")
         fixture = inspect_fixture(snapshot, self.sdk)
         actors = self.provider.submission_actor_domain()
@@ -882,6 +897,12 @@ class Validator:
                     "scenario_key":scenario_fingerprint(scenario),"candidates":[],
                     "blockers":["constraint_planning_gap:"+str(error)],"query_gaps":[]}
         write_new(directory/"constraint-plans.json",plans)
+        for name, plan in plans.items():
+            if not plan.get('candidates') and (plan.get('query_gaps') or plan.get('blockers')):
+                gaps = plan.get('query_gaps') or plan['blockers']
+                reason = 'constraint_parameter_source_gap'
+                self.frontier.record_gap(name, {'status': 'resolver_gap', 'reason': reason,
+                    'blockers': [gap if isinstance(gap, dict) else {'kind': str(gap)} for gap in gaps]}, scenario)
         events = []
         def started(item):
             write_new(directory/(item["request_id"]+"-started.json"),

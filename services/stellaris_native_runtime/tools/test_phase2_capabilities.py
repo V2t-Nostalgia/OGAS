@@ -176,7 +176,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
                             country_id=0, target=cap.target, operator=self.op)
                     self.assertEqual(self.client.calls, 0)
                     self.assertEqual(self.op.calls, 0)
-                    with patch("phase2_capabilities.OBJECT_COUNTRY_QUERY_TYPES", {kind}):
+                    with patch("iag.stellaris.execution.capability_provider.OBJECT_COUNTRY_QUERY_TYPES", {kind}):
                         self.assertFalse(reference_query_gaps(cap))
                         self.assertTrue(self.provider.manifest(manifest()).get(
                             cap.tool.action_type).execution_available)
