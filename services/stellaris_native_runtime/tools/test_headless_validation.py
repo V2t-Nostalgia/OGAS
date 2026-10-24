@@ -10,6 +10,38 @@ import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_daily_discovery_reuses_watch_operator_and_never_applies_scene(self):
+        state = dict(world_identity=1, instance_id=2, game_date=3, country_id=4, paused=True)
+        v = Validator.__new__(Validator)
+        v.args = SimpleNamespace(daily_discovery=True)
+        v.context = dict(pid=5, world_identity=1, instance_id=2)
+        v.catalog = SimpleNamespace(sdk_fingerprint="exact-sdk")
+        v.discovery_state = {"types": {}}
+        v.watch_operator = Mock()
+        v.watch_operator.status.return_value = state
+        v.discover_catalog, v.discover_generic = Mock(), Mock()
+        v.frontier = None
+        with tempfile.TemporaryDirectory() as folder:
+            v.output = Path(folder)
+            v.discover_watch_day(state, 7)
+            v.discover_catalog.assert_called_once_with(v.watch_operator,
+                Path(folder)/"daily-discovery/day-000007/catalog")
+            v.discover_generic.assert_called_once_with(v.watch_operator,
+                Path(folder)/"daily-discovery/day-000007/natural", include_sdk=False)
+            self.assertFalse(json.loads((Path(folder)/"daily-discovery/day-000007/completed.json").read_text())["scenario_suggestion_applied"])
+            v.watch_operator.status.return_value = dict(state, game_date=4)
+            with self.assertRaisesRegex(RuntimeError, "world/date boundary"):
+                v.discover_watch_day(state, 8)
+            self.assertFalse((Path(folder)/"daily-discovery/day-000008/completed.json").exists())
+
+    def test_continuous_requires_daily_playable_mode_before_launch(self):
+        for flag in ("--continuous", "--daily-discovery"):
+            with patch("sys.argv", ["headless_validation", "--run-dir", "unused", "--output", "unused",
+                    "--sdk", "unused.json", flag]), patch("headless_validation.headless.start") as start:
+                with self.assertRaises(SystemExit):
+                    main()
+                start.assert_not_called()
+
     def test_body_research_cli_cannot_arm_an_existing_process(self):
         for option in ("--capture-command-bodies", "--serialized-body-research"):
             with self.subTest(option=option), patch("sys.argv", ["headless_validation", "--run-dir", "unused",
@@ -481,6 +513,9 @@ class ScenarioTests(unittest.TestCase):
             validator.search_history = old.search_history()
             validator.store = Mock(); validator.store.contracts.return_value = []
             validator.store.path = Path(folder) / 'capabilities.sqlite'
+            from iag.stellaris.execution.capability_gaps import CapabilityGapLedger
+            validator.gap_ledger = CapabilityGapLedger(Path(folder)/'gaps.sqlite', document)
+            validator.gap_versions = {'complete': False}
             validator.engine = Mock(); validator.provider = Mock()
             validator.provider.submission_actor_domain.return_value = (0,)
             validator.provider.world.resources.return_value = {}
@@ -508,6 +543,9 @@ class ScenarioTests(unittest.TestCase):
             validator.sdk=document;validator.catalog=catalog;validator.frontier=CatalogFrontier(document,catalog)
             validator.store=Mock();validator.store.contracts.return_value=[]
             validator.store.path = Path(folder) / 'capabilities.sqlite'
+            from iag.stellaris.execution.capability_gaps import CapabilityGapLedger
+            validator.gap_ledger = CapabilityGapLedger(Path(folder)/'gaps.sqlite', document)
+            validator.gap_versions = {'complete': False}
             validator.engine=Mock();validator.provider=Mock();validator.provider.submission_actor_domain.return_value=(0,)
             validator.provider.world.resources.return_value={}
             validator.args=SimpleNamespace(candidates=4)

@@ -1585,3 +1585,22 @@ See `OGAS_002_NATIVE_PLAY_STAGE1_4_5_2.md` for exact paths, Linux-parent query
 limitations, uncomposed domain/economy integrations, provisional reconciliation
 gap and the derived gap-ledger scheduling prototype. Do not describe this
 partial stage as full OGAS-002/003 acceptance or a continuing discovery worker.
+
+## OGAS-015 Continuous Acquisition Stage
+
+The amended acquisition priority is implemented on the existing daily Watch,
+Provider, Store and Broker. Source103 resumed the real UNE 2389 save and completed
+three full 351-Watch assessments with exactly three confirmed step(1) calls.
+Its audited normal handoff paired 1,421 requests, retained six accepted-unverified
+rows without replay, and saved exact 2389.05.04 continuation state. Source105 is
+the new isolated continuation; Runtime93/revision17 and Probe88 are unchanged.
+No new native library or live Python replacement was used.
+
+This stage adds Store-authoritative read-only receipts, separate dispatch/effect
+semantics, date-independent offer identities with fresh same-parameter validation,
+historical Watch/UNE and current play-root gap feedback, coarse complete input
+invalidation, and selective reuse of the existing unified-platform Harness.
+See `OGAS_015_CONTINUOUS_ACQUISITION_4_5_2.md` for evidence scope, failed disposable
+Agent setup, tests and still-open acceptance items. Seven actual running days,
+the corrected Qwen27B open-objective gameplay result, native page batching and
+OGAS-004/011 remain independent work, not implied by registration or unit tests.

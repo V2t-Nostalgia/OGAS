@@ -132,12 +132,17 @@ class Escalation(AgentMessage):
 
 
 ExecutionStatus: TypeAlias = Literal[
+    "execution_observed",
     "confirmed_by_packet",
     "confirmed_by_save",
     "provisional_pending_save",
     "rejected",
     "failed",
     "cancelled",
+]
+
+NativeOutcomeTier: TypeAlias = Literal[
+    "rejected_before_post", "indeterminate", "accepted_unverified", "dispatched", "effect_verified",
 ]
 
 
@@ -148,6 +153,7 @@ class ExecutionResult(AgentMessage):
     action_intent_id: str
     status: ExecutionStatus
     run_id: str | None = None
+    outcome_tier: NativeOutcomeTier | None = None
     evidence: dict[str, Any] = Field(default_factory=dict)
 
 

@@ -857,7 +857,11 @@ class Validator:
             path = (Path(ledger).with_name(Path(ledger).stem + '.gaps-' + self.frontier.fingerprint + '.sqlite')
                     if ledger else directory / 'capability-gaps.sqlite')
             self.gap_ledger = CapabilityGapLedger(path, self.sdk)
-            self.gap_versions = dependency_versions(self.sdk, operator.catalog)
+            self.gap_versions = dependency_versions(self.sdk, operator.catalog,
+                runtime_sha256=headless.sha256(self.engine.run/'libraries/ogas.so'),
+                probe_sha256=headless.sha256(self.engine.run/'libraries/command-probe.so'),
+                rule_knowledge_identity=headless.sha256(self.args.rule_knowledge) if self.args.rule_knowledge else None,
+                loaded_content_identity=self.knowledge.content.fingerprint if self.knowledge else None)
         quarantines = self.store.execution_quarantines()
         by_name = {}
         for _, candidate in self.store.contracts():
@@ -947,6 +951,8 @@ class Validator:
             on_result=integrate, on_started=started, on_completed=completed)
         self.discovery_state["frontier"] = self.frontier.checkpoint()
         write_new(directory/"catalog-frontier.json",report)
+        self.gap_ledger.ingest(directory/"catalog-frontier.json", expected_sdk=self.catalog.sdk_fingerprint)
+        self.gap_ledger.refresh(contracts=self.store.contracts())
         write_new(directory/"capability-registrations.json",events)
         if report["aborted"]:
             self.provider.native_suspended = True
@@ -1284,6 +1290,50 @@ class Validator:
             row["request_id"].startswith("watch-") or row["phase"] in {
                 "execution_pending","accepted_unverified","indeterminate","watch_dispatch_intent"})
 
+    def discover_watch_day(self, before, tick):
+        """Reuse bounded acquisition on the Watch's existing frozen engine lane."""
+        if not getattr(self.args, "daily_discovery", False):
+            return
+        directory = self.output/"daily-discovery"/f"day-{tick:06d}"
+        write_new(directory/"started.json", {"tick": tick, "before": before})
+        self.next_scene = None
+        self.discover_catalog(self.watch_operator, directory/"catalog")
+        self.discover_generic(self.watch_operator, directory/"natural", include_sdk=False)
+        after = self.watch_operator.status()
+        for key in ("world_identity", "instance_id", "game_date", "country_id", "paused"):
+            if before[key] != after[key]:
+                raise RuntimeError("Daily acquisition changed the Watch world/date boundary")
+        write_new(directory/"discovery-checkpoint.json", {
+            "process_id": self.context["pid"], "world_identity": self.context["world_identity"],
+            "instance_id": self.context["instance_id"], "sdk_fingerprint": self.catalog.sdk_fingerprint,
+            "discovery": self.discovery_state})
+        if self.frontier and not self.frontier.state["suspended"] and not self.store.pending():
+            write_new(directory/"frontier-search-history.json", self.frontier.search_history())
+        write_new(directory/"completed.json", {"tick": tick, "after": after,
+            "scenario_suggestion_applied": False, "new_posts": 0})
+
+    def run_continuous_watch(self):
+        """Continue safe Watch segments without restarting the game or replaying Step."""
+        from headless_watch import read_watch_history
+        root = self.output
+        segment = 0
+        while not (self.args.stop_root/"STOP").exists():
+            self.output = root/f"segment-{segment:06d}"
+            self.output.mkdir(mode=0o700)
+            self.metrics = Measurements(self.output)
+            self.engine.output, self.engine.metrics = self.output, self.metrics
+            self.client.measurements = self.metrics
+            self.run_playable()
+            continuation = self.output/"final-continuation"
+            if not continuation.exists():
+                # A recovery may have moved the final output; use that exact boundary.
+                continuation = self.engine.output/"final-continuation"
+            saved = json.loads((continuation/"continuation-save.json").read_text())
+            self.args.watch_intent_history = read_watch_history(
+                continuation/"intent-history.json", headless.sha256(Path(saved["path"])))
+            segment += 1
+            self.args.watch_days = getattr(self.args, "segment_days", 30)
+
     def run_playable(self):
         original_output = self.output
         desired = self.args.watch_days
@@ -1378,6 +1428,10 @@ class Validator:
             state()
             return result
         def checkpoint():
+            if hasattr(self, 'gap_ledger'):
+                assessed = self.output/"watches"/f"day-{self.watch_tick:06d}"/"evaluated.json"
+                self.gap_ledger.ingest(assessed, expected_sdk=self.catalog.sdk_fingerprint)
+                self.gap_ledger.refresh(contracts=self.store.contracts())
             path = self.engine.snapshot("watch-before-advance")
             return {"path":str(path), "sha256":headless.sha256(path),
                     "source_date":self.context["game_date"], "phase":"after_submissions_before_step",
@@ -1385,6 +1439,7 @@ class Validator:
         def begin_day(before, tick):
             self.watch_tick = tick
             self.watch_metrics_before = dict(self.provider.world.query_metrics)
+            self.discover_watch_day(before, tick)
         def metrics():
             return {k:v-self.watch_metrics_before[k] for k,v in self.provider.world.query_metrics.items()}
         runner = DailyCommandWatches(self.output/"watches",self.context,
@@ -1416,6 +1471,8 @@ class Validator:
 
     def run(self):
         if getattr(self.args,"mode","discover") == "playable":
+            if getattr(self.args, "continuous", False):
+                return self.run_continuous_watch()
             return self.run_playable()
         # A missing cancellation candidate triggers a legitimate prerequisite.
         selected = set(self.args.commands) & set(self.catalog.native_candidate_commands)
@@ -1488,6 +1545,10 @@ def main():
     parser.add_argument("--run-dir",type=Path,required=True)
     parser.add_argument("--mode",choices=("discover","playable"),default="discover")
     parser.add_argument("--watch-days",type=int,default=30,metavar="DAYS")
+    parser.add_argument("--daily-discovery", action="store_true",
+                        help="Bounded discovery and natural capture mining in each daily frozen Watch window")
+    parser.add_argument("--continuous", action="store_true",
+                        help="Continue daily Watch segments until STOP; no engine restart at segment boundaries")
     parser.add_argument("--watch-history",type=Path,
                         help="Exact-save completed/pending intent suppression, never old parameters or qualification")
     parser.add_argument("--rule-knowledge",type=Path,help="Exact-build CWTools/ELF content knowledge artifact")
@@ -1528,6 +1589,9 @@ def main():
         parser.error("Body research options require a new owned launch; never arm a live Runtime")
     if not 1 <= args.watch_days <= 3660:
         parser.error("watch-days must be between 1 and 3660")
+    if (args.continuous or args.daily_discovery) and args.mode != "playable":
+        parser.error("Continuous/daily acquisition requires the existing playable daily clock")
+    args.segment_days = args.watch_days
     if args.mode == "playable" and (not args.rule_knowledge or not args.launch_game or args.cycles != 1
             or args.session or args.restore_save or args.discovery_checkpoint or args.frontier_history):
         parser.error("Daily gameplay requires one owned launch, rule knowledge and no old session/checkpoint")

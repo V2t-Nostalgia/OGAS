@@ -18,8 +18,9 @@ from .action_registry import ActionRisk, builtin_action_registry
 from .broker import (
     CandidateIdentity, ExecutionAuthority, ExecutionBroker, NativeRuntimeBackend,
     PreparedAction, SourceSnapshot,
+    _runtime_target_model,
 )
-from .capability_provider import PhaseTwoCapabilityProvider
+from .capability_provider import PhaseTwoCapabilityProvider, NativeRuleRejected
 from .native_capabilities import canonical, NativeCapabilityStore
 from .native_instances import current_targets, InstanceSourceGap
 from .native_operations import NativePlayOperator
@@ -90,14 +91,15 @@ class NativePlayService:
 
     def _snapshot(self, frame):
         context = self.store.context
-        identity = dict(context.model_dump(mode='json'), game_date=frame['game_date'])
+        identity = context.model_dump(mode='json')
         return SourceSnapshot(campaign_id=self.campaign_id, revision=frame['game_date'],
             game_date=str(frame['game_date']), source_kind='native_state',
             native_state_sha256=hashlib.sha256(canonical(identity).encode()).hexdigest(),
             world_identity=context.world_identity, runtime_instance_id=context.instance_id)
 
     def _validate_snapshot(self, snapshot):
-        if snapshot != self._snapshot(self._frame()):
+        current = self._snapshot(self._frame())
+        if snapshot.model_dump(exclude={'revision', 'game_date'}) != current.model_dump(exclude={'revision', 'game_date'}):
             raise ValueError('Native invocation snapshot is stale or belongs to another session')
 
     def _validate_candidate(self, action):
@@ -123,10 +125,10 @@ class NativePlayService:
         if action_type not in tools:
             raise ValueError('Action is outside Application assignment/risk/authority')
         if not tools[action_type]['execution_ready']:
-            return {'status': 'resolver_gap', 'instances': [], 'reason': 'invocation_path_unavailable'}
+            return self._instance_result(action_type, {'status': 'resolver_gap', 'instances': [], 'reason': 'invocation_path_unavailable'})
         prototypes = [c for _, c in self.store.contracts() if c.tool.action_type == action_type]
         if len(prototypes) != 1:
-            return {'status': 'resolver_gap', 'instances': [], 'reason': 'unique_promoted_contract_required'}
+            return self._instance_result(action_type, {'status': 'resolver_gap', 'instances': [], 'reason': 'unique_promoted_contract_required'})
         owns = self.provider._operator is None
         op = self.provider._operator or self.provider.operator_factory(self.client, self.provider.context,
             self.provider.sdk, self.provider.output / ('query-' + uuid.uuid4().hex))
@@ -143,7 +145,7 @@ class NativePlayService:
                     page = current_targets(self.provider.world, self.provider.sdk, prototypes[0],
                         self.authority.actor_country_id, caller_values=caller_values, offset=offset, budget=budget)
                 except InstanceSourceGap as error:
-                    return {'status': 'resolver_gap', 'reason': str(error), 'instances': []}
+                    return self._instance_result(action_type, {'status': 'resolver_gap', 'reason': str(error), 'instances': []})
                 instances, rejected = [], []
                 scanned = 0
                 for target in page['targets']:
@@ -152,7 +154,8 @@ class NativePlayService:
                         candidate = self.provider.prepare(action_type=action_type,
                             country_id=self.authority.actor_country_id, target=target, operator=op)
                     except ValueError as error:
-                        rejected.append({'target': target, 'reason': str(error)[:500]})
+                        rejected.append({'target': target, 'reason': str(error)[:500],
+                                         'native_rule_false': isinstance(error, NativeRuleRejected)})
                         continue
                     offer_id = uuid.uuid4().hex
                     value = {'instance_id': offer_id, 'candidate_id': candidate.candidate_id,
@@ -173,10 +176,14 @@ class NativePlayService:
                     if len(instances) == limit:
                         break
                 next_offset = offset + scanned
-                return {'status': 'native_valid' if instances else 'rule_not_satisfied',
+                technical = any(not r['native_rule_false'] for r in rejected)
+                return self._instance_result(action_type, {'status': 'native_valid' if instances else
+                    'resolver_gap' if technical else 'rule_not_satisfied',
+                    'reason': 'native_preparation_gap' if technical and not instances else '',
                     'instances': instances, 'rejected': rejected, 'domain_sizes': page['domain_sizes'],
+                    'domain_truncated': page.get('domain_truncated', {}),
                     'next_offset': next_offset if next_offset < page['total_combinations'] else None,
-                    'evaluated': scanned, 'native_is_valid_is_final_authority': True}
+                    'evaluated': scanned, 'native_is_valid_is_final_authority': True})
         finally:
             if owns:
                 try:
@@ -185,18 +192,60 @@ class NativePlayService:
                 finally:
                     op.close()
 
+    def _instance_result(self, action_type, result):
+        from .capability_gaps import CapabilityGapLedger
+        from .native_sdk import catalog_fingerprint
+        path = self.store.path.with_name(self.store.path.stem+'.gaps-'+catalog_fingerprint(self.provider.sdk)+'.sqlite')
+        ledger = CapabilityGapLedger(path, self.provider.sdk)
+        assessment = {'origin': 'play_root', 'status': result['status'],
+            'reason': result.get('reason', ''), 'actor_country_id': self.authority.actor_country_id,
+            'world_identity': self.store.context.world_identity,
+            'game_date': self.provider.world.context.get('game_date'),
+            'application_id': self.authority.application_id, 'assigned': True,
+            'current_native_valid_instances': len(result.get('instances', ())),
+            'action_type': action_type}
+        for _, prototype in self.store.contracts():
+            if prototype.tool.action_type == action_type:
+                ledger.observe(prototype.command_name, assessment, provenance={
+                    'source': 'play-root/'+self.campaign_id+'/'+action_type,
+                    'sha256': hashlib.sha256(canonical(result).encode()).hexdigest()})
+        ledger.refresh(contracts=self.store.contracts(), quarantines=self.store.command_quarantines())
+        return result
+
     @_serialized
-    def execute_instance(self, instance_id, *, request_id=None):
+    def inspect_receipt(self, *, instance_id=None, request_id=None):
+        if (instance_id is None) == (request_id is None):
+            raise ValueError('Select one instance handle or request ID')
+        if instance_id is None:
+            if not isinstance(request_id, str) or re.fullmatch('play-([0-9a-f]{32})', request_id) is None:
+                raise ValueError('Receipt is outside this Application offer namespace')
+            instance_id = request_id[5:]
+        return self.execute_recorded_instance(instance_id)
+
+    def execute_recorded_instance(self, instance_id, *, request_id=None):
+        """The same durable Broker projection, with no live-session interaction."""
+        action = self._offer_action(instance_id, request_id)
+        found, saved = self.store.broker_result(action.request_id, self.broker._fingerprint(action))
+        if not found:
+            raise ValueError('No execution reservation for this offer')
+        return self.broker._native_receipt(action, self.store, saved)
+
+    def _offer_action(self, instance_id, request_id=None):
         if not isinstance(instance_id, str) or re.fullmatch('[0-9a-f]{32}', instance_id) is None:
             raise ValueError('Invalid server-issued instance handle')
-        offer = json.loads((self.offers / (instance_id + '.json')).read_text(encoding='utf-8'))
-        self.broker.refresh_native_capabilities()
-        spec = self.broker.registry.get(offer['action_type'])
-        target = spec.validate_target(offer['parameters'])
-        action = PreparedAction(request_id=request_id or ('play-' + instance_id), action_intent_id=instance_id,
+        offer = json.loads((self.offers/(instance_id+'.json')).read_text(encoding='utf-8'))
+        # Rebuild only the typed action, not parameters or live legality.
+        candidate = self.store.get(offer['candidate_id'])
+        target = _runtime_target_model(candidate.tool).model_validate(offer['parameters'])
+        return PreparedAction(request_id=request_id or ('play-'+instance_id), action_intent_id=instance_id,
             application_id=self.authority.application_id, action_type=offer['action_type'], target=target,
             candidate=CandidateIdentity.for_target(offer['candidate_id'], target),
             source_snapshot=SourceSnapshot.model_validate_json(json.dumps(offer['snapshot'])), authority=self.authority)
+
+    @_serialized
+    def execute_instance(self, instance_id, *, request_id=None):
+        action = self._offer_action(instance_id, request_id)
+        offer = json.loads((self.offers / (instance_id + '.json')).read_text(encoding='utf-8'))
         # Durable truth is checked by the Broker before any live snapshot query.
         recorded, _ = self.store.broker_result(action.request_id, self.broker._fingerprint(action))
         if recorded:
@@ -208,6 +257,18 @@ class NativePlayService:
         try:
             with manager:
                 self.provider.world.invalidate_observations()
+                frame = self._frame()
+                if str(frame['game_date']) != action.source_snapshot.game_date:
+                    self._validate_snapshot(action.source_snapshot)
+                    if not frame['paused'] and not op.pause():
+                        raise ValueError('Unable to freeze re-prepare window')
+                    self.provider.world.context['game_date'] = self._frame()['game_date']
+                    try:
+                        self.provider.prepare(action_type=action.action_type,
+                            country_id=self.authority.actor_country_id, target=offer['parameters'], operator=op)
+                    except ValueError as error:
+                        return self.broker._result(action, 'rejected', error=str(error),
+                            evidence={'outcome_tier': 'rejected_before_post', 'date_reprepared': True})
                 return self.broker.execute(action)
         finally:
             self.provider.world.invalidate_observations()

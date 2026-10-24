@@ -56,6 +56,8 @@ def _synchronized_plan(method: Callable[..., Any]) -> Callable[..., Any]:
 
 def _execution_is_provisional(result: dict[str, Any]) -> bool:
     """Return whether a successful tool result still needs game-state confirmation."""
+    if result.get('outcome_tier') in {'dispatched', 'accepted_unverified', 'indeterminate'}:
+        return True
     if result.get("awaiting_fresh_save_confirmation") is True:
         return True
     if result.get("pending_save_confirmation") is True:
@@ -102,6 +104,9 @@ def _provisional_resolution(
         if not path.endswith("/run_id") or str(value or "") != selected:
             continue
         prefix = path.removesuffix("/run_id")
+        tier = facts.get(f"{prefix}/outcome_tier")
+        if tier in {'dispatched', 'accepted_unverified', 'indeterminate'}:
+            continue
         for field in ("state", "confirmation_state"):
             state_path = f"{prefix}/{field}"
             actual = facts.get(state_path)

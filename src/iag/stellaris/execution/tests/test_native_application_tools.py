@@ -10,6 +10,7 @@ class NativeApplicationToolTests(unittest.TestCase):
         self.base = Mock(tool_names={'legacy'})
         self.base.schemas.return_value = [{'type': 'function', 'function': {'name': 'legacy'}}]
         self.service = Mock(authority=SimpleNamespace(execution_authorized=True))
+        self.service.capabilities.return_value = [{'action_type': 'native_fixture'}]
         self.toolbox = NativeApplicationToolbox(self.base, self.service, allow_execute=True)
 
     def test_lazy_metadata_and_instances_use_same_service(self):
@@ -19,6 +20,15 @@ class NativeApplicationToolTests(unittest.TestCase):
         self.toolbox.dispatch('inspect_native_instances', {'action_type': 'native_fixture', 'offset': 32})
         self.service.available_instances.assert_called_once_with(action_type='native_fixture', offset=32)
         self.service.execute_instance.assert_not_called()
+
+    def test_action_type_schema_comes_from_assigned_capabilities_not_model_guesses(self):
+        schemas = {s['function']['name']: s['function'] for s in self.toolbox.schemas()}
+        self.assertEqual(schemas['inspect_native_instances']['parameters']['properties']['action_type']['enum'], ['native_fixture'])
+        self.service.capabilities.return_value = []
+        names = {s['function']['name'] for s in self.toolbox.schemas()}
+        self.assertNotIn('inspect_native_instances', names)
+        self.assertNotIn('execute_native_instance', names)
+        self.assertIn('inspect_native_receipt', names)
 
     def test_authority_and_autonomy_both_required_for_execution_tool(self):
         for allowed, authorized in ((False, True), (True, False), (False, False)):

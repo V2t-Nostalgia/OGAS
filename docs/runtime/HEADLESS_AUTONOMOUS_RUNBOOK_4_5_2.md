@@ -804,3 +804,25 @@ A56037-token input and structured tool call passed. The two gameplay Posts
 preceded this server switch. Keep model-service configuration separate from
 native-session identity and trusted Application grants; never reuse stopped
 game references merely because an inference endpoint remains healthy.
+
+## Continuous Acquisition And Play
+
+Use the existing validator's `--mode playable --daily-discovery --continuous`
+entry point for combined daily bounded acquisition plus all-351 Watch. Discovery
+shares the current frozen window and cannot Post, apply a suggested scene or
+advance time. The Watch submits through the normal Broker, then advances exactly
+one day. Continuous segment boundaries save exact intent history without an
+engine restart; reporting is not a reason to stop the loop.
+
+Current immutable deployment evidence is under
+`/home/nostalgia/ogas-p2d-20261022/evidence/acquisition-105-01-launch.json`.
+Source105 and the separate bounded Agent experiment use Runtime93/revision17 and
+Probe88, one load each per isolated process. Follow each actual session/PID/start/
+world/instance rather than historical worker numbers. Source103 stopped normally
+after three evaluated/advanced days; its final continuation and handoff audit are
+retained. Six pending old-world receipts remain fenced by exact-save intent history.
+
+See `OGAS_015_CONTINUOUS_ACQUISITION_4_5_2.md`. Do not count dispatch-only as an
+effect or seven-day acceptance as complete. R730's Qwen27B 256K model service is
+separate from native authority. Application grants must cover the actual assigned
+contract risk classes; an empty grant-filtered catalog is not native illegality.

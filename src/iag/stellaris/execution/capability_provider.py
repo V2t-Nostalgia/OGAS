@@ -289,6 +289,10 @@ def effect_already_satisfied(candidate, baseline):
     return False
 
 
+class NativeRuleRejected(ValueError):
+    """A current tuple reached the native predicate and returned false."""
+
+
 class PhaseTwoCapabilityProvider:
     """Production Broker adapter using the already loaded generic Builder lane."""
 
@@ -571,9 +575,8 @@ class PhaseTwoCapabilityProvider:
                     candidate.candidate_id,
                     "Current native rules rejected new parameters: " + result.reason,
                 )
-                raise ValueError(
-                    "New parameters rejected by current native rules: " + result.reason
-                )
+                error_type = NativeRuleRejected if result.native_is_valid is False else ValueError
+                raise error_type("New parameters rejected by current native rules: " + result.reason)
             self.store.validated(candidate, result)
             return self.store.get(candidate.candidate_id)
         except Exception as error:

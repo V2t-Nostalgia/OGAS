@@ -429,6 +429,10 @@ class NativeCapabilityStore:
                 CREATE TABLE IF NOT EXISTS native_broker_requests (
                     request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
                     context TEXT NOT NULL, result TEXT);
+                CREATE TABLE IF NOT EXISTS native_broker_closed_before_post (
+                    request_id TEXT PRIMARY KEY, utc_ns INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS native_broker_bindings (
+                    request_id TEXT PRIMARY KEY, candidate_id TEXT, source TEXT NOT NULL);
             """)
 
     @contextmanager
@@ -473,7 +477,7 @@ class NativeCapabilityStore:
         return candidate
 
     def broker_result(self, request_id, fingerprint):
-        """Read durable Broker truth before touching a potentially stale world."""
+        """Read the durable binding and dispatch snapshot, not current outcome truth."""
         with self._connect() as db:
             row = db.execute('SELECT fingerprint,result FROM native_broker_requests WHERE request_id=?',
                              (request_id,)).fetchone()
@@ -483,7 +487,35 @@ class NativeCapabilityStore:
             raise ValueError('Broker request ID belongs to a different semantic action')
         return True, json.loads(row[1]) if row[1] else None
 
-    def reserve_broker(self, request_id, fingerprint):
+    def native_request_receipt(self, request_id):
+        """One authoritative phase read, including old-world rows; no native call."""
+        with self._connect() as db:
+            row = db.execute('SELECT candidate_id,phase,result FROM native_capability_requests WHERE request_id=?',
+                             (request_id,)).fetchone()
+            binding = db.execute('SELECT context FROM native_broker_requests WHERE request_id=?',
+                                 (request_id,)).fetchone()
+            lane = db.execute('SELECT candidate_id,source FROM native_broker_bindings WHERE request_id=?',
+                              (request_id,)).fetchone()
+            candidate = db.execute('SELECT body FROM native_capability_candidates WHERE id=?',
+                                   (row[0],)).fetchone() if row else None
+            if row is None and binding and lane and lane[1] == 'sdk_recovered':
+                # Seal the absence atomically with Provider.reserve. A second
+                # process cannot read "not submitted" while the first later Posts.
+                db.execute('INSERT OR IGNORE INTO native_broker_closed_before_post VALUES(?,?)',
+                           (request_id, time.time_ns()))
+        if row is None:
+            return None if lane and lane[1] == 'sdk_recovered' else {
+                'candidate_id': None, 'phase': 'direct_native_or_legacy_snapshot', 'response': None}
+        if binding and candidate and json.loads(candidate[0])['context'] != json.loads(binding[0]):
+            raise ValueError('Native request identity conflicts with Broker binding')
+        if lane and lane[0] is not None and row[0] != lane[0]:
+            raise ValueError('Native candidate identity conflicts with Broker binding')
+        response = NativeRuntimeResponse.model_validate_json(row[2]) if row[2] else None
+        if response is not None:
+            response = response.model_copy(update={'evidence': {**response.evidence, 'capability_phase': row[1]}})
+        return {'candidate_id': row[0], 'phase': row[1], 'response': response}
+
+    def reserve_broker(self, request_id, fingerprint, *, candidate_id=None, source='sdk_recovered'):
         """Claim once before entering any backend, including across processes."""
         with self._connect() as db:
             row = db.execute('SELECT fingerprint FROM native_broker_requests WHERE request_id=?',
@@ -494,6 +526,7 @@ class NativeCapabilityStore:
                 return False
             db.execute('INSERT INTO native_broker_requests VALUES(?,?,?,NULL)',
                        (request_id, fingerprint, self.context.model_dump_json()))
+            db.execute('INSERT INTO native_broker_bindings VALUES(?,?,?)', (request_id, candidate_id, source))
         return True
 
     def finish_broker(self, request_id, fingerprint, result):
@@ -586,6 +619,13 @@ class NativeCapabilityStore:
     def execution_quarantines(self):
         with self._connect() as db:
             return self._execution_quarantines(db)
+
+    def command_quarantines(self):
+        incidents = self.execution_quarantines()
+        grouped = {}
+        for _, candidate in self.contracts():
+            grouped.setdefault(candidate.command_name, []).append(incidents.get(self.contract_identity(candidate)))
+        return {name: values[0] for name, values in grouped.items() if all(values)}
 
     def _execution_quarantines(self, db):
         rows = db.execute("SELECT evidence FROM native_capability_events WHERE event='native_execution_incident'").fetchall()
@@ -796,6 +836,9 @@ class NativeCapabilityStore:
     ):
         fingerprint = self._request_fingerprint(request_id, candidate, country_id, target)
         with self._connect() as db:
+            if db.execute('SELECT 1 FROM native_broker_closed_before_post WHERE request_id=?',
+                          (request_id,)).fetchone():
+                raise ValueError('not_submitted: Broker reservation was closed before native reserve')
             prior = db.execute(
                 "SELECT fingerprint,result FROM native_capability_requests WHERE request_id=?",
                 (request_id,),

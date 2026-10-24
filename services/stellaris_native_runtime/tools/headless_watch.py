@@ -21,13 +21,15 @@ UNCERTAIN = {"execution_pending", "accepted_unverified", "indeterminate"}
 COMPLETED = {"execution_observed", "live_verified"}
 HISTORY_SCHEMA = "ogas.command_watch_intent_history.v2"
 LEGACY_HISTORY_SCHEMA = "ogas.command_watch_intent_history.v1"
+HISTORY_MAX_BYTES = 16*1024**2
+HISTORY_MAX_INTENTS = 65536
 
 
 def read_watch_history(path, save_sha256):
     """Only intent suppression survives an exact saved-world handoff."""
     path = Path(path)
-    if path.stat().st_size > 1024 * 1024:
-        raise ValueError("Watch intent history exceeds 1 MiB")
+    if path.stat().st_size > HISTORY_MAX_BYTES:
+        raise ValueError("Watch intent history exceeds 16 MiB")
     value = json.loads(path.read_text())
     keys = {"schema", "build_id", "sdk_fingerprint", "effective_content_identity",
             "actor_country_id", "save_sha256", "next_tick", "source_evidence", "intents"}
@@ -38,7 +40,7 @@ def read_watch_history(path, save_sha256):
         raise ValueError("Watch intent history does not match the exact continuation save")
     if type(value["next_tick"]) is not int or not 0 <= value["next_tick"] <= 1_000_000:
         raise ValueError("Invalid continuation tick")
-    if not isinstance(value["intents"], list) or len(value["intents"]) > 4096:
+    if not isinstance(value["intents"], list) or len(value["intents"]) > HISTORY_MAX_INTENTS:
         raise ValueError("Invalid Watch intent list")
     names = set()
     for row in value["intents"]:
@@ -160,7 +162,7 @@ class DailyCommandWatches:
             source_evidence=str(directory), intents=sorted(intents.values(), key=lambda r:(r["command_name"],r["intent_key"])),
             search_cursors={} if self.search_cursors is None else self.search_cursors())
         write_new(directory/"continuation-save.json", saved)
-        if len(history["intents"]) > 4096 or len(json.dumps(history,indent=2).encode())+1 > 1024**2:
+        if len(history["intents"]) > HISTORY_MAX_INTENTS or len(json.dumps(history,indent=2).encode())+1 > HISTORY_MAX_BYTES:
             write_new(directory/"intent-history-over-budget.json", history)
             raise RuntimeError("Watch intent projection exceeds its recovery budget; save and full ledger retained")
         write_new(directory/"intent-history.json", history)

@@ -20,44 +20,26 @@ from .native_sdk import catalog_fingerprint, population_layout_complete, recover
 
 STAGES = {'construction': 0, 'parameters': 1, 'native_valid': 2, 'submitted': 3,
           'execution_observed': 4, 'live_verified': 5}
-CLASSES = {'state_waiting', 'knowledge_gap', 'construction_gap', 'transport_gap', 'authority_gap', 'executable'}
+CLASSES = {'state_waiting', 'knowledge_gap', 'construction_gap', 'transport_gap', 'authority_gap', 'registered', 'instantiation_gap'}
 
 
-def dependency_versions(sdk, catalog):
-    """Function/query-granularity identities, not hashes of five whole files."""
-    import ast
-    import inspect
-    import textwrap
-    from . import native_world
-    from .capability_provider import PhaseTwoCapabilityProvider
-
-    def digest(value):
-        return hashlib.sha256(canonical(value).encode()).hexdigest()
-    def function(method):
-        return ast.dump(ast.parse(textwrap.dedent(inspect.getsource(method))), include_attributes=False)
-
-    world = native_world.ReadOnlyWorld
-    catalog = _plain(catalog) or {}
-    result = {'transport': digest({k: catalog.get(k) for k in (
-        'probe_revision', 'constraint_codec_version', 'constraint_storage_kinds')}),
-        'provider': digest([function(PhaseTwoCapabilityProvider.prepare), function(PhaseTwoCapabilityProvider.execute)])}
-    kinds = {f.get('ref') for c in sdk['commands'] for f in c.get('population_fields', c['fields']) if f.get('ref')}
-    for kind in kinds:
-        methods = [world.object, world.references]
-        data = native_world.OBJECT_COUNTRY_QUERIES.get(kind)
-        if kind in native_world.OBJECT_COUNTRY_QUERY_TYPES:
-            methods.append(world.object_country)
-        if kind in native_world.REFERENCE_ROLE_QUERY_TYPES:
-            methods += [world.reference_role, world.reference_role_candidates]
-        if kind == 'CColony' or kind in {'CPopJob', 'CPopGroup', 'CBuilding'}:
-            methods.append(world.country_colonies)
-            data = [data, native_world.COLONY_CARRIER_QUERY]
-        result['object:' + kind] = digest([data, [function(method) for method in methods]])
-    for definition in sdk.get('definition_databases', ()):
-        kind = definition['class']
-        result['definition:' + kind] = digest([definition, native_world.DEFINITION_CONTEXT_QUERIES.get(kind),
-            function(world.definitions), function(world.definition_context_candidates)])
-    return result
+def dependency_versions(sdk, catalog, *, source_root=None, runtime_sha256=None, probe_sha256=None,
+                        rule_knowledge_identity=None, loaded_content_identity=None):
+    """Coarse complete inputs; missing evidence never means 'unchanged forever'."""
+    root = Path(source_root) if source_root else Path(__file__).resolve().parents[4]
+    sources = {}
+    for relative in ('src', 'services/stellaris_native_runtime/tools'):
+        directory = root/relative
+        for path in sorted(directory.rglob('*')):
+            if (not path.is_file() or any(p in {'__pycache__', 'bin', 'obj', 'node_modules', '.pytest_cache'}
+                                        for p in path.relative_to(directory).parts)):
+                continue
+            sources[str(path.relative_to(root)).replace('\\', '/')] = hashlib.sha256(path.read_bytes()).hexdigest()
+    inputs = dict(source_tree=sources, sdk=catalog_fingerprint(sdk), catalog=_plain(catalog),
+                  runtime_sha256=runtime_sha256, probe_sha256=probe_sha256,
+                  rule_knowledge_identity=rule_knowledge_identity, loaded_content_identity=loaded_content_identity)
+    complete = bool(sources and all((runtime_sha256, probe_sha256, rule_knowledge_identity, loaded_content_identity)))
+    return {'complete': complete, 'complete_identity': hashlib.sha256(canonical(inputs).encode()).hexdigest()}
 
 
 def _plain(value):
@@ -72,7 +54,11 @@ def primary_gap(command, *, contract=None, assessment=None, quarantine=None):
     if quarantine:
         return 'authority_gap', 'execution_quarantine', str(quarantine.get('reason', 'native incident'))
     if contract:
-        return 'executable', 'promoted_contract', 'Current tuple still requires parameter resolution and IsValid'
+        if assessment.get('origin') == 'play_root' and status in {'resolver_gap', 'construction_gap'}:
+            return 'instantiation_gap', reason or 'instance_source_missing', canonical(assessment)
+        if assessment.get('origin') == 'play_root' and status == 'rule_not_satisfied':
+            return 'state_waiting', 'current_instance_domain_empty', reason
+        return 'registered', 'promoted_contract', 'Current tuple still requires parameter resolution and IsValid'
     if (not command.get('lifecycle_probe_safe') or not population_layout_complete(command, 'linux-x86_64')):
         return 'construction_gap', 'sdk_layout_or_lifecycle:' + command['class'], 'Recovered construction is incomplete'
     blockers = assessment.get('blockers', ())
@@ -119,11 +105,53 @@ class CapabilityGapLedger:
             db.executescript('''CREATE TABLE IF NOT EXISTS identity (id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS gaps (command TEXT PRIMARY KEY, body TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS observations (seq INTEGER PRIMARY KEY, command TEXT, body TEXT, utc_ns INTEGER);
+                CREATE TABLE IF NOT EXISTS source_observations (
+                    identity TEXT PRIMARY KEY, command TEXT, body TEXT, source TEXT, observed_ns INTEGER);
+                CREATE INDEX IF NOT EXISTS source_observation_latest ON source_observations(command,observed_ns DESC);
                 CREATE TABLE IF NOT EXISTS evaluations (command TEXT PRIMARY KEY, inputs TEXT, state TEXT, utc_ns INTEGER);''')
             row = db.execute('SELECT id FROM identity').fetchone()
             if row and row[0] != self.identity:
                 raise ValueError('Gap projection belongs to another Build/SDK')
             db.execute('INSERT OR IGNORE INTO identity VALUES(?)', (self.identity,))
+
+    def observe(self, name, assessment, *, provenance, observed_ns=None):
+        if name not in self.commands or not provenance.get('source') or not provenance.get('sha256'):
+            raise ValueError('Observation requires an exact-SDK command and immutable source identity')
+        body = canonical(assessment)
+        identity = hashlib.sha256(canonical([self.identity, name, provenance, assessment]).encode()).hexdigest()
+        with self._db() as db:
+            db.execute('INSERT OR IGNORE INTO source_observations VALUES(?,?,?,?,?)',
+                       (identity, name, body, canonical(provenance), observed_ns or time.time_ns()))
+        return identity
+
+    def ingest(self, path, *, expected_sdk=None):
+        """Ingest actual Watch/UNE reports, never histories that grant old truth."""
+        path = Path(path)
+        if path.stat().st_size > 32*1024**2:
+            raise ValueError('Observation source exceeds 32 MiB budget')
+        data = path.read_bytes()
+        document = json.loads(data)
+        expected = expected_sdk or catalog_fingerprint(self.sdk)
+        declared = document.get('sdk_fingerprint')
+        if declared and declared != expected:
+            raise ValueError('Observation Build/SDK differs')
+        if expected != catalog_fingerprint(self.sdk):
+            raise ValueError('Observation expected SDK differs')
+        provenance = {'source': str(path), 'sha256': hashlib.sha256(data).hexdigest(),
+                      'sdk_fingerprint': expected}
+        rows = document.get('assessments', document.get('observations', document.get('outcomes', ())))
+        count = 0
+        for item in rows:
+            value = item.get('result', item)
+            if item.get('provenance') and isinstance(value, dict):
+                value = {**value, 'parameter_relationships_understood':
+                         item['provenance'].get('parameter_relationships_understood') is True}
+            name = value.get('command_name', value.get('command', item.get('command_name')))
+            if name not in self.commands:
+                continue
+            self.observe(name, value, provenance=provenance, observed_ns=path.stat().st_mtime_ns)
+            count += 1
+        return count
 
     @contextmanager
     def _db(self):
@@ -153,16 +181,33 @@ class CapabilityGapLedger:
                 previous = json.loads(old[0]) if old else {}
                 entries = grouped.get(name, ())
                 grade = max((grade for grade, _ in entries), key=lambda g: STAGES[g], default='construction')
-                assessment = assessments.get(name, previous.get('assessment', {}))
+                observed = db.execute('SELECT body,source FROM source_observations WHERE command=? '
+                    'ORDER BY observed_ns DESC,identity DESC LIMIT 1', (name,)).fetchone()
+                assessment = assessments.get(name, json.loads(observed[0]) if observed else previous.get('assessment', {}))
+                if assessment.get('origin') == 'play_root':
+                    scope = assessment.get('world_identity'), assessment.get('game_date')
+                    actors = {}
+                    for body, in db.execute('SELECT body FROM source_observations WHERE command=? ORDER BY observed_ns DESC,identity DESC', (name,)):
+                        item = json.loads(body)
+                        if item.get('origin') != 'play_root' or (item.get('world_identity'), item.get('game_date')) != scope:
+                            continue
+                        actors.setdefault(item['actor_country_id'], item)
+                    passing = next((r for r in actors.values() if r.get('current_native_valid_instances', 0) > 0), None)
+                    if passing:
+                        assessment = passing
+                quarantine = quarantines.get(name) or previous.get('quarantine')
                 category, root, detail = primary_gap(command, contract=entries,
-                    assessment=assessment, quarantine=quarantines.get(name))
+                    assessment=assessment, quarantine=quarantine)
                 stage = grade if entries else ('parameters' if assessment.get('status') in {
                     'parameter_resolvable', 'native_invalid', 'rule_not_satisfied'} else 'construction')
                 row = {'command_name': name, 'class_name': command['class'], 'furthest_stage': stage,
                     'primary_gap': category, 'gap_root': root, 'detail': detail,
                     'provenance': provenance or previous.get('provenance', {}), 'contract_count': len(entries),
                     'assessment': assessment,
-                    'definition': 'executable is a contract/path tier, not current-tuple legality'}
+                    'quarantine': quarantine,
+                    'assessment_basis': 'observed' if observed or name in assessments else 'prior',
+                    'observation_source': json.loads(observed[1]) if observed else None,
+                    'definition': 'registered is not assigned or current-tuple executable'}
                 body = canonical(row)
                 if old is None or old[0] != body:
                     db.execute('INSERT INTO observations(command,body,utc_ns) VALUES(?,?,?)', (name, body, time.time_ns()))
@@ -177,21 +222,23 @@ class CapabilityGapLedger:
             raise ValueError('Gap projection must cover the complete SDK exactly once')
         backlog = defaultdict(list)
         for row in rows:
-            if row['primary_gap'] in {'knowledge_gap', 'transport_gap', 'authority_gap'}:
+            if row['primary_gap'] in {'knowledge_gap', 'transport_gap', 'authority_gap', 'instantiation_gap'}:
                 backlog[row['gap_root']].append(row['command_name'])
         return {'schema': 'iag.capability_gap_funnel.v1', 'build_sdk_identity': self.identity, 'commands': rows,
             'funnel': {'types': len(rows), 'primary_gaps': dict(Counter(r['primary_gap'] for r in rows)),
+                       'assessment_basis': dict(Counter(r['assessment_basis'] for r in rows)),
                        'stages': dict(Counter(r['furthest_stage'] for r in rows))},
-            'ranked_backlog': sorted(({'root': root, 'fan_out': len(names), 'types': sorted(names)}
+            'ranked_backlog': sorted(({'root': root, 'fan_out': len(names), 'types': sorted(names),
+                'observed_types': sum(r['assessment_basis'] == 'observed' for r in rows if r['command_name'] in names),
+                'prior_types': sum(r['assessment_basis'] == 'prior' for r in rows if r['command_name'] in names),
+                'work': 'instance_source' if any(r['primary_gap'] == 'instantiation_gap' for r in rows
+                                                if r['command_name'] in names) else 'recovery'}
                 for root, names in backlog.items()), key=lambda row: (-row['fan_out'], row['root']))}
 
     def relevant_inputs(self, name, versions):
         command = self.commands[name]
-        fields = command.get('population_fields', command['fields'])
-        keys = {'transport', 'provider'} | {'object:' + f['ref'] for f in fields if f.get('ref')} | {
-            'definition:' + f['definition_type'] for f in fields if f.get('definition_type')}
         return canonical({'sdk_command': hashlib.sha256(canonical(command).encode()).hexdigest(),
-                          'dependencies': {key: versions.get(key, 'unmeasured') for key in sorted(keys)}})
+                          'dependencies': versions})
 
     def decision(self, name, *, versions, state):
         inputs = self.relevant_inputs(name, versions)
@@ -203,8 +250,10 @@ class CapabilityGapLedger:
         gap = json.loads(row[0])
         if gap['gap_root'] == 'execution_quarantine':
             return False, 'native_incident_requires_review'
-        if gap['primary_gap'] == 'executable':
+        if gap['primary_gap'] in {'registered', 'instantiation_gap'} or gap['contract_count']:
             return False, 'promoted_type_leaves_structure_search'
+        if not versions.get('complete'):
+            return True, 'dependency_evidence_incomplete_recheck'
         if previous is None:
             if gap['primary_gap'] == 'construction_gap':
                 return False, 'static_construction_gap'

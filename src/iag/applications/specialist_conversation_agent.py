@@ -298,6 +298,7 @@ class SpecialistConversationAgent:
             "success": result.get("success") is True,
         }
         for key in (
+            "outcome_tier", "effect_verified",
             "area",
             "technology_id",
             "fleet_id",
@@ -715,6 +716,8 @@ class SpecialistConversationAgent:
         tool_events: list[dict[str, Any]] = []
         confirmed: list[dict[str, Any]] = []
         provisional: list[dict[str, Any]] = []
+        native_outcome_lines: list[str] = []
+        dispatched_native: list[dict[str, Any]] = []
         for round_index in range(maximum_rounds):
             assistant = visible_completion(messages, round_index=round_index)
             valid_calls = _normalized_tool_calls(
@@ -918,7 +921,15 @@ class SpecialistConversationAgent:
                 if name in self.execute_tool_names or name == 'execute_native_instance':
                     fact = self._execution_fact(name, result)
                     confirmed_steps = int(result.get("confirmed_protocol_steps") or 0)
-                    if result.get("success") is True:
+                    if name == 'execute_native_instance' and result.get('outcome_tier'):
+                        native_outcome_lines.append(summary)
+                        if result['outcome_tier'] == 'effect_verified':
+                            confirmed.append(fact)
+                        elif result['outcome_tier'] == 'dispatched':
+                            dispatched_native.append(fact)
+                        elif result['outcome_tier'] in {'indeterminate', 'accepted_unverified'}:
+                            provisional.append(fact)
+                    elif result.get("success") is True:
                         confirmed.append(fact)
                     elif confirmed_steps > 0:
                         provisional.append(fact)
@@ -972,6 +983,12 @@ class SpecialistConversationAgent:
                 visible=True,
                 metadata={"application_id": self.application_id},
             )
+        if native_outcome_lines:
+            # Receipt truth is visible even when model narration contradicts it.
+            final_content = ('\n'.join(native_outcome_lines)
+                + '\n\nModel commentary (not execution evidence):\n' + final_content)
+            self.store.append('system', '\n'.join(native_outcome_lines), kind='native_receipt_outcomes',
+                visible=True, metadata={'application_id': self.application_id})
         if confirmed or provisional:
             lines = [f"{self.display_name}本地执行事实账本："]
             if confirmed:
@@ -1022,10 +1039,11 @@ class SpecialistConversationAgent:
             "execution_facts": {
                 "confirmed": confirmed,
                 "provisional": provisional,
+                "dispatched_effect_unverified": dispatched_native,
             },
             "context": context_stats,
             "prepared_run_id": prepared_run_id,
-            "executed": bool(confirmed or provisional),
-            "executed_count": len(confirmed),
+            "executed": bool(confirmed or dispatched_native or provisional),
+            "executed_count": len(confirmed) + len(dispatched_native),
             "provisional_count": len(provisional),
         }

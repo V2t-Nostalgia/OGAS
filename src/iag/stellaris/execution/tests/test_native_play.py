@@ -131,21 +131,108 @@ class NativePlayTests(unittest.TestCase):
         _COMPLETED_REQUESTS.clear()
         service = NativePlayService(self.provider, self.authority, campaign_id='play')
         outcome = service.execute_instance(json.loads(path.read_text())['instance_id'])
-        self.assertEqual(outcome.status, 'provisional_pending_save')
+        self.assertEqual(outcome.status, 'rejected')
+        self.assertEqual(outcome.outcome_tier, 'rejected_before_post')
+        self.assertEqual(outcome.evidence['reason'], 'not_submitted')
         self.assertFalse(outcome.evidence['automatic_retry_permitted'])
+        with self.assertRaisesRegex(ValueError, 'closed before native reserve'):
+            self.store.reserve(action.request_id, self.cap, 0, self.cap.target)
         self.assertEqual(self.op.calls, 0)
 
-    def test_stale_snapshot_and_changed_actor_cannot_post(self):
+    def test_read_only_receipt_advances_from_authoritative_native_row_without_replay(self):
+        offer = self.offer()
+        with patch.object(self.service.broker, 'execute') as call:
+            with self.provider.using_operator(self.op):
+                self.service.execute_instance(offer['instance_id'])
+        action = call.call_args.args[0]
+        fingerprint = self.service.broker._fingerprint(action)
+        self.store.reserve_broker(action.request_id, fingerprint)
+        self.store.reserve(action.request_id, self.cap, 0, self.cap.target)
+        pending = receipt(self.cap)
+        pending.update(execution_dispatch_observed=False, executed=False, postcondition_verified=False, effect_query=None)
+        self.store.finish(action.request_id, self.cap, pending)
+        value = self.service.inspect_receipt(instance_id=offer['instance_id'])
+        self.assertEqual(value.outcome_tier, 'accepted_unverified')
+        self.store.finish_broker(action.request_id, fingerprint, value.model_dump(mode='json'))
+        observed = receipt(self.cap)
+        observed.update(postcondition_verified=False, effect_query=None)
+        self.store.finish(action.request_id, self.cap, observed)
+        value = self.service.inspect_receipt(request_id=action.request_id)
+        self.assertEqual(value.outcome_tier, 'dispatched')
+        self.assertEqual(value.status, 'execution_observed')
+        from iag.applications.native_tools import receipt_payload
+        payload = receipt_payload(value)
+        self.assertTrue(payload['success'])
+        self.assertFalse(payload['effect_verified'])
+        from iag.core.application_plan import _execution_is_provisional, _provisional_resolution
+        self.assertTrue(_execution_is_provisional(payload))
+        self.assertEqual(_provisional_resolution({'/run_id': action.request_id,
+            '/state': 'confirmed_by_packet', '/outcome_tier': 'dispatched'}, action.request_id)[0], 'pending')
+        self.store.finish(action.request_id, self.cap, receipt(self.cap))
+        _COMPLETED_REQUESTS.clear()
+        value = self.service.execute_instance(offer['instance_id'])
+        self.assertEqual(value.outcome_tier, 'effect_verified')
+        self.assertTrue(receipt_payload(value)['effect_verified'])
+        self.assertEqual(self.op.calls, 0)
+        self.assertEqual(self.client.checks, 1)
+
+    def test_compiled_native_lane_does_not_infer_no_post_from_absent_recovered_row(self):
+        offer = self.offer()
+        action = self.service._offer_action(offer['instance_id'])
+        fingerprint = self.service.broker._fingerprint(action)
+        self.store.reserve_broker(action.request_id, fingerprint, source='compiled')
+        snapshot = self.service.broker._result(action, 'confirmed_by_packet')
+        self.store.finish_broker(action.request_id, fingerprint, snapshot.model_dump(mode='json'))
+        outcome = self.service.inspect_receipt(instance_id=offer['instance_id'])
+        self.assertEqual(outcome.outcome_tier, 'effect_verified')
+        self.assertEqual(outcome.status, 'confirmed_by_packet')
+        with self.store._connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM native_broker_closed_before_post WHERE request_id=?',
+                                        (action.request_id,)).fetchone())
+        self.assertEqual(self.op.calls, 0)
+        self.assertEqual(self.client.checks, 1)
+
+    def test_registered_play_gap_is_observed_and_instance_success_is_measured(self):
+        self.offer()
+        from iag.stellaris.execution.capability_gaps import CapabilityGapLedger
+        ledger = CapabilityGapLedger(self.store.path.with_name(self.store.path.stem+'.gaps-'+
+            catalog_fingerprint(self.sdk)+'.sqlite'), self.sdk)
+        row = ledger.snapshot()['commands'][0]
+        self.assertEqual(row['primary_gap'], 'registered')
+        self.assertEqual(row['assessment']['current_native_valid_instances'], 1)
+        self.assertEqual(row['assessment_basis'], 'observed')
+        self.service._instance_result(self.cap.tool.action_type,
+            {'status': 'resolver_gap', 'reason': 'exact_current_source_missing', 'instances': []})
+        row = ledger.snapshot()['commands'][0]
+        self.assertEqual(row['primary_gap'], 'instantiation_gap')
+        self.assertEqual(ledger.snapshot()['ranked_backlog'][0]['work'], 'instance_source')
+
+    def test_date_change_reprepares_but_changed_actor_cannot_post(self):
         value = self.offer()
         with patch.object(self.op, 'status', return_value={**self.op.status(), 'game_date': 43}):
-            with self.provider.using_operator(self.op):
-                outcome = self.service.execute_instance(value['instance_id'])
-        self.assertEqual(outcome.status, 'rejected')
-        self.assertEqual(self.op.calls, 0)
+            original = self.client.validate_constraint_candidate
+            def valid_now(**kwargs):
+                return original(**kwargs).model_copy(update={'game_date_before': 43, 'game_date_after': 43})
+            with patch.object(self.client, 'validate_constraint_candidate', side_effect=valid_now):
+                with self.provider.using_operator(self.op):
+                    outcome = self.service.execute_instance(value['instance_id'])
+        self.assertNotEqual(outcome.status, 'rejected', outcome.model_dump_json())
+        self.assertEqual(self.op.calls, 1)
+        self.assertGreaterEqual(self.client.checks, 3)
         other = NativePlayService(self.provider, self.authority.model_copy(update={'actor_country_id': 1}),
                                   campaign_id='play')
         with self.provider.using_operator(self.op):
             self.assertEqual(other.execute_instance(value['instance_id'], request_id='other-country').status, 'rejected')
+        self.assertEqual(self.op.calls, 1)
+
+    def test_disappeared_target_on_new_day_returns_reprepare_reason_without_post(self):
+        value = self.offer()
+        with patch.object(self.op, 'status', return_value={**self.op.status(), 'game_date': 43}), patch.object(
+                self.provider, 'prepare', side_effect=ValueError('exact_generation_missing')):
+            with self.provider.using_operator(self.op):
+                outcome = self.service.execute_instance(value['instance_id'])
+        self.assertEqual(outcome.status, 'rejected')
+        self.assertIn('exact_generation_missing', outcome.evidence['error'])
         self.assertEqual(self.op.calls, 0)
 
     def test_user_pause_observation_never_implies_pause_ownership(self):

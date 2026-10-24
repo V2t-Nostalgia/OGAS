@@ -1,0 +1,347 @@
+"""Stable contracts for the persistent HIMA Agent Harness."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from enum import StrEnum
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from iag.infrastructure.llm.model_pool import ModelEndpoint
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class AgentRole(StrEnum):
+    SUPREME = "supreme"
+    ECONOMY = "economy"
+    DIPLOMACY = "diplomacy"
+    MILITARY = "military"
+    RESEARCH = "research"
+    COORDINATOR = "coordinator"
+
+
+class PlanNodeState(StrEnum):
+    PLANNED = "planned"
+    CLAIMED = "claimed"
+    ACCEPTED = "accepted"
+    VERIFIED = "verified"
+    REJECTED = "rejected"
+    FAILED = "failed"
+    UNCERTAIN = "uncertain"
+    CORRECTION_REQUIRED = "correction_required"
+    CANCELLED = "cancelled"
+
+
+class IntentState(StrEnum):
+    PREPARED = "prepared"
+    SUBMITTING = "submitting"
+    ACCEPTED = "accepted"
+    VERIFIED = "verified"
+    REJECTED = "rejected"
+    FAILED = "failed"
+    UNCERTAIN = "uncertain"
+    DEFERRED = "deferred"
+
+
+class ModelRoleConfig(StrictModel):
+    """One provider-neutral model assignment for a logical role."""
+
+    endpoint: ModelEndpoint
+    system_prompt: str = Field(default="", max_length=40_000)
+    request_options: dict[str, Any] = Field(default_factory=dict)
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] = "low"
+
+    def options(self) -> dict[str, Any]:
+        options = dict(self.request_options)
+        options["reasoning_effort"] = self.reasoning_effort
+        return options
+
+
+class ExpertModelConfig(StrictModel):
+    """An independently addressed proposer. It makes no checkpoint claim."""
+
+    expert_id: str = Field(min_length=1, max_length=80)
+    endpoint: ModelEndpoint
+    system_prompt: str = Field(default="", max_length=40_000)
+    request_options: dict[str, Any] = Field(default_factory=dict)
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] = "low"
+
+    def options(self) -> dict[str, Any]:
+        options = dict(self.request_options)
+        options["reasoning_effort"] = self.reasoning_effort
+        return options
+
+
+class HarnessConfig(StrictModel):
+    """Immutable-in-process role and cadence configuration."""
+
+    supreme: ModelRoleConfig | None = None
+    economy: ModelRoleConfig | None = None
+    diplomacy: ModelRoleConfig | None = None
+    military: ModelRoleConfig | None = None
+    coordinator: ModelRoleConfig | None = None
+    experts: list[ExpertModelConfig] = Field(default_factory=list, max_length=3)
+    leader_review_interval_years: int = Field(default=4, ge=3, le=5)
+    diplomacy_interval_years: int = Field(default=1, ge=1, le=5)
+    department_review_interval_years: int = Field(default=1, ge=1, le=5)
+    research_priorities: list[str] = Field(default_factory=list, max_length=64)
+    max_experts_in_prompt: int = Field(default=12, ge=1, le=32)
+    max_tool_schemas: int = Field(default=8, ge=1, le=32)
+    query_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
+    query_memory_bytes: int = Field(default=32_000_000, ge=1_000_000)
+    query_max_suspensions: int = Field(default=32, ge=1, le=256)
+    query_max_output_chars: int = Field(default=16_000, ge=256, le=100_000)
+
+    @model_validator(mode="after")
+    def validate_independent_experts(self) -> HarnessConfig:
+        expert_ids = [item.expert_id for item in self.experts]
+        endpoint_ids = [item.endpoint.endpoint_id for item in self.experts]
+        model_ids = [item.endpoint.model_id for item in self.experts]
+        if len(set(expert_ids)) != len(expert_ids):
+            raise ValueError("HIMA expert_id values must be unique.")
+        if len(set(endpoint_ids)) != len(endpoint_ids):
+            raise ValueError("Each HIMA expert needs a separate endpoint_id.")
+        if len(set(model_ids)) != len(model_ids):
+            raise ValueError(
+                "Each HIMA expert needs a separately configured model_id; "
+                "one prompt repeated over three roles is not an expert ensemble."
+            )
+        return self
+
+    def role(self, role: AgentRole) -> ModelRoleConfig | None:
+        if role == AgentRole.SUPREME:
+            return self.supreme
+        if role == AgentRole.ECONOMY:
+            return self.economy
+        if role == AgentRole.DIPLOMACY:
+            return self.diplomacy
+        if role == AgentRole.MILITARY:
+            return self.military
+        if role == AgentRole.COORDINATOR:
+            return self.coordinator
+        return None
+
+    def setup_errors(self) -> list[str]:
+        """Return visible configuration diagnostics without blocking startup."""
+        errors: list[str] = []
+        for role in (
+            AgentRole.SUPREME,
+            AgentRole.ECONOMY,
+            AgentRole.DIPLOMACY,
+            AgentRole.MILITARY,
+            AgentRole.COORDINATOR,
+        ):
+            role_config = self.role(role)
+            if role_config is None:
+                errors.append(f"model_not_configured:{role.value}")
+            elif not role_config.endpoint.enabled:
+                errors.append(f"model_endpoint_disabled:{role.value}")
+            elif not role_config.endpoint.supports_tools:
+                errors.append(f"model_endpoint_lacks_tool_loop:{role.value}")
+            elif role_config.endpoint.provider not in {
+                "chat_completions_compatible",
+                "anthropic_messages_compatible",
+            }:
+                errors.append(f"model_endpoint_lacks_tool_protocol:{role.value}")
+        if len(self.experts) != 3:
+            errors.append(
+                "hima_experts_not_configured:"
+                f"need_3_got_{len(self.experts)}"
+            )
+        for expert in self.experts:
+            if not expert.endpoint.enabled:
+                errors.append(
+                    f"expert_endpoint_disabled:{expert.expert_id}"
+                )
+            elif not expert.endpoint.supports_tools:
+                errors.append(
+                    f"expert_endpoint_lacks_tool_loop:{expert.expert_id}"
+                )
+        return errors
+
+
+class EmpireObservation(StrictModel):
+    """A caller-supplied view that is already filtered for one empire."""
+
+    schema_version: Literal["iag.harness.observation.v1"] = (
+        "iag.harness.observation.v1"
+    )
+    session_id: str = Field(min_length=1, max_length=128)
+    country_id: str = Field(min_length=1, max_length=128)
+    world_id: str = Field(default="default", min_length=1, max_length=160)
+    session_epoch: str = Field(default="stable", max_length=160)
+    rules_revision: str = Field(default="vanilla", max_length=160)
+    source_revision: int = Field(default=0, ge=0)
+    timeline: str = Field(default="default", max_length=160)
+    snapshot_id: str = Field(default="", max_length=240)
+    game_date: str = Field(min_length=8, max_length=32)
+    state: dict[str, Any] = Field(default_factory=dict)
+    domains: dict[str, Any] = Field(default_factory=dict)
+    visibility: Any = Field(default_factory=dict)
+    errors: list[Any] = Field(default_factory=list)
+
+
+class ToolDefinition(StrictModel):
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=4_000)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    domain: str = Field(default="general", max_length=80)
+    application_id: str | None = Field(default=None, max_length=96)
+    tags: list[str] = Field(default_factory=list)
+    read_only: bool = True
+
+    def schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters or {"type": "object", "properties": {}},
+            },
+        }
+
+
+class ToolProvider(Protocol):
+    def catalog(
+        self,
+        *,
+        session_id: str,
+        country_id: str,
+    ) -> Sequence[ToolDefinition | Mapping[str, Any]]: ...
+
+    def invoke(
+        self,
+        *,
+        session_id: str,
+        country_id: str,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> Mapping[str, Any]: ...
+
+
+class SubmissionRequest(StrictModel):
+    """The callback boundary shared with the native Execution Broker."""
+
+    intent_id: str
+    idempotency_key: str
+    session_id: str
+    country_id: str
+    application_id: str
+    role: AgentRole
+    plan_id: str
+    node_id: str
+    action_type: str
+    target_id: str = ""
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    priority: int = Field(default=50, ge=0, le=100)
+
+
+class SubmissionReceipt(StrictModel):
+    accepted: bool
+    verified: bool = False
+    run_id: str | None = None
+    error: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class VerificationResult(StrictModel):
+    verified: bool = False
+    state: Literal["pending", "verified", "failed"] | None = None
+    error: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class HarnessEvent(StrictModel):
+    event_id: str = Field(min_length=1, max_length=160)
+    event_chain_id: str = Field(min_length=1, max_length=160)
+    kind: str = Field(min_length=1, max_length=120)
+    severity: Literal["low", "medium", "high", "critical"] = "medium"
+    requires_leader: bool = False
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class HarnessAction(StrictModel):
+    action_type: str = Field(min_length=1, max_length=160)
+    target_id: str = Field(default="", max_length=160)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    priority: int = Field(default=50, ge=0, le=100)
+    application_id: str | None = Field(default=None, max_length=96)
+
+
+class PlanTask(StrictModel):
+    node_id: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=240)
+    objective: str = Field(default="", max_length=2_000)
+    action: HarnessAction
+    due: str | None = None
+    depends_on: list[str] = Field(default_factory=list, max_length=32)
+    state: PlanNodeState = PlanNodeState.PLANNED
+    accepted_at: str | None = None
+    verified_at: str | None = None
+    failure: str | None = None
+
+
+class StructuredPlan(StrictModel):
+    plan_id: str = Field(min_length=1, max_length=160)
+    title: str = Field(min_length=1, max_length=240)
+    objective: str = Field(min_length=1, max_length=4_000)
+    revision: int = Field(default=1, ge=1)
+    role: AgentRole
+    tasks: list[PlanTask] = Field(min_length=1, max_length=256)
+    strategy_summary: str = Field(default="", max_length=8_000)
+
+    @model_validator(mode="after")
+    def validate_task_graph(self) -> StructuredPlan:
+        ids = [task.node_id for task in self.tasks]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Plan task node_id values must be unique.")
+        known = set(ids)
+        for task in self.tasks:
+            if task.node_id in task.depends_on:
+                raise ValueError("A plan task cannot depend on itself.")
+            missing = set(task.depends_on) - known
+            if missing:
+                raise ValueError(f"Unknown task dependencies: {sorted(missing)}")
+        return self
+
+
+class Correction(StrictModel):
+    correction_id: str
+    session_id: str
+    country_id: str
+    role: AgentRole
+    plan_id: str
+    node_id: str
+    observed: str
+    expected: str
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+    status: Literal["pending", "consumed"] = "pending"
+
+
+class TickResult(StrictModel):
+    session_id: str
+    country_id: str
+    game_date: str
+    submitted: list[dict[str, Any]] = Field(default_factory=list)
+    verified: list[dict[str, Any]] = Field(default_factory=list)
+    corrections: list[dict[str, Any]] = Field(default_factory=list)
+    deferred: list[dict[str, Any]] = Field(default_factory=list)
+    planned_roles: list[AgentRole] = Field(default_factory=list)
+    role_responses: list[dict[str, Any]] = Field(default_factory=list)
+    model_calls: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+APPLICATION_BY_ROLE: dict[AgentRole, str] = {
+    AgentRole.ECONOMY: "economy_governance",
+    AgentRole.MILITARY: "fleet_operations",
+    AgentRole.RESEARCH: "research_strategy",
+    AgentRole.SUPREME: "etc",
+    AgentRole.DIPLOMACY: "etc",
+    AgentRole.COORDINATOR: "etc",
+}

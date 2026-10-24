@@ -31,9 +31,9 @@ class GapLedgerTests(unittest.TestCase):
         self.assertEqual(value['funnel']['primary_gaps']['state_waiting'], 1)
         self.assertEqual(CapabilityGapLedger(self.path, self.sdk).snapshot(), value)
 
-    def test_daily_code_gaps_wait_and_only_relevant_source_reopens(self):
+    def test_coarse_complete_inputs_reopen_all_types_without_unproved_narrowing(self):
         self.ledger.refresh(assessments={'waiting': {'status': 'rule_not_satisfied'}})
-        versions = {'object:CFleet': 'fleet-v1', 'object:CLeader': 'leader-v1', 'transport': 'v17'}
+        versions = {'complete': True, 'complete_identity': 'all-paths-and-native-content-v1'}
         for name in self.ledger.commands:
             self.assertTrue(self.ledger.decision(name, versions=versions, state='day-n')[0])
             self.ledger.evaluated(name, versions=versions, state='day-n')
@@ -42,10 +42,43 @@ class GapLedgerTests(unittest.TestCase):
             self.assertFalse(reopened.decision(name, versions=versions, state='day-n+1')[0])
         self.assertEqual(reopened.decision('waiting', versions=versions, state='day-n+1'),
                          (True, 'native_state_changed'))
-        changed = {**versions, 'object:CFleet': 'fleet-v2'}
+        changed = {**versions, 'complete_identity': 'including-helper-change-v2'}
         self.assertTrue(reopened.decision('fleet_a', versions=changed, state='day-n+1')[0])
         self.assertTrue(reopened.decision('fleet_b', versions=changed, state='day-n+1')[0])
-        self.assertFalse(reopened.decision('leader', versions=changed, state='day-n+1')[0])
+        self.assertTrue(reopened.decision('leader', versions=changed, state='day-n+1')[0])
+        self.assertTrue(reopened.decision('leader', versions={'complete': False}, state='day-n+1')[0])
+
+    def test_immutable_watch_ingestion_labels_observed_roots_and_deduplicates(self):
+        import json
+        source = Path(self.temp.name)/'evaluated.json'
+        source.write_text(json.dumps({'assessments': [
+            {'command_name': 'leader', 'status': 'resolver_gap', 'reason': 'actual_source_missing:CLeader'},
+            {'command_name': 'waiting', 'status': 'rule_not_satisfied', 'reason': 'native_predicate_false'}]}))
+        self.assertEqual(self.ledger.ingest(source), 2)
+        self.ledger.ingest(source)
+        value = self.ledger.refresh()
+        self.assertEqual(value['funnel']['assessment_basis'], {'prior': 2, 'observed': 2})
+        with self.ledger._db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM source_observations').fetchone()[0], 2)
+        leader = next(r for r in value['commands'] if r['command_name'] == 'leader')
+        self.assertEqual(leader['gap_root'], 'actual_source_missing')
+        self.assertEqual(leader['observation_source']['source'], str(source))
+
+    def test_source_identity_includes_helpers_planner_native_and_content(self):
+        from iag.stellaris.execution.capability_gaps import dependency_versions
+        root = Path(self.temp.name)/'source'
+        helper = root/'services/stellaris_native_runtime/tools/script_candidates/helper.py'
+        helper.parent.mkdir(parents=True)
+        helper.write_text('VALUE = 1\n')
+        args = dict(source_root=root, runtime_sha256='runtime', probe_sha256='probe',
+                    rule_knowledge_identity='rules', loaded_content_identity='content')
+        first = dependency_versions(self.sdk, {}, **args)
+        self.assertTrue(first['complete'])
+        helper.write_text('VALUE = 2\n')
+        self.assertNotEqual(first, dependency_versions(self.sdk, {}, **args))
+        for key in ('runtime_sha256', 'probe_sha256', 'rule_knowledge_identity', 'loaded_content_identity'):
+            changed = dependency_versions(self.sdk, {}, **{**args, key: 'different'})
+            self.assertNotEqual(changed, dependency_versions(self.sdk, {}, **args))
 
     def test_independent_native_true_never_becomes_executable(self):
         row = self.ledger.refresh(assessments={'fleet_a': {'status': 'native_valid'}})['commands'][0]

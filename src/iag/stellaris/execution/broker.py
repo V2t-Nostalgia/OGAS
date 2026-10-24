@@ -595,8 +595,9 @@ class NativeRuntimeBackend:
 
     @staticmethod
     def _normalize(response: Any) -> BackendExecutionResult:
+        phase = getattr(response, 'evidence', {}).get('capability_phase')
         if response.outcome == NativeRuntimeOutcome.CONFIRMED:
-            status: ExecutionStatus = "confirmed_by_packet"
+            status: ExecutionStatus = "execution_observed" if phase == 'execution_observed' else "confirmed_by_packet"
             error = None
         elif response.outcome == NativeRuntimeOutcome.PENDING:
             status = "provisional_pending_save"
@@ -619,6 +620,11 @@ class NativeRuntimeBackend:
             status=status,
             evidence={
                 "native_runtime_result": response.model_dump(mode="json"),
+                "outcome_tier": (
+                    'dispatched' if phase == 'execution_observed' else
+                    'effect_verified' if response.outcome == NativeRuntimeOutcome.CONFIRMED else
+                    'rejected_before_post' if status == 'rejected' else
+                    'accepted_unverified' if phase == 'accepted_unverified' else 'indeterminate'),
                 "confirmation_kind": ('native_execution_dispatch'
                     if getattr(response, 'evidence', {}).get('capability_phase') == 'execution_observed'
                     else 'native_runtime_postcondition'),
@@ -793,6 +799,7 @@ class ExecutionBroker:
             action_intent_id=action.action_intent_id,
             status=status,
             run_id=action.request_id,
+            outcome_tier=detail.get('backend_evidence', {}).get('outcome_tier') or detail.get('outcome_tier'),
             evidence=detail,
             summary_zh=error or "",
         )
@@ -817,7 +824,9 @@ class ExecutionBroker:
         except KeyError as error:
             raise ExecutionBrokerError(str(error)) from error
         try:
-            spec.validate_target(action.target)
+            # Generated schemas are reconstructed after restart; validate their
+            # exact values against the current schema, not Python class identity.
+            spec.validate_target(action.target.model_dump(mode='python'))
         except (TypeError, ValueError) as error:
             raise ExecutionBrokerError(
                 f"Invalid target for {action.action_type}.v{action.action_version}: "
@@ -884,11 +893,7 @@ class ExecutionBroker:
                 except ValueError as error:
                     raise IdempotencyConflict(str(error)) from error
                 if found:
-                    if saved is not None:
-                        return ExecutionResult.model_validate_json(json.dumps(saved))
-                    return self._result(action, 'provisional_pending_save',
-                        error='Existing durable Broker reservation; reconcile without replay',
-                        evidence={'execution_outcome': 'indeterminate', 'automatic_retry_permitted': False})
+                    return self._native_receipt(action, store, saved)
             if action.request_id in _COMPLETED_SEQUENCES:
                 raise IdempotencyConflict(
                     f"request_id {action.request_id!r} was already used by an "
@@ -906,12 +911,15 @@ class ExecutionBroker:
             try:
                 _specification, backend = self._validate(action)
             except Exception as error:  # noqa: BLE001 - rejected pre-dispatch
-                result = self._result(action, "rejected", error=str(error))
+                result = self._result(action, "rejected", error=str(error),
+                    evidence={'outcome_tier': 'rejected_before_post'})
             else:
                 durable = getattr(backend, 'durable_store', None)
                 if durable is not None:
                     try:
-                        reserved = durable.reserve_broker(action.request_id, fingerprint)
+                        tool = backend.manifest().get(action.action_type, action.action_version)
+                        reserved = durable.reserve_broker(action.request_id, fingerprint,
+                            candidate_id=action.candidate.candidate_id, source=tool.source)
                     except ValueError as error:
                         raise IdempotencyConflict(str(error)) from error
                     if not reserved:
@@ -935,11 +943,46 @@ class ExecutionBroker:
                     )
                 if durable is not None:
                     durable.finish_broker(action.request_id, fingerprint, result.model_dump(mode='json'))
+                    # The saved Broker result is a dispatch-time snapshot only.
+                    result = self._native_receipt(action, durable, result.model_dump(mode='json'))
             _COMPLETED_REQUESTS[action.request_id] = (fingerprint, result)
             _COMPLETED_REQUESTS.move_to_end(action.request_id)
             while len(_COMPLETED_REQUESTS) > _IDEMPOTENCY_LIMIT:
                 _COMPLETED_REQUESTS.popitem(last=False)
             return result
+
+    def _native_receipt(self, action, store, snapshot):
+        """Read Store truth only: never enter a backend, validate, pause or Post."""
+        receipt = store.native_request_receipt(action.request_id)
+        if receipt is None:
+            return self._result(action, 'rejected', error='not_submitted',
+                evidence={'outcome_tier': 'rejected_before_post', 'reason': 'not_submitted',
+                          'automatic_retry_permitted': False})
+        phase, response = receipt['phase'], receipt['response']
+        if phase == 'direct_native_or_legacy_snapshot' and snapshot:
+            # Direct compiled Actions do not enter the recovered Provider's
+            # reserve-before-Post lane. Their legacy result is a snapshot, not
+            # proof that an absent recovered-request row means no Post.
+            result = ExecutionResult.model_validate(snapshot)
+            if result.outcome_tier is None:
+                phase = result.evidence.get('backend_evidence', {}).get('capability_phase')
+                tier = ('dispatched' if phase == 'execution_observed' else
+                        'effect_verified' if result.status in {'confirmed_by_packet', 'confirmed_by_save'} else
+                        'rejected_before_post' if result.status == 'rejected' else 'indeterminate')
+                result = result.model_copy(update={'outcome_tier': tier,
+                    'status': 'execution_observed' if tier == 'dispatched' else result.status})
+            return result
+        if response is None:
+            return self._result(action, 'provisional_pending_save',
+                evidence={'outcome_tier': 'indeterminate', 'capability_phase': phase,
+                          'automatic_retry_permitted': False})
+        normalized = NativeRuntimeBackend._normalize(response)
+        result = self._result(action, normalized.status, error=normalized.error,
+            evidence={'backend_id': BackendId.NATIVE_RUNTIME.value,
+                      'backend_evidence': normalized.evidence, 'receipt_source': 'native_request_row'})
+        if snapshot and snapshot.get('created_at'):
+            result = result.model_copy(update={'created_at': ExecutionResult.model_validate(snapshot).created_at})
+        return result
 
     def execute_sequence(
         self,

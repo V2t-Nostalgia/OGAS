@@ -27,7 +27,7 @@ def current_targets(world, sdk, prototype, actor, *, caller_values=None, offset=
     fields = {f['name']: f for f in command.get('population_fields', command['fields'])}
     binding_by_field = {b.field: b for b in prototype.bindings}
     sources, domains = {}, {}
-    cache = {}
+    cache, truncated = {}, {}
 
     def owned(kind):
         if kind in cache:
@@ -42,9 +42,12 @@ def current_targets(world, sdk, prototype, actor, *, caller_values=None, offset=
                     and not world.fleet_template_state(ref)['marked_for_removal']]
         elif kind == 'CCountry':
             refs = world.references(kind, limit=128)
+            truncated[kind] = len(refs) == 128
         elif kind in OBJECT_COUNTRY_QUERY_TYPES | REFERENCE_ROLE_QUERY_TYPES:
             refs = []
-            for ref in world.references(kind, limit=256):
+            raw = world.references(kind, limit=256)
+            truncated[kind] = len(raw) == 256
+            for ref in raw:
                 try:
                     if kind in REFERENCE_ROLE_QUERY_TYPES:
                         world.reference_role(kind, ref, actor)
@@ -55,6 +58,7 @@ def current_targets(world, sdk, prototype, actor, *, caller_values=None, offset=
                 refs.append(ref)
         elif kind == 'CGalacticObject':
             refs = world.references(kind, limit=128)
+            truncated[kind] = len(refs) == 128
         else:
             raise InstanceSourceGap('reference_query_missing:' + kind)
         cache[kind] = tuple(refs)
@@ -112,8 +116,12 @@ def current_targets(world, sdk, prototype, actor, *, caller_values=None, offset=
         total *= len(values)
     if offset > total:
         raise ValueError('Instance cursor exceeds current domain')
-    tuples = list(islice(product(*(domains[name] for name in names)), offset, offset + budget))
-    return {'targets': [dict(zip(names, values)) for values in tuples], 'parameter_sources': sources,
+    # Fastest-varying leading input spreads the first page across actors/targets.
+    order = tuple(reversed(names))
+    tuples = list(islice(product(*(domains[name] for name in order)), offset, offset + budget))
+    return {'targets': [dict(zip(order, values)) for values in tuples], 'parameter_sources': sources,
             'domain_sizes': {name: len(values) for name, values in domains.items()},
+            'domain_truncated': {name: truncated.get(binding_by_field[prototype.parameter_fields[name]].reference_type, False)
+                                 for name in names},
             'offset': offset, 'next_offset': offset + len(tuples) if offset + len(tuples) < total else None,
             'total_combinations': total}
