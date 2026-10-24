@@ -79,6 +79,42 @@ class NativeRuntimeClientTests(unittest.TestCase):
                 with self.assertRaises(NativeRuntimeError):
                     client.inspect_serialized_command(**args)
 
+    def test_qualified_affordance_uses_existing_reader_lane_and_exact_context(self):
+        response, payload, args = self.body_probe_fixture()
+        catalog = args["catalog"].model_copy(update={"probe_revision":17,
+            "qualified_affordance_families":("economy_can_buy",)})
+        observation = dict(status="observed",called=True,family="economy_can_buy",predicate_rva=0x24EDB00,
+            country_id=9,subject_key_hex="656e65726779",result=False,native_reason_utf8_hex="6e6f",
+            predicate_ns=80,actor_field_offset=52,subject_field_offset=40,
+            source="current_reader_fields_and_typed_databases",submitted=False)
+        payload = payload | {"affordance_observation":observation,"reader_validate_ns":200}
+        client = NativeRuntimeClient(Path("unused.sock"))
+        with patch.object(client,"_request",return_value=response.model_copy(update={"target_echo":json.dumps(payload)})) as call:
+            result = client.inspect_serialized_command(**(args | {"catalog":catalog,"affordance_family":"economy_can_buy"}))
+        self.assertEqual(call.call_args.kwargs["target_fields"][-1],"economy_can_buy")
+        self.assertEqual(call.call_args.kwargs["action"],"inspect_serialized_command")
+        self.assertFalse(result.affordance_observation.result)
+        self.assertTrue(result.native_is_valid)
+        self.assertFalse(result.submitted)
+        for change in ({"country_id":10},{"family":"tradition_is_possible"},{"called":False},{"submitted":True}):
+            changed = payload | {"affordance_observation":observation | change}
+            with self.subTest(change=change), patch.object(client,"_request",return_value=response.model_copy(update={"target_echo":json.dumps(changed)})):
+                with self.assertRaises(NativeRuntimeError):
+                    client.inspect_serialized_command(**(args | {"catalog":catalog,"affordance_family":"economy_can_buy"}))
+
+    def test_qualified_affordance_cannot_invoke_unmapped_or_unchecked_family(self):
+        _, _, args = self.body_probe_fixture()
+        client = NativeRuntimeClient(Path("unused.sock"))
+        mapped = args["catalog"].model_copy(update={"probe_revision":17,"qualified_affordance_families":("economy_can_buy",)})
+        for changes in ({"affordance_family":"economy_can_buy"},
+                        {"affordance_family":"unknown","catalog":mapped},
+                        {"affordance_family":"economy_can_buy","catalog":mapped,"check_validity":False},
+                        {"affordance_family":"tradition_is_possible","catalog":mapped}):
+            with self.subTest(changes=changes), patch.object(client,"_request") as call:
+                with self.assertRaises(NativeRuntimeError):
+                    client.inspect_serialized_command(**(args | changes))
+                call.assert_not_called()
+
     def test_serialization_roundtrip_is_not_effect_or_submission_evidence(self) -> None:
         from pydantic import ValidationError
         from iag.stellaris.execution.native_runtime import NativeSerializationComparison

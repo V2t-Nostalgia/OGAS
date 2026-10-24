@@ -14,6 +14,7 @@
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/sdk_probe.h"
 #include "iag_native_runtime/serialization_probe.h"
+#include "iag_native_runtime/affordance_probe.h"
 
 namespace {
 using namespace iag::native_runtime;
@@ -251,6 +252,25 @@ int main(int argc, char** argv) {
     return 0;
   }
   bool ok = true;
+  {
+    RecoveredField fields[] = {
+        {"actor","ref","CCountry",28U,4U,true},
+        {"definition","definition_pointer","",32U,8U,true,"CTraditionType"}};
+    RecoveredCommand metadata{};
+    metadata.class_name = "CCountryActivateTraditionCommand";
+    metadata.size = 40U;
+    metadata.fields = fields;
+    ok &= Expect(QualifiedAffordanceLayout(metadata,"tradition_is_possible"),"typed diagnostic family rejected");
+    ok &= Expect(!QualifiedAffordanceLayout(metadata,"economy_can_buy") &&
+        !IsQualifiedAffordanceFamily("arbitrary_native_call"),"diagnostic family broadened");
+    fields[1].native_type = "CString";
+    ok &= Expect(!QualifiedAffordanceLayout(metadata,"tradition_is_possible"),"definition ABI mismatch accepted");
+    fields[1].native_type = "CTraditionType";
+    fields[1].offset = 36U;
+    ok &= Expect(!QualifiedAffordanceLayout(metadata,"tradition_is_possible"),"out-of-bounds Reader field accepted");
+    fields[1] = fields[0];
+    ok &= Expect(!QualifiedAffordanceLayout(metadata,"tradition_is_possible"),"ambiguous Country field accepted");
+  }
   {
     BuildProfile p{};
     p.platform_id="linux-x86_64";p.build_id="121ecb516cbc5f1d39917fbcc36620534384e2c2";

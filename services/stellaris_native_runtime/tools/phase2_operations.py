@@ -146,6 +146,9 @@ def correlate_captured_submission(events, identity, command, platform, *, reques
         # an incomplete chain is a correlation gap. Do not downgrade it to a
         # weaker pointer-only inference.
         return without_dispatch, body_correlation
+    if any(e.get('phase') in {'serialized_body','reader_constructed'}
+           and e.get('serialized_source_command') == hex(identity) for e in events):
+        return without_dispatch, dict(metadata,capture_present=True,reason='independent_request_writer_proof_missing')
     building = command.get("class") == _BUILDING_COMMAND_CLASS
     key = building_payload_identity(entry, command, platform) if building else None
     if building and key is None:
@@ -259,7 +262,9 @@ class CaptureWindow:
                         if not line.endswith(b"\n"):
                             complete = False
                             continue
-                        if type_marker not in line:
+                        link_record = any(marker in line for marker in (
+                            b'"reader_constructed"',b'"update_clone"',b'"dispatch_pass_begin"'))
+                        if type_marker not in line and not link_record:
                             continue
                         try:
                             event = json.loads(line)
@@ -268,7 +273,7 @@ class CaptureWindow:
                             continue
                         if (event.get("world_identity") == self.world
                                 and self.started_ns <= event.get("monotonic_ns", 0) <= ended
-                                and event.get("command_type") == class_name
+                                and (event.get("command_type") == class_name or command is not None and link_record)
                                 and (command is not None or identity is None or event.get("command") == hex(identity))):
                             key = (event.get("sequence"), event.get("monotonic_ns"))
                             if key not in seen:

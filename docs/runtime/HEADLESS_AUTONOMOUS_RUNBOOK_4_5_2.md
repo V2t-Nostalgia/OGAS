@@ -756,3 +756,30 @@ the other292 gameplay types unknown, not safe. It changes no admission gate.
 The read-only singleton observation is attached to the original quarantined
 contract. Detailed English reports, immutable manifests, tests, first-failure
 receipts and reproduction scripts are in the three new shared stage deliveries.
+
+## OGAS-014 Handoff
+
+Follow the corrected Reader -> Update Clone -> first-dispatch identity chain,
+not the superseded Reader==Execute assumption above. Probe88 observes the Clone
+return at0x3d52427 and dispatcher IsValid return at0x3ca841f. Fixed body events
+remain3840 bytes. Require independent pre-Post/Creator member hashes, exact
+world/date/type/thread, unique links, no Creator/Clone address reuse within a
+link, and the first dispatcher pass within30 seconds. S==Execute is incidental.
+Eight new isolated Broker requests reached execution_observed; all221 old
+receipts, including25 accepted-unverified, remain unchanged. Never replay them.
+
+Runtime93/revision17 adds only two optional diagnostic families on the existing
+armed Reader lane. The static qualified tier is not a production tool registry.
+The two native matrices cover two current countries and32 tuples,128 actual
+predicate calls, no Post/Step and identical before/after gamestate/random state.
+Use the Reader's actual definition namespace: the tradition Reader's token0x41
+selects global0x572efe0, not the merged ascension/tradition pools. The first
+refused matrix and a separate cancelled Python-regex startup remain preserved.
+
+See `OGAS_014_CLONE_AND_AFFORDANCE_4_5_2.md` for exact binaries, source manifests,
+raw sequences, cost/contingency tables, native reasons and all evidence paths.
+Leaf predicate true did not imply Reader IsValid true. There is no new admission
+gate, widget/observer invocation or synthesized-body production GO. The broader
+OGAS-010/012 work and ordinary Application/Harness readiness are not complete.
+All temporary games, parents and Xvfb are stopped before this stage's handoff;
+do not describe these experiments as a continuing discovery deployment.

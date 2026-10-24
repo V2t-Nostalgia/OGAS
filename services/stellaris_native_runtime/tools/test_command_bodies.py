@@ -113,26 +113,38 @@ class BodyReaderCorrelationTests(unittest.TestCase):
         self.digest = member_scope(self.body)['sha256']
         common = {"schema":SCHEMA,"command_type":"CExampleCommand","vtable":"stellaris+0x1000",
                   "world_identity":91,"game_date":10,"thread_id":7,"command":"0x123"}
-        self.events = [dict(common,phase=phase,sequence=i,monotonic_ns=1000+i)
+        self.events = [dict(common,phase=phase,sequence=10*i,monotonic_ns=1000+10*i)
                        for i,phase in enumerate(("session_post","serialized_body","reader_constructed",
-                                                 "execute_sync","session_accepted"),1)]
+                                                 "session_accepted","update_clone","dispatch_pass_begin",
+                                                 "dispatcher_validated","execute_sync"),1)]
         for row in self.events[1:3]:
             row["serialized_source_command"] = "0x123"
         self.events[1].update(caller="stellaris+0x3d525c2",serialized_body_complete=True,
             serialized_body_size=len(self.body),serialized_body_token=1000,serialized_body_sdk_fingerprint="a"*64,
             serialized_body_hex=self.body.hex())
-        self.events[2]["command"] = self.events[3]["command"] = "0x456"
+        self.events[2]["command"] = "0x456"
+        self.events[4].update(command="0x789",clone_input="0x456",clone_output="0x789",
+                              dispatch_pass_id=13,caller="stellaris+0x3d52427")
+        self.events[5].update(command="0x0",command_type="",vtable="stellaris+0x0",
+                              dispatch_pass_id=13,caller="stellaris+0x3ca8300")
+        self.events[6].update(command="0x789",dispatch_pass_id=13,dispatcher_is_valid=True,caller="stellaris+0x3ca841f")
+        self.events[7].update(command="0x789",dispatch_pass_id=13,caller="stellaris+0x3ca891d")
         self.context = dict(submitted_identity=0x123,class_name="CExampleCommand",vtable=4096,
             token=1000,world_identity=91,game_date=10,submitted_write_member_sha256=self.digest,
             sdk_fingerprint="a"*64)
 
-    def test_independent_writer_digest_reader_allocation_and_unique_post_window(self):
+    def test_independent_digest_and_observed_reader_clone_first_dispatch_chain(self):
         events, proof = correlate_body_reader(self.events,**self.context)
-        self.assertEqual(len(events),5)
+        self.assertEqual(len(events),8)
         self.assertEqual(proof["kind"],"body_reader_identity")
         self.assertEqual(proof["body_sha256"],hashlib.sha256(self.body).hexdigest())
         self.assertEqual(proof["submitted_write_member_sha256"],self.digest)
         self.assertEqual(proof["creator_return_allocation"],"0x456")
+        self.assertEqual(proof["clone_input_allocation"],"0x456")
+        self.assertEqual(proof["clone_output_allocation"],"0x789")
+        self.assertEqual(proof["execution_allocation"],"0x789")
+        self.assertEqual(proof["dispatch_pass_id"],13)
+        self.assertTrue(proof["dispatcher_is_valid"])
         self.assertNotEqual(proof["submitted_allocation"],proof["execution_allocation"])
 
     def test_missing_request_digest_never_self_attests_from_creator_capture(self):
@@ -150,30 +162,69 @@ class BodyReaderCorrelationTests(unittest.TestCase):
                 (1,"serialized_source_command","0x124"),(1,"serialized_body_token",24),
                 (1,"serialized_body_hex","170003"),(2,"world_identity",92),
                 (2,"thread_id",8),(2,"game_date",11),(2,"vtable","stellaris+0x2000"),
-                (3,"command","0x457"),(3,"monotonic_ns",40_000_000_000),
-                (3,"sequence",6),(4,"phase","session_rejected")):
+                (7,"command","0x457"),(7,"monotonic_ns",40_000_000_000),
+                (7,"sequence",25),(3,"phase","session_rejected"),
+                (4,"clone_input","0x888"),(4,"clone_output","0x888"),
+                (4,"world_identity",92),(4,"caller","other"),(4,"sequence",25),
+                (5,"dispatch_pass_id",14),(5,"thread_id",8),
+                (5,"dispatch_pass_id",True),(7,"dispatch_pass_id",True),
+                (7,"dispatch_pass_id",14),(7,"game_date",11)):
             rows = copy.deepcopy(self.events)
             rows[index][key] = value
             selected, proof = correlate_body_reader(rows,**self.context)
             self.assertFalse(selected,(index,key,value,proof))
-        for index in range(5):
+        for index in (0,1,2,3,4,5,7):
             selected, _ = correlate_body_reader(self.events+[dict(self.events[index])],**self.context)
             self.assertFalse(selected,index)
 
-    def test_observed_original_allocation_after_acceptance_is_diagnostic_not_an_upgrade(self):
+    def test_submitted_pointer_reuse_without_clone_chain_is_never_evidence(self):
         rows = copy.deepcopy(self.events)
-        rows[3].update(command="0x123", sequence=5, monotonic_ns=1005)
-        rows[4].update(sequence=4, monotonic_ns=1004)
+        rows.pop(4)
+        rows[-1]["command"] = "0x123"
         selected, proof = correlate_body_reader(rows, **self.context)
         self.assertFalse(selected)
-        self.assertEqual(proof["reason"], "reader_execution_allocation_mismatch")
-        self.assertEqual(proof["expected_reader_allocation"], "0x456")
-        self.assertTrue(proof["observed_dispatches"][0]["after_session_accepted"])
-        self.assertEqual(proof["observed_dispatches"][0]["allocation"], "0x123")
-        rows[3]["command"] = "0x456"
+        self.assertEqual(proof["reason"], "reader_clone_not_unique")
+        rows[-1]["command"] = "0x456"
         selected, proof = correlate_body_reader(rows, **self.context)
         self.assertFalse(selected)
-        self.assertEqual(proof["reason"], "reader_execution_outside_required_order")
+
+    def test_native_clone_can_incidentally_reuse_submitted_slot_but_not_a_link_identity(self):
+        rows = copy.deepcopy(self.events)
+        for index in (4,6,7):
+            rows[index]['command'] = '0x123'
+        rows[4]['clone_output'] = '0x123'
+        selected, proof = correlate_body_reader(rows, **self.context)
+        self.assertTrue(selected)
+        self.assertEqual(proof['submitted_allocation'],proof['execution_allocation'])
+        for phase,field,allocation,sequence in (("reader_constructed","command","0x456",35),
+                                               ("update_clone","clone_output","0x789",65)):
+            other = dict(self.events[4],phase=phase,command_type="COther",vtable="stellaris+0x2000",
+                         sequence=sequence,monotonic_ns=1000+sequence,**{field:allocation})
+            selected, proof = correlate_body_reader([*self.events,other], **self.context)
+            self.assertFalse(selected,proof)
+            self.assertIn('identity_reused',proof['reason'])
+
+    def test_multiple_dummyserver_chains_or_later_dispatch_pass_remain_ambiguous(self):
+        second = dict(self.events[4],sequence=55,monotonic_ns=1055,command="0x888",clone_output="0x888")
+        selected, proof = correlate_body_reader([*self.events,second],**self.context)
+        self.assertFalse(selected)
+        self.assertEqual(proof['matching_clones'],2)
+        rows = copy.deepcopy(self.events)
+        rows[-1]['dispatch_pass_id'] = 14
+        selected, proof = correlate_body_reader(rows,**self.context)
+        self.assertFalse(selected)
+        self.assertEqual(proof['reason'],'execution_not_in_first_dispatch_pass')
+
+    def test_dispatcher_validity_is_an_optional_diagnostic_not_an_admission_gate(self):
+        rows = copy.deepcopy(self.events)
+        rows[6]['dispatcher_is_valid'] = False
+        selected, proof = correlate_body_reader(rows,**self.context)
+        self.assertTrue(selected)
+        self.assertFalse(proof['dispatcher_is_valid'])
+        rows.pop(6)
+        selected, proof = correlate_body_reader(rows,**self.context)
+        self.assertTrue(selected)
+        self.assertIsNone(proof['dispatcher_is_valid'])
 
 
 if __name__ == "__main__":

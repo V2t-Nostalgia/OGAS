@@ -16,6 +16,8 @@ bool Check(bool condition, const char* message) {
   if (!condition) std::cerr << message << '\n';
   return condition;
 }
+std::uint64_t g_fixture_pass = 0;
+void ProcessFixture(void*) { g_fixture_pass = g_active_sync_pass; }
 }
 
 int main() {
@@ -115,6 +117,72 @@ int main() {
   RestoreHook(&g_create_command_bytes_patch);
   ok &= Check(iag_stellaris_command_probe_original_creator(reinterpret_cast<void*>(creator_entry),kExpectedBuildId) == nullptr,
       "retired creator hook supplied a trampoline");
+  // Exercise the actual relay machine code on owned fake instructions. No
+  // native Clone/IsValid/Execute is replaced or called by this fixture.
+  std::array<unsigned char,64> reader{}, clone{};
+  std::memcpy(reader.data(),&vptr,sizeof(vptr));
+  std::memcpy(clone.data(),&vptr,sizeof(vptr));
+  const std::uint32_t serial = 71;
+  std::memcpy(reader.data()+0x18,&serial,sizeof(serial));
+  const auto write_fixture = [&](std::uintptr_t address, std::span<const unsigned char> bytes) {
+    const auto page = address & ~(g_fixture_page-1U);
+    if (::mprotect(reinterpret_cast<void*>(page),g_fixture_page,PROT_READ|PROT_WRITE|PROT_EXEC) != 0) return false;
+    std::memcpy(reinterpret_cast<void*>(address),bytes.data(),bytes.size());
+    return true;
+  };
+  const auto jump_fixture = [&](std::uintptr_t from,std::uintptr_t to) {
+    std::array<unsigned char,5> bytes{0xe9};
+    const auto displacement = static_cast<std::int32_t>(to-from-5U);
+    std::memcpy(bytes.data()+1U,&displacement,sizeof(displacement));
+    return write_fixture(from,bytes);
+  };
+  const auto clone_site = g_module_base+kUpdateCloneReturnOffset;
+  const auto clone_entry = clone_site-32U;
+  constexpr std::array<unsigned char,11> clone_setup{0x53,0x48,0x83,0xec,0x10,0x48,0x89,0xfb,0x48,0x89,0xf0};
+  constexpr std::array<unsigned char,9> clone_tail{0x89,0x48,0x18,0x48,0x83,0xc4,0x10,0x5b,0xc3};
+  constexpr std::array<unsigned char,6> clone_args{0x48,0x89,0xdf,0x48,0x89,0xc6};
+  ok &= Check(write_fixture(clone_entry,clone_setup) && jump_fixture(clone_entry+clone_setup.size(),clone_site) &&
+      write_fixture(clone_site,kUpdateCloneReturnPrefix) && write_fixture(clone_site+8U,clone_tail),"clone fixture write failed");
+  ok &= Check(PrepareExecuteHook(&g_update_clone_patch,clone_site,8U) &&
+      ApplyObservationRelay(&g_update_clone_patch,reinterpret_cast<const void*>(&CaptureUpdateCloneBridge),clone_args),
+      "clone observation relay install failed");
+  const auto result_clone = reinterpret_cast<void* (*)(void*,void*)>(clone_entry)(reader.data(),clone.data());
+  ProbeEvent clone_event;
+  ok &= Check(::read(pipe[0],&clone_event,sizeof(clone_event)) == static_cast<ssize_t>(sizeof(clone_event)),"clone record missing");
+  std::uint32_t copied_serial = 0;
+  std::memcpy(&copied_serial,clone.data()+0x18,sizeof(copied_serial));
+  ok &= Check(result_clone == clone.data() && copied_serial == serial && clone_event.phase == Phase::kUpdateClone &&
+      clone_event.serialized_source_command == reinterpret_cast<std::uintptr_t>(reader.data()) &&
+      clone_event.command == reinterpret_cast<std::uintptr_t>(clone.data()),"clone relay changed return/input or displaced instructions");
+  ok &= Check(SerializeEvent(clone_event,0U).find("\"clone_input\"") != std::string::npos,"clone link not serialized");
+  RestoreHook(&g_update_clone_patch);
+  g_original_process_sync = &ProcessFixture;
+  ProcessSyncHook(nullptr);
+  ProbeEvent pass_event;
+  ok &= Check(::read(pipe[0],&pass_event,sizeof(pass_event)) == static_cast<ssize_t>(sizeof(pass_event)) &&
+      pass_event.phase == Phase::kDispatchPassBegin && g_fixture_pass == 1U && g_active_sync_pass == 0U &&
+      pass_event.serialized_body_size == clone_event.serialized_body_size,"first dispatcher pass not witnessed");
+  const auto valid_site = g_module_base+kDispatcherValidReturnOffset;
+  const auto valid_entry = valid_site-32U;
+  constexpr std::array<unsigned char,7> valid_setup{0x41,0x54,0x49,0x89,0xfc,0x89,0xf0};
+  constexpr std::array<unsigned char,3> valid_tail{0x41,0x5c,0xc3};
+  constexpr std::array<unsigned char,6> valid_args{0x4c,0x89,0xe7,0x0f,0xb6,0xf0};
+  ok &= Check(write_fixture(valid_entry,valid_setup) && jump_fixture(valid_entry+valid_setup.size(),valid_site) &&
+      write_fixture(valid_site,kDispatcherValidReturnPrefix) && write_fixture(valid_site+8U,valid_tail) &&
+      write_fixture(g_module_base+0x3ca84b0,valid_tail),"validity fixture write failed");
+  ok &= Check(PrepareExecuteHook(&g_dispatcher_valid_patch,valid_site,8U) &&
+      ApplyObservationRelay(&g_dispatcher_valid_patch,reinterpret_cast<const void*>(&CaptureDispatcherValidityBridge),valid_args,
+          g_module_base+0x3ca84b0),"validity observation relay install failed");
+  g_active_sync_pass = 1U;
+  for (unsigned int valid : {0U,1U}) {
+    const auto returned = reinterpret_cast<unsigned int (*)(void*,unsigned int)>(valid_entry)(clone.data(),valid);
+    ProbeEvent validity;
+    ok &= Check(::read(pipe[0],&validity,sizeof(validity)) == static_cast<ssize_t>(sizeof(validity)) && returned == valid &&
+        validity.phase == Phase::kDispatcherValid && validity.serialized_body_copied == valid &&
+        validity.serialized_body_size == 1U,"native validity branch/result changed by observer");
+  }
+  g_active_sync_pass = 0U;
+  RestoreHook(&g_dispatcher_valid_patch);
   void* relay = AllocateRelayNear(g_module_base, g_fixture_page);
   ok &= Check(relay != MAP_FAILED, "PIE rel32 relay allocation failed");
   if (relay != MAP_FAILED) {

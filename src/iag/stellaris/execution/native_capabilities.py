@@ -1092,13 +1092,27 @@ class NativeCapabilityStore:
                 and correlation.get("body_sdk_fingerprint") == candidate.context.sdk_fingerprint
                 and correlation.get("world_identity") == candidate.context.world_identity
                 and correlation.get("class_name") == candidate.class_name
+                and correlation.get("chain_revision") == "reader_update_clone_first_dispatch.v1"
                 and correlation.get("creator_return_allocation")
-                == correlation.get("execution_allocation")
-                and isinstance(correlation.get("creator_return_allocation"), str)
-                and re.fullmatch(r"0x[1-9a-f][0-9a-f]*", correlation["creator_return_allocation"])
+                == correlation.get("clone_input_allocation")
+                and correlation.get("clone_output_allocation") == correlation.get("execution_allocation")
+                and all(isinstance(correlation.get(key), str) and re.fullmatch(r"0x[1-9a-f][0-9a-f]*", correlation[key])
+                        for key in ("creator_return_allocation","clone_output_allocation"))
+                and correlation.get("first_pass_after_clone") is True
+                and correlation.get("no_reuse_inside_links") is True
+                and type(correlation.get("dispatch_pass_id")) is int and correlation["dispatch_pass_id"] > 0
                 and type(correlation.get("post_window_ns")) is int
                 and 0 <= correlation["post_window_ns"] <= 30_000_000_000
             ):
+                return False
+            order = ("entry","body","reader","accepted","clone","pass_begin","execution")
+            sequences = [correlation.get(key+"_sequence") for key in order]
+            times = [correlation.get(key+"_monotonic_ns") for key in order]
+            if not (all(type(value) is int and value > 0 for value in sequences)
+                    and all(a < b for a,b in zip(sequences,sequences[1:]))
+                    and all(type(value) is int and value >= 0 for value in times)
+                    and all(a <= b for a,b in zip(times,times[1:]))
+                    and times[-1]-times[0] == correlation["post_window_ns"]):
                 return False
         if not (
             payload.get("post_invoked") is True

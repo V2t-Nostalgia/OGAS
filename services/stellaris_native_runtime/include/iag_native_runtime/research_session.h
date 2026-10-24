@@ -34,7 +34,8 @@ class ResearchSession final {
       std::uint32_t country, std::uint64_t world, std::uint64_t instance,
       std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
       std::string_view body_hex, bool check_validity, std::string_view provenance,
-      std::string_view provenance_sha256, const std::function<void(std::string_view)>& trace) const;
+      std::string_view provenance_sha256, const std::function<void(std::string_view)>& trace,
+      std::string_view affordance_family = {}) const;
   [[nodiscard]] bool ConstraintPermit(
       const GameApi& game, NativeCommandBuilder& builder,
       const RecoveredConstraintCandidate& candidate, std::uint32_t country,

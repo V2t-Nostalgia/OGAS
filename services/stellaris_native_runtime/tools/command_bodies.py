@@ -20,6 +20,7 @@ SCHEMA = "iag.stellaris.command_probe.v4"
 BODY_LIMIT = 2560
 _NATIVE_DUMMY_SERVER_CREATE_CALLER = "stellaris+0x3d525c2"
 _EVENT_SCHEMA = "iag.stellaris.command_probe.v4"
+CLONE_CHAIN = "reader_update_clone_first_dispatch.v1"
 
 
 def parse_body_record(event, header, sdk, *, world_identity):
@@ -61,14 +62,15 @@ def correlate_body_reader(
     sdk_fingerprint,
     max_window_ns=30_000_000_000,
 ):
-    """Correlate one submitted object through Writer, Reader and Execute.
+    """Correlate one submitted object through Writer, Reader, Clone and Execute.
 
     The request's Writer digest must be obtained independently of these capture
     events. Inferring both digests from the same Creator record proves nothing
     about the submitted request. This is never replay authorization. A successful
     result proves only that the native DummyServer Writer emitted the bounded
-    body, the native Reader returned one allocation from it, and that exact
-    allocation reached the pre-call Execute hook in the same Post window.
+    body, the Reader result became a native Update Clone, and that Clone reached
+    Execute in the first dispatcher pass after cloning. The overall bound is
+    30 seconds by default; submitted-pointer equality is never a link.
     """
     if (
         type(submitted_identity) is not int
@@ -246,59 +248,75 @@ def correlate_body_reader(
         )
     accepted_event = accepted[0]
 
-    executions = [
-        event
-        for event in events
-        if event.get("phase") == "execute_sync"
-        and _pointer(event.get("command")) == reader_allocation
-        and _ordered_event(
-            event,
-            class_name,
-            vtable,
-            world_identity,
-            game_date,
-            thread_id,
-        )
-        and reader["sequence"] < event["sequence"] < accepted_event["sequence"]
-        and reader["monotonic_ns"] <= event["monotonic_ns"] <= window_end_ns
-    ]
+    if not (entry["sequence"] < body["sequence"] < reader["sequence"] < accepted_event["sequence"]
+            and entry["monotonic_ns"] <= body["monotonic_ns"] <= reader["monotonic_ns"]
+            <= accepted_event["monotonic_ns"] <= window_end_ns):
+        return [], dict(metadata, reason="post_reader_acceptance_order_changed")
+
+    def in_context(event):
+        return (_ordered_event(event,class_name,vtable,world_identity,game_date,thread_id)
+                and entry["monotonic_ns"] <= event["monotonic_ns"] <= window_end_ns)
+
+    clones = [event for event in events if event.get("phase") == "update_clone" and in_context(event)
+              and event.get("caller") == "stellaris+0x3d52427"
+              and _pointer(event.get("clone_input")) == reader_allocation
+              and _pointer(event.get("clone_output")) == _pointer(event.get("command"))
+              and _pointer(event.get("clone_output")) is not None
+              and accepted_event["sequence"] < event["sequence"]
+              and accepted_event["monotonic_ns"] <= event["monotonic_ns"]]
+    if len(clones) != 1:
+        return [], dict(metadata,reason="reader_clone_not_unique",matching_clones=len(clones))
+    clone = clones[0]
+    clone_allocation = _pointer(clone["clone_output"])
+    pass_id = clone.get("dispatch_pass_id")
+    if type(pass_id) is not int or pass_id <= 0:
+        return [], dict(metadata,reason="clone_next_dispatch_pass_missing")
+
+    def reused(phase, field, allocation, first, last):
+        # Check all types, not just this Command. An address reused for another
+        # class is still reuse. Incomplete ordering cannot prove the absence.
+        return any(event.get("phase") == phase
+                   and _pointer(event.get(field)) == allocation
+                   and (type(event.get("sequence")) is not int
+                        or first < event["sequence"] < last) for event in events)
+
+    if reused("reader_constructed","command",reader_allocation,reader["sequence"],clone["sequence"]):
+        return [], dict(metadata,reason="reader_identity_reused_before_clone")
+    passes = [event for event in events if event.get("phase") == "dispatch_pass_begin"
+              and event.get("schema") == _EVENT_SCHEMA
+              and event.get("world_identity") == world_identity and event.get("game_date") == game_date
+              and event.get("thread_id") == thread_id and event.get("dispatch_pass_id") == pass_id
+              and type(event.get("dispatch_pass_id")) is int
+              and event.get("caller") == "stellaris+0x3ca8300"
+              and type(event.get("sequence")) is int and event["sequence"] > clone["sequence"]
+              and type(event.get("monotonic_ns")) is int
+              and clone["monotonic_ns"] <= event["monotonic_ns"] <= window_end_ns]
+    if len(passes) != 1:
+        return [], dict(metadata,reason="first_dispatch_pass_not_unique",matching_passes=len(passes))
+    dispatch_pass = passes[0]
+    executions = [event for event in events if event.get("phase") == "execute_sync" and in_context(event)
+                  and _pointer(event.get("command")) == clone_allocation
+                  and event.get("caller") == "stellaris+0x3ca891d"
+                  and dispatch_pass["sequence"] < event["sequence"]
+                  and dispatch_pass["monotonic_ns"] <= event["monotonic_ns"]]
     if len(executions) != 1:
-        observed = [event for event in events if event.get("phase") == "execute_sync"
-            and _ordered_event(event, class_name, vtable, world_identity, game_date, thread_id)
-            and reader["sequence"] < event["sequence"]
-            and reader["monotonic_ns"] <= event["monotonic_ns"] <= window_end_ns]
-        reason = "reader_execution_not_unique"
-        if observed and all(_pointer(event.get("command")) != reader_allocation for event in observed):
-            reason = "reader_execution_allocation_mismatch"
-        elif observed and not executions:
-            reason = "reader_execution_outside_required_order"
-        return [], dict(
-            metadata,
-            reason=reason,
-            matching_executions=len(executions),
-            expected_reader_allocation=hex(reader_allocation),
-            observed_dispatches=[{"allocation":event.get("command"),"sequence":event["sequence"],
-                "monotonic_ns":event["monotonic_ns"],
-                "after_session_accepted":event["sequence"] > accepted_event["sequence"]} for event in observed],
-        )
+        return [], dict(metadata,reason="clone_execution_not_unique",matching_executions=len(executions))
     execution = executions[0]
-    if not (
-        entry["sequence"]
-        < body["sequence"]
-        < reader["sequence"]
-        < execution["sequence"]
-        < accepted_event["sequence"]
-        and entry["monotonic_ns"]
-        <= body["monotonic_ns"]
-        <= reader["monotonic_ns"]
-        <= execution["monotonic_ns"]
-        <= accepted_event["monotonic_ns"]
-        <= window_end_ns
-    ):
-        return [], dict(metadata, reason="post_window_order_changed")
+    if type(execution.get("dispatch_pass_id")) is not int or execution.get("dispatch_pass_id") != pass_id:
+        return [], dict(metadata,reason="execution_not_in_first_dispatch_pass")
+    if reused("update_clone","clone_output",clone_allocation,clone["sequence"],execution["sequence"]):
+        return [], dict(metadata,reason="clone_identity_reused_before_execution")
+    validations = [event for event in events if event.get("phase") == "dispatcher_validated" and in_context(event)
+                   and _pointer(event.get("command")) == clone_allocation
+                   and event.get("dispatch_pass_id") == pass_id
+                   and event.get("caller") == "stellaris+0x3ca841f"
+                   and dispatch_pass["sequence"] < event["sequence"] < execution["sequence"]
+                   and dispatch_pass["monotonic_ns"] <= event["monotonic_ns"] <= execution["monotonic_ns"]
+                   and type(event.get("dispatcher_is_valid")) is bool]
 
     correlation = {
         "kind": "body_reader_identity",
+        "chain_revision": CLONE_CHAIN,
         "capture_present": True,
         "capture_provenance": "native_dummy_server_writer",
         "session_outcome": "accepted",
@@ -313,24 +331,35 @@ def correlate_body_reader(
         "class_name": class_name,
         "creator_return_allocation": hex(reader_allocation),
         "creator_return_vtable": reader["vtable"],
-        "execution_allocation": hex(reader_allocation),
+        "clone_input_allocation": hex(reader_allocation),
+        "clone_output_allocation": hex(clone_allocation),
+        "execution_allocation": hex(clone_allocation),
+        "dispatch_pass_id": pass_id,
+        "first_pass_after_clone": True,
+        "no_reuse_inside_links": True,
+        "dispatcher_is_valid": validations[0]["dispatcher_is_valid"] if len(validations) == 1 else None,
+        "dispatcher_validation_records": len(validations),
         "thread_id": thread_id,
         "world_identity": world_identity,
         "game_date": game_date,
         "entry_sequence": entry["sequence"],
         "body_sequence": body["sequence"],
         "reader_sequence": reader["sequence"],
+        "clone_sequence": clone["sequence"],
+        "pass_begin_sequence": dispatch_pass["sequence"],
         "execution_sequence": execution["sequence"],
         "accepted_sequence": accepted_event["sequence"],
         "entry_monotonic_ns": entry["monotonic_ns"],
         "body_monotonic_ns": body["monotonic_ns"],
         "reader_monotonic_ns": reader["monotonic_ns"],
+        "clone_monotonic_ns": clone["monotonic_ns"],
+        "pass_begin_monotonic_ns": dispatch_pass["monotonic_ns"],
         "execution_monotonic_ns": execution["monotonic_ns"],
         "accepted_monotonic_ns": accepted_event["monotonic_ns"],
         "post_window_ns": execution["monotonic_ns"] - entry["monotonic_ns"],
     }
     selected = sorted(
-        (entry, body, reader, execution, accepted_event),
+        (entry, body, reader, accepted_event, clone, dispatch_pass, *validations, execution),
         key=lambda event: event["sequence"],
     )
     return selected, correlation

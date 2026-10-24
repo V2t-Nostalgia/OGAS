@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 #include <bit>
+#include <chrono>
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
@@ -16,6 +17,7 @@
 #include "iag_native_runtime/command_builder.h"
 #include "iag_native_runtime/command_body_scope.h"
 #include "iag_native_runtime/game_api.h"
+#include "iag_native_runtime/affordance_probe.h"
 
 namespace iag::native_runtime {
 namespace {
@@ -253,10 +255,14 @@ std::optional<std::vector<unsigned char>> DecodeSerializedProbeBody(std::string_
 std::string ProbeNativeSerializedBody(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
     std::string_view body_hex, bool check_validity, std::string_view provenance,
-    std::string_view provenance_sha256, const BodyProbeTrace& trace) {
+    std::string_view provenance_sha256, const BodyProbeTrace& trace,
+    std::string_view affordance_family, std::uint32_t country) {
   if (!Exact(game) || sdk.build_id != game.profile().build_id)
     return "{\"status\":\"rejected\",\"reason\":\"exact_serialization_anchors_required\",\"submitted\":false}";
   const auto* metadata = FindRecoveredCommand(sdk, command_name);
+  if (!affordance_family.empty() && (!check_validity || !metadata ||
+      !QualifiedAffordanceLayout(*metadata,affordance_family)))
+    return "{\"status\":\"rejected\",\"reason\":\"qualified_affordance_family_required\",\"submitted\":false}";
   const auto body = DecodeSerializedProbeBody(body_hex);
   if (!metadata || !body || metadata->token > UINT16_MAX ||
       (static_cast<unsigned int>((*body)[0]) | (static_cast<unsigned int>((*body)[1]) << 8U)) != metadata->token)
@@ -266,13 +272,25 @@ std::string ProbeNativeSerializedBody(
   if ((!trusted && provenance!="untrusted") ||
       (provenance=="untrusted" && (!check_validity || provenance_sha256!="-")))
     return "{\"status\":\"rejected\",\"reason\":\"serialized_body_provenance_mismatch\",\"submitted\":false}";
+  std::string affordance;
+  std::int64_t reader_validate_ns = 0;
   const auto result=RunOrderedReaderProbe({
       [&](){return Creator(game)(body->data(),static_cast<unsigned int>(body->size()));},
       [&](void* value){
         if(Read<std::uintptr_t>(value,0U)!=game.Address(metadata->vtable_rva) ||
            game.FunctionAt<int (*)(const void*)>(metadata->token_getter_rva)(value)!=static_cast<int>(metadata->token))
           throw std::runtime_error("serialization_decoded_type_mismatch");},
-      [&](void* value){return game.IsCommandValid(value);},
+      [&](void* value){
+        const auto begin = std::chrono::steady_clock::now();
+        const bool valid = game.IsCommandValid(value);
+        reader_validate_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();
+        if (!affordance_family.empty()) {
+          if (trace) trace("affordance_enter");
+          affordance = ProbeQualifiedAffordance(game,sdk,*metadata,value,country,affordance_family);
+          if (trace) trace("affordance_return");
+        }
+        return valid;
+      },
       [&](void* value){return NativeWriter(game).Write(value,static_cast<int>(metadata->token));},
       [&](void* value){game.DestroyCommand(value);}},
       trusted?BodyProvenance::kCapturedNativeWriter:BodyProvenance::kUntrusted,check_validity,trace);
@@ -285,7 +303,9 @@ std::string ProbeNativeSerializedBody(
       ",\"body_provenance\":\""+std::string(provenance)+"\",\"provenance_sha256\":\""+digest+"\""+
       ",\"writer_invoked\":"+(result.writer_invoked?"true":"false")+
       ",\"body_token\":" + std::to_string(metadata->token) +
-      ",\"native_is_valid\":" + valid + ",\"destroyed\":true,\"submitted\":false,\"effects_verified\":false}";
+      ",\"native_is_valid\":" + valid +
+      (affordance.empty() ? "" : ",\"affordance_observation\":"+affordance+",\"reader_validate_ns\":"+std::to_string(reader_validate_ns)) +
+      ",\"destroyed\":true,\"submitted\":false,\"effects_verified\":false}";
 }
 
 std::string ProbeNativeSerializationRoundtrip(

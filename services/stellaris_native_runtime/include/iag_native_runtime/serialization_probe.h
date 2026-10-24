@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <cstdint>
 #include <string_view>
 #include <optional>
 #include <vector>
@@ -44,7 +45,8 @@ struct ReaderProbeResult {
 [[nodiscard]] std::string ProbeNativeSerializedBody(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
     std::string_view body_hex, bool check_validity, std::string_view provenance,
-    std::string_view provenance_sha256, const BodyProbeTrace& trace = {});
+    std::string_view provenance_sha256, const BodyProbeTrace& trace = {},
+    std::string_view affordance_family = {}, std::uint32_t country = UINT32_MAX);
 
 // Non-submitting A/B experiment. Input is an already-owned Builder object,
 // never caller-supplied binary data or a pointer from a previous capture.

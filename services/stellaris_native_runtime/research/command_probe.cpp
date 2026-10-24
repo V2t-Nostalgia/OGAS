@@ -51,6 +51,16 @@ constexpr std::uintptr_t kOrdinaryBuildableBuildingVptrOffset = 0x5216908;
 constexpr std::size_t kOrdinaryBuildableBuildingSize = 0x20;
 constexpr std::uintptr_t kCreateCommandBytesOffset = 0x3c9fe00;
 constexpr std::uintptr_t kDummyServerCreateReturnOffset = 0x3d525c2;
+constexpr std::uintptr_t kUpdateCloneReturnOffset = 0x3d52427;
+constexpr std::uintptr_t kProcessSyncOffset = 0x3ca8300;
+constexpr std::uintptr_t kDispatcherValidReturnOffset = 0x3ca841f;
+constexpr std::array<unsigned char, 8> kUpdateCloneReturnPrefix = {
+    0x48,0x89,0x44,0x24,0x08,0x8b,0x4b,0x18};
+constexpr std::array<unsigned char, 9> kUpdateCloneCallPrefix = {
+    0x48,0x8b,0x03,0x48,0x89,0xdf,0xff,0x50,0x68};
+constexpr std::array<unsigned char, 5> kProcessSyncPrefix = {0x55,0x41,0x57,0x41,0x56};
+constexpr std::array<unsigned char, 8> kDispatcherValidReturnPrefix = {
+    0x84,0xc0,0x0f,0x84,0x89,0x00,0x00,0x00};
 constexpr std::size_t kCreateCommandBytesHookLength = 6;
 constexpr std::array<unsigned char, 16> kCreateCommandBytesPrefix = {
     0x55, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81,
@@ -168,6 +178,9 @@ enum class Phase : std::uint8_t {
   kSessionRejected = 5,
   kSerializedBody = 6,
   kReaderConstructed = 7,
+  kUpdateClone = 8,
+  kDispatchPassBegin = 9,
+  kDispatcherValid = 10,
 };
 
 struct ProbeEvent {
@@ -221,6 +234,9 @@ struct ProbeEvent {
 };
 
 static_assert(sizeof(ProbeEvent) <= PIPE_BUF);
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+static_assert(sizeof(ProbeEvent) == 3840U);  // Reuse body-only fields; do not enlarge the pipe record.
+#endif
 
 struct KnownLayout {
   std::size_t object_size = 0;
@@ -255,8 +271,16 @@ HookPatch g_execute_sync_patch;
 using CreateCommandBytesFn = void* (*)(const unsigned char*, unsigned int);
 CreateCommandBytesFn g_original_create_command_bytes = nullptr;
 HookPatch g_create_command_bytes_patch;
+HookPatch g_update_clone_patch;
+HookPatch g_dispatcher_valid_patch;
+HookPatch g_process_sync_patch;
+using ProcessSyncFn = void (*)(void*);
+ProcessSyncFn g_original_process_sync = nullptr;
 bool g_body_capture_enabled = false;
 thread_local void* g_command_being_posted = nullptr;
+thread_local std::uint64_t g_sync_pass_serial = 0;
+thread_local std::uint64_t g_active_sync_pass = 0;
+thread_local bool g_pending_clone_pass = false;
 #endif
 std::array<std::atomic<std::uintptr_t>, kSeenCapacity> g_seen_vtables{};
 std::array<std::atomic<std::uintptr_t>, kSeenCapacity> g_seen_nested_vtables{};
@@ -724,7 +748,10 @@ void QueueEvent(const ProbeEvent& event) {
 void CaptureEvent(Phase phase, void* command, std::uintptr_t caller,
                   ProbeEvent* snapshot = nullptr,
                   const unsigned char* serialized_body = nullptr, unsigned int body_size = 0,
-                  std::uintptr_t serialized_source = 0) {
+                  std::uintptr_t serialized_source = 0, unsigned int dispatcher_validity = 0) {
+#if !defined(IAG_COMMAND_PROBE_4_5_2)
+  (void)dispatcher_validity;
+#endif
   if (command == nullptr || g_event_write_fd < 0 || !g_capture_enabled.load(std::memory_order_relaxed)) {
     return;
   }
@@ -782,6 +809,12 @@ void CaptureEvent(Phase phase, void* command, std::uintptr_t caller,
       event.serialized_body_copied = static_cast<std::uint16_t>(body_size);
       std::memcpy(event.serialized_body.data(), serialized_body, body_size);
     }
+  } else if (phase == Phase::kUpdateClone || phase == Phase::kExecuteSync || phase == Phase::kDispatcherValid) {
+    const auto pass = phase == Phase::kUpdateClone
+        ? (g_active_sync_pass == 0U ? g_sync_pass_serial + 1U : 0U) : g_active_sync_pass;
+    event.serialized_body_size = static_cast<std::uint32_t>(pass);
+    event.serialized_body_token = static_cast<std::uint32_t>(pass >> 32U);
+    event.serialized_body_copied = phase == Phase::kDispatcherValid && dispatcher_validity != 0U ? 1U : 0U;
   }
 #else
   (void)serialized_body;
@@ -812,18 +845,19 @@ void CaptureEvent(Phase phase, void* command, std::uintptr_t caller,
   QueueEvent(event);
 }
 
-void CaptureExecuteEventBridge(void* command, std::uintptr_t caller) {
-  CaptureEvent(Phase::kExecuteSync, command, caller);
+void CaptureExecuteEventBridge(void* command) {
+  CaptureEvent(Phase::kExecuteSync, command, g_module_base + kExecuteSyncOffset);
 }
 
-bool PrepareExecuteHook(HookPatch* patch, std::uintptr_t address) {
+bool PrepareExecuteHook(HookPatch* patch, std::uintptr_t address, std::size_t length = kExecuteSyncHookLength) {
   patch->target = reinterpret_cast<unsigned char*>(address);
-  patch->length = kExecuteSyncHookLength;
+  patch->length = length;
   std::memcpy(patch->original.data(), patch->target, patch->length);
   return true;
 }
 
-bool ApplyExecuteHook(HookPatch* patch) {
+bool ApplyObservationRelay(HookPatch* patch, const void* bridge,
+    std::span<const unsigned char> argument_moves, std::uintptr_t zero_branch = 0U) {
   constexpr std::size_t kRelayCapacity = 192;
   patch->relay = AllocateRelayNear(reinterpret_cast<std::uintptr_t>(patch->target), kRelayCapacity);
   if (patch->relay == MAP_FAILED) {
@@ -849,16 +883,22 @@ bool ApplyExecuteHook(HookPatch* patch) {
   // unwinding and its return address are unchanged.
   emit_bytes({0x9c, 0x50, 0x51, 0x52, 0x56, 0x57});
   emit_bytes({0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53});
-  emit_bytes({0x4c, 0x89, 0xe7});  // mov r12, rdi
-  emit_bytes({0x48, 0xbe});        // movabs caller, rsi
-  emit_address(g_module_base + kExecuteSyncOffset);
-  emit_bytes({0x48, 0xb8});  // movabs CaptureExecuteEventBridge, rax
-  emit_address(reinterpret_cast<std::uintptr_t>(&CaptureExecuteEventBridge));
+  for (const auto value : argument_moves) code[cursor++] = value;
+  emit_bytes({0x48, 0xb8});  // movabs observation bridge, rax
+  emit_address(reinterpret_cast<std::uintptr_t>(bridge));
   emit_bytes({0xff, 0xd0});  // call rax
   emit_bytes({0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58});
   emit_bytes({0x5f, 0x5e, 0x5a, 0x59, 0x58, 0x9d});
-  std::memcpy(code + cursor, patch->original.data(), patch->length);
-  cursor += patch->length;
+  if (zero_branch) {
+    // The displaced test/je is relocated explicitly; the native IsValid call
+    // stays in the game's text, with its original return/unwind address.
+    emit_bytes({0x84,0xc0,0x75,0x0e});  // test al,al; jnz past the absolute zero branch
+    WriteAbsoluteJump(code + cursor, reinterpret_cast<void*>(zero_branch));
+    cursor += kAbsoluteJumpLength;
+  } else {
+    std::memcpy(code + cursor, patch->original.data(), patch->length);
+    cursor += patch->length;
+  }
   WriteAbsoluteJump(code + cursor, patch->target + patch->length);
   cursor += kAbsoluteJumpLength;
   if (cursor > kRelayCapacity) {
@@ -888,12 +928,12 @@ bool ApplyExecuteHook(HookPatch* patch) {
         g_probe_status, sizeof(g_probe_status), "execute_hook_mprotect_failed");
     return false;
   }
-  std::array<unsigned char, kExecuteSyncHookLength> bytes{};
+  std::array<unsigned char, 32> bytes{};
   bytes.fill(0x90);
   bytes[0] = 0xe9;
   const auto encoded_distance = static_cast<std::int32_t>(relative_distance);
   std::memcpy(bytes.data() + 1, &encoded_distance, sizeof(encoded_distance));
-  std::memcpy(patch->target, bytes.data(), bytes.size());
+  std::memcpy(patch->target, bytes.data(), patch->length);
   __builtin___clear_cache(
       reinterpret_cast<char*>(patch->target),
       reinterpret_cast<char*>(patch->target) + patch->length);
@@ -907,6 +947,50 @@ bool ApplyExecuteHook(HookPatch* patch) {
   }
   return true;
 }
+
+bool ApplyExecuteHook(HookPatch* patch) {
+  constexpr std::array<unsigned char,3> arguments{0x4c,0x89,0xe7};  // rdi = r12
+  return ApplyObservationRelay(patch,reinterpret_cast<const void*>(&CaptureExecuteEventBridge),arguments);
+}
+
+#if defined(IAG_COMMAND_PROBE_4_5_2)
+void CaptureUpdateCloneBridge(void* reader, void* clone) {
+  if (!clone || *static_cast<const std::uintptr_t*>(clone) == g_module_base + kTurnTickCommandVtableOffset) return;
+  g_pending_clone_pass = true;
+  CaptureEvent(Phase::kUpdateClone,clone,g_module_base+kUpdateCloneReturnOffset,
+      nullptr,nullptr,0U,reinterpret_cast<std::uintptr_t>(reader));
+}
+
+void CaptureDispatcherValidityBridge(void* command, unsigned int valid) {
+  CaptureEvent(Phase::kDispatcherValid,command,g_module_base+kDispatcherValidReturnOffset,
+      nullptr,nullptr,0U,0U,valid & 0xffU);
+}
+
+void ProcessSyncHook(void* session) {
+  struct PassScope {
+    std::uint64_t previous = g_active_sync_pass;
+    PassScope() { g_active_sync_pass = ++g_sync_pass_serial; }
+    ~PassScope() { g_active_sync_pass = previous; }
+  } scope;
+  if (g_pending_clone_pass && g_capture_enabled.load(std::memory_order_relaxed)) {
+    ProbeEvent event;
+    event.phase = Phase::kDispatchPassBegin;
+    event.caller = g_module_base+kProcessSyncOffset;
+    event.world = *reinterpret_cast<const std::uintptr_t*>(g_module_base+0x5733568);
+    if (event.world) std::memcpy(&event.game_date,reinterpret_cast<const unsigned char*>(event.world)+0xc0,4U);
+    event.sequence = g_sequence.fetch_add(1U,std::memory_order_relaxed)+1U;
+    event.monotonic_ns = ClockNanoseconds(CLOCK_MONOTONIC);
+    event.realtime_ns = ClockNanoseconds(CLOCK_REALTIME);
+    event.thread_id = static_cast<std::uint64_t>(::syscall(SYS_gettid));
+    event.dropped_before = g_dropped.exchange(0U,std::memory_order_relaxed);
+    event.serialized_body_size = static_cast<std::uint32_t>(g_active_sync_pass);
+    event.serialized_body_token = static_cast<std::uint32_t>(g_active_sync_pass >> 32U);
+    QueueEvent(event);
+  }
+  g_pending_clone_pass = false;
+  g_original_process_sync(session);
+}
+#endif
 
 bool SessionPostHook(void* session, void* command) {
   const auto caller = reinterpret_cast<std::uintptr_t>(
@@ -1093,6 +1177,12 @@ std::string SerializeEvent(
     output += "serialized_body";
   } else if (event.phase == Phase::kReaderConstructed) {
     output += "reader_constructed";
+  } else if (event.phase == Phase::kUpdateClone) {
+    output += "update_clone";
+  } else if (event.phase == Phase::kDispatchPassBegin) {
+    output += "dispatch_pass_begin";
+  } else if (event.phase == Phase::kDispatcherValid) {
+    output += "dispatcher_validated";
   } else {
     output += "execute_sync";
   }
@@ -1100,9 +1190,20 @@ std::string SerializeEvent(
   output += ",\"world_identity\":" + std::to_string(event.world);
   output += ",\"game_date\":" + std::to_string(event.game_date);
 #if defined(IAG_COMMAND_PROBE_4_5_2)
-  if (event.serialized_source_command) {
+  if (event.phase == Phase::kUpdateClone) {
+    output += ",\"clone_input\":\""+Hex(event.serialized_source_command)+"\"";
+    output += ",\"clone_output\":\""+Hex(event.command)+"\"";
+  } else if (event.serialized_source_command) {
     output += ",\"serialized_source_command\":\"" + Hex(event.serialized_source_command) + "\"";
   }
+  if (event.phase == Phase::kUpdateClone || event.phase == Phase::kExecuteSync ||
+      event.phase == Phase::kDispatcherValid || event.phase == Phase::kDispatchPassBegin) {
+    const auto pass = static_cast<std::uint64_t>(event.serialized_body_size) |
+        (static_cast<std::uint64_t>(event.serialized_body_token) << 32U);
+    output += ",\"dispatch_pass_id\":"+std::to_string(pass);
+  }
+  if (event.phase == Phase::kDispatcherValid)
+    output += ",\"dispatcher_is_valid\":"+std::string(event.serialized_body_copied ? "true" : "false");
   if (event.phase == Phase::kSerializedBody) {
     output += ",\"serialized_body_size\":" + std::to_string(event.serialized_body_size);
     output += ",\"serialized_body_token\":" + std::to_string(event.serialized_body_token);
@@ -1300,6 +1401,10 @@ bool OpenEventStream() {
   header += ",\"event_pipe_resize_errno\":" + std::to_string(pipe_buffer.resize_error);
   header += ",\"event_record_size_bytes\":" + std::to_string(sizeof(ProbeEvent));
   header += ",\"serialized_body_capture_enabled\":" + std::string(g_body_capture_enabled ? "true" : "false");
+  header += ",\"update_clone_capture_enabled\":" + std::string(g_body_capture_enabled ? "true" : "false");
+  header += ",\"update_clone_return_offset\":\""+Hex(kUpdateCloneReturnOffset)+"\"";
+  header += ",\"dispatcher_valid_return_offset\":\""+Hex(kDispatcherValidReturnOffset)+"\"";
+  header += ",\"dispatch_pass_bound\":\"first_pass_after_clone\"";
   header += ",\"serialized_body_capacity_bytes\":" + std::to_string(kSerializedBodyCapacity);
   header += ",\"create_command_bytes_offset\":\"" + Hex(kCreateCommandBytesOffset) + "\"";
   header += ",\"session_post_offset\":\"" + Hex(kSessionPostOffset);
@@ -1354,6 +1459,13 @@ bool VerifyExecutable() {
     return false;
   }
   if (g_body_capture_enabled) {
+    if (!HasPrefix(g_module_base+kUpdateCloneReturnOffset,kUpdateCloneReturnPrefix) ||
+        !HasPrefix(g_module_base+kUpdateCloneReturnOffset-kUpdateCloneCallPrefix.size(),kUpdateCloneCallPrefix) ||
+        !HasPrefix(g_module_base+kProcessSyncOffset,kProcessSyncPrefix) ||
+        !HasPrefix(g_module_base+kDispatcherValidReturnOffset,kDispatcherValidReturnPrefix)) {
+      std::snprintf(g_probe_status,sizeof(g_probe_status),"clone_dispatch_signature_mismatch");
+      return false;
+    }
     const auto* call = reinterpret_cast<const unsigned char*>(g_module_base + kDummyServerCreateReturnOffset - 5U);
     std::int32_t displacement = 0;
     std::memcpy(&displacement, call + 1U, sizeof(displacement));
@@ -1379,6 +1491,10 @@ bool InstallHooks() {
   if (g_body_capture_enabled && !PrepareHook(&g_create_command_bytes_patch,
       g_module_base + kCreateCommandBytesOffset, kCreateCommandBytesHookLength)) return false;
   g_original_create_command_bytes = reinterpret_cast<CreateCommandBytesFn>(g_create_command_bytes_patch.trampoline);
+  if (g_body_capture_enabled && (!PrepareHook(&g_process_sync_patch,g_module_base+kProcessSyncOffset,kProcessSyncPrefix.size()) ||
+      !PrepareExecuteHook(&g_update_clone_patch,g_module_base+kUpdateCloneReturnOffset,kUpdateCloneReturnPrefix.size()) ||
+      !PrepareExecuteHook(&g_dispatcher_valid_patch,g_module_base+kDispatcherValidReturnOffset,kDispatcherValidReturnPrefix.size()))) return false;
+  g_original_process_sync = reinterpret_cast<ProcessSyncFn>(g_process_sync_patch.trampoline);
 #endif
   if (!PrepareHook(
           &g_session_post_patch,
@@ -1418,6 +1534,23 @@ bool InstallHooks() {
     RestoreHook(&g_dispatch_order_patch);
     RestoreHook(&g_session_post_patch);
     return false;
+  }
+  if (g_body_capture_enabled) {
+    constexpr std::array<unsigned char,6> clone_args{0x48,0x89,0xdf,0x48,0x89,0xc6};  // rdi=rbx, rsi=rax
+    constexpr std::array<unsigned char,6> valid_args{0x4c,0x89,0xe7,0x0f,0xb6,0xf0};  // rdi=r12, esi=al
+    if (!ApplyObservationRelay(&g_update_clone_patch,reinterpret_cast<const void*>(&CaptureUpdateCloneBridge),clone_args) ||
+        !ApplyObservationRelay(&g_dispatcher_valid_patch,reinterpret_cast<const void*>(&CaptureDispatcherValidityBridge),valid_args,
+            g_module_base+0x3ca84b0) ||
+        !ApplyHook(&g_process_sync_patch,reinterpret_cast<void*>(&ProcessSyncHook))) {
+      RestoreHook(&g_process_sync_patch);
+      RestoreHook(&g_dispatcher_valid_patch);
+      RestoreHook(&g_update_clone_patch);
+      RestoreHook(&g_create_command_bytes_patch);
+      RestoreHook(&g_execute_sync_patch);
+      RestoreHook(&g_dispatch_order_patch);
+      RestoreHook(&g_session_post_patch);
+      return false;
+    }
   }
 #endif
   return true;

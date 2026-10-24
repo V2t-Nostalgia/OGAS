@@ -214,12 +214,21 @@ class NativeCapabilityTests(unittest.TestCase):
             "scope":"command_token_and_complete_0x41_block.v1",
             "body_sdk_fingerprint":cap.context.sdk_fingerprint,
             "world_identity":cap.context.world_identity,"class_name":cap.class_name,
-            "creator_return_allocation":"0x456","execution_allocation":"0x456","post_window_ns":100}
+            "creator_return_allocation":"0x456","clone_input_allocation":"0x456",
+            "clone_output_allocation":"0x789","execution_allocation":"0x789","post_window_ns":100,
+            "chain_revision":"reader_update_clone_first_dispatch.v1","first_pass_after_clone":True,
+            "no_reuse_inside_links":True,"dispatch_pass_id":1}
+        for n,key in enumerate(("entry","body","reader","accepted","clone","pass_begin","execution")):
+            row['capture_correlation'][key+'_sequence'] = n+1
+            row['capture_correlation'][key+'_monotonic_ns'] = 100+(100*n//6)
         self.assertTrue(self.store._execution_observed(cap,row))
         for key,wrong in (("submitted_write_member_sha256","c"*64),("creator_member_sha256","c"*64),
                 ("scope","whole_body"),
                 ("body_sdk_fingerprint","c"*64),("world_identity",21),("class_name","Other"),
-                ("execution_allocation","0x789"),("creator_return_allocation",None),
+                ("execution_allocation","0x888"),("creator_return_allocation",None),
+                ("clone_input_allocation","0x888"),("clone_output_allocation","0x888"),
+                ("chain_revision",None),("first_pass_after_clone",False),("no_reuse_inside_links",False),
+                ("dispatch_pass_id",True),("clone_sequence",1),("accepted_sequence",9),
                 ("post_window_ns",30_000_000_001),("post_window_ns",True)):
             changed = copy.deepcopy(row)
             changed["capture_correlation"][key] = wrong

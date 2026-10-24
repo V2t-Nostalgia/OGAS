@@ -114,6 +114,30 @@ class PhaseTwoOperationsTests(unittest.TestCase):
         command["fields"][0].update(kind="string",width=32)
         self.assertIsNone(inline_payload_identity(rows[0],command,"linux-x86_64"))
 
+    def test_submitted_pointer_equality_cannot_replace_a_missing_body_clone_link(self):
+        command, rows = self.clone_fixture()
+        rows[-1]['command'] = rows[0]['command']
+        rows.append(dict(rows[0],phase='reader_constructed',serialized_source_command='0x42',command='0x88',sequence=4))
+        events, proof = correlate_captured_submission(rows,0x42,command,'linux-x86_64')
+        self.assertFalse(evidence_levels(events,effect=None,complete=True)['executed'])
+        self.assertEqual(proof['reason'],'independent_request_writer_proof_missing')
+
+    def test_capture_retains_cross_type_identity_reuse_and_dispatch_pass_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'commands.jsonl'
+            window = CaptureWindow(path,123)
+            command, rows = self.clone_fixture()
+            for row in rows:
+                row['monotonic_ns'] += window.started_ns
+            other = dict(rows[0],command_type='COther',phase='update_clone',sequence=4,
+                         clone_output='0x99',command='0x99')
+            control = dict(rows[0],command_type='',phase='dispatch_pass_begin',sequence=5,command='0x0')
+            path.write_text(''.join(json.dumps(row)+'\n' for row in [*rows,other,control]))
+            with patch('phase2_operations.correlate_captured_submission',side_effect=lambda events,*args,**kw:(events,{})):
+                captured, complete = window.finish(0x42,'CFixture',command=command)
+            self.assertTrue(complete)
+            self.assertEqual([event['sequence'] for event in captured],[1,2,3,4,5])
+
     def test_reconcile_reads_existing_archive_and_deduplicates_rotation_copy(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

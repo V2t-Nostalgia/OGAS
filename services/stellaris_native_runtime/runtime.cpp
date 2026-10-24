@@ -33,6 +33,7 @@
 #include "iag_native_runtime/sdk_probe.h"
 #include "iag_native_runtime/research_session.h"
 #include "iag_native_runtime/serialization_probe.h"
+#include "iag_native_runtime/affordance_probe.h"
 #include "iag_native_runtime/state_query.h"
 #include "iag_native_runtime/version_profile.h"
 
@@ -82,6 +83,7 @@ struct RuntimeRequest {
   std::string probe_body_provenance;
   std::string probe_body_provenance_sha;
   bool probe_body_check_validity = false;
+  std::string probe_affordance_family;
   std::string research_operation;
   std::string research_token;
   std::string research_identity;
@@ -416,7 +418,7 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
         request.research_token, request.probe_serialized_sdk, request.probe_serialized_body,
         request.probe_body_check_validity, request.probe_body_provenance, request.probe_body_provenance_sha,
         [&](std::string_view stage){ Log("body_probe request=%s stage=%.*s\n",request.request_id.c_str(),
-                                        static_cast<int>(stage.size()),stage.data()); }));
+                                        static_cast<int>(stage.size()),stage.data()); },request.probe_affordance_family));
     return;
   }
   if (request.kind == RequestKind::kResearchSubmission) {
@@ -651,7 +653,7 @@ std::string HandleRequest(std::string_view line) {
       (fields.size() == 6U || fields.size() == 7U || fields.size() == 8U || fields.size() == 14U) && fields[0] == kProtocolVersion &&
       fields[2] == kValidateRecoveredCommandAction;
   const bool research_session = fields.size() == 9U && fields[2] == "research_session";
-  const bool serialized_body_probe = fields.size() == 14U && fields[2] == "inspect_serialized_command";
+  const bool serialized_body_probe = (fields.size() == 14U || fields.size() == 15U) && fields[2] == "inspect_serialized_command";
   const bool research_submission = fields.size() == 11U && fields[2] == "submit_recovered_command";
   const bool research_constraint = fields.size() == 18U &&
       (fields[2] == "approve_recovered_candidate" || fields[2] == "post_recovered_candidate");
@@ -724,6 +726,8 @@ std::string HandleRequest(std::string_view line) {
       parsed_request.research_identity = fields[10];
     }
     if (serialized_body_probe) {
+      if (fields.size() == 15U && (fields[11] != "read_validate" || !IsQualifiedAffordanceFamily(fields[14])))
+        return ImmediateResponse(request_id,action_type,"rejected","invalid_qualified_affordance_family");
       if (fields[9].size() != 64U || !DecodeSerializedProbeBody(fields[10]) ||
           (fields[11] != "read_only" && fields[11] != "read_validate") ||
           (fields[12] != "untrusted" && fields[12] != "captured_native_writer") ||
@@ -736,6 +740,7 @@ std::string HandleRequest(std::string_view line) {
       parsed_request.probe_body_check_validity = fields[11] == "read_validate";
       parsed_request.probe_body_provenance = fields[12];
       parsed_request.probe_body_provenance_sha = fields[13];
+      if (fields.size() == 15U) parsed_request.probe_affordance_family = fields[14];
     }
     for (std::size_t i = 4U; i < fields.size(); ++i) parsed_request.target_echo += fields[i] + ":";
   } else if (validate_recovered_command) {

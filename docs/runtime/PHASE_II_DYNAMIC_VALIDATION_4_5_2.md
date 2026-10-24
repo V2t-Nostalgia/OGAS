@@ -1530,3 +1530,31 @@ existing safe boundary as well; this stage leaves no ongoing UNE/CoM engine.
 Normal Application/LLM readiness, remaining OGAS-010 acceptance and general
 body-first production admission remain unfinished. The stage deliveries retain
 these boundaries instead of substituting static coverage for playable tools.
+
+### OGAS-014: Corrected Clone Chain and Staged Affordances
+
+OGAS-014 supersedes the prior requirement that Creator-return allocation equal
+Execute. The native Update makes a second Clone. Probe88 now observes that
+Reader-to-Clone pair, the first dispatcher pass and its own IsValid(C) result,
+without replacing the original Clone/IsValid calls or enlarging the fixed event.
+The independent Writer member hashes, exact identity, uniqueness, no-reuse and
+30-second guards remain. Submitted-pointer equality is never evidence.
+
+Eight new Broker operations obtained eight complete chains and
+`execution_observed`; dispatcher IsValid(C) was true8/8. No effects or new types
+are claimed. All221 old receipts and25 uncertain grades stayed unchanged. The
+raw sequence table and ablation are in `OGAS_014_CLONE_AND_AFFORDANCE_4_5_2.md`.
+
+The immutable raw association map now has an explicit exclusion/signature tier:
+718 Tier A functions associate with202 gameplay/54 gap types, not202 available
+tools. Runtime17's opt-in Reader research lane measured only two selected native
+families across two countries:128 actual calls, byte-identical saved gamestate
+and unchanged random state, no Post/Step/promotion. A Reader-specific tradition
+definition namespace corrected an initially refused parameter matrix. True leaf
+predicates were not sufficient for full Command legality. This remains staged
+research, not another admission gate or production LLM availability provider.
+
+All temporary processes are stopped for the Architect handoff. Historical
+failures, the cancelled Python-preflight startup and corrected reports remain
+preserved. The closed null census/quarantine is not reopened; broader Reader,
+affordance and normal Application acceptance work remains explicit.

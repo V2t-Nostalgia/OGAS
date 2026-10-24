@@ -313,6 +313,38 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     sdk_fingerprint: str = ""
     serialization_probe: Literal["native_writer_reader_roundtrip_non_submitting"] | None = None
     serialized_body_inspection: bool = False
+    qualified_affordance_families: tuple[str, ...] = ()
+
+
+class NativeAffordanceObservation(FrozenContract):
+    """A staged native predicate measurement, not a tool or admission gate."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    status: Literal["observed", "unavailable"]
+    called: bool
+    reason: str = ""
+    family: Literal["economy_can_buy", "tradition_is_possible"] | None = None
+    predicate_rva: int | None = Field(default=None, gt=0)
+    country_id: int | None = Field(default=None, ge=0, lt=0xFFFFFFFF)
+    subject_key_hex: str = Field(default="", max_length=512, pattern=r"^(?:[0-9a-f]{2})*$")
+    result: bool | None = None
+    native_reason_utf8_hex: str = Field(default="", max_length=8192, pattern=r"^(?:[0-9a-f]{2})*$")
+    predicate_ns: int = Field(default=0, ge=0)
+    actor_field_offset: int | None = Field(default=None, ge=28)
+    subject_field_offset: int | None = Field(default=None, ge=28)
+    source: Literal["current_reader_fields_and_typed_databases"] | None = None
+    submitted: Literal[False] = False
+
+    @model_validator(mode="after")
+    def check_observation(self) -> NativeAffordanceObservation:
+        if self.status == "observed" and (not self.called or self.family is None
+                or self.predicate_rva is None or self.country_id is None or not self.subject_key_hex
+                or self.result is None or self.source is None
+                or self.actor_field_offset is None or self.subject_field_offset is None):
+            raise ValueError("Incomplete native affordance observation.")
+        if self.status == "unavailable" and self.called:
+            raise ValueError("Unavailable predicates cannot claim a native invocation.")
+        return self
 
 
 class NativeBodyInspection(FrozenContract):
@@ -338,6 +370,8 @@ class NativeBodyInspection(FrozenContract):
     body_provenance: Literal["untrusted", "captured_native_writer"] = "untrusted"
     provenance_sha256: str = ""
     writer_invoked: bool = False
+    affordance_observation: NativeAffordanceObservation | None = None
+    reader_validate_ns: int | None = Field(default=None, ge=0)
 
 
 class NativeProbeBinding(FrozenContract):
@@ -1175,6 +1209,7 @@ class NativeRuntimeClient:
         token: str, body_hex: str, check_validity: bool = True,
         provenance: Literal["untrusted", "captured_native_writer"] = "untrusted",
         capture_sha256: str | None = None,
+        affordance_family: Literal["economy_can_buy", "tradition_is_possible"] | None = None,
     ) -> NativeBodyInspection:
         """Explicitly armed, frozen Headless research; no Post/Execute route.
 
@@ -1186,6 +1221,10 @@ class NativeRuntimeClient:
         """
         _require_token(request_id, maximum=96, label="request id")
         _require_token(command_name, maximum=96, label="command name")
+        if affordance_family is not None and (affordance_family not in {"economy_can_buy", "tradition_is_possible"}
+                or catalog.probe_revision < 17 or affordance_family not in catalog.qualified_affordance_families
+                or check_validity is not True):
+            raise NativeRuntimeError("Qualified affordance family not available in this research Runtime.")
         digest = hashlib.sha256(bytes.fromhex(body_hex)).hexdigest() if (
             isinstance(body_hex, str) and len(body_hex)%2 == 0 and re.fullmatch(r"[0-9a-f]{4,5120}", body_hex)) else None
         if (catalog.probe_revision < 15 or not catalog.serialized_body_inspection
@@ -1205,7 +1244,8 @@ class NativeRuntimeClient:
         response = self._request(request_id=request_id, action="inspect_serialized_command", country_id=country_id,
             target_fields=(command_name, str(expected_world), str(catalog.instance_id), str(expected_date),
                            token, catalog.sdk_fingerprint, body_hex, "read_validate" if check_validity else "read_only",
-                           provenance, capture_sha256 if capture_sha256 is not None else "-"))
+                           provenance, capture_sha256 if capture_sha256 is not None else "-")
+                          + ((affordance_family,) if affordance_family is not None else ()))
         if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id:
             raise NativeRuntimeError("Serialized-body inspection rejected: "+response.detail)
         try:
@@ -1223,6 +1263,12 @@ class NativeRuntimeClient:
                         or result.native_is_valid is False and result.writer_invoked)
                     or check_validity and result.native_is_valid is None)):
             raise NativeRuntimeError("Serialized-body inspection identity changed.")
+        observed = result.affordance_observation
+        if (observed is not None and affordance_family is None
+                or observed is not None and observed.called and (observed.family != affordance_family
+                    or observed.country_id != country_id or result.reader_validate_ns is None)
+                or affordance_family is not None and result.status == "reader_probe_complete" and observed is None):
+            raise NativeRuntimeError("Qualified affordance observation context changed.")
         return result.model_copy(update={"body_sha256": hashlib.sha256(bytes.fromhex(body_hex)).hexdigest()})
 
     def probe_hire_leader(
