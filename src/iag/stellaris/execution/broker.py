@@ -476,13 +476,13 @@ class NativeRuntimeBackend:
             raise NativeRuntimeError("Native runtime is unavailable.")
         return self._client.describe_tools(refresh=refresh)
 
-    def capabilities(self) -> tuple[str, ...]:
+    def capabilities(self, *, manifest: NativeRuntimeManifest | None = None) -> tuple[str, ...]:
         base = {
             "stellaris.execution.v1",
             "stellaris.execution.native_runtime.v1",
         }
         try:
-            base.update(tool.semantic_capability for tool in self.manifest().tools)
+            base.update(tool.semantic_capability for tool in (manifest or self.manifest()).tools)
         except NativeRuntimeError:
             pass
         return tuple(sorted(base))
@@ -519,9 +519,9 @@ class NativeRuntimeBackend:
             return bool(values) and all(type(value) is expected for value in values)
         return False
 
-    def _tool_for(self, spec: ActionSpec) -> NativeRuntimeTool | None:
+    def _tool_for(self, spec: ActionSpec, *, manifest: NativeRuntimeManifest | None = None) -> NativeRuntimeTool | None:
         try:
-            tool = self.manifest().get(spec.action_type, spec.action_version)
+            tool = (manifest or self.manifest()).get(spec.action_type, spec.action_version)
         except (KeyError, NativeRuntimeError):
             return None
         if (not tool.execution_available or tool.verification_state not in {
@@ -536,27 +536,30 @@ class NativeRuntimeBackend:
             return None
         return tool
 
-    def supports(self, spec: ActionSpec) -> bool:
+    def supports(self, spec: ActionSpec, *, manifest: NativeRuntimeManifest | None = None) -> bool:
         return (
             self._enabled
             and self.backend_id in spec.broker_enabled_backends
             and self._client.ensure_available()
-            and self._tool_for(spec) is not None
+            and self._tool_for(spec, manifest=manifest) is not None
         )
 
     def tool_descriptors(
         self,
         registry: ActionRegistry,
+        *,
+        manifest: NativeRuntimeManifest | None = None,
     ) -> tuple[ExecutionToolDescriptor, ...]:
         try:
-            tools = self.manifest().tools
+            manifest = manifest or self.manifest()
+            tools = manifest.tools
         except NativeRuntimeError:
             return ()
         result: list[ExecutionToolDescriptor] = []
         for tool in tools:
             try:
                 spec = registry.get(tool.action_type, tool.action_version)
-                ready = self.supports(spec)
+                ready = self.supports(spec, manifest=manifest)
             except KeyError:
                 ready = False
             result.append(
@@ -707,7 +710,16 @@ class ExecutionBroker:
         self.audit_sink = audit_sink
 
     def capabilities(self) -> BrokerCapabilities:
-        self.refresh_native_capabilities()
+        # One description snapshot per query, never a cache across calls or a
+        # substitute for the fresh invocation/IsValid checks during execution.
+        native_manifests: dict[NativeRuntimeBackend, NativeRuntimeManifest | None] = {}
+        for backend in self.backends:
+            if isinstance(backend, NativeRuntimeBackend):
+                try:
+                    native_manifests[backend] = backend.manifest()
+                except NativeRuntimeError:
+                    native_manifests[backend] = None
+        self.refresh_native_capabilities(_manifests=native_manifests)
         capabilities = {"stellaris.execution.v1"}
         backend_ids: set[BackendId] = set()
         tools: dict[
@@ -715,16 +727,28 @@ class ExecutionBroker:
         ] = {}
         for spec in self.registry.all():
             for backend in self.backends:
-                if (
-                    backend.backend_id in spec.broker_enabled_backends
-                    and backend.supports(spec)
-                ):
+                if backend.backend_id not in spec.broker_enabled_backends:
+                    continue
+                if isinstance(backend, NativeRuntimeBackend):
+                    manifest = native_manifests[backend]
+                    supported = manifest is not None and backend.supports(spec, manifest=manifest)
+                else:
+                    supported = backend.supports(spec)
+                if supported:
                     capabilities.add(spec.semantic_capability)
-                    capabilities.update(backend.capabilities())
+                    if backend.backend_id not in backend_ids:
+                        capabilities.update(
+                            backend.capabilities(manifest=manifest)
+                            if isinstance(backend, NativeRuntimeBackend)
+                            else backend.capabilities()
+                        )
                     backend_ids.add(backend.backend_id)
         for backend in self.backends:
             if isinstance(backend, NativeRuntimeBackend):
-                for tool in backend.tool_descriptors(self.registry):
+                manifest = native_manifests[backend]
+                if manifest is None:
+                    continue
+                for tool in backend.tool_descriptors(self.registry, manifest=manifest):
                     key = (
                         tool.action_type,
                         tool.action_version,
@@ -737,14 +761,20 @@ class ExecutionBroker:
             tools=tuple(tools[key] for key in sorted(tools, key=str)),
         )
 
-    def refresh_native_capabilities(self) -> None:
+    def refresh_native_capabilities(
+        self,
+        *,
+        _manifests: Mapping[NativeRuntimeBackend, NativeRuntimeManifest | None] | None = None,
+    ) -> None:
         """Expose newly evidenced candidates without rebuilding the Broker."""
         for backend in self.backends:
             if not isinstance(backend, NativeRuntimeBackend):
                 continue
             try:
-                manifest = backend.manifest()
+                manifest = backend.manifest() if _manifests is None else _manifests[backend]
             except NativeRuntimeError:
+                continue
+            if manifest is None:
                 continue
             assignments = {key:set(value) for key,value in self.application_action_types.items()}
             _merge_runtime_assignments(self.registry, assignments, manifest)

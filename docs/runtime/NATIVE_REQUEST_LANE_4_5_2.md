@@ -75,6 +75,13 @@ requires it; no claim of one physical Idle sequence for every page is made.
 Broker execution still refreshes and validates immediately before Post. Neither
 offer creation nor a batched IsValid result is an execution receipt or an effect.
 
+One Broker capability query reuses one manifest snapshot across registry overlays,
+backend support checks, and tool descriptions. Previously, each tool rebuilt the
+whole manifest from the shared ledger, making description costs quadratic in the
+registered catalog size. This snapshot lives only within that query: subsequent
+queries observe removals, quarantine, and availability changes, while execution
+continues to use fresh invocation checks. It caches no current IsValid result.
+
 ## Verification Boundaries
 
 Native tests cover FIFO order, duplicate waiters, conflicting payloads, capacity,

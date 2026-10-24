@@ -111,7 +111,6 @@ class NativePlayService:
 
     @_serialized
     def capabilities(self):
-        self.broker.refresh_native_capabilities()
         return [tool.model_dump(mode='json') for tool in self.broker.capabilities().tools
                 if tool.application_id == self.authority.application_id
                 and tool.action_type in self.authority.granted_action_types

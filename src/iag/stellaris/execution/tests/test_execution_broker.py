@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 from iag.stellaris.execution.action_registry import (
     ActionRisk,
@@ -32,6 +33,7 @@ from iag.stellaris.execution.broker import (
 )
 from iag.stellaris.execution.native_runtime import (
     NATIVE_RUNTIME_BUILD_ID,
+    NativeRuntimeError,
     NativeRuntimeManifest,
     NativeRuntimeOutcome,
     NativeRuntimeResponse,
@@ -242,6 +244,66 @@ class ExecutionBrokerTests(unittest.TestCase):
             candidate_validator=lambda _action: None,
         )
         self.prefix = uuid.uuid4().hex
+
+    def native_catalog(self):
+        client = FakeNativeClient()
+        backend = NativeRuntimeBackend(
+            {"native_runtime_enabled": True},
+            client_factory=lambda *_args, **_kwargs: client,
+        )
+        broker = ExecutionBroker(
+            backends=(backend,),
+            application_action_types={},
+            snapshot_validator=lambda _snapshot: None,
+            candidate_validator=lambda _action: None,
+        )
+        return client, backend, broker
+
+    def test_native_catalog_uses_one_manifest_per_query_not_per_tool(self) -> None:
+        client, _backend, broker = self.native_catalog()
+        with patch.object(client, "describe_tools", wraps=client.describe_tools) as describe:
+            first = broker.capabilities()
+            self.assertEqual(describe.call_count, 1)
+            self.assertEqual(len(first.tools), 3)
+            self.assertTrue(all(tool.execution_ready for tool in first.tools))
+            self.assertEqual(broker.capabilities(), first)
+            self.assertEqual(describe.call_count, 2)
+
+    def test_native_catalog_snapshot_does_not_cache_revocation_or_removal(self) -> None:
+        client, backend, broker = self.native_catalog()
+        first = broker.capabilities()
+        self.assertTrue(next(tool for tool in first.tools if tool.action_type == "move_fleet").execution_ready)
+        spec = broker.registry.get("move_fleet", 1)
+        client._manifest = client._manifest.model_copy(update={"tools": tuple(
+            tool.model_copy(update={"execution_available": False})
+            if tool.action_type == "move_fleet" else tool
+            for tool in client._manifest.tools
+        )})
+        with patch.object(client, "describe_tools", wraps=client.describe_tools) as describe:
+            self.assertFalse(backend.supports(spec))
+            second = broker.capabilities()
+            self.assertFalse(next(tool for tool in second.tools if tool.action_type == "move_fleet").execution_ready)
+            self.assertEqual(describe.call_count, 2)
+            client._manifest = client._manifest.model_copy(update={"tools": ()})
+            self.assertEqual(broker.capabilities().tools, ())
+            self.assertEqual(describe.call_count, 3)
+
+    def test_native_catalog_does_not_retry_unavailable_manifest_per_tool(self) -> None:
+        client, _backend, broker = self.native_catalog()
+        broker.capabilities()
+        with patch.object(client, "describe_tools", side_effect=NativeRuntimeError("unavailable")) as describe:
+            result = broker.capabilities()
+            self.assertEqual(result.tools, ())
+            self.assertNotIn(BackendId.NATIVE_RUNTIME, result.backend_ids)
+            self.assertEqual(describe.call_count, 1)
+
+    def test_native_tool_descriptors_reuse_their_request_snapshot(self) -> None:
+        client, backend, broker = self.native_catalog()
+        broker.capabilities()
+        with patch.object(client, "describe_tools", wraps=client.describe_tools) as describe:
+            descriptors = backend.tool_descriptors(broker.registry)
+            self.assertEqual(len(descriptors), 3)
+            self.assertEqual(describe.call_count, 1)
 
     def action(
         self,
