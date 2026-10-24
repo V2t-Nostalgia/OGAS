@@ -35,6 +35,7 @@
 #include "iag_native_runtime/serialization_probe.h"
 #include "iag_native_runtime/affordance_probe.h"
 #include "iag_native_runtime/state_query.h"
+#include "iag_native_runtime/native_object_query.h"
 #include "iag_native_runtime/version_profile.h"
 
 namespace iag::native_runtime {
@@ -61,6 +62,7 @@ enum class RequestKind {
   kResearchSubmission,
   kResearchConstraint,
   kSerializedBodyProbe,
+  kNativeObjectQuery,
   kInspectOpenEvents,
   kValidateRecoveredCommand,
   kInspectPendingDiplomaticActions
@@ -86,6 +88,8 @@ struct RuntimeRequest {
   std::string probe_body_provenance_sha;
   bool probe_body_check_validity = false;
   std::string probe_affordance_family;
+  NativeObjectQuery object_query;
+  std::vector<NativeObjectQuery> object_queries;
   std::string research_operation;
   std::string research_token;
   std::string research_identity;
@@ -316,6 +320,7 @@ std::string RequestFingerprint(const RuntimeRequest& request) {
       request.kind != RequestKind::kResearchSession &&
       request.kind != RequestKind::kResearchSubmission &&
       request.kind != RequestKind::kSerializedBodyProbe &&
+      request.kind != RequestKind::kNativeObjectQuery &&
       request.kind != RequestKind::kResearchConstraint) {
     return request.action_type + '\t' + std::to_string(request.country_id);
   }
@@ -403,7 +408,8 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
   if (!ShouldDispatchPending(
           run_game_update, request.kind == RequestKind::kValidateRecoveredCommand ||
           request.kind == RequestKind::kResearchSession || request.kind == RequestKind::kResearchSubmission ||
-          request.kind == RequestKind::kResearchConstraint || request.kind == RequestKind::kSerializedBodyProbe)) {
+          request.kind == RequestKind::kResearchConstraint || request.kind == RequestKind::kSerializedBodyProbe ||
+          request.kind == RequestKind::kNativeObjectQuery)) {
     return;
   }
   if (request.kind == RequestKind::kResearchSession) {
@@ -421,6 +427,18 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
         request.probe_body_check_validity, request.probe_body_provenance, request.probe_body_provenance_sha,
         [&](std::string_view stage){ Log("body_probe request=%s stage=%.*s\n",request.request_id.c_str(),
                                         static_cast<int>(stage.size()),stage.data()); },request.probe_affordance_family));
+    return;
+  }
+  if (request.kind == RequestKind::kNativeObjectQuery) {
+    if (!request.object_queries.empty()) {
+      FinishStateQuery(request.generation, g_research_session.InspectObjects(
+          *g_game, ActiveRecoveredSdk(), request.object_queries, request.country_id,
+          request.research_world, request.research_instance, request.research_date,
+          request.research_token, request.probe_serialized_sdk));
+    } else FinishStateQuery(request.generation, g_research_session.InspectObject(
+        *g_game, ActiveRecoveredSdk(), request.object_query, request.country_id,
+        request.research_world, request.research_instance, request.research_date,
+        request.research_token, request.probe_serialized_sdk));
     return;
   }
   if (request.kind == RequestKind::kResearchSubmission) {
@@ -658,6 +676,8 @@ std::string HandleRequest(std::string_view line) {
       fields[2] == kValidateRecoveredCommandAction;
   const bool research_session = fields.size() == 9U && fields[2] == "research_session";
   const bool serialized_body_probe = (fields.size() == 14U || fields.size() == 15U) && fields[2] == "inspect_serialized_command";
+  const bool native_object_query = fields.size() == 14U &&
+      (fields[2] == "inspect_native_object" || fields[2] == "inspect_native_objects");
   const bool research_submission = fields.size() == 11U && fields[2] == "submit_recovered_command";
   const bool research_constraint = fields.size() == 18U &&
       (fields[2] == "approve_recovered_candidate" || fields[2] == "post_recovered_candidate");
@@ -701,14 +721,14 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.research_postcondition = fields[16];
     parsed_request.research_evidence_digest = fields[17];
     for (std::size_t i = 4U; i < fields.size(); ++i) parsed_request.target_echo += fields[i] + ":";
-  } else if (research_session || research_submission || serialized_body_probe) {
+  } else if (research_session || research_submission || serialized_body_probe || native_object_query) {
     const auto number64 = [](const std::string& text) -> std::optional<std::uint64_t> {
       std::uint64_t value = 0U;
       const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
       if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return std::nullopt;
       return value;
     };
-    const std::size_t start = research_session || serialized_body_probe ? 5U : 6U;
+    const std::size_t start = research_session || serialized_body_probe || native_object_query ? 5U : 6U;
     const auto world = number64(fields[start]);
     const auto instance = number64(fields[start + 1U]);
     const auto date = ParseUint32(fields[start + 2U]);
@@ -719,7 +739,8 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.research_date = *date;
     parsed_request.research_token = fields[start + 3U];
     parsed_request.kind = research_session ? RequestKind::kResearchSession :
-        serialized_body_probe ? RequestKind::kSerializedBodyProbe : RequestKind::kResearchSubmission;
+        serialized_body_probe ? RequestKind::kSerializedBodyProbe :
+        native_object_query ? RequestKind::kNativeObjectQuery : RequestKind::kResearchSubmission;
     parsed_request.research_operation = fields[4];
     if (research_submission) {
       const auto index = ParseUint32(fields[5]);
@@ -745,6 +766,24 @@ std::string HandleRequest(std::string_view line) {
       parsed_request.probe_body_provenance = fields[12];
       parsed_request.probe_body_provenance_sha = fields[13];
       if (fields.size() == 15U) parsed_request.probe_affordance_family = fields[14];
+    }
+    if (native_object_query) {
+      const auto budget = ParseUint32(fields[13]);
+      if (!budget || fields[9].size() != 64U)
+        return ImmediateResponse(request_id, action_type, "rejected", "invalid_native_object_selector");
+      if (action_type == "inspect_native_objects") {
+        auto batch = ParseNativeObjectBatch(fields[10], *budget);
+        if (!batch || fields[4] != "batch" || fields[11] != "serialize" || fields[12] != "-")
+          return ImmediateResponse(request_id, action_type, "rejected", "invalid_native_object_batch");
+        parsed_request.object_queries = std::move(*batch);
+      } else {
+        const auto reference = ParseUint32(fields[10]);
+        if (!reference) return ImmediateResponse(request_id, action_type, "rejected", "invalid_native_object_selector");
+        parsed_request.object_query = {fields[4], *reference, fields[11], fields[12], *budget};
+        if (!ValidNativeObjectQuery(parsed_request.object_query))
+          return ImmediateResponse(request_id, action_type, "rejected", "native_object_query_not_qualified");
+      }
+      parsed_request.probe_serialized_sdk = fields[9];
     }
     for (std::size_t i = 4U; i < fields.size(); ++i) parsed_request.target_echo += fields[i] + ":";
   } else if (validate_recovered_command) {

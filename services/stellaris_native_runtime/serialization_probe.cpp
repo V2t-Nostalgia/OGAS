@@ -117,6 +117,15 @@ class NativeWriter final {
   ~NativeWriter() { Close(); }
   std::vector<unsigned char> Write(void* command, int token) {
     game_.FunctionAt<void (*)(void*, int, void*)>(0x42f16c0)(writer_.data(), token, command);
+    const auto bytes = Finish(8192U);
+    return {bytes.begin(), bytes.end()};
+  }
+  NativeObjectBytes WriteMembers(void* object, std::uintptr_t rva, std::size_t budget) {
+    game_.FunctionAt<void (*)(void*, void*)>(rva)(object, writer_.data());
+    return BoundNativeObjectBytes(Finish(16U * 1024U * 1024U), budget);
+  }
+ private:
+  std::span<const unsigned char> Finish(std::size_t limit) {
     // The caller owns CBlob; both native wrappers explicitly do not own it.
     game_.FunctionAt<void (*)(void*)>(0x42f0e70)(writer_.data());
     writer_ready_ = false;
@@ -124,10 +133,10 @@ class NativeWriter final {
     file_ready_ = false;
     const auto* bytes = Read<const unsigned char*>(blob_.data(), 8U);
     const auto size = Read<std::int32_t>(blob_.data(), 0x14U);
-    if (!bytes || size <= 0 || size > 8192) throw std::runtime_error("serialization_body_outside_budget");
-    return {bytes, bytes + size};
+    if (!bytes || size <= 0 || static_cast<std::size_t>(size) > limit)
+      throw std::runtime_error("serialization_body_outside_budget");
+    return {bytes, static_cast<std::size_t>(size)};
   }
- private:
   void Close() {
     if (writer_ready_) game_.FunctionAt<void (*)(void*)>(0x42f0e70)(writer_.data());
     if (file_ready_) game_.FunctionAt<void (*)(void*)>(0x4234a70)(file_.data());
@@ -182,6 +191,20 @@ std::string SerializedBodySha256(std::span<const unsigned char> bytes) {
   std::vector<unsigned char> digest;
   for(auto word:h) for(int i=3;i>=0;--i) digest.push_back(static_cast<unsigned char>(word>>(i*8)));
   return Hex(digest);
+}
+
+NativeObjectBytes BoundNativeObjectBytes(std::span<const unsigned char> bytes, std::size_t wire_budget) {
+  if (!wire_budget || wire_budget > 24576U || bytes.empty() || bytes.size() > 16U * 1024U * 1024U)
+    throw std::invalid_argument("native_object_serialization_budget_invalid");
+  const auto prefix = bytes.first(std::min(bytes.size(), wire_budget));
+  return {bytes.size(), {prefix.begin(), prefix.end()}, SerializedBodySha256(bytes)};
+}
+
+NativeObjectBytes WriteNativeObjectMembers(
+    const GameApi& game, void* object, std::uintptr_t qualified_writer_rva, std::size_t wire_budget) {
+  if (!Exact(game) || !object || !wire_budget || wire_budget > 24576U)
+    throw std::invalid_argument("native_object_writer_context_invalid");
+  return NativeWriter(game).WriteMembers(object, qualified_writer_rva, wire_budget);
 }
 
 ReaderProbeResult RunOrderedReaderProbe(const ReaderProbeOperations& operations,

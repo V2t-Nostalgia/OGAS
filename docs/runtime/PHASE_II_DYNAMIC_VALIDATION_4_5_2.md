@@ -1682,3 +1682,26 @@ Qwen27B calls, but made no native Post. Its eight instance queries did not expos
 the current fleet settings needed to justify a non-redundant change; plan facts
 also lacked a bound campaign. All three temporary processes are absent. This is
 an observed D2/Application state-composition gap, not autonomous-play acceptance.
+
+## OGAS-017 D2 Qualification Stage, 2026-10-24
+
+The qualified native object query and bounded batch client are implemented and
+measured in independent source117/118 engines. See
+`NATIVE_OBJECT_QUERY_4_5_2.md` and shared delivery
+`deliveries/OGAS-016/stage-20261024-02-native-query/` for the source, run identities,
+exact save, full native responses, negative cases and comparison audit.
+
+Fleet, Planet, Colony and Country `WriteMembers` outputs are returned as bounded
+prefixes with full-size/full-hash metadata. Fleet owner/controller and Planet
+controller accessors are qualified by exact native signatures. Both the native
+lane and the existing `ReadOnlyWorld` consumer enforce current frozen context;
+this does not grant a Command's later legality. The old relationship reader is
+not retired, token rendering and Application fact composition are not complete,
+and Windows-native profiles remain unqualified despite passing portable builds.
+
+All 31 initial and 52 batch-comparison requests paired. No Command Post or Step
+occurred; native save gamestate bytes agreed before/after. Four-object batches
+averaged 1.183 s versus 2.738 s for separate requests on the same exact save.
+No registered, dispatched or effect-verified Command count is added by this
+read-only qualification. Source114 continues on its unchanged frozen code and
+mapped libraries; the new temporary engines have been released.

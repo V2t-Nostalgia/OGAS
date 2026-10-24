@@ -15,6 +15,7 @@
 #include "iag_native_runtime/sdk_probe.h"
 #include "iag_native_runtime/serialization_probe.h"
 #include "iag_native_runtime/affordance_probe.h"
+#include "iag_native_runtime/native_object_query.h"
 
 namespace {
 using namespace iag::native_runtime;
@@ -252,6 +253,31 @@ int main(int argc, char** argv) {
     return 0;
   }
   bool ok = true;
+  {
+    ok &= Expect(ValidNativeObjectQuery({"CFleet", 0x04000001U, "serialize", "-", 8192U}),
+                 "generation-bearing native object query rejected");
+    ok &= Expect(ValidNativeObjectQuery({"CFleet", 0U, "accessor", "owner_ref", 0U}), "qualified getter rejected");
+    for (const auto& invalid : std::vector<NativeObjectQuery>{
+        {"CFleet", UINT32_MAX, "resolve", "-", 0U}, {"CFleet", 1U, "serialize", "-", 24577U},
+        {"CFleet", 1U, "accessor", "0x2916560", 0U}, {"CFleet", 1U, "execute", "-", 0U},
+        {"CColony", 1U, "accessor", "owner_ref", 0U}, {"Unknown", 1U, "resolve", "-", 0U}})
+      ok &= Expect(!ValidNativeObjectQuery(invalid), "unqualified object query accepted");
+    const std::vector<unsigned char> bytes{1U, 2U, 3U, 4U};
+    const auto whole = BoundNativeObjectBytes(bytes, 8U);
+    const auto prefix = BoundNativeObjectBytes(bytes, 2U);
+    ok &= Expect(whole.total_bytes == 4U && whole.prefix == bytes && prefix.total_bytes == 4U &&
+        prefix.prefix.size() == 2U && prefix.sha256 == whole.sha256 &&
+        SerializedBodySha256(prefix.prefix) != prefix.sha256, "prefix budget changed full-object hash");
+    bool rejected = false;
+    try { (void)BoundNativeObjectBytes(bytes, 0U); } catch (const std::invalid_argument&) { rejected = true; }
+    ok &= Expect(rejected, "zero native query budget accepted");
+    const auto batch = ParseNativeObjectBatch("CFleet:67108865,CPlanet:2,CCountry:0", 8192U);
+    ok &= Expect(batch && batch->size() == 3U && (*batch)[0].reference == 67108865U,
+                 "bounded batch lost type or generation");
+    for (const auto selectors : {"", "CFleet:1,CFleet:1", "CFleet:4294967296", "CFleet:-1",
+        "CFleet:1,", "CFleet:1junk", "CFleet:0x1", "Unqualified:1", "CFleet:1,CPlanet:2,CCountry:0,CColony:3"})
+      ok &= Expect(!ParseNativeObjectBatch(selectors, 8192U), "malformed or over-budget query batch accepted");
+  }
   {
     RecoveredField fields[] = {
         {"actor","ref","CCountry",28U,4U,true},

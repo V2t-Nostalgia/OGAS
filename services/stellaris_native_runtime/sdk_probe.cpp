@@ -14,6 +14,7 @@
 #include "iag_native_runtime/command_producers.h"
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/serialization_probe.h"
+#include "iag_native_runtime/native_object_query.h"
 #include "iag_native_runtime/typed_constructor.h"
 
 namespace iag::native_runtime {
@@ -863,7 +864,11 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":18";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":20";
+  if (game && NativeObjectQueriesAvailable(*game, sdk)) {
+    out << ",\"native_object_query_types\":[\"CFleet\",\"CPlanet\",\"CColony\",\"CCountry\"]"
+        << ",\"native_object_query_max_bytes\":24576,\"native_object_query_batch_max_objects\":8";
+  }
   if (game != nullptr && game->profile().platform_id == std::string_view{"linux-x86_64"} &&
       game->profile().build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"}) {
     out << ",\"serialization_probe\":\"native_writer_reader_roundtrip_non_submitting\"";

@@ -1,6 +1,7 @@
 """Bounded read-only live-object queries, using recovered 4.5.2 evidence.
 
-This sidecar never calls native code or opens process memory for writing.
+Legacy projections never open process memory for writing. Qualified native
+observations use the existing Runtime's authorized game-thread request lane.
 Unsupported module implementations remain unavailable, not assumed compatible.
 """
 from __future__ import annotations
@@ -312,6 +313,37 @@ class ReadOnlyWorld:
         self._checked_dependencies.clear()
         self._observation_epoch = None
         self._memo_bytes = 0
+
+    def native_object_state(self, client, catalog, frame, native_type, reference, *,
+                            operation="serialize", accessor="-", max_bytes=8192, request_id):
+        """Fresh object data, never a cached legality proof or a captured pointer."""
+        self._check_native_query_frame(catalog, frame)
+        result = client.inspect_native_object(
+            request_id=request_id, country_id=self.context["country_id"], catalog=catalog,
+            expected_world=frame["world_identity"], expected_date=frame["game_date"], token=self.context["token"],
+            native_type=native_type, reference=reference, operation=operation, accessor=accessor, max_bytes=max_bytes)
+        check_process(self.context)
+        return result
+
+    def native_object_states(self, client, catalog, frame, objects, *, max_bytes_per_object=4096, request_id):
+        self._check_native_query_frame(catalog, frame)
+        result = client.inspect_native_objects(
+            request_id=request_id, country_id=self.context["country_id"], catalog=catalog,
+            expected_world=frame["world_identity"], expected_date=frame["game_date"], token=self.context["token"],
+            objects=objects, max_bytes_per_object=max_bytes_per_object)
+        check_process(self.context)
+        return result
+
+    def _check_native_query_frame(self, catalog, frame):
+        check_process(self.context)
+        if (catalog.process_id != self.context["pid"] or catalog.instance_id != self.context["instance_id"]
+                or catalog.build_id != self.sdk["build_id"]
+                or catalog.sdk_fingerprint != self.context["sdk_fingerprint"]
+                or frame.get("world_identity") != self.context["world_identity"]
+                or frame.get("instance_id") != self.context["instance_id"]
+                or frame.get("paused") is not True or frame.get("single_player") is not True
+                or frame.get("authorized") is not True):
+            raise ValueError("Native state query requires the current frozen authorized world")
 
     @contextmanager
     def discovery_window(self, epoch):

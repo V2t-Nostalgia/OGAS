@@ -1,4 +1,5 @@
 #include "iag_native_runtime/research_session.h"
+#include "iag_native_runtime/native_object_query.h"
 
 #include <array>
 #include <algorithm>
@@ -313,6 +314,47 @@ StateQueryResult ResearchSession::InspectSerializedCommand(
   // This diagnostic cannot transfer an object, increment posts_, or grant a
   // capability. Reader/Writer exceptions reach the existing Idle boundary.
   return {"confirmed", std::move(result), "serialized_body_probe_non_submitting"};
+}
+
+StateQueryResult ResearchSession::InspectObject(
+    const GameApi& game, const RecoveredSdk& sdk, const NativeObjectQuery& query,
+    std::uint32_t country, std::uint64_t world, std::uint64_t instance,
+    std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint) const {
+  if (sdk.metadata_fingerprint != sdk_fingerprint) return Rejected("native_object_sdk_mismatch");
+  std::string error;
+  if (!AuthorizeContext(game, country, world, instance, date, token, error)) return Rejected(error);
+  auto result = InspectNativeObject(game, sdk, query);
+  if (!AuthorizeContext(game, country, world, instance, date, token, error)) return Rejected(error);
+  if (result.outcome != "confirmed") return result;
+  result.payload.pop_back();
+  result.payload += ",\"world_identity\":" + std::to_string(world) + ",\"instance_id\":" + std::to_string(instance) +
+      ",\"game_date_before\":" + std::to_string(date) + ",\"game_date_after\":" + std::to_string(Date(game)) + '}';
+  return result;
+}
+
+StateQueryResult ResearchSession::InspectObjects(
+    const GameApi& game, const RecoveredSdk& sdk, std::span<const NativeObjectQuery> queries,
+    std::uint32_t country, std::uint64_t world, std::uint64_t instance,
+    std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint) const {
+  if (queries.empty() || queries.size() > 8U) return Rejected("native_object_batch_outside_budget");
+  std::size_t budget = 0;
+  for (const auto& query : queries) {
+    if (!ValidNativeObjectQuery(query) || query.operation != "serialize")
+      return Rejected("native_object_batch_query_not_qualified");
+    budget += query.max_bytes;
+  }
+  if (budget > 24576U) return Rejected("native_object_batch_outside_budget");
+  std::string payload = "{\"schema\":\"ogas.native_objects.v1\",\"submitted\":false,\"objects\":[";
+  bool first = true;
+  for (const auto& query : queries) {
+    auto result = InspectObject(game, sdk, query, country, world, instance, date, token, sdk_fingerprint);
+    if (result.outcome != "confirmed") return result;
+    if (!first) payload += ',';
+    first = false;
+    payload += result.payload;
+  }
+  payload += "]}";
+  return {"confirmed", std::move(payload), "native_objects_read_only_batch"};
 }
 
 bool ResearchSession::AuthorizeContext(

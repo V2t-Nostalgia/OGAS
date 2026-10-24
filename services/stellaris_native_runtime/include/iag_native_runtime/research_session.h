@@ -6,12 +6,14 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <span>
 
 #include "iag_native_runtime/sdk_probe.h"
 
 namespace iag::native_runtime {
 
 class NativeCommandBuilder;
+struct NativeObjectQuery;
 
 // Research only, not an Action or a second execution queue. All methods run on
 // the existing Idle request lane. A new world invalidates the entire grant.
@@ -42,6 +44,14 @@ class ResearchSession final {
       std::string_view token, std::string_view actor_field,
       std::string_view postcondition, std::string_view evidence_digest,
       bool post, std::string& error, std::string* writer_evidence = nullptr);
+  [[nodiscard]] StateQueryResult InspectObject(
+      const GameApi& game, const RecoveredSdk& sdk, const NativeObjectQuery& query,
+      std::uint32_t country, std::uint64_t world, std::uint64_t instance,
+      std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint) const;
+  [[nodiscard]] StateQueryResult InspectObjects(
+      const GameApi& game, const RecoveredSdk& sdk, std::span<const NativeObjectQuery> queries,
+      std::uint32_t country, std::uint64_t world, std::uint64_t instance,
+      std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint) const;
 
  private:
   [[nodiscard]] bool AuthorizeContext(

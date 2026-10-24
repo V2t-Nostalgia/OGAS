@@ -31,6 +31,18 @@ struct ReaderProbeResult {
   std::vector<unsigned char> rewritten;
 };
 [[nodiscard]] std::string SerializedBodySha256(std::span<const unsigned char> bytes);
+struct NativeObjectBytes {
+  std::size_t total_bytes = 0;
+  std::vector<unsigned char> prefix;
+  std::string sha256;
+};
+// The wire budget bounds the returned prefix, not the native Writer's allocation.
+// An over-limit native result is rejected rather than hashed as a complete object.
+[[nodiscard]] NativeObjectBytes BoundNativeObjectBytes(
+    std::span<const unsigned char> bytes, std::size_t wire_budget);
+[[nodiscard]] NativeObjectBytes WriteNativeObjectMembers(
+    const GameApi& game, void* object, std::uintptr_t qualified_writer_rva,
+    std::size_t wire_budget);
 [[nodiscard]] ReaderProbeResult RunOrderedReaderProbe(
     const ReaderProbeOperations& operations, BodyProvenance provenance,
     bool check_validity, const BodyProbeTrace& trace = {});

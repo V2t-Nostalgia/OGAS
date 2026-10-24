@@ -7,8 +7,8 @@ runtime manifest with its authority and semantic contracts first.
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import re
 import socket
@@ -25,6 +25,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 from iag.core.contracts import FrozenContract
 from iag.core.paths import project_root
+from iag.stellaris.execution.native_object_state import NativeObjectBatch, NativeObjectState
 
 LINUX_NATIVE_RUNTIME_BUILD_ID: Final = "121ecb516cbc5f1d39917fbcc36620534384e2c2"
 WINDOWS_NATIVE_RUNTIME_BUILD_ID: Final = (
@@ -316,6 +317,9 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     qualified_affordance_families: tuple[str, ...] = ()
     typed_constructor_experiments: tuple[str, ...] = ()
     typed_constructor_profiles: Mapping[str, str] = Field(default_factory=dict)
+    native_object_query_types: tuple[str, ...] = ()
+    native_object_query_max_bytes: int = Field(default=0, ge=0, le=24576)
+    native_object_query_batch_max_objects: int = Field(default=0, ge=0, le=8)
 
 
 class NativeTypedConstructorProbe(FrozenContract):
@@ -1283,6 +1287,88 @@ class NativeRuntimeClient:
                 or result.world_identity != expected_world or result.game_date != expected_date
                 or result.constructor_rva != constructor_rva):
             raise NativeRuntimeError("Constructor experiment identity changed")
+        return result
+
+    def inspect_native_object(
+        self, *, request_id: str, country_id: int, catalog: NativeRecoveredCommandCatalog,
+        expected_world: int, expected_date: int, token: str, native_type: str,
+        reference: int, operation: Literal["resolve", "accessor", "serialize"] = "serialize",
+        accessor: str = "-", max_bytes: int = 8192,
+    ) -> NativeObjectState:
+        """Read current native state; never authorizes a Command or accepts an address."""
+        _require_token(request_id, maximum=96, label="request id")
+        _require_token(native_type, maximum=96, label="native object type")
+        if (catalog.probe_revision < 19 or native_type not in catalog.native_object_query_types
+                or type(country_id) is not int or not 0 <= country_id < 0xFFFFFFFF
+                or type(reference) is not int or not 0 <= reference < 0xFFFFFFFF
+                or type(expected_world) is not int or expected_world <= 0
+                or type(expected_date) is not int or not 0 <= expected_date <= 0xFFFFFFFF
+                or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token)
+                or not re.fullmatch(r"[0-9a-f]{64}", catalog.sdk_fingerprint)
+                or operation not in {"resolve", "accessor", "serialize"}
+                or type(max_bytes) is not int
+                or operation == "serialize" and not 0 < max_bytes <= catalog.native_object_query_max_bytes
+                or operation != "serialize" and max_bytes != 0
+                or operation != "accessor" and accessor != "-"
+                or operation == "accessor" and accessor not in {"owner_ref", "controller_ref"}):
+            raise NativeRuntimeError("Invalid or unsupported native object query context.")
+        response = self._request(
+            request_id=request_id, action="inspect_native_object", country_id=country_id,
+            target_fields=(native_type, str(expected_world), str(catalog.instance_id), str(expected_date),
+                           token, catalog.sdk_fingerprint, str(reference), operation, accessor, str(max_bytes)))
+        if (response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id
+                or response.country_id != country_id):
+            raise NativeRuntimeError("Native object query rejected: " + response.detail)
+        try:
+            result = NativeObjectState.model_validate_json(response.target_echo)
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError("Invalid native object query response.") from error
+        if (result.native_type != native_type or result.reference != reference or result.operation != operation
+                or result.accessor != accessor or result.sdk_fingerprint != catalog.sdk_fingerprint
+                or result.world_identity != expected_world or result.instance_id != catalog.instance_id
+                or result.game_date_before != expected_date or result.game_date_after != expected_date
+                or operation == "serialize" and result.max_bytes != max_bytes):
+            raise NativeRuntimeError("Native object query identity changed.")
+        return result
+
+    def inspect_native_objects(
+        self, *, request_id: str, country_id: int, catalog: NativeRecoveredCommandCatalog,
+        expected_world: int, expected_date: int, token: str,
+        objects: tuple[tuple[str, int], ...], max_bytes_per_object: int = 4096,
+    ) -> NativeObjectBatch:
+        """One game-thread read window; reject the entire batch on stale input."""
+        _require_token(request_id, maximum=96, label="request id")
+        if (catalog.probe_revision < 20 or type(objects) is not tuple
+                or not 0 < len(objects) <= catalog.native_object_query_batch_max_objects
+                or any(type(item) is not tuple or len(item) != 2 for item in objects)
+                or any(type(kind) is not str or kind not in catalog.native_object_query_types
+                       or type(ref) is not int or not 0 <= ref < 0xFFFFFFFF for kind, ref in objects)
+                or len(set(objects)) != len(objects)
+                or type(max_bytes_per_object) is not int or max_bytes_per_object <= 0
+                or max_bytes_per_object * len(objects) > catalog.native_object_query_max_bytes
+                or type(country_id) is not int or not 0 <= country_id < 0xFFFFFFFF
+                or type(expected_world) is not int or expected_world <= 0
+                or type(expected_date) is not int or not 0 <= expected_date <= 0xFFFFFFFF
+                or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token)
+                or not re.fullmatch(r"[0-9a-f]{64}", catalog.sdk_fingerprint)):
+            raise NativeRuntimeError("Invalid or unsupported native object batch context.")
+        selectors = ",".join(f"{kind}:{ref}" for kind, ref in objects)
+        response = self._request(
+            request_id=request_id, action="inspect_native_objects", country_id=country_id,
+            target_fields=("batch", str(expected_world), str(catalog.instance_id), str(expected_date),
+                           token, catalog.sdk_fingerprint, selectors, "serialize", "-", str(max_bytes_per_object)))
+        if (response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id
+                or response.country_id != country_id):
+            raise NativeRuntimeError("Native object batch rejected: " + response.detail)
+        try:
+            result = NativeObjectBatch.model_validate_json(response.target_echo)
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError("Invalid native object batch response.") from error
+        if (tuple((item.native_type, item.reference) for item in result.objects) != objects
+                or any(item.sdk_fingerprint != catalog.sdk_fingerprint or item.world_identity != expected_world
+                       or item.instance_id != catalog.instance_id or item.game_date_before != expected_date
+                       or item.max_bytes != max_bytes_per_object for item in result.objects)):
+            raise NativeRuntimeError("Native object batch identity changed.")
         return result
 
     def inspect_serialized_command(

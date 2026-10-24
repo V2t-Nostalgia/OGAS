@@ -913,3 +913,33 @@ The independent Agent113-03 game completed and was released. Six model calls,
 one confirmed day and zero Posts demonstrate the still-open current-state fact
 composition gap, not a successful date-reprepared Agent action. Its final native
 save and transcript are retained for a later ordinary Application correction.
+
+## Native Query Qualification, 2026-10-24
+
+OGAS-017 prioritizes D2 before the next Agent current-state round. The independent
+source117 and source118 experiments have completed and released their owned game,
+parent and Xvfb processes. Source118/Runtime118 revision20 is an experimental
+build, not a hot replacement of the continuing source114 acquisition instance.
+Read `NATIVE_OBJECT_QUERY_4_5_2.md` for the exact profile, new World consumer,
+bounded batch protocol, measured latency and remaining migration boundaries.
+
+Both experiments used the unchanged Agent113-03 final native save SHA
+`cb1fa355eec00552443d953e4445344e7ef476a9d98d1492ba8235bd09201eaa`.
+There were no Steps, Command Posts or new capability registrations. The first
+experiment paired 31 requests and the batch comparison paired 52. Native save
+gamestate hashes agreed before/after; old request identities were not replayed.
+The four-object batch averaged 1.183 s versus 2.738 s for four single requests,
+not a full-Watch or Agent success claim.
+
+Evidence resides under `/home/nostalgia/ogas-p2d-20261022/evidence/` as
+`native-query-117-01`, `native-query-118-01`, their build/audit records and the
+two evidence archives. The shared OGAS-016 stage delivery includes those archives
+without private session grant files. Preserve them and use a new run directory
+for another experiment. Runtime118 SHA256 is
+`89dd1e19ff6a042f4b4062823afce44f0e8a3c1d2e5a1f633ebc1d95c0af7bc2`.
+
+At the independent 15:57 UTC acquisition114 snapshot, 30 all-351 daily checks and
+30 single-day Steps had completed, with 6,785 paired requests and no unmatched
+request. Its two accepted-unverified intents remain suppressed. Daily evaluation
+was still 272.423 s; no query-plane speedup is attributed to that old process.
+Follow later health evidence rather than treating this as a fixed current count.
