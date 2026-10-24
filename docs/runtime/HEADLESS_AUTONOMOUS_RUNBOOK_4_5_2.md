@@ -877,3 +877,39 @@ reads the immutable started envelope. No Step was repeated to repair the audit.
 with an explicit delegated objective, ordinary six-action Fleet grants, unchanged
 production source113 and fresh refs. Do not infer its outcome from a launch PID;
 read its own summary, receipts, date journal and final process cleanup.
+
+## Validation Incident Recovery
+
+Source113 is no longer running: the native constraint validation at logical
+day27 timed out on `end_senate_session_command` at 12:17:41 UTC. The isolate/stop
+boundary executed; do not revive its PID, complete the unknown request, or retry
+its tuple. No evidence establishes a crash or OOM. Nine prior all-351 days and
+nine Steps completed. The original unmatched validation remains preserved.
+
+The new launch is `evidence/acquisition-114-01-launch.json`, with frozen
+`/tmp/ogas-phase2-20261021-01/controller-114-recovery` and the same Runtime113 and
+Probe88 hashes. Four Python inputs differ from source113; C++ and SDK do not.
+The signed 6ff5518 budget deferral is activated only in this new parent. Use
+`evidence/acquisition-114-recovery/audit.json` for exact save, suppression and
+search-history identities. The selected native 2389.05.28 save SHA is
+`125f7c3c73b51726b2c0cd74d895f266ba3f3505b5b5267362d5d16ea5e4aea0`.
+
+The recovery reuses the existing 409-intent suppression projection and safe
+search-only history. Two operations later than the full day26 checkpoint are
+conservatively pending in the new projection, even though their old-world
+dispatch receipts are terminal. The latest save does not prove the last Post's
+effect is present. Start at logical tick27, not by repeating the confirmed
+day26 Step. Old requests, references, offsets and native validity do not migrate.
+
+An explicit evidence-backed type incident excludes the failed command in the
+existing catalog gap schedule, natural candidate validation and Watch resolver.
+This is a temporary native-safety isolation, not an inferred gameplay condition
+or a new admission gate. It still receives a logical Watch assessment every day.
+The guarded new process must show real binding and paired evaluation/Step progress;
+a loading PID or Runtime ready log alone is insufficient. The original reports,
+read-only audit correction and unknown validation remain intact.
+
+The independent Agent113-03 game completed and was released. Six model calls,
+one confirmed day and zero Posts demonstrate the still-open current-state fact
+composition gap, not a successful date-reprepared Agent action. Its final native
+save and transcript are retained for a later ordinary Application correction.

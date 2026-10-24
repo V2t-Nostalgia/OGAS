@@ -1648,3 +1648,37 @@ stat. Wrong SDK, malformed JSON and native exceptions still propagate. This is
 not streaming ingestion: deferred reports remain unconsumed. The focused
 regression passed 88 tests and 31 subtests. This Python correction is not loaded
 in the still-running source113 parent; activate only at a normal safe handoff.
+
+### Native Validation Incident And Isolated Continuation
+
+The preceding health statements are historical snapshots. At 12:17:41 UTC,
+source113 stopped after an unknown native validation result for
+`end_senate_session_command`; it did not submit that request. Its original
+started/uncertain records remain unmatched, not converted to failure or replayed.
+The controller's owned game, parent and Xvfb are absent. No native crash or OOM
+cause has been established. The final audit found nine complete all-351 days,
+nine confirmed step(1) operations and 103 terminal local request rows: 87 dispatch
+only, 16 effects over two existing types, and no current-context pending row.
+
+`acquisition-114-01` is the new isolated continuation, using frozen Python
+source114, unchanged Runtime113/Probe88, and the actual 2389.05.28 pre-test save.
+The exact save predates the final known Post, so two later-than-checkpoint
+operations are conservatively suppressed as pending intents; their old terminal
+receipts are unchanged. The projection retains 409 intents and starts logical
+tick27, without replaying the already-confirmed previous Step or importing refs.
+The recovery audit and launch are under `/home/nostalgia/ogas-p2d-20261022/evidence/`.
+Follow its actual bind, daily evaluation and Step journal before claiming health.
+
+The failed type is isolated in the existing gap schedule, daily Watch and natural
+sample route. All 351 Watches remain logically visible; this incident is not a
+gameplay-false or successful-coverage result. Other types can continue. A small
+optional exclusion on the existing natural-discovery method closes that bypass
+without another Registry or queue. Windows and Linux focused regressions each
+pass 89 tests; Windows also reports 31 subtests. The signed budget correction is
+included in the frozen continuation. There is no new native build or hot load.
+
+The independent `agent-date-113-03` comparison completed one confirmed day and six
+Qwen27B calls, but made no native Post. Its eight instance queries did not expose
+the current fleet settings needed to justify a non-redundant change; plan facts
+also lacked a bound campaign. All three temporary processes are absent. This is
+an observed D2/Application state-composition gap, not autonomous-play acceptance.

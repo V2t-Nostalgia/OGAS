@@ -603,6 +603,12 @@ class ScenarioTests(unittest.TestCase):
             validator.discover_generic.assert_called_once()
 
     def test_natural_ai_sample_reaches_validation_without_player_rebinding(self):
+        self.check_natural_sample_incident_exclusion(excluded=False)
+
+    def test_native_incident_excludes_natural_sample_without_granting_coverage(self):
+        self.check_natural_sample_incident_exclusion(excluded=True)
+
+    def check_natural_sample_incident_exclusion(self, *, excluded):
         sdk,event=capture_tests.CaptureCandidateTests().fixture(
             {'name':'setting','kind':'bool','linux_off':32,'confidence':'direct_dataflow'})
         raw=bytearray(40);raw[28:32]=(0x02000007).to_bytes(4,'little');raw[32]=1
@@ -623,8 +629,19 @@ class ScenarioTests(unittest.TestCase):
             result=validator.client.validate_constraint_candidate.return_value
             result.status='native_invalid';result.native_is_valid=False;result.reason='rules rejected'
             result.model_dump.return_value={'status':'native_invalid','native_is_valid':False}
+            name = sdk['commands'][0]['token_name']
             with patch('headless_validation.register_candidate',return_value=candidate) as register:
-                validator.discover_generic(SimpleNamespace(catalog='exact-sdk'),output,include_sdk=False)
+                validator.discover_generic(SimpleNamespace(catalog='exact-sdk'),output,include_sdk=False,
+                    excluded_commands=(name,) if excluded else ())
+            if excluded:
+                register.assert_not_called()
+                validator.client.validate_constraint_candidate.assert_not_called()
+                self.assertEqual(validator.discovery_state['attempts'], {})
+                self.assertEqual(json.loads((output/'discovery.json').read_text())[
+                    'excluded_native_incident_commands'], [name])
+                validator.store.contracts.assert_called_once()
+                self.assertNotEqual(validator.discovery_state['source_offsets'], {})
+                return
             self.assertEqual(register.call_args.args[2]['bindings'][0]['value'],0x02000007)
             self.assertEqual(validator.client.validate_constraint_candidate.call_args.kwargs['country_id'],0x02000007)
             self.assertEqual(validator.context['country_id'],0)

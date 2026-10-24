@@ -1015,7 +1015,7 @@ class Validator:
         capture_directory.mkdir(mode=0o700)
         self.discover_generic(operator,capture_directory,include_sdk=False)
 
-    def discover_generic(self, operator, directory, *, include_sdk=True):
+    def discover_generic(self, operator, directory, *, include_sdk=True, excluded_commands=()):
         from phase2_capture_candidates import SourceCursor, decode_candidate, sdk_candidates, select_validation_batch
         world = self.provider.world
         definitions = {}
@@ -1025,7 +1025,9 @@ class Validator:
             if pointer not in definitions[kind]:
                 raise ValueError("Captured definition is not in the current native database")
             return definitions[kind][pointer]
-        covered={c.command_name for _,c in self.store.contracts()}
+        # An isolated native incident must exclude every acquisition route,
+        # including natural samples, without granting a capability contract.
+        covered={c.command_name for _,c in self.store.contracts()} | set(excluded_commands)
         rows, position, gaps = sdk_candidates(self.sdk, world, self.context,
             start=self.discovery_state["sdk_position"],limit=16,exclude=covered) if include_sdk else ([],self.discovery_state["sdk_position"],{})
         self.discovery_state["sdk_position"] = position
@@ -1074,7 +1076,8 @@ class Validator:
                         world=world,actor_binding=self.provider.actor_binding(),actor_types=self.provider.actor_types())
                 except ValueError as error:
                     outcomes.append({"command":row["command"],"status":"evidence_gap","reason":str(error)})
-        write_new(directory/"discovery.json",{"outcomes":outcomes,"planner_gaps":gaps})
+        write_new(directory/"discovery.json",{"outcomes":outcomes,"planner_gaps":gaps,
+            "excluded_native_incident_commands":sorted(excluded_commands)})
 
     def checkpoint_discovery(self):
         write_new(self.output/"discovery-checkpoint.json", {

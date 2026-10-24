@@ -118,3 +118,39 @@ skipped. Two real Python/C++ wire tests and 11 subtests passed separately agains
 the unchanged native93 Windows fixture. Ruff E9/F and git diff checks passed.
 Skipped external fixtures remain unverified. A compiled-Action regression also
 ensures absence of a recovered Store row cannot be misreported as proof of no Post.
+
+## Source113 Incident And Recovery Boundary
+
+Signed 6ff55182906ea05a075eac688b00938e12f8b5cd adds the bounded-observation
+deferral described in the Runtime runbooks. Source113 had not loaded that Python
+correction when its separate native validation timed out at 12:17:41 UTC on
+`end_senate_session_command`. The controller isolated its engine and stopped.
+The original unmatched validation is not a Post, a native-false result or a
+confirmed crash. Nine full Watch days and nine one-day Steps preceded it.
+The last local execution scope contains 103 terminal requests over 17 types,
+including 16 effect rows over two existing types; historical effect coverage is
+not a new current-state result.
+
+The new isolated source114 continuation is audited in
+`/home/nostalgia/ogas-p2d-20261022/evidence/acquisition-114-recovery/audit.json`.
+It loads the last real 2389.05.28 native save, preserving 409 intent fences and
+non-executable search history, and excludes the incident type across the existing
+native acquisition routes. Two post-checkpoint requests remain conservatively
+pending in the projection, without changing their terminal original receipts.
+No unknown Post/Step or old native reference is replayed. Runtime113 and Probe88
+are unchanged, loaded once in the new process. The frozen manifest is
+`/tmp/ogas-phase2-20261021-01/sources-114-recovery.json`; activation and subsequent
+progress must be read from its own launch, binding and daily journals.
+
+The natural-discovery exclusion is additive to the existing path and records
+explicit incident names without inventing a promoted contract. Windows/Linux
+each pass the same 89 focused regression tests, with 31 Windows subtests. The
+recovery driver also has a non-native fence/pass-through preflight. These tests
+do not establish the root cause or seven-day unattended acceptance.
+
+Agent113-03 is now closed: Qwen27B made six calls and eight instance queries,
+advanced one confirmed day, but made zero Posts. Available parameter values did
+not expose current settings; campaign facts were not bound. This observed
+state-query composition problem is part of OGAS-002/016 D2, not a reason to
+fabricate a useful action or count tool enumeration as normal gameplay. Its
+game, Python parent and Xvfb were all verified absent.
