@@ -22,7 +22,7 @@ from .broker import (
 )
 from .capability_provider import PhaseTwoCapabilityProvider, NativeRuleRejected
 from .native_capabilities import canonical, NativeCapabilityStore
-from .native_instances import current_targets, InstanceSourceGap
+from .native_instances import current_variant_targets, InstanceSourceGap
 from .native_operations import NativePlayOperator
 from .native_process import write_new
 
@@ -126,8 +126,8 @@ class NativePlayService:
         if not tools[action_type]['execution_ready']:
             return self._instance_result(action_type, {'status': 'resolver_gap', 'instances': [], 'reason': 'invocation_path_unavailable'})
         prototypes = [c for _, c in self.store.contracts() if c.tool.action_type == action_type]
-        if len(prototypes) != 1:
-            return self._instance_result(action_type, {'status': 'resolver_gap', 'instances': [], 'reason': 'unique_promoted_contract_required'})
+        if not prototypes:
+            return self._instance_result(action_type, {'status': 'resolver_gap', 'instances': [], 'reason': 'promoted_contract_missing'})
         owns = self.provider._operator is None
         op = self.provider._operator or self.provider.operator_factory(self.client, self.provider.context,
             self.provider.sdk, self.provider.output / ('query-' + uuid.uuid4().hex))
@@ -140,14 +140,36 @@ class NativePlayService:
                 frame = self._frame()
                 self.provider.world.context['game_date'] = frame['game_date']
                 self.provider.world.invalidate_observations()
+                native_page = None
                 try:
-                    page = current_targets(self.provider.world, self.provider.sdk, prototypes[0],
-                        self.authority.actor_country_id, caller_values=caller_values, offset=offset, budget=budget)
+                    if all(c.construction_source == 'native_domain' for c in prototypes):
+                        domain = self.provider.native_domain_provider
+                        if domain is None or not callable(getattr(domain, 'candidate_page', None)):
+                            raise InstanceSourceGap('native_domain_candidate_enumerator_unavailable')
+                        if caller_values:
+                            raise ValueError('Native-domain pages derive their semantic inputs from the native enumerator')
+                        try:
+                            native_page = domain.candidate_page(action_type=action_type,
+                                country_id=self.authority.actor_country_id, offset=offset, budget=budget,
+                                limit=limit, output=self.provider.output/'native-domain-pages')
+                        finally:
+                            self.provider.native_suspended |= domain.native_suspended
+                        page = {'targets':[c.target for c in native_page['candidates']],
+                            'target_sources':native_page['sources'], 'variant_gaps':[],
+                            'domain_sizes':{'native_domain':native_page['candidate_count']},
+                            'domain_truncated':{'native_domain':native_page['next_offset'] is not None},
+                            'total_combinations':native_page['candidate_count']}
+                    else:
+                        page = current_variant_targets(self.provider.world, self.provider.sdk, prototypes,
+                            self.authority.actor_country_id, caller_values=caller_values, offset=offset, budget=budget)
                 except InstanceSourceGap as error:
                     return self._instance_result(action_type, {'status': 'resolver_gap', 'reason': str(error), 'instances': []})
                 instances, rejected = [], []
                 scanned = 0
                 def prepared_targets():
+                    if native_page is not None:
+                        yield from zip(page['targets'],native_page['candidates'],strict=True)
+                        return
                     targets = page['targets']
                     batching = (callable(getattr(self.provider, 'prepare_many', None))
                         and getattr(op.catalog, 'request_pipeline_limit', 1) > 1)
@@ -176,7 +198,7 @@ class NativePlayService:
                     offer_id = uuid.uuid4().hex
                     value = {'instance_id': offer_id, 'candidate_id': candidate.candidate_id,
                         'action_type': action_type, 'parameters': candidate.target,
-                        'parameter_sources': page['parameter_sources'],
+                        'parameter_sources': page['target_sources'][scanned-1],
                         'actor_country_id': candidate.actor_country_id,
                         'snapshot': self._snapshot(frame).model_dump(mode='json'),
                         'native_validation': candidate.validation,
@@ -192,13 +214,19 @@ class NativePlayService:
                     if len(instances) == limit:
                         break
                 next_offset = offset + scanned
-                technical = any(not r['native_rule_false'] for r in rejected)
+                if native_page is not None:
+                    rejected.extend(native_page['rejected'])
+                    scanned = native_page['evaluated']
+                    next_offset = native_page['next_offset']
+                technical = bool(page['variant_gaps']) or any(not r['native_rule_false'] for r in rejected)
                 return self._instance_result(action_type, {'status': 'native_valid' if instances else
                     'resolver_gap' if technical else 'rule_not_satisfied',
                     'reason': 'native_preparation_gap' if technical and not instances else '',
                     'instances': instances, 'rejected': rejected, 'domain_sizes': page['domain_sizes'],
                     'domain_truncated': page.get('domain_truncated', {}),
-                    'next_offset': next_offset if next_offset < page['total_combinations'] else None,
+                    'variant_gaps':page['variant_gaps'],
+                    'next_offset': next_offset if native_page is not None else
+                        next_offset if next_offset < page['total_combinations'] else None,
                     'evaluated': scanned, 'native_is_valid_is_final_authority': True})
         finally:
             if owns:

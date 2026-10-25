@@ -443,13 +443,16 @@ class PhaseTwoOperator:
             "date":self.context["game_date"]})
         result = self.client.validate_recovered_command(request_id=rid, command_name=command,
             country_id=self.context["country_id"], candidate_index=index, candidate_source="native_domain")
-        write_new(self.output / (rid+"-completed.json"), result.model_dump(mode="json"))
+        write_new(self.output / (rid+"-native-response.json"), result.model_dump(mode="json"))
         if result.status == "call_exception":
             raise UncertainEffect("Native validation exception; isolate experiment")
-        if before_state is not None and result.status in {"native_valid","native_invalid"} and (
+        if result.status in {"native_valid","native_invalid"} and (
                 result.world_identity != state["world_identity"] or result.country_id != state["country_id"] or result.fixture_paused is not True
                 or result.game_date_before != state["game_date"] or result.game_date_after != state["game_date"]):
             raise UncertainEffect("Provider world/date/pause changed within the frozen observation")
+        result = result.model_copy(update={"sdk_fingerprint":self.catalog.sdk_fingerprint,
+                                           "instance_id":self.catalog.instance_id})
+        write_new(self.output / (rid+"-completed.json"), result.model_dump(mode="json"))
         return result
 
 

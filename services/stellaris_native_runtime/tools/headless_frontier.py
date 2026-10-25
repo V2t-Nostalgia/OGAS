@@ -363,11 +363,25 @@ def validation_provenance(row, result, *, item=None):
             gaps.append("parameter_proof_incomplete_or_wrong_sdk_scenario")
     if not understood:
         gaps.append("independent_parameter_pools_or_unknown_relationships")
+    from iag.stellaris.execution.native_capabilities import admit_native_valid
+    context = (item or {}).get("admission_context", {})
+    countries = [b for b in bindings if b["storage_kind"] == "ref" and b["reference_type"] == "CCountry"]
+    actor = countries[0]["value"] if len(countries) == 1 else result.get("country_id")
+    candidate = {"command_name":row["command_name"], "class_name":row["class_name"],
+        "context":context, "actor_country_id":actor, "bindings":bindings,
+        "construction_source":"native_domain" if producer else "constraint_plan",
+        "native_identity":result.get("candidate_identity"), "candidate_index":result.get("candidate_index")}
+    admission = admit_native_valid(candidate,result,{"context":context, "metadata":metadata,
+        "native_identity":result.get("candidate_identity"), "complete_typed_inputs":complete,
+        "unresolved_request":bool((item or {}).get("unresolved_request"))}).as_dict()
     return {"native_is_valid_true": native_true, "nonconstant_validator": nonconstant,
             "complete_typed_parameters": complete, "parameter_relationships_understood": understood,
+            "within_recovered_value_domains":values_valid,
             "construction_matches_sdk": construction_matches,
             "candidate_source": source, "parameter_source": result.get("parameter_source"),
-            "can_register": native_true and nonconstant and complete and construction_matches and values_valid,
+            "can_register": admission["admitted"], "admission":admission,
+            "needs_bound_validation":native_true and nonconstant and complete and construction_matches
+                and set(admission["reasons"]) <= {"exact_context", "candidate_bound"},
             "gaps": gaps, "execution_verified": False}
 
 
@@ -1170,7 +1184,9 @@ def probe_frontier_round(frontier, client, context, scenario, *, command_limit=8
                 abort = "frontier_wall_clock_budget_exhausted"
                 break
             request_id = run_id + "-" + str(len(observations))
-            current = dict(item, request_id=request_id, active_candidate_index=index)
+            current = dict(item, request_id=request_id, active_candidate_index=index,
+                admission_context={"build_id":expected["build_id"],"sdk_fingerprint":expected["sdk_fingerprint"],
+                    "world_identity":context["world_identity"],"instance_id":context["instance_id"]})
             try:
                 if on_started:
                     on_started(current)

@@ -352,7 +352,7 @@ class PhaseTwoCapabilityProvider:
         return self.submission_gap(candidate) is None
 
     def submission_gap(self, candidate):
-        incident = self.store.execution_quarantines().get(self.store.contract_identity(candidate))
+        incident = self.store.execution_quarantines().get(self.store.variant_identity(candidate))
         if incident:
             return "Native execution incident quarantines this operation contract: " + incident["reason"]
         gaps = reference_query_gaps(candidate)
@@ -448,8 +448,16 @@ class PhaseTwoCapabilityProvider:
         ]
         if not templates:
             raise ValueError("No recovered contract with native evidence")
-        template = templates[0]
-        if self.store.contract_identity(template) in self.store.execution_quarantines():
+        failures = []
+        for template in sorted(templates, key=self.store.variant_order):
+            try:
+                return self._bind_variant(template, country_id=country_id, target=target)
+            except ValueError as error:
+                failures.append(str(error))
+        raise ValueError("No recovered variant covers this tuple: " + "; ".join(dict.fromkeys(failures)))
+
+    def _bind_variant(self, template, *, country_id, target):
+        if self.store.variant_identity(template) in self.store.execution_quarantines():
             raise ValueError("Native execution incident quarantines this operation contract")
         gaps = reference_query_gaps(template)
         if gaps:
@@ -498,6 +506,13 @@ class PhaseTwoCapabilityProvider:
             template.actor_field,
             actor_country_id=country_id,
         )
+        # Binding an existing variant must not re-infer an alias from today's
+        # parameter values. Hidden fields stay fixed; exposed fields were
+        # checked against this variant's schema above.
+        candidate = candidate.model_copy(update={
+            "tool": template.tool, "scope": template.scope,
+            "parameter_fields": template.parameter_fields, "target": dict(target),
+        })
         self.store.generated(candidate)
         current = self.store.get(candidate.candidate_id)
         if current.phase in {
@@ -511,15 +526,18 @@ class PhaseTwoCapabilityProvider:
         return candidate
 
     def _accept_preparation(self, candidate, result):
-        if result.status == "call_exception":
-            self.native_suspended = True
-            raise UncertainEffect("Native exception during parameter preparation")
-        if result.native_is_valid is not True:
+        try:
+            self.store.validated(candidate, result)
+        except ValueError:
+            if result.status == "call_exception":
+                self.native_suspended = True
+                raise UncertainEffect("Native exception during parameter preparation") from None
+            if result.native_is_valid is not False:
+                raise
             self.store.mark_gap(candidate.candidate_id,
                 "Current native rules rejected new parameters: " + result.reason)
-            error_type = NativeRuleRejected if result.native_is_valid is False else ValueError
-            raise error_type("New parameters rejected by current native rules: " + (result.native_reason or result.reason))
-        self.store.validated(candidate, result)
+            raise NativeRuleRejected("New parameters rejected by current native rules: " +
+                (result.native_reason or result.reason)) from None
         return self.store.get(candidate.candidate_id)
 
     def prepare_many(self, *, action_type, country_id, targets, operator):
@@ -952,7 +970,7 @@ class PhaseTwoCapabilityProvider:
 
         if 'executable' not in self.context:
             return
-        if self.store.contract_identity(candidate) in self.store.execution_quarantines():
+        if self.store.variant_identity(candidate) in self.store.execution_quarantines():
             return
         try:
             check_process(self.context)

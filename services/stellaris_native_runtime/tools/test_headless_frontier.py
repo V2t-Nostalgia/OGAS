@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 from headless_frontier import (
     CatalogFrontier, bindings_fingerprint, classify_catalog, generic_coverage, main, plan_constraints,
-    probe_frontier_round, read_search_history, scenario_fingerprint, validate_worker_isolation, validation_provenance, worker_for,
+    probe_frontier_round, read_search_history, scenario_fingerprint, validate_worker_isolation, validation_provenance as raw_provenance, worker_for,
 )
 from sdk_recovery.emit_ogas import catalog_fingerprint, recovered_command_name
 from iag.stellaris.execution.native_runtime import NativeCommandValidation, NativeRecoveredCommandCatalog
@@ -20,6 +20,13 @@ SDK = ROOT / ".runtime-evidence/coordinate-reuse-4.5.2-20261020-01/pass-02/recov
 BUILD = "fixture-exact-build"
 SCENARIO = {"fixture_sha256": "a" * 64, "actor_country_id": 0, "facts": {"colonies": [17]}}
 CONTEXT = {"pid": 17, "instance_id": 8, "world_identity": 99, "game_date": 130, "country_id": 0}
+
+
+def validation_provenance(row, value, *, item=None):
+    result = value.model_dump(mode='json') if hasattr(value, 'model_dump') else value
+    return raw_provenance(row, result, item={**(item or {}), 'admission_context':{
+        'build_id':BUILD, 'sdk_fingerprint':result['sdk_fingerprint'],
+        'world_identity':CONTEXT['world_identity'], 'instance_id':CONTEXT['instance_id']}})
 
 
 def field(name="country", kind="ref", offset=28, ref="CCountry", **extra):
@@ -64,6 +71,7 @@ def result(document, name="alpha_command", *, source="legacy_bounded", status="n
     return NativeCommandValidation.model_validate_json(json.dumps({
         "schema_version": "iag.native_command_validation.v2", "command_name": name,
         "class_name": meta["class"], "build_id": document["build_id"], "status": status, "reason": reason,
+        "sdk_fingerprint":catalog_fingerprint(document), "instance_id":CONTEXT['instance_id'],
         "country_id": 0, "world_identity": 99, "candidate_index": index, "candidate_count": count,
         "candidate_scan_truncated": False, "candidate_source": source,
         "parameter_source": "legacy_independent_pools" if source == "legacy_bounded" else "external_constraint_plan",
@@ -508,7 +516,7 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         from script_candidates.pipeline import native_bindings
         from iag.stellaris.execution.native_capabilities import canonical
         value=Candidate.model_validate_json(canonical(plan["candidates"][1]))
-        response=result(document,status="native_valid",source="constraint_plan",bindings=[
+        response=result(document,status="native_valid",source="constraint_plan",country_id=actor,bindings=[
             b.model_dump(mode="json") for b in native_bindings(value)])
         item=frontier.select(scenario,constraint_plans={"alpha_command":plan})[0]
         item['parameter_proof']=plan['parameter_proofs']['1']
@@ -629,6 +637,8 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         document = sdk()
         frontier = CatalogFrontier(document, catalog(document))
         item = frontier.select(SCENARIO)[0]
+        item['admission_context'] = {'build_id':BUILD,'sdk_fingerprint':catalog_fingerprint(document),
+                                    'world_identity':99,'instance_id':8}
         value = result(document, status="native_valid")
         frontier.record_result(item, value)
         proof = frontier.report()["commands"][0]["observation"]["last_result"]["provenance"]
@@ -644,6 +654,8 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
             {"field": "country", "storage_kind": "ref", "reference_type": "CCountry", "value": 0},
             {"field": "planet", "storage_kind": "ref", "reference_type": "CPlanet", "value": 4}])
         item = frontier.select(SCENARIO)[0]
+        item['admission_context'] = {'build_id':BUILD,'sdk_fingerprint':catalog_fingerprint(document),
+                                    'world_identity':99,'instance_id':8}
         frontier.record_result(item, value)
         row = frontier.report()["commands"][0]
         self.assertTrue(row["primary_search_excluded"])
@@ -677,7 +689,7 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
     def test_native_provider_provenance_requires_advertised_correlated_source(self):
         document = sdk()
         frontier = CatalogFrontier(document, catalog(document, native=["alpha_command"]))
-        value = result(document, source="native_domain", status="native_valid", parameter_source="owned_colony_native_building_slot")
+        value = result(document, source="native_domain", status="native_valid", bindings=[], parameter_source="owned_colony_native_building_slot")
         self.assertTrue(validation_provenance(frontier.rows["alpha_command"], value)["can_register"])
         bad = value.model_copy(update={"parameter_source": "unknown_pool"})
         # A one-reference contract remains intrinsically complete, but a multi-

@@ -58,6 +58,18 @@ class World:
 
 
 class PhaseTwoCapabilityTests(unittest.TestCase):
+    def test_variant_binding_preserves_schema_when_values_match_an_alias(self):
+        generic = self.make("create_new_fleet_template_command", extra=(
+            B(field="is_human_request", storage_kind="bool", reference_type="", value=0),))
+        self.assertEqual(generic.tool.action_type, "native_create_new_fleet_template_command")
+        current = self.provider._bind_target(action_type=generic.tool.action_type,
+            country_id=0, target={"field_is_human_request": True})
+        self.assertEqual(current.tool, generic.tool)
+        self.assertEqual(current.scope, generic.scope)
+        self.assertEqual(current.parameter_fields, generic.parameter_fields)
+        self.assertEqual(current.target, {"field_is_human_request": True})
+        self.assertEqual(next(b.value for b in current.bindings if b.field == "is_human_request"), 1)
+
     def test_context_definition_registration_uses_exact_sdk_type_and_current_relation(self):
         from unittest.mock import Mock
         command = {'class': 'CFixture', 'token_name': 'fixture_definition', 'factory': 100,
@@ -545,7 +557,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
                     kwargs["bindings"],
                     outer.cap.actor_field,
                 )
-                return self.result or validation(cap)
+                return self.result or validation(cap).model_copy(update={'country_id':cap.actor_country_id})
 
         class Operator:
             catalog = object()
@@ -800,7 +812,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
             (self.cap.bindings[0].model_copy(update={"value": 42}),),
             "country",
         )
-        self.store.validated(original, validation(original))
+        self.store.validated(original, validation(original).model_copy(update={'country_id':original.actor_country_id}))
         self.world.references = lambda kind, limit: (0, 42)
         attempts = {}
         prepared = prepare_parameterless_contract(

@@ -71,6 +71,8 @@ def validation(cap):
         command_name=cap.command_name,
         class_name=cap.class_name,
         build_id=cap.context.build_id,
+        sdk_fingerprint=cap.context.sdk_fingerprint,
+        instance_id=cap.context.instance_id,
         status="native_valid",
         reason="native_rules_passed",
         country_id=0,
@@ -148,7 +150,7 @@ class NativeCapabilityTests(unittest.TestCase):
             self.store.reserve("must-not-replay",cap,0,cap.target)
         other_context = context().model_copy(update={"process_id":11,"world_identity":21})
         other = NativeCapabilityStore(self.store.path,other_context)
-        self.assertEqual(set(other.execution_quarantines()),{self.store.contract_identity(cap)})
+        self.assertEqual(set(other.execution_quarantines()),{self.store.variant_identity(cap)})
         self.assertFalse(other.manifest(manifest()).tools[0].execution_available)
         self.assertEqual(len(self.store.pending()),1)
         with self.assertRaisesRegex(ValueError,"evidence SHA"):

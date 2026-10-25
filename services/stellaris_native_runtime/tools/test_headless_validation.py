@@ -232,6 +232,8 @@ class ScenarioTests(unittest.TestCase):
             v.watch_runner=Mock();v.watch_runner.intent_allowed.return_value=True
             v.args=SimpleNamespace(country=0,candidates=2);v.provider=Mock(world=world);v.provider.actor_types.return_value=()
             v.provider.submission_gap.return_value=None;v.store=Mock();v.client=Mock()
+            from iag.stellaris.execution.tests.test_native_capabilities import context
+            v.store.context=context()
             result=v.client.validate_constraint_candidate.return_value
             result.status="native_valid";result.native_is_valid=True;result.model_dump.return_value={"native_is_valid":True}
             candidates=[SimpleNamespace(candidate_id="unobserved",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="candidate_generated")),
@@ -350,6 +352,8 @@ class ScenarioTests(unittest.TestCase):
             validator.watch_search={};validator.watch_domains={};validator.watch_runner=Mock();validator.watch_runner.intent_allowed.return_value=True
             validator.args=SimpleNamespace(country=0,candidates=2);validator.provider=Mock(world=world)
             validator.provider.actor_types.return_value=();validator.store=Mock();validator.client=Mock()
+            from iag.stellaris.execution.tests.test_native_capabilities import context
+            validator.store.context=context()
             validator.client.validate_constraint_candidate.side_effect=TimeoutError("reply lost")
             candidate=SimpleNamespace(candidate_id="fresh",actor_country_id=0,construction_source="constraint_plan")
             with patch("headless_validation.register_candidate",return_value=candidate), patch(
@@ -363,6 +367,32 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(len(list(Path(folder).glob("*/*-started.json"))),1)
             self.assertEqual(len(list(Path(folder).glob("*/*-uncertain.json"))),1)
             self.assertFalse(list(Path(folder).glob("*/*-completed.json")))
+
+    def test_every_complete_proofless_tuple_reaches_native_before_registration(self):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier, plan_constraints
+        from iag.stellaris.execution.tests.test_native_capabilities import context
+        document=fixtures.sdk(fixtures.command(fields=[fixtures.field(),fixtures.field('setting','bool',32)]))
+        frontier=CatalogFrontier(document,fixtures.catalog(document))
+        world=Mock()
+        plan=plan_constraints(frontier,'alpha_command',fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
+        plan['parameter_proofs']={}
+        with tempfile.TemporaryDirectory() as folder:
+            v=Validator.__new__(Validator);v.context=dict(fixtures.CONTEXT);v.sdk=document;v.catalog=fixtures.catalog(document)
+            v.watch_frontier=frontier;v.watch_cache={};v.watch_facts=Mock();v.knowledge=Mock();v.watch_search={};v.watch_domains={}
+            v.watch_runner=Mock();v.args=SimpleNamespace(country=0,candidates=2);v.provider=Mock(world=world)
+            v.provider.actor_types.return_value=();v.store=Mock(context=context());v.client=Mock()
+            v.client.validate_constraint_candidate.return_value=fixtures.result(document,source='constraint_plan')
+            with patch('headless_frontier.plan_constraints',return_value=plan), patch('headless_validation.register_candidate') as register:
+                result=v._resolve_watch({'command_name':'alpha_command'},Path(folder),0)
+            self.assertEqual(v.client.validate_constraint_candidate.call_count,2)
+            self.assertEqual(result['assessment']['native_is_valid_calls'],2)
+            register.assert_not_called()
+            v.watch_runner.intent_allowed.assert_not_called()
+            for path in Path(folder).glob('*/*-started.json'):
+                evidence=json.loads(path.read_text())
+                self.assertIsNone(evidence['proof'])
+                self.assertFalse(evidence['parameter_relationships_understood'])
 
     def test_watch_tries_next_proven_tuple_when_first_valid_setting_already_present(self):
         import test_headless_frontier as fixtures
@@ -380,11 +410,13 @@ class ScenarioTests(unittest.TestCase):
             validator.args=SimpleNamespace(country=0,candidates=2);validator.provider=Mock(world=world)
             validator.provider.actor_types.return_value=();validator.provider.submission_gap.return_value=None
             validator.store=Mock();validator.client=Mock()
+            from iag.stellaris.execution.tests.test_native_capabilities import context
+            validator.store.context=context()
             response=validator.client.validate_constraint_candidate.return_value
             response.status="native_valid";response.native_is_valid=True;response.model_dump.return_value={"native_is_valid":True}
             candidates=[SimpleNamespace(candidate_id="false",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid")),
                         SimpleNamespace(candidate_id="true",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid"))]
-            with patch("headless_validation.register_candidate",side_effect=[candidates[0],candidates[1],candidates[1]]), patch(
+            with patch("headless_validation.register_candidate",side_effect=[candidates[0],candidates[0],candidates[1],candidates[1]]), patch(
                     "headless_frontier.plan_constraints",return_value=plan), patch("headless_validation.has_effect_query",return_value=True), patch(
                     "headless_validation.ownership_and_snapshot",return_value={}), patch(
                     "headless_validation.effect_already_satisfied",side_effect=[True,False,False,False]):
@@ -392,7 +424,7 @@ class ScenarioTests(unittest.TestCase):
             self.assertIn("candidate",ready,repr(ready))
             self.assertEqual(ready["candidate"].candidate_id,"true")
             self.assertTrue(ready["execute"])
-            self.assertEqual(validator.client.validate_constraint_candidate.call_count,1)
+            self.assertEqual(validator.client.validate_constraint_candidate.call_count,2)
 
     def test_daily_fixture_does_not_adopt_unowned_launch_or_changed_identity(self):
         operator=HeadlessDayOperator.__new__(HeadlessDayOperator)

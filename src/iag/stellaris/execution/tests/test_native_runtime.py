@@ -20,6 +20,46 @@ from iag.stellaris.execution.native_runtime import (
 
 
 class NativeRuntimeClientTests(unittest.TestCase):
+    def test_native_domain_attests_current_transport_not_historical_context(self):
+        from iag.stellaris.execution.native_runtime import NativeRecoveredCommandCatalog, NativeRuntimeResponse
+        catalog = NativeRecoveredCommandCatalog(schema_version="iag.recovered_command_catalog.v1",
+            build_id=NATIVE_RUNTIME_BUILD_ID, process_id=5, instance_id=6, probe_revision=21,
+            commands=("example",), sdk_fingerprint="a"*64)
+        payload = dict(schema_version="iag.native_command_validation.v2", command_name="example",
+            class_name="CExampleCommand", build_id=NATIVE_RUNTIME_BUILD_ID, status="native_valid",
+            reason="", country_id=7, world_identity=8, candidate_index=0, candidate_count=1,
+            candidate_source="native_domain", candidate_identity="country=7;current=1",
+            candidate_scan_truncated=False, structure_checked=True, constructed_from_generated_metadata=True,
+            native_is_valid=True, validator_kind="native_predicate", parameters_populated=True,
+            factory_rva=100, vtable_rva=200, object_size=32, submitted=False, execution_verified=False,
+            destroyed=True, run_game_update=False, elapsed_us=4, create_us=1, populate_us=1,
+            validate_us=1, destroy_us=1, bindings=[])
+        response = NativeRuntimeResponse(request_id="domain-test", action="validate_recovered_command",
+            outcome=NativeRuntimeOutcome.CONFIRMED, build_id=NATIVE_RUNTIME_BUILD_ID, country_id=7,
+            target_echo=json.dumps(payload), detail="native_validation_only_no_submission")
+        client = NativeRuntimeClient("ignored")
+        args = dict(request_id="domain-test", command_name="example", country_id=7, candidate_source="native_domain")
+        events = []
+        def describe(**kwargs):
+            events.append(kwargs["request_id"].split("-")[1])
+            return catalog
+        def validate(**kwargs):
+            events.append("validate")
+            return response
+        with patch.object(client,"describe_recovered_commands",side_effect=describe), patch.object(client,"_request",side_effect=validate):
+            result = client.validate_recovered_command(**args)
+        self.assertEqual(events,["before","validate","after"])
+        self.assertEqual((result.sdk_fingerprint,result.instance_id),("a"*64,6))
+        self.assertFalse(result.submitted)
+        for key,value in (("instance_id",9),("process_id",10),("sdk_fingerprint","b"*64),("probe_revision",22)):
+            with self.subTest(key=key), patch.object(client,"describe_recovered_commands",side_effect=[catalog,catalog.model_copy(update={key:value})]), patch.object(client,"_request",return_value=response):
+                with self.assertRaisesRegex(NativeRuntimeError,"transport identity changed"):
+                    client.validate_recovered_command(**args)
+        with patch.object(client,"describe_recovered_commands",return_value=catalog.model_copy(update={"sdk_fingerprint":""})), patch.object(client,"_request") as call:
+            with self.assertRaisesRegex(NativeRuntimeError,"identity is incomplete"):
+                client.validate_recovered_command(**args)
+            call.assert_not_called()
+
     def body_probe_fixture(self):
         from iag.stellaris.execution.native_runtime import NativeRecoveredCommandCatalog, NativeRuntimeResponse
         catalog = NativeRecoveredCommandCatalog(schema_version="iag.recovered_command_catalog.v1",

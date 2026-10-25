@@ -42,10 +42,12 @@ class PhaseTwoOperationsTests(unittest.TestCase):
         operator.context={"world_identity":11,"instance_id":12,"game_date":42,"country_id":3}
         state=dict(operator.context,paused=True,single_player=True,authorized=True)
         operator.status=Mock(return_value=state);operator.client=Mock()
+        operator.catalog=Mock(sdk_fingerprint='a'*64,instance_id=12)
         result=operator.client.validate_recovered_command.return_value
         result.status="native_invalid";result.world_identity=11;result.country_id=3
         result.fixture_paused=True;result.game_date_before=result.game_date_after=42
         result.model_dump.return_value={"status":"native_invalid"}
+        result.model_copy.return_value=result
         with tempfile.TemporaryDirectory() as folder:
             operator.output=Path(folder)
             for index in range(4):operator.probe_provider("command",index,before_state=state)

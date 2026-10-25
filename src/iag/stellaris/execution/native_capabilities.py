@@ -13,6 +13,7 @@ import sqlite3
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -402,6 +403,60 @@ def _reviewed_semantic_replacement(existing, generated, candidates) -> bool:
             existing.application_id==generated.application_id)
 
 
+@dataclass(frozen=True)
+class NativeAdmissionDecision:
+    conditions: dict[str, bool]
+    labels: dict[str, str]
+
+    @property
+    def admitted(self):
+        return all(self.conditions.values())
+
+    def as_dict(self):
+        return {"admitted":self.admitted, "conditions":self.conditions, "labels":self.labels,
+                "reasons":[key for key, value in self.conditions.items() if not value]}
+
+
+def admit_native_valid(candidate, result, strategy_evidence):
+    """Six OGAS-020 admission conditions; semantic proof is diagnostic only.
+
+    Evidence context is the caller's independently bound session. SDK/instance
+    in the result attest the transport, not values inferred from an old tuple.
+    Typed-constructor/Reader strategy attestations are not implemented yet.
+    """
+    c = candidate.model_dump(mode="json") if hasattr(candidate, "model_dump") else candidate
+    r = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+    context, actual = c.get("context", {}), strategy_evidence.get("context", {})
+    strategy = c.get("construction_source", "constraint_plan")
+    strategy = "layout_population" if strategy == "constraint_plan" else strategy
+    identity = ("build_id", "sdk_fingerprint", "world_identity", "instance_id")
+    context_match = all(context.get(key) and context.get(key) == actual.get(key) for key in identity)
+    context_match = bool(context_match and all(r.get(key) == context[key] for key in identity))
+    inputs_match = r.get("bindings") == c.get("bindings")
+    if strategy == "native_domain":
+        inputs_match = (r.get("candidate_source") == "native_domain"
+            and r.get("candidate_identity") == c.get("native_identity")
+            == strategy_evidence.get("native_identity")
+            and bool(r.get("candidate_identity")) and not r.get("bindings")
+            and r.get("candidate_index") == c.get("candidate_index"))
+    bound = (r.get("command_name") == c.get("command_name") and r.get("class_name") == c.get("class_name")
+             and r.get("country_id") == c.get("actor_country_id") and inputs_match)
+    construction = (strategy in {"layout_population", "native_domain"}
+        and r.get("structure_checked") is True and r.get("constructed_from_generated_metadata") is True
+        and r.get("parameters_populated") is True and strategy_evidence.get("complete_typed_inputs", True))
+    metadata = strategy_evidence.get("metadata")
+    if metadata:
+        construction = construction and all(r.get(a) == metadata.get(b) for a,b in (
+            ("factory_rva","factory"),("vtable_rva","vtable"),("object_size","size")))
+    return NativeAdmissionDecision({
+        "exact_context":context_match, "candidate_bound":bool(bound),
+        "native_predicate":r.get("native_is_valid") is True and r.get("validator_kind") == "native_predicate",
+        "construction_complete":bool(construction),
+        "lifecycle_closed":r.get("destroyed") is True or (r.get("post_invoked") is True and r.get("ownership_transferred") is True),
+        "no_unresolved_request":not strategy_evidence.get("unresolved_request", False),
+    }, {"construction_source":strategy, "relationship_proof":"diagnostic_not_admission", "effect_query":"not_required"})
+
+
 class NativeCapabilityStore:
     """Append-only evidence plus transactional candidate/request state.
 
@@ -426,6 +481,9 @@ class NativeCapabilityStore:
                 CREATE TABLE IF NOT EXISTS native_capability_contracts (
                     id TEXT PRIMARY KEY, build_id TEXT NOT NULL, sdk TEXT NOT NULL,
                     grade TEXT NOT NULL, body TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS native_capability_contract_archive (
+                    id TEXT PRIMARY KEY, build_id TEXT NOT NULL, sdk TEXT NOT NULL,
+                    grade TEXT NOT NULL, body TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS native_broker_requests (
                     request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
                     context TEXT NOT NULL, result TEXT);
@@ -434,6 +492,7 @@ class NativeCapabilityStore:
                 CREATE TABLE IF NOT EXISTS native_broker_bindings (
                     request_id TEXT PRIMARY KEY, candidate_id TEXT, source TEXT NOT NULL);
             """)
+            self._migrate_contracts(db)
 
     @contextmanager
     def _connect(self):
@@ -557,8 +616,15 @@ class NativeCapabilityStore:
 
     @staticmethod
     def contract_identity(candidate):
+        return hashlib.sha256(canonical([
+            candidate.context.build_id, candidate.context.sdk_fingerprint,
+            candidate.command_name,
+        ]).encode()).hexdigest()
+
+    @staticmethod
+    def variant_identity(candidate):
         # Country, object IDs, world, date and example values are invocation
-        # inputs/evidence, never the identity of a recovered Command capability.
+        # inputs/evidence. Retain the old key for legacy incident references.
         shape = sorted(
             (b.field, b.storage_kind, b.reference_type) for b in candidate.bindings
         )
@@ -577,35 +643,75 @@ class NativeCapabilityStore:
             ).encode()
         ).hexdigest()
 
+    @staticmethod
+    def variant_order(candidate):
+        """Native-domain, layout, typed-constructor, Reader; then scope and key.
+
+        Selection still requires the variant's public parameter schema and
+        fixed-field scope to cover the entire invocation, never only its name.
+        """
+        order = {"native_domain": 0, "constraint_plan": 1, "layout_population": 1,
+                 "native_typed_constructor": 2, "captured_reader": 3}
+        return (order[candidate.construction_source], candidate.scope,
+                NativeCapabilityStore.variant_identity(candidate))
+
+    def _migrate_contracts(self, db):
+        rows = db.execute("SELECT id,build_id,sdk,grade,body FROM native_capability_contracts").fetchall()
+        legacy = [row for row in rows if json.loads(row[4]).get("schema_version") != "iag.native_capability_contract.v2"]
+        for key, build, sdk, grade, body in legacy:
+            # Exact original JSON and grade remain inspectable after migration.
+            db.execute("INSERT OR IGNORE INTO native_capability_contract_archive VALUES(?,?,?,?,?)",
+                       (key, build, sdk, grade, body))
+            db.execute("DELETE FROM native_capability_contracts WHERE id=?", (key,))
+        for _, _, _, grade, body in legacy:
+            self._record_contract(db, NativeCapability.model_validate_json(body), grade)
+
     def _record_contract(self, db, candidate, grade):
         key = self.contract_identity(candidate)
+        variant_key = self.variant_identity(candidate)
         previous = db.execute(
-            "SELECT grade FROM native_capability_contracts WHERE id=?", (key,)
+            "SELECT body FROM native_capability_contracts WHERE id=?", (key,)
         ).fetchone()
         ranks = {"native_valid": 0, "execution_observed": 1, "live_verified": 2}
-        if previous and ranks[previous[0]] >= ranks[grade]:
-            return False
+        document = json.loads(previous[0]) if previous else {
+            "schema_version": "iag.native_capability_contract.v2",
+            "command_name": candidate.command_name, "variants": {},
+        }
+        variants = document["variants"]
+        old = variants.get(variant_key)
+        promoted = grade == "live_verified" and (not old or old["grade"] != "live_verified")
+        if old and ranks[old["grade"]] >= ranks[grade]:
+            old["evidence_candidates"] = sorted(set(old["evidence_candidates"]) | {candidate.candidate_id})
+        else:
+            variants[variant_key] = {"grade": grade, "prototype": candidate.model_dump(mode="json"),
+                "evidence_candidates": sorted(set((old or {}).get("evidence_candidates", ())) | {candidate.candidate_id})}
+        highest = max((v["grade"] for v in variants.values()), key=ranks.__getitem__)
         db.execute(
             "INSERT INTO native_capability_contracts VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET grade=excluded.grade,body=excluded.body",
             (
                 key,
                 candidate.context.build_id,
                 candidate.context.sdk_fingerprint,
-                grade,
-                candidate.model_dump_json(),
+                highest,
+                canonical(document),
             ),
         )
-        return grade == "live_verified"
+        return promoted
 
     def contracts(self):
+        """Compatibility view of evidence-bearing variants, not contract count."""
+        return tuple(sorted((
+            (variant["grade"], NativeCapability.model_validate_json(canonical(variant["prototype"])))
+            for document in self.command_contracts() for variant in document["variants"].values()
+        ), key=lambda row: (row[1].command_name, self.variant_order(row[1]))))
+
+    def command_contracts(self):
         with self._connect() as db:
             rows = db.execute(
-                "SELECT grade,body FROM native_capability_contracts WHERE build_id=? AND sdk=? ORDER BY id",
+                "SELECT body FROM native_capability_contracts WHERE build_id=? AND sdk=? ORDER BY id",
                 (self.context.build_id, self.context.sdk_fingerprint),
             ).fetchall()
-        return tuple(
-            (grade, NativeCapability.model_validate_json(body)) for grade, body in rows
-        )
+        return tuple(json.loads(body) for (body,) in rows)
 
     def quarantine_execution(self, candidate, *, reason, source, sha256):
         """Retain positive evidence while fencing an observed native incident."""
@@ -613,7 +719,7 @@ class NativeCapabilityStore:
             raise ValueError("Execution incident needs its exact context and evidence SHA-256")
         with self._connect() as db:
             self._event(db, candidate.candidate_id, "native_execution_incident", {
-                "contract_id":self.contract_identity(candidate), "reason":reason[:500],
+                "contract_id":self.contract_identity(candidate), "variant_id":self.variant_identity(candidate), "reason":reason[:500],
                 "source":str(source), "sha256":sha256, "context":candidate.context.model_dump(mode="json")})
 
     def execution_quarantines(self):
@@ -624,12 +730,12 @@ class NativeCapabilityStore:
         incidents = self.execution_quarantines()
         grouped = {}
         for _, candidate in self.contracts():
-            grouped.setdefault(candidate.command_name, []).append(incidents.get(self.contract_identity(candidate)))
+            grouped.setdefault(candidate.command_name, []).append(incidents.get(self.variant_identity(candidate)))
         return {name: values[0] for name, values in grouped.items() if all(values)}
 
     def _execution_quarantines(self, db):
         rows = db.execute("SELECT evidence FROM native_capability_events WHERE event='native_execution_incident'").fetchall()
-        return {item["contract_id"]:item for row in rows if
+        return {item.get("variant_id", item["contract_id"]):item for row in rows if
                 (item := json.loads(row[0]))["context"]["build_id"] == self.context.build_id
                 and item["context"]["sdk_fingerprint"] == self.context.sdk_fingerprint}
 
@@ -646,7 +752,10 @@ class NativeCapabilityStore:
                     NativeCapability.model_validate_json(prior[0]), candidate
                 )
                 return
-            self._put(db, candidate)
+            self._put(db, candidate.model_copy(update={
+                "phase":CapabilityPhase.CANDIDATE_GENERATED, "validation":{},
+                "execution_evidence":{}, "effect_evidence":{},
+            }))
             self._event(db, candidate.candidate_id, "candidate_generated", {})
 
     def validated(
@@ -657,42 +766,13 @@ class NativeCapabilityStore:
         request_id: str | None = None,
     ):
         self.generated(candidate)
-        native_domain = candidate.construction_source == "native_domain"
-        domain_bound = False
-        if native_domain:
+        evidence = {"context": self.context.model_dump(mode="json")}
+        if candidate.construction_source == "native_domain":
             try:
-                domain_bound = (
-                    result.candidate_source == "native_domain"
-                    and result.candidate_identity == candidate.native_identity
-                    == native_domain_identity(candidate)
-                    and result.candidate_index == candidate.candidate_index
-                    and not result.bindings
-                )
+                evidence["native_identity"] = native_domain_identity(candidate)
             except (KeyError, ValueError):
                 pass
-        if (
-            result.command_name != candidate.command_name
-            or result.class_name != candidate.class_name
-            or result.build_id != self.context.build_id
-            or result.world_identity != self.context.world_identity
-            or (
-                result.country_id != candidate.actor_country_id
-                and (result.candidate_source != "constraint_plan"
-                     or derived_actor_field(candidate.actor_field))
-            )
-            or (not domain_bound if native_domain else result.bindings != candidate.bindings)
-            or result.native_is_valid is not True
-            or result.validator_kind != "native_predicate"
-            or not result.structure_checked
-            or not result.constructed_from_generated_metadata
-            or not result.destroyed
-            or result.parameters_populated is not True
-            or result.fixture_paused is not True
-            or result.game_date_before != result.game_date_after
-        ):
-            raise ValueError(
-                "Native validity evidence is not complete, predicate-backed and candidate-bound"
-            )
+        rejected = None
         with self._connect() as db:
             row = db.execute(
                 "SELECT body FROM native_capability_candidates WHERE id=?",
@@ -707,37 +787,41 @@ class NativeCapabilityStore:
                 ).fetchone()
                 is not None
             )
-            if (
-                previous.phase
-                in {
+            unresolved = previous.phase in {
                     CapabilityPhase.EXECUTION_PENDING,
                     CapabilityPhase.ACCEPTED_UNVERIFIED,
                     CapabilityPhase.INDETERMINATE,
-                }
-                and not own_reservation
-            ):
-                raise ValueError(
-                    "Pending execution requires reconciliation, not revalidation/replay"
+                } or db.execute("SELECT 1 FROM native_capability_requests WHERE candidate_id=? "
+                    "AND phase IN ('execution_pending','accepted_unverified','indeterminate') LIMIT 1",
+                    (candidate.candidate_id,)).fetchone() is not None
+            decision = admit_native_valid(candidate, result, {**evidence, "unresolved_request":unresolved})
+            reasons = decision.as_dict()["reasons"]
+            # A reserved operation must fresh-validate before its original Post.
+            # This is continuation, not another admission or contract promotion.
+            continuing = own_reservation and reasons == ["no_unresolved_request"]
+            self._event(db, candidate.candidate_id, "native_admission", decision.as_dict())
+            if not decision.admitted and not continuing:
+                rejected = ("Native validity evidence is not complete, predicate-backed and candidate-bound: "
+                    + ", ".join(reasons) + ("; Pending execution requires reconciliation, not revalidation/replay" if unresolved else ""))
+                self._event(db, candidate.candidate_id, "native_validation_rejected", result.model_dump(mode="json"))
+            else:
+                candidate = previous.model_copy(
+                    update={
+                        "phase": previous.phase
+                        if own_reservation
+                        else previous.phase
+                        if previous.phase in {CapabilityPhase.LIVE_VERIFIED, CapabilityPhase.EXECUTION_OBSERVED}
+                        else CapabilityPhase.NATIVE_VALID,
+                        "validation": result.model_dump(mode="json"),
+                        "gap": None,
+                    }
                 )
-            candidate = previous.model_copy(
-                update={
-                    "phase": previous.phase
-                    if own_reservation
-                    else previous.phase
-                    if previous.phase in {CapabilityPhase.LIVE_VERIFIED, CapabilityPhase.EXECUTION_OBSERVED}
-                    else CapabilityPhase.NATIVE_VALID,
-                    "validation": result.model_dump(mode="json"),
-                    "gap": None,
-                }
-            )
-            self._put(db, candidate)
-            self._event(
-                db,
-                candidate.candidate_id,
-                "native_valid",
-                result.model_dump(mode="json"),
-            )
-            self._record_contract(db, candidate, "native_valid")
+                self._put(db, candidate)
+                self._event(db, candidate.candidate_id, "native_valid", result.model_dump(mode="json"))
+                if decision.admitted:
+                    self._record_contract(db, candidate, "native_valid")
+        if rejected:
+            raise ValueError(rejected)
 
     def manifest(self, compiled: NativeRuntimeManifest) -> NativeRuntimeManifest:
         if compiled.build_id != self.context.build_id:
@@ -788,7 +872,7 @@ class NativeCapabilityStore:
             tools[name] = first.model_copy(
                 update={
                     "candidate_ids": tuple(examples.get(name, ())),
-                    "execution_available": all(self.contract_identity(c) not in quarantines for _,c in contracts),
+                    "execution_available": any(self.variant_identity(c) not in quarantines for _,c in contracts),
                     "candidate_validation_required": True,
                     "verification_state": "live_verified"
                     if any(grade == "live_verified" for grade, _ in contracts)
@@ -854,7 +938,7 @@ class NativeCapabilityStore:
                     "indeterminate",
                     "Existing durable reservation; inspect before retry",
                 )
-            if self.contract_identity(candidate) in self._execution_quarantines(db):
+            if self.variant_identity(candidate) in self._execution_quarantines(db):
                 raise ValueError("Native execution incident quarantines this operation contract")
             stored = db.execute(
                 "SELECT body FROM native_capability_candidates WHERE id=?",
@@ -1382,6 +1466,8 @@ class NativeCapabilityStore:
             promotions = db.execute(
                 "SELECT evidence FROM native_capability_events WHERE event='automatic_contract_promotion'"
             ).fetchall()
+            aliases = {key:self.contract_identity(NativeCapability.model_validate_json(body))
+                for key,body in db.execute('SELECT id,body FROM native_capability_contract_archive')}
         phases = {
             phase: sum(1 for identity, p in requests if identity in ids and p == phase)
             for _, phase in requests
@@ -1406,9 +1492,11 @@ class NativeCapabilityStore:
             ),
             "integrated_action_types": len({c.tool.action_type for _, c in contracts}),
             "native_valid_contract_types": len({c.command_name for _, c in contracts}),
+            "command_contracts": len(self.command_contracts()),
+            "contract_variants": len(contracts),
             "request_phases": phases,
             "automatic_effect_promotions": len(
-                {json.loads(r[0])["contract_id"] for r in promotions}
+                {aliases.get(json.loads(r[0])["contract_id"],json.loads(r[0])["contract_id"]) for r in promotions}
                 & {self.contract_identity(c) for _, c in contracts}
             ),
         }

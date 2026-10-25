@@ -741,7 +741,7 @@ class Validator:
                             if (prototype.command_name in completed_types
                                     or prototype.construction_source != "constraint_plan"):
                                 continue
-                            key = (actor, self.store.contract_identity(prototype), self.context["game_date"])
+                            key = (actor, self.store.variant_identity(prototype), self.context["game_date"])
                             if key in tried:
                                 continue
                             tried.add(key)
@@ -883,7 +883,7 @@ class Validator:
         by_name = {}
         for _, candidate in self.store.contracts():
             by_name.setdefault(candidate.command_name, []).append(
-                quarantines.get(self.store.contract_identity(candidate)))
+                quarantines.get(self.store.variant_identity(candidate)))
         self.frontier.configure_gap_schedule(self.gap_ledger, self.gap_versions,
             tick=self.context['game_date'],
             quarantines={name: incidents[0] for name, incidents in by_name.items() if all(incidents)})
@@ -931,10 +931,12 @@ class Validator:
         def completed(item, result):
             write_new(directory/(item["request_id"]+"-completed.json"),result.model_dump(mode="json"))
         def integrate(item, result):
-            if not item["provenance"]["can_register"]:
+            if not (item["provenance"]["can_register"] or item["provenance"].get("needs_bound_validation")):
                 return
             try:
                 if result.candidate_source == "native_domain":
+                    result = result.model_copy(update={"sdk_fingerprint":operator.catalog.sdk_fingerprint,
+                        "instance_id":operator.catalog.instance_id})
                     candidate = self.domain_provider.register(result)
                 else:
                     row = {"command":result.command_name, "class":result.class_name,
@@ -1204,36 +1206,23 @@ class Validator:
                 prepared = []
                 for index, value in enumerate(plan["candidates"]):
                     proof = plan["parameter_proofs"].get(str(index))
-                    if not proof:
-                        continue
                     bindings = native_bindings(Candidate.model_validate_json(json.dumps(value)))
-                    if proof["bindings_sha256"] != bindings_fingerprint(bindings):
-                        raise RuntimeError("Watch tuple provenance does not match its exact bindings")
+                    proof_matches = bool(proof and proof.get("bindings_sha256") == bindings_fingerprint(bindings))
                     data = {"command":name, "class":row["class_name"],
                             "bindings":[b.model_dump(mode="json") for b in bindings]}
                     registration = {"world":self.provider.world,"actor_binding":self.provider.actor_binding(),
                                     "actor_types":self.provider.actor_types()}
-                    started = time.perf_counter()
-                    current = register_candidate(self.store, self.sdk, data, persist=False, **registration)
-                    stage_seconds["typed_parameters_and_relationships"] = stage_seconds.get("typed_parameters_and_relationships",0)+time.perf_counter()-started
-                    if current.actor_country_id != self.args.country:
-                        raise ValueError("Resolved actor differs from this invocation Country")
-                    if not self.watch_runner.intent_allowed(current, name):
-                        candidate = current
-                        assessment.update(status="parameter_resolvable",reason="exact_intent_already_completed_or_pending")
-                        continue
-                    effect_before = ownership_and_snapshot(self.provider.world,current)
-                    if effect_already_satisfied(current,effect_before):
-                        assessment.update(status="rule_not_satisfied",reason="requested_state_already_present")
-                        continue
+                    from iag.stellaris.execution.native_capabilities import candidate_identity
+                    identity = candidate_identity(self.store.context, name, bindings)
                     request = "watch-valid-"+uuid.uuid4().hex
-                    write_new(directory/(request+"-started.json"), {"candidate_id":current.candidate_id,
-                        "bindings":data["bindings"],"proof":proof,"context":self.context})
-                    prepared.append((request, current, data, bindings))
+                    write_new(directory/(request+"-started.json"), {"candidate_id":identity,
+                        "bindings":data["bindings"],"proof":proof,"parameter_relationships_understood":proof_matches,
+                        "context":self.context})
+                    prepared.append((request, identity, data, bindings))
                 started = time.perf_counter()
                 requests = tuple(dict(request_id=request, command_name=name, expected_world=self.context['world_identity'],
-                    expected_date=self.context['game_date'], candidate_identity=current.candidate_id,
-                    bindings=bindings, country_id=self.args.country) for request, current, data, bindings in prepared)
+                    expected_date=self.context['game_date'], candidate_identity=identity,
+                    bindings=bindings, country_id=self.args.country) for request, identity, data, bindings in prepared)
                 validations = []
                 if requests and getattr(self.catalog, 'request_pipeline_limit', 1) > 1:
                     try:
@@ -1251,7 +1240,7 @@ class Validator:
                                                for _ in requests[len(validations):])
                             break
                 uncertain = []
-                for (request, current, data, bindings), validation in zip(prepared, validations, strict=True):
+                for (request, identity, data, bindings), validation in zip(prepared, validations, strict=True):
                     if isinstance(validation, NativeValidationNotStarted):
                         write_new(directory/(request+'-completed.json'), {'status': 'not_started',
                             'reason': str(validation), 'native_is_valid': None, 'native_request_sent': False})
@@ -1270,11 +1259,22 @@ class Validator:
                         uncertain.append(RuntimeError('Native Watch validation exception'))
                         continue
                     if validation.native_is_valid is True:
-                        registered = register_candidate(self.store,self.sdk,data,validation,**registration)
-                        if (candidate is None or candidate.phase.value == 'candidate_generated'
-                                or not self.watch_runner.intent_allowed(candidate, name)) and not effect_already_satisfied(registered,
-                                ownership_and_snapshot(self.provider.world,registered)):
-                            candidate = registered
+                        try:
+                            current = register_candidate(self.store,self.sdk,data,persist=False,**registration)
+                            if current.actor_country_id != self.args.country:
+                                raise ValueError("Resolved actor differs from this invocation Country")
+                            registered = register_candidate(self.store,self.sdk,data,validation,**registration)
+                            if self.watch_runner.intent_allowed(registered, name) and not effect_already_satisfied(registered,
+                                    ownership_and_snapshot(self.provider.world,registered)):
+                                if candidate is None or candidate.phase.value == 'candidate_generated':
+                                    candidate = registered
+                            else:
+                                assessment.update(status='parameter_resolvable',reason='exact_intent_completed_pending_or_effect_present')
+                        except (ValueError, KeyError, OSError) as error:
+                            # Native validity is retained independently of an
+                            # unresolved actor or production invocation policy.
+                            assessment = {'status':'resolver_gap','reason':str(error),'native_is_valid':True}
+                            write_new(directory/(request+'-registration-gap.json'),assessment)
                     elif candidate is None:
                         assessment = {'status':'rule_not_satisfied', 'reason':validation.reason}
                 stage_seconds['native_validation_and_evidence'] = time.perf_counter()-started

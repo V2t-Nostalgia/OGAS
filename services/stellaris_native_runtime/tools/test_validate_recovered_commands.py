@@ -508,10 +508,15 @@ class RecoveredBatchTests(unittest.TestCase):
             build_id=value.build_id,
         )
         client._request = Mock(return_value=response)
+        catalog = NativeRecoveredCommandCatalog(schema_version="iag.recovered_command_catalog.v1",
+            build_id=value.build_id, process_id=5, instance_id=6, probe_revision=21,
+            commands=("first",), sdk_fingerprint="a"*64)
+        client.describe_recovered_commands = Mock(return_value=catalog)
         observed = client.validate_recovered_command(
             request_id="fixture", command_name="first", candidate_source="native_domain"
         )
-        self.assertEqual(observed, value)
+        self.assertEqual(observed, value.model_copy(update={"sdk_fingerprint":"a"*64,"instance_id":6}))
+        self.assertEqual(client.describe_recovered_commands.call_count,2)
         self.assertEqual(
             client._request.call_args.kwargs["target_fields"],
             ("first", "auto", "0", "native_domain"),

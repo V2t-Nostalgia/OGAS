@@ -483,6 +483,10 @@ class NativeCommandValidation(FrozenContract):
     command_name: str
     class_name: str
     build_id: str
+    # Added after guarded transport identity checks. Historical payloads without
+    # these attestations remain explicitly unbound.
+    sdk_fingerprint: str = ""
+    instance_id: int = Field(default=0, ge=0)
     status: Literal[
         "native_valid",
         "native_invalid",
@@ -983,6 +987,14 @@ class NativeRuntimeClient:
             candidate_source == "native_domain" and leader_id is not None
         ):
             raise NativeRuntimeError("Invalid correlated candidate source or override.")
+        catalog = None
+        attestation_id = hashlib.sha256(request_id.encode("ascii")).hexdigest()
+        if candidate_source == "native_domain":
+            # This older protocol has no SDK/instance fields in its payload.
+            # Bracket it with fresh transport identities, never historical inputs.
+            catalog = self.describe_recovered_commands(request_id="domain-before-" + attestation_id)
+            if not re.fullmatch(r"[0-9a-f]{64}", catalog.sdk_fingerprint) or command_name not in catalog.commands:
+                raise NativeRuntimeError("Native-domain catalog identity is incomplete.")
         response = self._request(
             request_id=request_id,
             action="validate_recovered_command",
@@ -1018,6 +1030,16 @@ class NativeRuntimeClient:
                 raise NativeRuntimeError(
                     "Generated command validation target mismatch."
                 )
+        if catalog is not None:
+            current = self.describe_recovered_commands(request_id="domain-after-" + attestation_id)
+            keys = ("build_id", "sdk_fingerprint", "instance_id", "process_id", "probe_revision")
+            if (any(getattr(current, key) != getattr(catalog, key) for key in keys)
+                    or result.build_id != catalog.build_id
+                    or result.sdk_fingerprint not in ("", catalog.sdk_fingerprint)
+                    or result.instance_id not in (0, catalog.instance_id)):
+                raise NativeRuntimeError("Native-domain transport identity changed during validation.")
+            result = result.model_copy(update={"sdk_fingerprint":catalog.sdk_fingerprint,
+                                                "instance_id":catalog.instance_id})
         return result
 
     def research_session(
@@ -1254,7 +1276,8 @@ class NativeRuntimeClient:
                 or result.game_date_after != expected_date or result.fixture_paused is not True
                 or result.bindings != bindings):
             raise NativeRuntimeError("Constraint-plan state or populated bindings changed.")
-        return result
+        return result.model_copy(update={"sdk_fingerprint": catalog.sdk_fingerprint,
+                                         "instance_id": catalog.instance_id})
 
     def validate_constraint_candidates(self, *, catalog: NativeRecoveredCommandCatalog,
                                        requests: tuple[dict, ...], max_in_flight: int = 8):

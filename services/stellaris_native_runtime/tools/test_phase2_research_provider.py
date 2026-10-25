@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from phase2_capabilities import ResearchNativeDomainProvider
 
@@ -70,6 +71,8 @@ def validation(*, status: str = "native_valid", valid: bool | None = True,
         command_name=command_name,
         class_name=class_name,
         build_id=BUILD_ID,
+        sdk_fingerprint="a" * 64,
+        instance_id=30,
         status=status,
         reason="fixture",
         country_id=0,
@@ -245,6 +248,36 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.candidate.candidate_id).phase, CapabilityPhase.LIVE_VERIFIED)
         self.assertEqual(self.client.validate_calls, 1)
         self.assertEqual(self.client.submit_calls, 1)
+
+    def test_native_page_cursor_passes_invalid_slots_without_losing_later_candidates(self):
+        def result(**kwargs):
+            index=kwargs['candidate_index']
+            return validation(valid=index!=0,status='native_valid' if index else 'native_invalid').model_copy(
+                update={'candidate_index':index,'candidate_count':3})
+        with patch.object(self.client,'validate_recovered_command',side_effect=result) as call:
+            first=self.provider.candidate_page(action_type='start_research',country_id=0,
+                offset=0,budget=2,limit=1,output=Path(self.temp.name)/'pages')
+            self.assertEqual(first['evaluated'],2)
+            self.assertEqual(first['next_offset'],2)
+            self.assertEqual(len(first['candidates']),1)
+            second=self.provider.candidate_page(action_type='start_research',country_id=0,
+                offset=first['next_offset'],budget=2,limit=1,output=Path(self.temp.name)/'pages')
+            self.assertIsNone(second['next_offset'])
+            self.assertEqual([c.kwargs['candidate_index'] for c in call.call_args_list],[0,1,2])
+        self.assertEqual(self.client.submit_calls,0)
+        self.assertEqual(len(list((Path(self.temp.name)/'pages').glob('*/completed.json'))),3)
+
+    def test_native_page_unknown_validation_is_not_reissued(self):
+        with patch.object(self.client,'validate_recovered_command',side_effect=OSError('lost response')) as call:
+            with self.assertRaises(OSError):
+                self.provider.candidate_page(action_type='start_research',country_id=0,
+                    offset=0,budget=2,limit=1,output=Path(self.temp.name)/'pages')
+            self.assertTrue(self.provider.native_suspended)
+            with self.assertRaisesRegex(ValueError,'isolated'):
+                self.provider.candidate_page(action_type='start_research',country_id=0,
+                    offset=0,budget=2,limit=1,output=Path(self.temp.name)/'pages')
+        self.assertEqual(call.call_count,1)
+        self.assertEqual(self.client.submit_calls,0)
 
     def test_research_reuses_status_frames_on_opposite_sides_of_post(self) -> None:
         def redundant_reader(_candidate):

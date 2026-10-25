@@ -18,6 +18,45 @@ class InstanceSourceGap(ValueError):
     pass
 
 
+def current_variant_targets(world, sdk, prototypes, actor, **options):
+    """Page the existing resolvers in deterministic contract-variant order.
+
+    This composes pages, not parameter domains. A gap in one strategy does not
+    discard another strategy's current tuples. Gaps remain visible to callers.
+    """
+    from .native_capabilities import NativeCapabilityStore
+
+    offset, budget = options.get('offset', 0), options.get('budget', 64)
+    if type(offset) is not int or offset < 0 or not 1 <= budget <= 256:
+        raise ValueError('Invalid instance search bounds')
+    targets, sources, gaps, sizes, truncation = [], [], [], {}, {}
+    total = 0
+    for prototype in sorted(prototypes, key=NativeCapabilityStore.variant_order):
+        key = NativeCapabilityStore.variant_identity(prototype)
+        try:
+            first = current_targets(world, sdk, prototype, actor,
+                caller_values=options.get('caller_values'), offset=0, budget=1)
+            count = first['total_combinations']
+            start = max(0, offset - total)
+            if start < count and len(targets) < budget:
+                page = current_targets(world, sdk, prototype, actor,
+                    caller_values=options.get('caller_values'), offset=start, budget=budget-len(targets))
+                targets.extend(page['targets'])
+                sources.extend({'variant_id':key, 'fields':page['parameter_sources']} for _ in page['targets'])
+            total += count
+            sizes[key] = first['domain_sizes']
+            truncation[key] = first['domain_truncated']
+        except InstanceSourceGap as error:
+            gaps.append({'variant_id':key, 'reason':str(error)})
+    if not sizes and gaps:
+        raise InstanceSourceGap('; '.join(gap['reason'] for gap in gaps))
+    if offset > total:
+        raise ValueError('Instance cursor exceeds current domain')
+    return {'targets':targets, 'target_sources':sources, 'parameter_sources':{},
+        'domain_sizes':sizes, 'domain_truncated':truncation, 'variant_gaps':gaps,
+        'offset':offset, 'total_combinations':total}
+
+
 def current_targets(world, sdk, prototype, actor, *, caller_values=None, offset=0, budget=64):
     """Return a bounded page, explicit provenance and the next search position."""
     if type(offset) is not int or offset < 0 or not 1 <= budget <= 256:

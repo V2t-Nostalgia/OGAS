@@ -543,6 +543,58 @@ class ResearchNativeDomainProvider:
                 break
         raise ValueError("Requested arguments have no current legal native Provider candidate")
 
+    def candidate_page(self, *, action_type, country_id, offset, budget, limit, output):
+        """Expose the existing native enumerator, not an SDK-field Cartesian domain."""
+        from iag.stellaris.execution.native_process import write_new
+
+        if type(offset) is not int or offset < 0 or not 1 <= budget <= 256 or not 1 <= limit <= 16:
+            raise ValueError("Invalid native-domain page bounds")
+        commands = {c.command_name for _, c in self.store.contracts()
+                    if c.tool.action_type == action_type and c.construction_source == "native_domain"}
+        if len(commands) != 1:
+            raise ValueError("Native-domain action does not identify one recovered command")
+        if self.native_suspended:
+            raise ValueError("Native operations isolated")
+        command = next(iter(commands))
+        candidates, sources, rejected = [], [], []
+        index, total = offset, None
+        while index < offset + budget and len(candidates) < limit:
+            request_id = "instances-domain-" + uuid.uuid4().hex
+            directory = Path(output)/request_id
+            directory.mkdir(parents=True, exist_ok=False)
+            write_new(directory/'started.json', {'request_id':request_id, 'command_name':command,
+                'country_id':country_id, 'candidate_index':index, 'candidate_source':'native_domain'})
+            try:
+                result = self.client.validate_recovered_command(request_id=request_id, command_name=command,
+                    country_id=country_id, candidate_index=index, candidate_source="native_domain")
+            except Exception as error:
+                self.native_suspended = True
+                write_new(directory/'uncertain.json', {'error':type(error).__name__, 'detail':str(error),
+                    'request_id':request_id, 'submitted':False, 'retry':False})
+                raise
+            write_new(directory/'completed.json', result.model_dump(mode='json'))
+            if result.status == "call_exception":
+                self.native_suspended = True
+                raise UncertainEffect("Native Provider validation raised; isolate this engine")
+            total = result.candidate_count
+            if result.native_is_valid is True:
+                candidate = self.register(result)
+                candidates.append(candidate)
+                sources.append({'strategy':'native_domain', 'candidate_index':index,
+                    'native_identity':result.candidate_identity, 'request_id':request_id,
+                    'semantic_projection':candidate.scope,
+                    'validation_evidence':str(directory/'completed.json')})
+            else:
+                rejected.append({'candidate_index':index, 'status':result.status,
+                    'native_rule_false':result.native_is_valid is False,
+                    'reason':result.native_reason or result.reason})
+            index += 1
+            if index >= total:
+                break
+        return {'candidates':candidates, 'sources':sources, 'rejected':rejected,
+            'evaluated':index-offset, 'next_offset':index if total is not None and index < total else None,
+            'candidate_count':total}
+
     @staticmethod
     def _native_technology(identity: str) -> tuple[int, str]:
         match = re.fullmatch(r"country=(\d+);technology=([A-Za-z0-9_.-]+)", identity)

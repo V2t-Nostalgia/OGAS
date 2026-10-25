@@ -106,6 +106,29 @@ class NativePlayTests(unittest.TestCase):
         self.assertEqual(self.client.checks, 2)
         self.assertEqual(self.op.calls, 1)
 
+    def test_native_domain_uses_its_semantic_enumerator_not_flat_sdk_fields(self):
+        native = self.cap.model_copy(update={'construction_source':'native_domain'})
+        domain=SimpleNamespace(native_suspended=False)
+        def candidates(**kwargs):
+            self.assertEqual(kwargs['country_id'],0)
+            return {'candidates':[self.cap], 'sources':[{'strategy':'native_domain'}],
+                'rejected':[], 'evaluated':2, 'next_offset':2, 'candidate_count':3}
+        domain.candidate_page=candidates
+        self.provider.native_domain_provider=domain
+        with patch.object(self.store,'contracts',return_value=(('native_valid',native),)), \
+                patch('iag.stellaris.execution.native_play.current_variant_targets',
+                      side_effect=AssertionError('Semantic fields are not SDK offsets')), \
+                patch.object(self.service,'capabilities',return_value=[{
+                    'action_type':self.cap.tool.action_type,'execution_ready':True,
+                    'verification_state':'native_valid','execution_observed':False}]), \
+                patch.object(self.service,'_instance_result',side_effect=lambda _action,result:result):
+            with self.provider.using_operator(self.op):
+                result=self.service.available_instances(self.cap.tool.action_type,limit=1)
+        self.assertEqual(len(result['instances']),1)
+        self.assertEqual(result['evaluated'],2)
+        self.assertEqual(result['next_offset'],2)
+        self.assertEqual(self.op.calls,0)
+
     def test_advertised_pipeline_uses_same_contract_and_keeps_post_serial(self):
         self.op.catalog = SimpleNamespace(request_pipeline_limit=8)
         def validate_many(*, catalog, requests):
@@ -306,7 +329,7 @@ class NativePlayTests(unittest.TestCase):
             self.assertIsNone(self.provider.reconcile(self.op, pending))
             self.assertIsNone(self.provider.reconcile(self.op, pending))
         self.assertTrue(self.provider.native_suspended)
-        incident = self.store.execution_quarantines()[self.store.contract_identity(self.cap)]
+        incident = self.store.execution_quarantines()[self.store.variant_identity(self.cap)]
         evidence = json.loads(Path(incident['source']).read_text())
         self.assertEqual(evidence['window'], 'Post_through_first_dispatch_pass')
         self.assertFalse(evidence['retry_permitted'])
