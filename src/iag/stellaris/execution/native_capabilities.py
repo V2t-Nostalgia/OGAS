@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from typing import Literal
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from iag.core.contracts import FrozenContract
 from iag.stellaris.execution.native_runtime import (
@@ -96,7 +96,7 @@ class NativeCapability(FrozenContract):
     context: NativeCapabilityContext
     actor_field: str
     actor_country_id: int = Field(ge=0, lt=0xFFFFFFFF)
-    construction_source: Literal["constraint_plan", "native_domain"] = "constraint_plan"
+    construction_source: Literal["layout_population", "native_typed_constructor", "captured_reader", "native_domain"] = "layout_population"
     candidate_index: int = Field(default=0, ge=0, le=15)
     native_identity: str = Field(default="", max_length=1024)
     bindings: tuple[NativeProbeBinding, ...]
@@ -109,6 +109,15 @@ class NativeCapability(FrozenContract):
     execution_evidence: dict[str, Any] = Field(default_factory=dict)
     effect_evidence: dict[str, Any] = Field(default_factory=dict)
     gap: str | None = None
+    recipe_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    recipe_version: int | None = Field(default=None, gt=0)
+
+    @field_validator('construction_source', mode='before')
+    @classmethod
+    def legacy_construction_source(cls, value):
+        # Old evidence remains readable; the request codec's constraint_plan
+        # selector is not the name of the construction strategy.
+        return 'layout_population' if value == 'constraint_plan' else value
 
 
 def canonical(value: Any) -> str:
@@ -491,8 +500,25 @@ class NativeCapabilityStore:
                     request_id TEXT PRIMARY KEY, utc_ns INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS native_broker_bindings (
                     request_id TEXT PRIMARY KEY, candidate_id TEXT, source TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS native_command_recipes (
+                    contract_id TEXT NOT NULL, version INTEGER NOT NULL,
+                    build_id TEXT NOT NULL, sdk TEXT NOT NULL, command_name TEXT NOT NULL,
+                    utc_ns INTEGER NOT NULL, sha256 TEXT NOT NULL, body TEXT NOT NULL,
+                    PRIMARY KEY(contract_id, version));
+                CREATE TABLE IF NOT EXISTS native_relation_schemas (
+                    sha256 TEXT PRIMARY KEY, build_id TEXT NOT NULL, sdk TEXT NOT NULL,
+                    utc_ns INTEGER NOT NULL, body TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS native_recipe_observations (
+                    sha256 TEXT PRIMARY KEY, build_id TEXT NOT NULL, sdk TEXT NOT NULL,
+                    schema_sha256 TEXT NOT NULL, command_name TEXT NOT NULL,
+                    utc_ns INTEGER NOT NULL, body TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS native_construction_source_archive (
+                    source_table TEXT NOT NULL, row_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    utc_ns INTEGER NOT NULL, body TEXT NOT NULL,
+                    PRIMARY KEY(source_table,row_id,sha256));
             """)
             self._migrate_contracts(db)
+            self._migrate_construction_sources(db)
 
     @contextmanager
     def _connect(self):
@@ -666,6 +692,29 @@ class NativeCapabilityStore:
         for _, _, _, grade, body in legacy:
             self._record_contract(db, NativeCapability.model_validate_json(body), grade)
 
+    @staticmethod
+    def _migrate_construction_sources(db):
+        """Rename stored strategy labels, retaining exact originals and receipts."""
+        def replace(table, key, previous, value):
+            db.execute('INSERT OR IGNORE INTO native_construction_source_archive VALUES(?,?,?,?,?)',
+                (table,key,hashlib.sha256(previous.encode()).hexdigest(),time.time_ns(),previous))
+            # Tables are the two fixed internal call sites below, never input.
+            db.execute(f'UPDATE {table} SET body=? WHERE id=?',(canonical(value),key))
+
+        for key, body in db.execute("SELECT id,body FROM native_capability_candidates "
+                "WHERE json_extract(body,'$.construction_source')='constraint_plan'").fetchall():
+            value = json.loads(body)
+            value['construction_source'] = 'layout_population'
+            replace('native_capability_candidates',key,body,value)
+        for key, body in db.execute('SELECT id,body FROM native_capability_contracts').fetchall():
+            value, changed = json.loads(body), False
+            for variant in value.get('variants',{}).values():
+                if variant['prototype'].get('construction_source') == 'constraint_plan':
+                    variant['prototype']['construction_source'] = 'layout_population'
+                    changed = True
+            if changed:
+                replace('native_capability_contracts',key,body,value)
+
     def _record_contract(self, db, candidate, grade):
         key = self.contract_identity(candidate)
         variant_key = self.variant_identity(candidate)
@@ -701,17 +750,153 @@ class NativeCapabilityStore:
     def contracts(self):
         """Compatibility view of evidence-bearing variants, not contract count."""
         return tuple(sorted((
-            (variant["grade"], NativeCapability.model_validate_json(canonical(variant["prototype"])))
+            (variant["grade"], NativeCapability.model_validate_json(canonical(variant["prototype"])).model_copy(
+                update={"recipe_id":document.get("active_recipe", {}).get("template_id"),
+                        "recipe_version":document.get("active_recipe", {}).get("version")}))
             for document in self.command_contracts() for variant in document["variants"].values()
         ), key=lambda row: (row[1].command_name, self.variant_order(row[1]))))
 
     def command_contracts(self):
         with self._connect() as db:
             rows = db.execute(
-                "SELECT body FROM native_capability_contracts WHERE build_id=? AND sdk=? ORDER BY id",
+                "SELECT id,body FROM native_capability_contracts WHERE build_id=? AND sdk=? ORDER BY id",
                 (self.context.build_id, self.context.sdk_fingerprint),
             ).fetchall()
-        return tuple(json.loads(body) for (body,) in rows)
+            recipes = {key:json.loads(body) for key,body in db.execute(
+                "SELECT r.contract_id,r.body FROM native_command_recipes r "
+                "WHERE r.build_id=? AND r.sdk=? AND r.version=(SELECT MAX(q.version) "
+                "FROM native_command_recipes q WHERE q.contract_id=r.contract_id)",
+                (self.context.build_id, self.context.sdk_fingerprint))}
+        from .native_candidates import CommandRecipe
+        documents = []
+        for key, body in rows:
+            document = json.loads(body)
+            if key in recipes:
+                recipe = CommandRecipe.model_validate_json(canonical(recipes[key]))
+                document['active_recipe'] = {'template_id':recipe.template_id, 'version':recipe.version,
+                                             'sha256':recipe.sha256}
+            else:
+                document['instantiation_gap'] = 'recipe_missing'
+            documents.append(document)
+        return tuple(documents)
+
+    def put_relation_schema(self, report):
+        from .native_relation_graph import RelationSchema
+        schema = RelationSchema.from_evidence(report)
+        if (schema.build,schema.sdk) != (self.context.build_id,self.context.sdk_fingerprint):
+            raise ValueError('Relation schema belongs to another build or SDK')
+        body = canonical(report)
+        with self._connect() as db:
+            previous = db.execute('SELECT body FROM native_relation_schemas WHERE sha256=?',
+                                  (schema.sha256,)).fetchone()
+            if previous:
+                if previous[0] != body:
+                    raise ValueError('Cannot replace an immutable relation schema')
+                return schema
+            db.execute('INSERT INTO native_relation_schemas VALUES(?,?,?,?,?)',
+                       (schema.sha256,schema.build,schema.sdk,time.time_ns(),body))
+        return schema
+
+    def relation_schema(self, digest=None):
+        from .native_relation_graph import RelationSchema
+        with self._connect() as db:
+            if digest is None:
+                row = db.execute('SELECT body FROM native_relation_schemas WHERE build_id=? AND sdk=? '
+                    'ORDER BY utc_ns DESC,sha256 DESC LIMIT 1',
+                    (self.context.build_id,self.context.sdk_fingerprint)).fetchone()
+            else:
+                row = db.execute('SELECT body FROM native_relation_schemas WHERE sha256=? AND build_id=? AND sdk=?',
+                                 (digest,self.context.build_id,self.context.sdk_fingerprint)).fetchone()
+        return RelationSchema.from_evidence(json.loads(row[0])) if row else None
+
+    def put_recipe(self, recipe):
+        """Append recovered knowledge without rewriting admission or historical evidence."""
+        from .native_candidates import CommandRecipe
+        if not isinstance(recipe, CommandRecipe) or (recipe.build, recipe.sdk) != (
+                self.context.build_id, self.context.sdk_fingerprint):
+            raise ValueError('Recipe belongs to another build/SDK')
+        body = recipe.model_dump_json()
+        with self._connect() as db:
+            existing = db.execute('SELECT sha256 FROM native_command_recipes WHERE contract_id=? AND version=?',
+                                  (recipe.contract_id, recipe.version)).fetchone()
+            if existing:
+                if existing[0] != recipe.sha256:
+                    raise ValueError('Cannot overwrite historical recipe version')
+                return
+            latest = db.execute('SELECT COALESCE(MAX(version),0) FROM native_command_recipes WHERE contract_id=?',
+                                (recipe.contract_id,)).fetchone()[0]
+            if recipe.version != latest + 1:
+                raise ValueError('Recipe versions must be consecutive')
+            db.execute('INSERT INTO native_command_recipes VALUES(?,?,?,?,?,?,?,?)',
+                (recipe.contract_id, recipe.version, recipe.build, recipe.sdk, recipe.command,
+                 time.time_ns(), recipe.sha256, body))
+
+    def recipe(self, command, *, version=None):
+        from .native_candidates import CommandRecipe
+        with self._connect() as db:
+            sql = ('SELECT body FROM native_command_recipes WHERE build_id=? AND sdk=? AND command_name=?')
+            args = (self.context.build_id, self.context.sdk_fingerprint, command)
+            if version is not None:
+                sql += ' AND version=?'
+                args += (version,)
+            row = db.execute(sql + ' ORDER BY version DESC LIMIT 1', args).fetchone()
+        return CommandRecipe.model_validate_json(row[0]) if row else None
+
+    def record_recipe_observation(self, observation, command, schema):
+        """Atomically append knowledge and re-infer across all positive observations.
+
+        Failed inference never erases the samples needed by the next attempt.
+        No historical refs, validity results or authority are returned as inputs.
+        """
+        from .native_candidates import CommandRecipe, RecipeObservation, infer_observed_recipe
+        if (not isinstance(observation,RecipeObservation)
+                or (observation.build,observation.sdk)!=(self.context.build_id,self.context.sdk_fingerprint)):
+            raise ValueError('Recipe observation belongs to another build/SDK')
+        # Even idempotent input must match the caller's current command/schema.
+        infer_observed_recipe(command,schema,(observation,),actor_field=observation.actor_field)
+        key = hashlib.sha256(canonical([observation.build,observation.sdk,observation.command]).encode()).hexdigest()
+        with self._connect() as db:
+            rows = db.execute('SELECT body FROM native_recipe_observations WHERE build_id=? AND sdk=? '
+                'AND schema_sha256=? AND command_name=? ORDER BY utc_ns,sha256',
+                (observation.build,observation.sdk,observation.schema_sha256,observation.command)).fetchall()
+            observations = {row.sha256:row for row in (RecipeObservation.model_validate_json(body) for (body,) in rows)}
+            stored = db.execute('SELECT body FROM native_command_recipes WHERE contract_id=? '
+                'ORDER BY version DESC LIMIT 1',(key,)).fetchone()
+            previous = CommandRecipe.model_validate_json(stored[0]) if stored else None
+            if observation.sha256 in observations and previous is not None:
+                return previous
+            observations[observation.sha256] = observation
+            covered = {sample.evidence for sample in observations.values()}
+            relations = {}
+            if previous and previous.relation_schema_sha256 == schema.sha256:
+                for field in previous.fields:
+                    if field.source != 'relation':
+                        continue
+                    # Static constraints remain binding. Older positive-only recipes
+                    # lacking path projections cannot silently lose their evidence.
+                    required = tuple(c for c in field.constraints if any(e.source!='positive_examples'
+                        or not set(e.references)<=covered for e in c.evidence))
+                    if required:
+                        relations[field.name] = (field.role,required)
+            recipe = infer_observed_recipe(command,schema,observations.values(),actor_field=observation.actor_field,
+                version=previous.version+1 if previous else 1,recovered_relations=relations,
+                mutually_unconstrained=previous.mutually_unconstrained
+                    if previous and previous.relation_schema_sha256 == schema.sha256 else ())
+            db.execute('INSERT INTO native_recipe_observations VALUES(?,?,?,?,?,?,?)',
+                (observation.sha256,observation.build,observation.sdk,observation.schema_sha256,
+                 observation.command,time.time_ns(),observation.model_dump_json()))
+            db.execute('INSERT INTO native_command_recipes VALUES(?,?,?,?,?,?,?,?)',
+                (recipe.contract_id,recipe.version,recipe.build,recipe.sdk,recipe.command,
+                 time.time_ns(),recipe.sha256,recipe.model_dump_json()))
+        return recipe
+
+    def recipe_observations(self, command, schema_sha256):
+        from .native_candidates import RecipeObservation
+        with self._connect() as db:
+            rows = db.execute('SELECT body FROM native_recipe_observations WHERE build_id=? AND sdk=? '
+                'AND schema_sha256=? AND command_name=? ORDER BY utc_ns,sha256',
+                (self.context.build_id,self.context.sdk_fingerprint,schema_sha256,command)).fetchall()
+        return tuple(RecipeObservation.model_validate_json(body) for (body,) in rows)
 
     def quarantine_execution(self, candidate, *, reason, source, sha256):
         """Retain positive evidence while fencing an observed native incident."""

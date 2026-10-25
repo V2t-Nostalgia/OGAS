@@ -18,6 +18,45 @@ from .native_process import ProcessObservation, Settings, write_new
 from .native_process import check_process
 from .native_session import constraint_request, request
 from .native_sdk import catalog_fingerprint, field_layout, population_layout_complete
+from .native_runtime import NativeValidationNotStarted
+
+
+def native_provider_page(client, catalog, state, command, indices, output):
+    """Shared Watch/Gameplay Provider decision; records every admitted member."""
+    if (state.get('paused') is not True or state.get('single_player') is not True
+            or state.get('authorized') is not True or state.get('instance_id') != catalog.instance_id
+            or type(indices) is not tuple or not indices or len(set(indices)) != len(indices)):
+        raise ValueError('Provider page requires one authorized frozen invocation')
+    rows = tuple(dict(request_id='phase2-provider-'+uuid.uuid4().hex, command_name=command,
+        country_id=state['country_id'], expected_world=state['world_identity'], expected_date=state['game_date'],
+        candidate_index=index, candidate_source='native_domain') for index in indices)
+    # Complete wire preflight before writing any request intent.
+    for row in rows:
+        client._validation_target_fields(catalog=catalog, row=row)
+    for row in rows:
+        write_new(Path(output)/(row['request_id']+'-started.json'), row)
+    try:
+        results = client.validate_native_candidates(catalog=catalog, requests=rows)
+    except Exception as error:
+        results = (error,) * len(rows)
+    uncertain = []
+    for row, result in zip(rows, results, strict=True):
+        path = Path(output)/row['request_id']
+        if isinstance(result, NativeValidationNotStarted):
+            write_new(path.with_name(path.name+'-completed.json'), dict(status='not_started',
+                reason=str(result), native_is_valid=None, native_request_sent=result.request_sent,
+                native_non_execution_evidence=result.evidence))
+        elif isinstance(result, Exception):
+            write_new(path.with_name(path.name+'-uncertain.json'), dict(error=type(result).__name__,
+                detail=str(result), submitted=False, retry=False))
+            uncertain.append(result)
+        else:
+            write_new(path.with_name(path.name+'-completed.json'), result.model_dump(mode='json'))
+            if result.status == 'call_exception':
+                uncertain.append(UncertainEffect('Native Provider exception; isolate this engine'))
+    if uncertain:
+        raise UncertainEffect('Provider decision outcome uncertain; retain every request') from uncertain[0]
+    return tuple((row, result) for row, result in zip(rows, results, strict=True))
 
 
 _BUILDING_COMMAND_CLASS = "CAddBuildableToQueueCommand"
@@ -343,6 +382,8 @@ class PhaseTwoOperator:
         self.log = Path(context["command_log"])
 
     def close(self):
+        if getattr(self, "observation", None) is not None:
+            self.observation.close()
         if getattr(self,"_lock_fd",None) is not None:
             os.close(self._lock_fd)
             self._lock_fd = None
@@ -454,6 +495,12 @@ class PhaseTwoOperator:
                                            "instance_id":self.catalog.instance_id})
         write_new(self.output / (rid+"-completed.json"), result.model_dump(mode="json"))
         return result
+
+    def probe_provider_candidates(self, command, indices, *, before_state=None):
+        state = self.status() if before_state is None else before_state
+        if any(state.get(key) != self.context[key] for key in ('world_identity','instance_id','country_id','game_date')):
+            raise RuntimeError('Provider observation belongs to another invocation')
+        return native_provider_page(self.client, self.catalog, state, command, indices, self.output)
 
 
     def submit_provider(self, command: str, index: int, candidate, effect_query) -> dict:

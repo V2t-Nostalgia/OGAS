@@ -17,6 +17,31 @@ from phase2_operations import (
 
 
 class PhaseTwoOperationsTests(unittest.TestCase):
+    def test_provider_page_keeps_every_result_and_never_reissues_uncertain_members(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from phase2_operations import native_provider_page, UncertainEffect
+        from iag.stellaris.execution.native_runtime import NativeValidationNotStarted
+        state=dict(paused=True,single_player=True,authorized=True,instance_id=12,
+            world_identity=11,game_date=42,country_id=3)
+        client=Mock()
+        result=Mock(status='native_invalid')
+        result.model_dump.return_value={'status':'native_invalid'}
+        client.validate_native_candidates.return_value=(result,NativeValidationNotStarted('budget',request_sent=True))
+        with tempfile.TemporaryDirectory() as folder:
+            rows=native_provider_page(client,SimpleNamespace(instance_id=12),state,'fixture',(0,1),folder)
+            self.assertEqual(len(rows),2)
+            self.assertEqual(len(list(Path(folder).glob('*-completed.json'))),2)
+            self.assertEqual(client.validate_native_candidates.call_count,1)
+            self.assertEqual(client._validation_target_fields.call_count,2)
+            client.validate_native_candidates.side_effect=TimeoutError('unknown result')
+            with self.assertRaises(UncertainEffect):
+                native_provider_page(client,SimpleNamespace(instance_id=12),state,'fixture',(2,3),folder)
+            self.assertEqual(len(list(Path(folder).glob('*-uncertain.json'))),2)
+            self.assertEqual(client.validate_native_candidates.call_count,2)
+            self.assertFalse(client.validate_recovered_command.called)
+            self.assertFalse(client.submit_native_domain_candidate.called)
+
     def test_optional_effect_projection_failure_preserves_post_execute_evidence(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -212,6 +237,7 @@ class PhaseTwoOperationsTests(unittest.TestCase):
         operator.client=None;operator.context={};operator.output=Path("unused")
         class Observation:
             def snapshot(self,_):return {"raw_game_date":42}
+            def close(self):pass
         operator.observation=Observation()
         with patch("phase2_operations.check_process"), patch("phase2_operations.request") as transport:
             transport.side_effect=[{"payload":{},"response":{"detail":"research_stale_identity_or_date"}},

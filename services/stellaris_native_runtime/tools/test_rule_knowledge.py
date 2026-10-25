@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from headless_frontier import CatalogFrontier, plan_constraints
+from headless_frontier import CatalogFrontier
+from test_headless_frontier import service_plan
 from script_candidates.constraints import Fact, ObjectRef, World
 from script_candidates.content import Content
 from script_candidates.knowledge import RuleKnowledge, SCHEMA, content_context_identity
@@ -101,12 +102,10 @@ class RuleKnowledgeTests(unittest.TestCase):
         frontier = CatalogFrontier(document, catalog(document, revision=12))
         world = Mock()
         first, second = 0x01000001, 0x02000002
-        world.references.return_value = (first, second)
-        world.fleet_controller.return_value = CONTEXT['country_id']
         facts = World(facts={ObjectRef('CFleet',first):{'fleet_size':Fact(0,'current-native-save')},
                              ObjectRef('CFleet',second):{'fleet_size':Fact(10,'current-native-save')}})
-        plan = plan_constraints(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,
-            knowledge=knowledge,script_world=facts,candidate_limit=1)
+        plan = service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,
+            references={'object':(first,second)},knowledge=knowledge,script_world=facts,candidate_limit=4)
         self.assertEqual(plan['candidates'][0]['bindings'][1]['value'], second)
         self.assertTrue(plan['candidates'][0]['bindings'][2]['value'])
         self.assertGreater(plan['candidates'][0]['advisory_score'],0)
@@ -115,9 +114,9 @@ class RuleKnowledgeTests(unittest.TestCase):
         self.assertEqual(plan['candidates'][0]['content_fingerprint'], knowledge.content.fingerprint)
         self.assertEqual(plan['candidates'][0]['script_result'], 'unknown')
         with self.assertRaisesRegex(ValueError,'current script-state projection'):
-            plan_constraints(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,knowledge=knowledge)
-        unknown = plan_constraints(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,
-            knowledge=knowledge,script_world=World(),candidate_limit=1)
+            service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,knowledge=knowledge)
+        unknown = service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,
+            references={'object':(first,second)},knowledge=knowledge,script_world=World(),candidate_limit=4)
         self.assertTrue(unknown['candidates'])
         self.assertIn('fact:fleet_size', unknown['rule_knowledge']['unknown_triggers'])
 

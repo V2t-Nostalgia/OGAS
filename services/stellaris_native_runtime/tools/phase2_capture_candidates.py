@@ -59,64 +59,23 @@ def sdk_candidates(
     priority=(),
     exclude=(),
     actor_country_id=None,
+    candidate_service=None,
+    snapshot_provider=None,
+    search_state=None,
 ):
-    """Reuse the constraint planner with live domains, not a second planner."""
-    from script_candidates.constraints import World
-    from script_candidates.content import Content
-    from script_candidates.pipeline import native_bindings
-    from script_candidates.planner import Binding, Candidate, plan_command
+    """Thin acquisition adapter over the same snapshot/recipe service as play.
 
-    cache = {}
-    countries = (
-        world.references("CCountry", limit=64)
-        if actor_country_id is None
-        else (actor_country_id,)
-    )
-    if not countries:
-        return [], start, {}
-    country = countries[start % len(countries)]
-
-    def domain(field, kind, offset):
-        if kind not in {"ref", "definition_pointer"}:
-            return None
-        typ = field.get("ref") or field.get("definition_type")
-        key = (kind, typ)
-        if key not in cache:
-            if kind == "definition_pointer":
-                cache[key] = sorted(world.definitions(typ))[:8]
-            elif typ == "CCountry":
-                cache[key] = [country]
-            elif typ == "CColony":
-                cache[key] = list(world.country_colonies(country))[:8]
-            elif typ == "CFleetTemplate":
-                cache[key] = list(world.fleet_templates(country))[:8]
-            elif typ == "CGalacticObject":
-                cache[key] = list(world.restricted_systems(country))[:8]
-            else:
-                cache[key] = []
-        source = (
-            "current_native_definition"
-            if kind == "definition_pointer"
-            else "current_native_reference"
-        )
-        return [
-            Binding(
-                field=field["name"],
-                offset=offset,
-                storage_kind=kind,
-                reference_type=typ,
-                value=value,
-                source=source,
-            )
-            for value in cache[key]
-        ]
-
+    Only enumeration positions survive calls. References and witnesses are
+    obtained again; a missing service or recipe is never a legacy product.
+    """
+    from iag.stellaris.execution.native_candidates import candidate_domain_fingerprint, native_candidate_bindings
+    from iag.stellaris.execution.native_instances import witness_document
+    if candidate_service is None or snapshot_provider is None:
+        return [], start, {'candidate_service':'instantiation_gap:candidate_service_missing'}
+    if type(actor_country_id) is not int or not 0 <= actor_country_id < 0xffffffff:
+        return [], start, {'actor':'instantiation_gap:actor_unresolved'}
     fingerprint = catalog_fingerprint(sdk)
-    state = hashlib.sha256(
-        canonical(
-            [context["pid"], context["world_identity"], context["game_date"], country]
-        ).encode()
-    ).hexdigest()
+    search_state = {} if search_state is None else search_state
     rows = []
     gaps = {}
     considered = 0
@@ -135,6 +94,7 @@ def sdk_candidates(
     while considered < min(64, len(order)) and len(rows) < limit:
         index = order[position % len(order)]
         command = commands[index]
+        name = recovered_command_name(command,index)
         position += 1
         considered += 1
         fields = command.get("population_fields", command["fields"])
@@ -142,42 +102,51 @@ def sdk_candidates(
             not command.get("lifecycle_probe_safe")
             or not population_layout_complete(command, sdk["platform"])
             or command.get("context_free_validator")
-            or sum(f.get("ref") == "CCountry" for f in fields) != 1
         ):
+            gaps[name] = 'construction_gap:layout_population_unavailable'
             continue
         try:
-            planned = plan_command(
-                command,
-                index,
-                sdk,
-                World(),
-                Content(),
-                {"sha256": "", "state_fingerprint": state},
-                {"rules": []},
-                {"guards": []},
-                candidate_limit=2,
-                search_limit=8,
-                domain_limit=8,
-                sdk_fingerprint=fingerprint,
-                domain_provider=domain,
-            )
-            for item in planned["candidates"]:
-                candidate = Candidate.model_validate_json(canonical(item))
-                bindings = native_bindings(candidate)
+            recipe = candidate_service.recipe_for(name)
+            if recipe is None:
+                gaps[name] = 'instantiation_gap:recipe_missing'
+                continue
+            snapshot = snapshot_provider(name,actor_country_id)
+            identity = snapshot.graph.identity
+            if (identity.world != context['world_identity'] or identity.instance != context['instance_id']
+                    or identity.date != context['game_date'] or identity.sdk != fingerprint):
+                raise ValueError('Acquisition snapshot differs from current invocation')
+            state_key = str(actor_country_id)+':'+name
+            previous = search_state.get(state_key,{})
+            domain = candidate_domain_fingerprint(recipe,actor_country_id,snapshot)
+            cursor = None
+            if domain and domain == previous.get('domain') and previous.get('offset'):
+                cursor = candidate_service.continuation_cursor(name,actor_country_id,snapshot,
+                    offset=previous['offset'],domain_sha256=domain)
+            page = candidate_service.candidates(name,actor_country_id,snapshot,cursor=cursor,budget=min(2,limit-len(rows)))
+            search_state[state_key] = {'offset':page.next_cursor.offset if page.next_cursor else 0,'domain':domain}
+            if page.gaps or not page.candidates:
+                gaps[name] = {'status':page.status,'gaps':list(page.gaps),'exhausted':page.exhausted}
+            for candidate in page.candidates:
+                bindings = native_candidate_bindings(candidate,recipe,snapshot)
+                encoded = [b.model_dump(mode='json') for b in bindings]
+                if {b.field for b in bindings} != {f['name'] for f in fields}:
+                    raise ValueError('Recipe does not cover the current SDK fields')
                 rows.append(
                     {
-                        "command": candidate.command_name,
-                        "class": candidate.class_name,
-                        "identity": candidate.identity,
-                        "bindings": [b.model_dump(mode="json") for b in bindings],
+                        "command": name,
+                        "class": command['class'],
+                        "identity": hashlib.sha256(canonical([fingerprint,witness_document(identity),name,encoded]).encode()).hexdigest(),
+                        "bindings": encoded,
                         "source": "sdk_current_native_domains",
-                        "state_fingerprint": state,
+                        "state_fingerprint": hashlib.sha256(canonical(witness_document(identity)).encode()).hexdigest(),
+                        "candidate_witness": witness_document(candidate),
+                        "parameter_provenance": witness_document(candidate.provenance),
                         "submitted": False,
                         "paired_capture": False,
                     }
                 )
         except (ValueError, KeyError, OSError) as error:
-            gaps[command["class"]] = str(error)
+            gaps[name] = str(error)
     return rows, position % len(order), gaps
 
 
@@ -388,6 +357,7 @@ def run(
     candidate_states = {}
     pending_checks = {}
     sdk_position = 0
+    sdk_search_state = {}
     actor_cursor = 0
     validation_cursor = 0
     contract_attempts = {}
@@ -412,6 +382,7 @@ def run(
         cursor.offsets = prior.get("source_offsets", {})
         candidate_states = prior.get("candidate_states", {})
         sdk_position = prior.get("sdk_position", 0)
+        sdk_search_state = prior.get('sdk_candidate_positions',{})
         pending_checks = prior.get("pending_checks", {})
     store_path = output / "native-capabilities.sqlite3"
     if prior and prior.get("capability_store"):
@@ -519,35 +490,7 @@ def run(
             read = cursor.poll(paths, observe)
             if not suspended:
                 context["game_date"] = world.u32(context["world_identity"] + 0xC0)
-                if context["game_date"] != last_source_date:
-                    countries = world.references("CCountry", limit=64)
-                    previous_position = sdk_position
-                    generated, sdk_position, new_gaps = sdk_candidates(
-                        sdk,
-                        world,
-                        context,
-                        start=sdk_position,
-                        priority={k for k, v in state.items() if v.get("native_valid")},
-                        exclude={
-                            c.command_name
-                            for c in store.candidates()
-                            if c.effect_evidence
-                        },
-                        actor_country_id=(
-                            countries[actor_cursor % len(countries)]
-                            if countries
-                            else None
-                        ),
-                    )
-                    # Complete a bounded catalog pass before advancing the
-                    # invocation actor. Command position must not accidentally
-                    # starve countries through a shared modulo cursor.
-                    if sdk_position <= previous_position:
-                        actor_cursor += 1
-                    for candidate in generated:
-                        remember(candidate)
-                    gaps.update(new_gaps)
-                    last_source_date = context["game_date"]
+            needs_sdk_generation = not suspended and context['game_date'] != last_source_date
             eligible = []
             for rows in candidates.values():
                 for candidate in reversed(rows):
@@ -596,7 +539,7 @@ def run(
                 for _, c in store.contracts()
             )
             if (
-                eligible or (execute and ready) or contract_work or reconcilable
+                eligible or needs_sdk_generation or (execute and ready) or contract_work or reconcilable
             ) and not suspended:
                 op = None
                 try:
@@ -605,6 +548,27 @@ def run(
                     )
                     if op.pause():
                         frozen = op.status()
+                        context['game_date'] = frozen['game_date']
+                        if needs_sdk_generation:
+                            from iag.stellaris.execution.native_candidates import NativeCandidateService
+                            countries = provider.submission_actor_domain(op)
+                            if countries:
+                                previous_position = sdk_position
+                                generated,sdk_position,new_gaps = sdk_candidates(sdk,world,context,
+                                    start=sdk_position,priority={k for k,v in state.items() if v.get('native_valid')},
+                                    exclude={c.command_name for c in store.candidates() if c.effect_evidence},
+                                    actor_country_id=countries[actor_cursor % len(countries)],
+                                    candidate_service=NativeCandidateService(store.recipe),
+                                    snapshot_provider=lambda name,actor:provider.candidate_snapshot(name,actor,op,op.status()),
+                                    search_state=sdk_search_state)
+                                if sdk_position <= previous_position:
+                                    actor_cursor += 1
+                                for candidate in generated:
+                                    remember(candidate)
+                                gaps.update(new_gaps)
+                                eligible,validation_cursor = select_validation_batch([*generated,*eligible],
+                                    cursor=validation_cursor,limit=8)
+                            last_source_date = context['game_date']
                         round_start = time.monotonic()
                         if execute:
                             prepare_parameterless_contract(
@@ -773,6 +737,7 @@ def run(
                     "candidates": candidates,
                     "candidate_states": candidate_states,
                     "sdk_position": sdk_position,
+                    "sdk_candidate_positions": sdk_search_state,
                     "actor_cursor": actor_cursor,
                     "validation_cursor": validation_cursor,
                     "contract_attempts": contract_attempts,

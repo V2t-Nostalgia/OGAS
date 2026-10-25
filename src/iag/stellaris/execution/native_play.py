@@ -23,6 +23,7 @@ from .broker import (
 from .capability_provider import PhaseTwoCapabilityProvider, NativeRuleRejected
 from .native_capabilities import canonical, NativeCapabilityStore
 from .native_instances import current_variant_targets, InstanceSourceGap
+from .native_candidates import NativeCandidateService
 from .native_operations import NativePlayOperator
 from .native_process import write_new
 
@@ -73,6 +74,8 @@ class NativePlayService:
         self._lock = threading.RLock()
         self.offers = provider.output / 'offers'
         self.offers.mkdir(exist_ok=True)
+        self.instance_pages = provider.output / 'instance-pages'
+        self.instance_pages.mkdir(exist_ok=True)
         self.broker = compose_native_broker(provider,
             application_action_types={authority.application_id: frozenset(authority.granted_action_types)},
             snapshot_validator=self._validate_snapshot, candidate_validator=self._validate_candidate)
@@ -117,8 +120,10 @@ class NativePlayService:
                 and tool.risk_class in self.authority.allowed_risk_classes]
 
     @_serialized
-    def available_instances(self, action_type, *, caller_values=None, offset=0, limit=4, budget=32):
-        if type(limit) is not int or not 1 <= limit <= 16:
+    def available_instances(self, action_type, *, caller_values=None, offset=0, limit=4, budget=32,
+                            continuation=None):
+        if (type(limit) is not int or not 1 <= limit <= 16 or type(offset) is not int or offset < 0
+                or type(budget) is not int or not 1 <= budget <= 256):
             raise ValueError('Invalid available-instance limit')
         tools = {row['action_type']: row for row in self.capabilities()}
         if action_type not in tools:
@@ -155,13 +160,37 @@ class NativePlayService:
                         finally:
                             self.provider.native_suspended |= domain.native_suspended
                         page = {'targets':[c.target for c in native_page['candidates']],
-                            'target_sources':native_page['sources'], 'variant_gaps':[],
+                            'target_sources':native_page['sources'],
+                            'variant_gaps':([native_page['service_gap']] if native_page.get('service_gap') else []),
                             'domain_sizes':{'native_domain':native_page['candidate_count']},
                             'domain_truncated':{'native_domain':native_page['next_offset'] is not None},
-                            'total_combinations':native_page['candidate_count']}
+                            'total_combinations':native_page['candidate_count'],
+                            'domain_status':native_page.get('domain_status'),
+                            'domain_complete':native_page.get('domain_complete', False)}
                     else:
-                        page = current_variant_targets(self.provider.world, self.provider.sdk, prototypes,
-                            self.authority.actor_country_id, caller_values=caller_values, offset=offset, budget=budget)
+                        query_scope = {'action_type':action_type,'caller_values':caller_values or {},
+                            'authority':self.authority.model_dump(mode='json'),'campaign_id':self.campaign_id,
+                            'variants':[{'id':self.store.variant_identity(c),'tool':c.tool.model_dump(mode='json'),
+                                'fixed':[b.model_dump(mode='json') for b in c.bindings
+                                    if b.field != c.actor_field and b.field not in c.parameter_fields.values()]}
+                                for c in sorted(prototypes,key=self.store.variant_order)]}
+                        query_scope = json.loads(canonical(query_scope))
+                        domain = None
+                        if continuation is not None:
+                            if not isinstance(continuation,str) or not re.fullmatch('[0-9a-f]{32}',continuation):
+                                raise ValueError('Invalid instance-query continuation')
+                            try:
+                                previous = json.loads((self.instance_pages/(continuation+'.json')).read_text(encoding='utf-8'))
+                            except FileNotFoundError as error:
+                                raise InstanceSourceGap('instance_query_continuation_not_found') from error
+                            if previous['scope'] != query_scope or previous['next_offset'] != offset:
+                                raise ValueError('Instance-query continuation scope or position differs')
+                            domain = previous['domain_sha256']
+                        snapshot = self.provider.candidate_snapshot(prototypes[0].command_name,
+                            self.authority.actor_country_id,op,frame)
+                        page = current_variant_targets(NativeCandidateService(self.store.recipe),snapshot,prototypes,
+                            self.authority.actor_country_id, caller_values=caller_values, offset=offset, budget=budget,
+                            continuation_domain=domain)
                 except InstanceSourceGap as error:
                     return self._instance_result(action_type, {'status': 'resolver_gap', 'reason': str(error), 'instances': []})
                 instances, rejected = [], []
@@ -173,16 +202,21 @@ class NativePlayService:
                     targets = page['targets']
                     batching = (callable(getattr(self.provider, 'prepare_many', None))
                         and getattr(op.catalog, 'request_pipeline_limit', 1) > 1)
-                    width = min(limit, 8) if batching else 1
+                    semantic_limit = getattr(op.catalog, 'semantic_validation_batch_limit', 0) if batching else 0
+                    width = min(semantic_limit, len(targets), 16) if semantic_limit else min(limit, 8) if batching else 1
+                    if not targets:
+                        return
                     for start in range(0, len(targets), width):
                         selected = targets[start:start + width]
                         if batching:
                             results = self.provider.prepare_many(action_type=action_type,
-                                country_id=self.authority.actor_country_id, targets=selected, operator=op)
+                                country_id=self.authority.actor_country_id, targets=selected, operator=op,
+                                parameter_witnesses=[(row,snapshot) for row in page['candidate_tuples'][start:start+width]])
                         else:
                             try:
                                 results = [self.provider.prepare(action_type=action_type,
-                                    country_id=self.authority.actor_country_id, target=selected[0], operator=op)]
+                                    country_id=self.authority.actor_country_id, target=selected[0], operator=op,
+                                    parameter_witness=(page['candidate_tuples'][start],snapshot))]
                             except ValueError as error:
                                 results = [error]
                         yield from zip(selected, results, strict=True)
@@ -208,25 +242,39 @@ class NativePlayService:
                     public = {key: item for key, item in value.items() if key != 'native_validation'}
                     public['native_validation'] = {key: candidate.validation.get(key) for key in (
                         'status', 'native_is_valid', 'world_identity', 'country_id',
-                        'game_date_before', 'game_date_after', 'native_reason')}
+                        'game_date_before', 'game_date_after', 'native_reason', 'decision_frame')}
                     public['validation_evidence_id'] = candidate.candidate_id
                     instances.append(public)
                     if len(instances) == limit:
                         break
-                next_offset = offset + scanned
+                next_offset, next_continuation = None, None
                 if native_page is not None:
                     rejected.extend(native_page['rejected'])
                     scanned = native_page['evaluated']
                     next_offset = native_page['next_offset']
-                technical = bool(page['variant_gaps']) or any(not r['native_rule_false'] for r in rejected)
+                else:
+                    # Advance over exactly the consumed generated tuples, not
+                    # the whole page when the offer limit stopped preparation.
+                    next_offset = (page['target_positions'][scanned-1]+1
+                        if scanned and scanned < len(page['targets']) else page['next_offset'])
+                    if next_offset is not None and page['continuation_domain'] is not None:
+                        next_continuation = uuid.uuid4().hex
+                        write_new(self.instance_pages/(next_continuation+'.json'), {
+                            'scope':query_scope,'next_offset':next_offset,
+                            'domain_sha256':page['continuation_domain'],
+                            'origin_snapshot':snapshot.graph.snapshot_identity().__dict__,
+                            'semantics':'enumeration_position_only; fresh graph and native validation required'})
+                technical = (bool(page['variant_gaps']) or any(not r['native_rule_false'] for r in rejected)
+                             or native_page is None and not instances and not page.get('domain_complete'))
                 return self._instance_result(action_type, {'status': 'native_valid' if instances else
                     'resolver_gap' if technical else 'rule_not_satisfied',
                     'reason': 'native_preparation_gap' if technical and not instances else '',
                     'instances': instances, 'rejected': rejected, 'domain_sizes': page['domain_sizes'],
                     'domain_truncated': page.get('domain_truncated', {}),
                     'variant_gaps':page['variant_gaps'],
-                    'next_offset': next_offset if native_page is not None else
-                        next_offset if next_offset < page['total_combinations'] else None,
+                    'next_offset':next_offset, 'continuation':next_continuation,
+                    'domain_status':page.get('domain_status'),
+                    'domain_complete':page.get('domain_complete'),
                     'evaluated': scanned, 'native_is_valid_is_final_authority': True})
         finally:
             if owns:
@@ -280,7 +328,14 @@ class NativePlayService:
         offer = json.loads((self.offers/(instance_id+'.json')).read_text(encoding='utf-8'))
         # Rebuild only the typed action, not parameters or live legality.
         candidate = self.store.get(offer['candidate_id'])
-        target = _runtime_target_model(candidate.tool).model_validate(offer['parameters'])
+        try:
+            spec = self.broker.registry.get(candidate.tool.action_type, candidate.tool.action_version)
+        except KeyError:
+            target = _runtime_target_model(candidate.tool).model_validate(offer['parameters'])
+        else:
+            # The Broker preserves reviewed semantic models when overlaying a
+            # recovered tool. Reuse that model, including optional guard fields.
+            target = spec.validate_target(offer['parameters'])
         return PreparedAction(request_id=request_id or ('play-'+instance_id), action_intent_id=instance_id,
             application_id=self.authority.application_id, action_type=offer['action_type'], target=target,
             candidate=CandidateIdentity.for_target(offer['candidate_id'], target),

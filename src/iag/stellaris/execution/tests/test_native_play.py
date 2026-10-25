@@ -1,19 +1,29 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from iag.stellaris.execution.action_registry import ActionRisk
+from iag.stellaris.execution.action_registry import ActionRisk, BuildBuildingTarget, ResearchTarget
 from iag.stellaris.execution.broker import ExecutionAuthority, IdempotencyConflict, _COMPLETED_REQUESTS
 from iag.stellaris.execution.capability_provider import capability_context
 from iag.stellaris.execution.native_capabilities import NativeCapabilityStore, generated_capability
 from iag.stellaris.execution.native_instances import current_targets, InstanceSourceGap
+from iag.stellaris.execution.native_candidates import (
+    CandidateSnapshot, CommandRecipe, NativeCandidateService, RecipeField, RecipeConstraint,
+    RecipeHop, RecipeEvidence,
+)
+from iag.stellaris.execution.native_relation_graph import (
+    NativeNode, NativeCollection, NativeRelationGraph, RelationEdge, GraphIdentity,
+)
 from iag.stellaris.execution.native_operations import NativePlayOperator
 from iag.stellaris.execution.native_process import SessionChanged
 from iag.stellaris.execution.native_play import NativePlayProvider, NativePlayService
-from iag.stellaris.execution.native_runtime import NativeProbeBinding as B, NativeRecoveredCapabilityTransport
+from iag.stellaris.execution.native_runtime import (
+    NativeProbeBinding as B, NativeRecoveredCapabilityTransport, NativeRuntimeParameter,
+)
 from iag.stellaris.execution.native_sdk import catalog_fingerprint
 from iag.stellaris.execution.tests.test_native_capabilities import manifest, receipt, validation
 
@@ -85,6 +95,18 @@ class NativePlayTests(unittest.TestCase):
         self.world, self.client, self.op = World(), Client(), Operator()
         self.provider = NativePlayProvider(self.client, self.context, self.sdk, self.store,
                                           self.path / 'native', world=self.world)
+        self.recipe = CommandRecipe(command=self.cap.command_name,build=self.store.context.build_id,
+            sdk=self.store.context.sdk_fingerprint,relation_schema_sha256='a'*64,version=1,
+            fields=(RecipeField(name='country',storage_kind='ref',native_type='CCountry',role='actor',source='actor'),))
+        self.store.put_recipe(self.recipe)
+        self.root=NativeNode('CCountry',0)
+        self.graph=NativeRelationGraph(GraphIdentity(20,30,42,1,self.store.context.build_id,
+            self.store.context.sdk_fingerprint,'a'*64),self.root,{self.root:'b'*64},{},(),())
+        self.snapshot_patch=patch.object(self.provider,'candidate_snapshot',
+            side_effect=lambda _command,_actor,_op,frame:CandidateSnapshot(
+                replace(self.graph,identity=replace(self.graph.identity,date=frame['game_date']))))
+        self.snapshot_patch.start()
+        self.addCleanup(self.snapshot_patch.stop)
         self.authority = ExecutionAuthority(application_id='etc', execution_authorized=True,
             granted_action_types=(self.cap.tool.action_type,), allowed_risk_classes=(ActionRisk(self.cap.tool.risk_class),),
             actor_country_id=0)
@@ -105,6 +127,84 @@ class NativePlayTests(unittest.TestCase):
         self.assertEqual(result.status, 'confirmed_by_packet', result.model_dump_json())
         self.assertEqual(self.client.checks, 2)
         self.assertEqual(self.op.calls, 1)
+        evidence=list(self.provider.output.glob('prepare-*/parameter-witness.json'))
+        self.assertEqual(len(evidence),1)
+        self.assertFalse(json.loads(evidence[0].read_text())['native_validity_reused'])
+        dispatch=list(self.provider.output.glob('request-*/parameter-witness.json'))
+        self.assertEqual(len(dispatch),1)
+
+    def test_exact_candidate_witness_is_consumed_before_native_preparation(self):
+        snapshot=CandidateSnapshot(self.graph,frozen_frame=self.provider._frozen_frame(self.op.status()),
+            capture_revision=(1,2,3))
+        witness=NativeCandidateService(self.store.recipe).candidates(self.cap.command_name,0,snapshot).candidates[0]
+        with patch.object(self.provider,'_capture_revision',return_value=(1,2,3)):
+            for incorrect in (
+                replace(witness,actor=NativeNode('CCountry',1)),
+                replace(witness,snapshot=replace(self.graph.identity,tick=2)),
+                replace(witness,values={'country':NativeNode('CCountry',1)}),
+                replace(witness,template_version=2),
+            ):
+                with self.assertRaisesRegex(ValueError,'witness|parameters'):
+                    self.provider.prepare(action_type=self.cap.tool.action_type,country_id=0,target={},operator=self.op,
+                        parameter_witness=(incorrect,snapshot))
+            stale=replace(snapshot,frozen_frame=(20,30,41,None,True))
+            with self.assertRaisesRegex(ValueError,'snapshot is stale'):
+                self.provider.prepare(action_type=self.cap.tool.action_type,country_id=0,target={},operator=self.op,
+                    parameter_witness=(witness,stale))
+        with patch.object(self.provider,'_capture_revision',return_value=(1,3,4)):
+            with self.assertRaisesRegex(ValueError,'snapshot is stale'):
+                self.provider.prepare(action_type=self.cap.tool.action_type,country_id=0,target={},operator=self.op,
+                    parameter_witness=(witness,snapshot))
+        self.assertEqual(self.client.checks,0)
+        self.assertEqual(self.op.calls,0)
+
+    def test_reviewed_native_domain_offers_use_broker_semantic_models_offline(self):
+        for action_type, target, model in (
+            ('start_research', {'area':'physics', 'technology_id':'tech_fixture',
+                                'expected_current_technology_id':None}, ResearchTarget),
+            ('stop_research', {'area':'physics', 'technology_id':'tech_fixture',
+                               'expected_current_technology_id':None}, ResearchTarget),
+            ('build_building', {'colony_id':3, 'zone_id':4, 'building_id':'building_fixture'},
+             BuildBuildingTarget),
+        ):
+            with self.subTest(action=action_type):
+                parameters = tuple(NativeRuntimeParameter(name=name,
+                    parameter_type='uint32' if isinstance(value, int) else 'string',
+                    required=True, description='Native semantic input.',
+                    **({'minimum':0,'maximum':0xFFFFFFFF} if isinstance(value,int)
+                       else {'maximum_length':160}))
+                    for name, value in target.items() if name != 'expected_current_technology_id')
+                cap = self.cap.model_copy(update={'target':target, 'construction_source':'native_domain',
+                    'tool':self.cap.tool.model_copy(update={'action_type':action_type,'parameters':parameters})})
+                offer_id = {'start_research':'a', 'stop_research':'b', 'build_building':'c'}[action_type]*32
+                offer = {'candidate_id':cap.candidate_id, 'action_type':action_type, 'parameters':target,
+                    'snapshot':self.service._snapshot(self.op.status()).model_dump(mode='json')}
+                (self.service.offers/(offer_id+'.json')).write_text(json.dumps(offer))
+                with patch.object(self.store,'get',return_value=cap), \
+                        patch.object(self.service,'_frame',side_effect=AssertionError('No live read for receipt')):
+                    action = self.service._offer_action(offer_id)
+                    self.assertIsInstance(action.target,model)
+                    self.assertEqual(action.target.model_dump(mode='json'),target)
+                    restarted = NativePlayService(self.provider,self.authority,campaign_id='play')
+                    self.assertEqual(restarted._offer_action(offer_id),action)
+                self.assertEqual(self.client.checks,0)
+                self.assertEqual(self.op.calls,0)
+
+    def test_reviewed_offer_does_not_weaken_semantic_validation(self):
+        offer_id = 'd'*32
+        cap = self.cap.model_copy(update={'tool':self.cap.tool.model_copy(update={'action_type':'start_research'})})
+        for parameters in (
+            {'area':'unknown', 'technology_id':'tech_fixture'},
+            {'area':'physics', 'technology_id':'tech_fixture', 'arbitrary_extra':1},
+        ):
+            with self.subTest(parameters=parameters):
+                (self.service.offers/(offer_id+'.json')).write_text(json.dumps({
+                    'candidate_id':cap.candidate_id, 'action_type':'start_research', 'parameters':parameters,
+                    'snapshot':self.service._snapshot(self.op.status()).model_dump(mode='json')}))
+                with patch.object(self.store,'get',return_value=cap), self.assertRaises(ValueError):
+                    self.service._offer_action(offer_id)
+        self.assertEqual(self.client.checks,0)
+        self.assertEqual(self.op.calls,0)
 
     def test_native_domain_uses_its_semantic_enumerator_not_flat_sdk_fields(self):
         native = self.cap.model_copy(update={'construction_source':'native_domain'})
@@ -305,8 +405,9 @@ class NativePlayTests(unittest.TestCase):
             (*self.cap.bindings, binding), 'country')
         sdk = {**self.sdk, 'commands': [{**self.sdk['commands'][0], 'fields': [
             *self.sdk['commands'][0]['fields'], {'name': 'scalar', 'kind': 'u32'}]}]}
-        with self.assertRaisesRegex(InstanceSourceGap, 'parameter_domain_missing'):
-            current_targets(self.world, sdk, cap, 0)
+        self.assertIn('scalar',str(sdk))
+        with self.assertRaisesRegex(InstanceSourceGap, 'recipe_missing'):
+            current_targets(NativeCandidateService(self.store.recipe),CandidateSnapshot(self.graph),cap,0)
 
     def test_changed_semantic_payload_does_not_reuse_durable_request(self):
         value = self.offer()
@@ -340,11 +441,76 @@ class NativePlayTests(unittest.TestCase):
     def test_current_country_members_replace_every_historical_object_example(self):
         cap = generated_capability(self.store.context, 'colony_fixture', 'CFixture', (
             *self.cap.bindings, B(field='colony', storage_kind='ref', reference_type='CColony', value=99)), 'country')
-        sdk = {**self.sdk, 'commands': [{**self.sdk['commands'][0], 'fields': [
-            *self.sdk['commands'][0]['fields'], {'name': 'colony', 'kind': 'ref', 'ref': 'CColony'}]}]}
+        recipe=CommandRecipe(command=cap.command_name,build=self.recipe.build,sdk=self.recipe.sdk,
+            relation_schema_sha256=self.recipe.relation_schema_sha256,version=1,fields=(
+                self.recipe.fields[0],RecipeField(name='colony',storage_kind='ref',native_type='CColony',
+                    role='owned',source='relation',constraints=(RecipeConstraint(anchor='$actor',
+                        hops=(RecipeHop(owner_class='CCountry',token_path=(100,),element_class='CColony'),),
+                        evidence=(RecipeEvidence(source='oracle_table',references=('fixture',)),)),))))
+        self.store.put_recipe(recipe)
         for actor, fullref in ((0, 16777219), (1, 33554436)):
-            with patch.object(self.world, 'country_colonies', create=True, return_value=[fullref]) as query:
-                page = current_targets(self.world, sdk, cap, actor)
-            query.assert_called_once_with(actor)
+            node,target=NativeNode('CCountry',actor),NativeNode('CColony',fullref)
+            edge=RelationEdge(node,target,(100,),0,(0,4),'b'*64,(1,))
+            graph=replace(self.graph,actor=node,objects={node:'b'*64},members={
+                (node,(100,)):NativeCollection(node,(100,),'CColony','list',(edge,),True,())})
+            with patch.object(self.world,'country_colonies',create=True,side_effect=AssertionError('No raw membership read')):
+                page=current_targets(NativeCandidateService(self.store.recipe),CandidateSnapshot(graph),cap,actor)
             self.assertEqual(page['targets'], [{'field_colony': fullref}])
             self.assertNotIn(99, page['targets'][0].values())
+
+    def test_deleted_recipe_is_a_play_gap_without_native_validation_or_fallback(self):
+        self.snapshot_patch.stop()
+        with self.store._connect() as db:
+            db.execute('DELETE FROM native_command_recipes')
+        with self.provider.using_operator(self.op):
+            result=self.service.available_instances(self.cap.tool.action_type)
+        self.assertEqual(result['status'],'resolver_gap')
+        self.assertEqual(result['reason'],'instantiation_gap:recipe_missing')
+        self.assertEqual(self.client.checks,0)
+        self.assertEqual(self.op.calls,0)
+
+    def test_instance_limit_does_not_skip_unprepared_page_members_and_new_tick_revalidates(self):
+        cap = generated_capability(self.store.context,'colony_fixture','CFixture',(
+            *self.cap.bindings,B(field='colony',storage_kind='ref',reference_type='CColony',value=99)),'country')
+        recipe = self.recipe.model_copy(update={'command':cap.command_name,'fields':(
+            self.recipe.fields[0],RecipeField(name='colony',storage_kind='ref',native_type='CColony',
+                role='owned',source='relation',constraints=(RecipeConstraint(anchor='$actor',
+                    hops=(RecipeHop(owner_class='CCountry',token_path=(100,),element_class='CColony'),),
+                    evidence=(RecipeEvidence(source='oracle_table',references=('fixture',)),)),)))})
+        self.store.put_recipe(recipe)
+        members = [NativeNode('CColony',0x1000000+i) for i in range(1,7)]
+        edges = tuple(RelationEdge(self.root,node,(100,),i,(i*4,i*4+4),'b'*64,(1,))
+                      for i,node in enumerate(members))
+        self.graph=replace(self.graph,members={(self.root,(100,)):NativeCollection(
+            self.root,(100,),'CColony','list',edges,True,())})
+        checks=[]
+        def prepare(**kwargs):
+            checks.append(kwargs['target']['field_colony'])
+            return cap.model_copy(update={'target':kwargs['target']})
+        with patch.object(self.service,'capabilities',return_value=[{
+                'action_type':cap.tool.action_type,'execution_ready':True,
+                'verification_state':'native_valid','execution_observed':False}]), \
+                patch.object(self.store,'contracts',return_value=(('native_valid',cap),)), \
+                patch.object(self.service,'_instance_result',side_effect=lambda _action,result:result), \
+                patch.object(self.provider,'prepare',side_effect=prepare), \
+                self.provider.using_operator(self.op):
+            first=self.service.available_instances(cap.tool.action_type,limit=2,budget=6)
+            self.assertEqual(first['next_offset'],2)
+            self.assertEqual(checks,[node.reference for node in members[:2]])
+            self.graph=replace(self.graph,identity=replace(self.graph.identity,tick=2))
+            second=self.service.available_instances(cap.tool.action_type,offset=2,
+                continuation=first['continuation'],limit=2,budget=6)
+            self.assertEqual(second['next_offset'],4)
+            self.assertEqual(checks,[node.reference for node in members[:4]])
+            for instance in second['instances']:
+                self.assertEqual(instance['parameter_sources']['candidate_witness']['snapshot']['tick'],2)
+            # A newly available member must not be silently skipped using an
+            # old position. No cached native result authorizes another query.
+            self.graph=replace(self.graph,members={(self.root,(100,)):NativeCollection(
+                self.root,(100,),'CColony','list',edges[1:],True,())})
+            changed=self.service.available_instances(cap.tool.action_type,offset=4,
+                continuation=second['continuation'],limit=2,budget=6)
+            self.assertEqual(changed['status'],'resolver_gap')
+            self.assertIn('domain changed',changed['reason'])
+            self.assertEqual(checks,[node.reference for node in members[:4]])
+        self.assertEqual(self.op.calls,0)

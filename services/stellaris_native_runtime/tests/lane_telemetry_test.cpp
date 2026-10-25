@@ -78,9 +78,42 @@ void TestWaitersAndEviction() {
   Require(lane.Enqueue({"post", {}}, "post-body", true).ticket == permanent.ticket);
 }
 
+void TestAtomicBatchAndBudgetCancellation() {
+  RequestLane<TestRequest> lane;
+  using Entry = RequestLane<TestRequest>::BatchEntry;
+  const std::vector<Entry> page{{{"page-a", {}}, "page-body"}, {{"page-b", {}}, "page-body"}};
+  auto respond = [](const TestRequest& r) { return r.result; };
+  auto cancel = [](TestRequest& r) { r.result = "budget_not_started"; };
+  Require(lane.EnqueueBatch({page.front(), page.front()}).error == "duplicate_batch_request_id");
+  Require(lane.PendingCount() == 0);
+  auto admitted = lane.EnqueueBatch(page);
+  Require(admitted.fresh && admitted.tickets.size() == 2 && lane.PendingCount() == 2);
+  auto duplicate = lane.EnqueueBatch(page);
+  Require(!duplicate.fresh && duplicate.tickets == admitted.tickets);
+  Require(lane.EnqueueBatch({page.front(), {{"new", {}}, "page-body"}}).error == "partial_validation_batch_cache");
+  Require(lane.PendingCount() == 2);
+  Require(lane.EnqueueBatch({{{"page-a", {}}, "altered"}, page.back()}).error == "request_id_payload_conflict");
+  auto first = lane.Take([](const auto&) { return true; });
+  Require(first && first->request_id == "page-a");
+  lane.CancelPending([](const auto& r) { return r.request_id.starts_with("page-"); }, cancel, respond);
+  Require(lane.Result("page-a").empty() && lane.Result("page-b") == "budget_not_started");
+  Require(lane.Snapshot(admitted.tickets[1]).phase == RequestPhase::kDone);
+  Require(lane.Snapshot(admitted.tickets[0]).generation != lane.Snapshot(admitted.tickets[1]).generation);
+  lane.Complete(first->generation, [](auto& r) { r.result = "valid"; }, respond);
+  Require(!lane.Take([](const auto&) { return true; }));
+  Require(lane.EnqueueBatch(page).tickets == admitted.tickets);
+  for (unsigned i = 0; i < RequestLane<TestRequest>::kPendingCapacity-1; ++i)
+    Require(lane.Enqueue({"fill"+std::to_string(i), {}}, "body", false).fresh);
+  const std::vector<Entry> overflow{{{"overflow-a", {}}, "overflow"}, {{"overflow-b", {}}, "overflow"}};
+  Require(lane.EnqueueBatch(overflow).error == "runtime_queue_capacity_reached");
+  Require(lane.PendingCount() == RequestLane<TestRequest>::kPendingCapacity-1);
+  Require(lane.Result("overflow-a").empty());
+}
+
 int main() {
   TestFifo();
   TestWaitersAndEviction();
+  TestAtomicBatchAndBudgetCancellation();
   LaneTelemetry lane;
   Require(lane.RequestJson("missing") == "{\"known\":false}");
   lane.Enqueue("read-1", "inspect_native_object", 1);

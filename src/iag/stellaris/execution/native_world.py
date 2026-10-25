@@ -7,15 +7,15 @@ Unsupported module implementations remain unavailable, not assumed compatible.
 from __future__ import annotations
 
 import hashlib
-import os
 import struct
+import secrets
 from bisect import bisect_right
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import wraps
 from pathlib import Path
 
-from .native_process import check_process
+from .native_process import ReadOnlyProcessMemory, SessionChanged, check_process
 from iag.stellaris.execution.native_capabilities import OBJECT_COUNTRY_TYPES
 
 
@@ -235,7 +235,7 @@ class ReadOnlyWorld:
             if hashlib.file_digest(stream,"sha256").hexdigest() != context["binary_sha256"]:
                 raise ValueError("Mapped binary fingerprint changed")
         self.regions = []
-        self._memory_fd = None
+        self.memory = ReadOnlyProcessMemory(self.process)
         self._discovery_active = False
         self._query_memo, self._checked_dependencies, self._dependency_frames = {}, {}, []
         self._observation_epoch = None
@@ -245,6 +245,17 @@ class ReadOnlyWorld:
         self.refresh()
 
     def refresh(self, *, force=False):
+        try:
+            self._refresh(force=force)
+        except SessionChanged:
+            self.close()
+            raise
+
+    def close(self):
+        self.memory.close()
+        self.invalidate_observations()
+
+    def _refresh(self, *, force=False):
         if getattr(self, "_discovery_active", False) and not force:
             self.query_metrics["refresh_reused"] += 1
             return
@@ -261,7 +272,7 @@ class ReadOnlyWorld:
                 if fields[-1] == self.context["executable"] and int(fields[2],16) == 0:
                     bases.append(int(fields[0].split("-")[0],16))
             if len(bases) != 1:
-                raise RuntimeError("Mapped executable changed")
+                raise SessionChanged("Mapped executable changed")
             self.base, self.regions = bases[0], regions
             self._region_starts = [a for a,_ in regions]
             self._last_region = None
@@ -269,7 +280,7 @@ class ReadOnlyWorld:
             if hasattr(self,"query_metrics"):
                 self.query_metrics["map_parses"] += 1
         if self.u64(self.base + 0x5733568) != self.context["world_identity"]:
-            raise RuntimeError("Loaded world changed")
+            raise SessionChanged("Loaded world changed")
 
     def read(self, address: int, size: int) -> bytes:
         region = getattr(self,"_last_region",None)
@@ -285,16 +296,9 @@ class ReadOnlyWorld:
         if not 0 <= size <= 1024**2 or not valid:
             raise OSError("State query exceeds readable mapping or budget")
         self._last_region = region
-        fd = getattr(self, "_memory_fd", None)
-        owned = fd is None
-        if owned:
-            fd = os.open(self.process/"mem",os.O_RDONLY)
-            if hasattr(self, "query_metrics"):
-                self.query_metrics["fd_opens"] += 1
+        opened_before = self.memory.open_count
         try:
-            value = os.pread(fd,size,address)
-            if len(value) != size:
-                raise OSError("Short read; live object may have changed")
+            value = self.memory.read(address, size)
             if hasattr(self, "query_metrics"):
                 self.query_metrics["read_calls"] += 1
                 self.query_metrics["read_bytes"] += size
@@ -305,8 +309,8 @@ class ReadOnlyWorld:
                 frame[key] = value
             return value
         finally:
-            if owned:
-                os.close(fd)
+            if hasattr(self, "query_metrics"):
+                self.query_metrics["fd_opens"] += self.memory.open_count - opened_before
 
     def invalidate_observations(self):
         self._query_memo.clear()
@@ -315,35 +319,67 @@ class ReadOnlyWorld:
         self._memo_bytes = 0
 
     def native_object_state(self, client, catalog, frame, native_type, reference, *,
-                            operation="serialize", accessor="-", max_bytes=8192, request_id):
+                            operation="serialize", accessor="-", max_bytes=8192, request_id,
+                            output_mode="hash", paths=(), frozen=True, authorization="research",
+                            response_budget=None, time_budget_us=None):
         """Fresh object data, never a cached legality proof or a captured pointer."""
-        self._check_native_query_frame(catalog, frame)
+        self._check_native_query_frame(catalog, frame, frozen=frozen, authorization=authorization)
+        token = self._native_query_token(authorization)
         result = client.inspect_native_object(
             request_id=request_id, country_id=self.context["country_id"], catalog=catalog,
-            expected_world=frame["world_identity"], expected_date=frame["game_date"], token=self.context["token"],
-            native_type=native_type, reference=reference, operation=operation, accessor=accessor, max_bytes=max_bytes)
+            expected_world=frame["world_identity"], expected_date=frame["game_date"], token=token,
+            native_type=native_type, reference=reference, operation=operation, accessor=accessor, max_bytes=max_bytes,
+            output_mode=output_mode, paths=paths, frozen=frozen, authorization=authorization,
+            response_budget=response_budget, time_budget_us=time_budget_us)
         check_process(self.context)
         return result
 
-    def native_object_states(self, client, catalog, frame, objects, *, max_bytes_per_object=4096, request_id):
-        self._check_native_query_frame(catalog, frame)
+    def native_object_states(self, client, catalog, frame, objects, *, max_bytes_per_object=4096, request_id,
+                             output_mode="hash", paths_by_type=None, frozen=True, authorization="research",
+                             response_budget=None, time_budget_us=None):
+        self._check_native_query_frame(catalog, frame, frozen=frozen, authorization=authorization)
         result = client.inspect_native_objects(
             request_id=request_id, country_id=self.context["country_id"], catalog=catalog,
-            expected_world=frame["world_identity"], expected_date=frame["game_date"], token=self.context["token"],
-            objects=objects, max_bytes_per_object=max_bytes_per_object)
+            expected_world=frame["world_identity"], expected_date=frame["game_date"], token=self._native_query_token(authorization),
+            objects=objects, max_bytes_per_object=max_bytes_per_object, output_mode=output_mode,
+            paths_by_type=paths_by_type, frozen=frozen, authorization=authorization,
+            response_budget=response_budget, time_budget_us=time_budget_us)
         check_process(self.context)
         return result
 
-    def _check_native_query_frame(self, catalog, frame):
+    def authorize_native_reads(self, client, catalog, frame, *, controller_country_id, request_id):
+        """A separate session/actor read grant, never a research or Post grant."""
+        self._check_native_query_frame(catalog, frame, frozen=False, authorizing=True)
+        token = secrets.token_hex(32)
+        result = client.bind_native_read(request_id=request_id, country_id=self.context['country_id'],
+            controller_country_id=controller_country_id, catalog=catalog, expected_world=frame['world_identity'],
+            expected_date=frame['game_date'], token=token)
+        check_process(self.context)
+        self._native_read_binding = (self.context['world_identity'], self.context['instance_id'],
+                                     self.context['country_id'], token)
+        return result
+
+    def _native_query_token(self, authorization):
+        if authorization == 'research':
+            return self.context['token']
+        binding = getattr(self, '_native_read_binding', None)
+        if (authorization != 'read_only' or not binding or binding[:3] != (
+                self.context['world_identity'], self.context['instance_id'], self.context['country_id'])):
+            raise ValueError('Native read grant is missing or belongs to another context')
+        return binding[3]
+
+    def _check_native_query_frame(self, catalog, frame, *, frozen=True, authorization='research', authorizing=False):
         check_process(self.context)
         if (catalog.process_id != self.context["pid"] or catalog.instance_id != self.context["instance_id"]
                 or catalog.build_id != self.sdk["build_id"]
                 or catalog.sdk_fingerprint != self.context["sdk_fingerprint"]
                 or frame.get("world_identity") != self.context["world_identity"]
                 or frame.get("instance_id") != self.context["instance_id"]
-                or frame.get("paused") is not True or frame.get("single_player") is not True
-                or frame.get("authorized") is not True):
-            raise ValueError("Native state query requires the current frozen authorized world")
+                or frozen and frame.get("paused") is not True or frame.get("single_player") is not True
+                or not authorizing and authorization=='research' and frame.get("authorized") is not True):
+            raise ValueError("Native state query requires the current authorized world and date policy")
+        if not authorizing:
+            self._native_query_token(authorization)
 
     @contextmanager
     def discovery_window(self, epoch):
@@ -354,7 +390,7 @@ class ReadOnlyWorld:
         Repeated reads inside a query still hit the process, preserving its
         existing stability, generation and membership checks.
         """
-        if self._discovery_active or self._memory_fd is not None:
+        if self._discovery_active:
             raise RuntimeError("Nested native observation windows are not supported")
         # A paused day may still contain Session dispatch. Reuse parsed query
         # results, not an earlier Watch's proof that their bytes were unchanged.
@@ -362,8 +398,6 @@ class ReadOnlyWorld:
         self._observation_epoch = epoch
         self.refresh(force=True)
         regions = tuple(self.regions)
-        self._memory_fd = os.open(self.process/"mem", os.O_RDONLY)
-        self.query_metrics["fd_opens"] += 1
         try:
             self._discovery_active = True
             yield
@@ -373,10 +407,12 @@ class ReadOnlyWorld:
                 self.invalidate_observations()
                 # Mappings can grow during harmless native allocations. No
                 # cached observation may survive that change into another query.
+        except BaseException:
+            self.memory.release()
+            self.invalidate_observations()
+            raise
         finally:
             self._discovery_active = False
-            os.close(self._memory_fd)
-            self._memory_fd = None
             self._dependency_frames.clear()
 
     def _observed_query(self, key, evaluate):
@@ -916,7 +952,7 @@ class ReadOnlyWorld:
                 raise ValueError('Native script-state facts changed during query')
         return output, gaps
 
-    def check_reference_parameters(self, class_name: str, bindings) -> None:
+    def check_reference_parameters(self, class_name: str, bindings, *, parameter_witness=None) -> None:
         commands = [c for c in self.sdk["commands"] if c["class"] == class_name]
         if len(commands) != 1:
             raise ValueError("No unique SDK Command for reference-role checks")
@@ -925,6 +961,25 @@ class ReadOnlyWorld:
             binding = fields.get(name)
             if binding is None or binding.storage_kind != control["kind"] or binding.value != control["value"]:
                 raise ValueError("Native validation bypass is outside the supported invocation scope")
+        if parameter_witness is not None:
+            from .native_candidates import native_candidate_bindings
+            recipe,snapshot,witness = parameter_witness
+            if recipe.command != commands[0]['token_name']:
+                raise ValueError('Parameter witness differs from the exact SDK Command')
+            caller = {f.name:witness.values[f.name] for f in recipe.fields if f.source=='caller'}
+            verified = native_candidate_bindings(witness,recipe,snapshot,caller_values=caller)
+            fields = {b.field:b for b in bindings}
+            if len(verified) != len(fields) or len(bindings) != len(fields):
+                raise ValueError('Parameter witness does not cover the full invocation')
+            for binding in verified:
+                current = fields.get(binding.field)
+                if (current is None or any(getattr(current,key) != getattr(binding,key)
+                        for key in ('storage_kind','value','text_value','reference_ids'))
+                        or binding.storage_kind in {'ref','reference_array'} and current.reference_type != binding.reference_type
+                        or binding.storage_kind == 'definition_pointer' and current.reference_type
+                           and current.reference_type != binding.reference_type):
+                    raise ValueError('Parameter witness differs from the invocation bindings')
+            return
         buildings = [b for b in bindings if b.storage_kind in {'ref', 'reference_array'}
                      and b.reference_type == 'CBuilding']
         if buildings:
@@ -1262,7 +1317,7 @@ class ReadOnlyWorld:
             raise ValueError("Country AI state changed during query")
         return bool(struct.unpack("<I",raw)[0]&2)
 
-    def scalar_effect(self, candidate):
+    def scalar_effect(self, candidate, *, parameter_witness=None):
         spec = SCALAR_EFFECTS[candidate.command_name]
         self.refresh()
         for signature in spec["signatures"]:
@@ -1276,7 +1331,7 @@ class ReadOnlyWorld:
         if spec["object_type"] == "CColony" and identity not in self.country_colonies(candidate.actor_country_id):
             raise ValueError("Scalar effect colony is not owned by invocation actor")
         if spec["object_type"] == "CBuilding":
-            self.check_reference_parameters(candidate.class_name, candidate.bindings)
+            self.check_reference_parameters(candidate.class_name, candidate.bindings,parameter_witness=parameter_witness)
         owner = self.object(spec["object_type"], identity)
         value = self.u64(owner + spec["indirect"]) if "indirect" in spec else owner
         if "vtable" in spec and self.u64(value) != self.base + spec["vtable"]:

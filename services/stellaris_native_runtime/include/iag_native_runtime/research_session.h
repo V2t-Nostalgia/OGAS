@@ -15,10 +15,14 @@ namespace iag::native_runtime {
 class NativeCommandBuilder;
 struct NativeObjectQuery;
 
-// Research only, not an Action or a second execution queue. All methods run on
-// the existing Idle request lane. A new world invalidates the entire grant.
+// Research and read-only session grants, not Actions or a second execution
+// queue. All methods run on the existing Idle lane. World changes invalidate grants.
 class ResearchSession final {
  public:
+  [[nodiscard]] StateQueryResult BindReadOnly(
+      const GameApi& game, const RecoveredSdk& sdk, std::uint32_t actor, std::uint32_t controller,
+      std::uint64_t world, std::uint64_t instance, std::uint64_t actual_instance,
+      std::string_view token, std::string_view sdk_fingerprint);
   [[nodiscard]] StateQueryResult Control(
       const GameApi& game, const RecoveredSdk& sdk, std::string_view operation,
       std::uint32_t country, std::uint64_t world, std::uint64_t instance,
@@ -47,13 +51,21 @@ class ResearchSession final {
   [[nodiscard]] StateQueryResult InspectObject(
       const GameApi& game, const RecoveredSdk& sdk, const NativeObjectQuery& query,
       std::uint32_t country, std::uint64_t world, std::uint64_t instance,
-      std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint) const;
+      std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
+      std::uint64_t tick = 0U, bool read_only = false) const;
   [[nodiscard]] StateQueryResult InspectObjects(
       const GameApi& game, const RecoveredSdk& sdk, std::span<const NativeObjectQuery> queries,
       std::uint32_t country, std::uint64_t world, std::uint64_t instance,
-      std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint) const;
+      std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
+      std::uint64_t tick = 0U, bool read_only = false,
+      std::uint32_t response_budget = 2U*1024U*1024U, std::uint32_t time_budget_us = 8000U) const;
 
  private:
+  [[nodiscard]] bool AuthorizeRead(
+      const GameApi& game, std::uint32_t country, std::uint64_t world, std::uint64_t instance,
+      std::string_view token, bool read_only, std::string& error) const;
+  struct ReadGrant { std::uint32_t actor, controller; std::uint64_t world, instance; };
+  std::map<std::string, ReadGrant> read_grants_;
   [[nodiscard]] bool AuthorizeContext(
       const GameApi& game, std::uint32_t country, std::uint64_t world,
       std::uint64_t instance, std::uint32_t date, std::string_view token,

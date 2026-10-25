@@ -133,12 +133,12 @@ class DailyCommandWatches:
         return (name not in self.legacy_completed | self.legacy_pending
                 and key not in self.completed_intents | self.pending_intents)
 
-    def _checkpoint(self, plan, tick, directory):
+    def _checkpoint(self, plan, tick, directory, *, phase='after_submissions_before_step', step=None):
         if self.checkpoint is None:
             return
         # Persist completed gameplay before entering the next day's uncertain
         # step/status boundary. The original step journal remains authoritative.
-        saved = self.checkpoint()
+        saved = self.checkpoint(phase=phase, tick=tick, step=step)
         self.persist_intents(plan,tick,directory,saved)
 
     def persist_intents(self, plan, tick, directory, saved):
@@ -214,6 +214,8 @@ class DailyCommandWatches:
             if before.get("paused") is not True:
                 raise RuntimeError("Watch day is not frozen")
             plan = self._plan(tick)
+            if tick == first_tick:
+                self._checkpoint(plan, tick, self.output/'initial-continuation', phase='initial_frozen')
             history = self.request_history()
             current_completed = {r["command_name"] for r in history
                          if r["actor_country_id"] == self.context["country_id"] and r["phase"] == "live_verified"}
@@ -313,6 +315,8 @@ class DailyCommandWatches:
             stepped = self.advance()
             write_new(directory/"advance-completed.json", stepped)
             self.total_days += 1
+            self._checkpoint(plan, tick+1, directory/'after-step-continuation',
+                             phase='after_confirmed_step', step=stepped)
             rows.append({k:v for k,v in row.items() if k != "assessments"})
             print(json.dumps({"watch_tick":tick,"game_date":before["game_date"],
                 "evaluated":len(assessments),"statuses":counts}),flush=True)

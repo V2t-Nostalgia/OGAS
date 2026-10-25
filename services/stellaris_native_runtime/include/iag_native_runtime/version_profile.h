@@ -307,6 +307,14 @@ struct ProducerQueryBindings {
   std::size_t idler_paused_offset = 0;
 };
 
+struct CommandAllocationBindings {
+  FunctionAnchor operator_new{};
+  FunctionAnchor factory_call{};
+  FunctionAnchor clone_call{};
+  std::uintptr_t executable_plt_rva = 0;
+  std::size_t executable_plt_size = 0;
+};
+
 struct BuildProfile {
   const char* platform_id;
   const char* game_version;
@@ -334,6 +342,7 @@ struct BuildProfile {
   const FunctionAnchor* required_anchors;
   std::size_t required_anchor_count;
   ProducerQueryBindings producer_queries{};
+  CommandAllocationBindings command_allocation{};
 };
 
 // Version-specific profiles remain available to offline tests and evidence

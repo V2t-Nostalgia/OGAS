@@ -12,6 +12,45 @@ def recovered_command_name(command: dict, index: int) -> str:
     return command.get("token_name") or f"token_{command.get('token') or 0:x}_{index}"
 
 
+def recovered_command_metadata(sdk: dict, name: str) -> dict:
+    """Canonical identity and construction types, without changing the SDK evidence.
+
+    A Definition pointer serializes its key as a string. Candidate sources must
+    use the same recovered storage codec as the native Builder, not that Writer
+    overload's primitive type.
+    """
+    matches = [command for index, command in enumerate(sdk['commands'])
+               if recovered_command_name(command, index) == name]
+    if len(matches) != 1:
+        raise ValueError('Command identity is missing or ambiguous in the exact SDK: ' + str(name))
+    command = matches[0]
+    fields = []
+    for field in command.get('population_fields', command.get('fields', ())):
+        kind, _, _, _ = field_layout(field, sdk.get('platform', 'linux-x86_64'))
+        fields.append(dict(field, kind=kind, serialized_kind=field.get('kind'))
+                      if kind != field.get('kind') else dict(field))
+    return dict(command, token_name=name, population_fields=fields)
+
+
+def caller_text_evidence(field: dict, command: dict, *, callers=None) -> tuple[dict, ...]:
+    """Existing Constructor/Producer proof of caller text, never a name heuristic."""
+    if field.get('indirect') or field.get('linux_indirect') or field.get('definition_type'):
+        return ()
+    if field.get('kind') == 'native_text_value':
+        evidence = tuple(field.get('native_copy_parameter_evidence', ()))
+        if evidence:
+            return evidence
+        if field.get('name') in command.get('observed_text_input_fields', ()):
+            return ({'source':'observed_text_input_field', 'field':field['name']},)
+    if field.get('kind') == 'string':
+        if callers is None:
+            callers = (e for f in command.get('population_fields', command.get('fields', ()))
+                       for e in f.get('callsite_parameter_evidence', ()))
+        return tuple(e for e in callers
+                     if 'RenameDialog::DoRename(' in e.get('caller', ''))
+    return ()
+
+
 def field_layout(field: dict, platform: str) -> tuple[str, int, int, bool]:
     kind = field.get("storage_kind", field.get("kind", "other"))
     if field.get("indirect") or field.get("linux_indirect"):

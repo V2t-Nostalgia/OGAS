@@ -151,10 +151,10 @@ StateQueryResult ProbeTypedConstructor(
         value.integer=*number;
       } else return Gap("typed_constructor_argument_binder_not_implemented");
     }
-    if (!Fixture(game,candidate)) return Gap("typed_constructor_fixture_changed_before_factory");
-    builder=NativeCommandBuilder::Create(game,sdk,command,error);
-    if (!builder || !builder->ReconstructFromProducer(profile->value_destructor_rva,
-          [&](void* destination){profile->invoke(game,profile->constructor_rva,destination,arguments);},error))
+    if (!Fixture(game,candidate)) return Gap("typed_constructor_fixture_changed_before_allocation");
+    builder=NativeCommandBuilder::CreateFromConstructor(game,sdk,command,
+        [&](void* destination){profile->invoke(game,profile->constructor_rva,destination,arguments);},error);
+    if (!builder)
       return Gap(error);
     constructed=true;
     const auto token=game.FunctionAt<int (*)(const void*)>(metadata->token_getter_rva)(
@@ -178,6 +178,7 @@ StateQueryResult ProbeTypedConstructor(
   const bool stable=Fixture(game,candidate);
   std::ostringstream out;
   out << "{\"status\":\"typed_constructor_probe_complete\",\"construction_source\":\"native_typed_constructor\""
+      << ",\"allocation_strategy\":\"native_operator_new\",\"factory_invoked\":false"
       << ",\"command_name\":" << Quote(command) << ",\"class_name\":" << Quote(metadata->class_name)
       << ",\"candidate_identity\":" << Quote(candidate.identity)
       << ",\"constructor_rva\":" << profile->constructor_rva

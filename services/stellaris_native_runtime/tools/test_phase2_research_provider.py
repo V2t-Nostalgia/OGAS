@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import hashlib
+import json
 
 from phase2_capabilities import ResearchNativeDomainProvider
 
@@ -33,6 +35,7 @@ from iag.stellaris.execution.native_runtime import (
     NativeRuntimeParameter,
     NativeRuntimeResponse,
     NativeRuntimeTool,
+    NativeValidationFrame,
 )
 
 
@@ -156,6 +159,11 @@ class Client:
     def ensure_available(self):
         return True
 
+    def describe_recovered_commands(self, **_kwargs):
+        from types import SimpleNamespace
+        return SimpleNamespace(semantic_validation_sources=(),native_candidate_commands=(
+            'research_technology_command','cancel_research_technology_command','add_buildable_to_queue_command'))
+
     def configure_capabilities(self, provider):
         self.capabilities = provider
 
@@ -218,6 +226,12 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
         self.store = NativeCapabilityStore(
             Path(self.temp.name) / "capabilities.sqlite3", self.context
         )
+        from iag.stellaris.execution.tests.test_native_relation_graph import schema
+        relation = schema()
+        relation.update(build_id=BUILD_ID, sdk_fingerprint=self.context.sdk_fingerprint)
+        relation.pop('schema_sha256')
+        relation['schema_sha256'] = hashlib.sha256(json.dumps(relation,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        self.store.put_relation_schema(relation)
         self.client = Client()
         self.provider = ResearchNativeDomainProvider(
             self.client,
@@ -277,6 +291,113 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
                 self.provider.candidate_page(action_type='start_research',country_id=0,
                     offset=0,budget=2,limit=1,output=Path(self.temp.name)/'pages')
         self.assertEqual(call.call_count,1)
+        self.assertEqual(self.client.submit_calls,0)
+
+    def test_semantic_provider_page_keeps_unreturned_and_budget_deferred_candidates_on_cursor(self):
+        from types import SimpleNamespace
+        from iag.stellaris.execution.native_runtime import NativeValidationNotStarted
+        catalog=SimpleNamespace(semantic_validation_sources=('native_domain',),semantic_validation_batch_limit=16,
+            native_candidate_commands=('research_technology_command',))
+        rows=[]
+        for index in range(3):
+            value=validation(valid=index!=0,status='native_valid' if index else 'native_invalid').model_copy(
+                update={'candidate_index':index,'candidate_count':8,
+                    'decision_frame':NativeValidationFrame(batch_id='f'*64,request_id=f'page-{index}',
+                        generation=index+8,idle_sequence=42,world_identity=20,game_date=42,frame_stable=True)})
+            rows.append(({'candidate_index':index,'request_id':f'page-{index}'},value))
+        rows.append(({'candidate_index':3,'request_id':'page-3'},NativeValidationNotStarted('budget',request_sent=True)))
+        with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
+                'phase2_capabilities.native_provider_page',return_value=tuple(rows)) as call:
+            result=self.provider.candidate_page(action_type='start_research',country_id=0,
+                offset=0,budget=4,limit=1,output=Path(self.temp.name)/'semantic-pages')
+        self.assertEqual(call.call_count,1)
+        self.assertEqual(call.call_args.args[4],(0,1,2,3))
+        self.assertEqual(result['evaluated'],3)
+        self.assertEqual(len(result['candidates']),1)
+        self.assertEqual(result['next_offset'],2)
+        self.assertEqual(self.client.validate_calls,0)
+        self.assertEqual(self.client.submit_calls,0)
+        self.assertFalse(result['domain_complete'])
+        self.assertEqual(result['sources'][0]['candidate_service'],'NativeCandidateService')
+        witness=result['sources'][0]['candidate_witness']
+        self.assertEqual(witness['snapshot']['tick'],42)
+        self.assertEqual(witness['values']['technology'],TECH)
+        self.assertEqual(len({entry['tuple_sha256'] for entry in witness['witnesses'].values()}),1)
+        self.assertIsNotNone(self.store.recipe('research_technology_command').native_tuple_source)
+
+    def test_native_service_keeps_building_rows_and_reuses_only_recipe_not_old_parameters(self):
+        from types import SimpleNamespace
+        from iag.stellaris.execution.native_candidates import NativeCandidateService
+        catalog=SimpleNamespace(semantic_validation_sources=('native_domain',),semantic_validation_batch_limit=16,
+            native_candidate_commands=('add_buildable_to_queue_command',))
+        rows=[]
+        for index,(colony,zone,building) in enumerate(((0xaa000001,0xbb000002,'building_a'),
+                                                      (0xcc000003,0xdd000004,'building_b'))):
+            value=validation(command_name='add_buildable_to_queue_command',class_name='CAddBuildableToQueueCommand',
+                identity=f'country=0;colony={colony};zone={zone};building={building};mode=new').model_copy(update={
+                    'candidate_index':index,'candidate_count':2,
+                    'decision_frame':NativeValidationFrame(batch_id='f'*64,request_id=f'page-{index}',
+                        generation=index+8,idle_sequence=42,world_identity=20,game_date=42,frame_stable=True)})
+            rows.append(({'candidate_index':index,'request_id':f'page-{index}'},value))
+        self.provider.register(rows[0][1])
+        original=NativeCandidateService.candidates
+        calls=[]
+        def observe(service,*args,**kwargs):
+            calls.append((args,kwargs))
+            return original(service,*args,**kwargs)
+        with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
+                'phase2_capabilities.native_provider_page',return_value=tuple(rows)), patch.object(
+                NativeCandidateService,'candidates',observe):
+            result=self.provider.candidate_page(action_type='build_building',country_id=0,
+                offset=0,budget=2,limit=2,output=Path(self.temp.name)/'building-page')
+            again=self.provider.candidate_page(action_type='build_building',country_id=0,
+                offset=0,budget=2,limit=2,output=Path(self.temp.name)/'building-again')
+        self.assertEqual(len(calls),2)
+        self.assertTrue(result['domain_complete'])
+        self.assertEqual([(c.target['colony_id'],c.target['zone_id'],c.target['building_id']) for c in result['candidates']],
+                         [(0xaa000001,0xbb000002,'building_a'),(0xcc000003,0xdd000004,'building_b')])
+        self.assertEqual([s['recipe_sha256'] for s in result['sources']], [s['recipe_sha256'] for s in again['sources']])
+        self.assertEqual(self.store.recipe('add_buildable_to_queue_command').version,1)
+        self.assertEqual([s['decision_frame']['generation'] for s in result['sources']], [8,9])
+        self.assertEqual(self.client.submit_calls,0)
+        for key,value in (('idle_sequence',43), ('batch_id','e'*64), ('world_identity',21),
+                          ('game_date',43), ('request_id','other-request')):
+            with self.subTest(changed_frame_field=key):
+                changed=rows[1][1].model_copy(update={
+                    'decision_frame':rows[1][1].decision_frame.model_copy(update={key:value})})
+                with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
+                        'phase2_capabilities.native_provider_page',return_value=(rows[0],(rows[1][0],changed))):
+                    with self.assertRaisesRegex(ValueError,'crossed their exact invocation frame'):
+                        self.provider.candidate_page(action_type='build_building',country_id=0,
+                            offset=0,budget=2,limit=2,output=Path(self.temp.name)/('crossed-frame-'+key))
+
+    def test_watch_command_page_retains_semantic_gaps_and_processes_later_native_results(self):
+        from types import SimpleNamespace
+        catalog=SimpleNamespace(semantic_validation_sources=('native_domain',),semantic_validation_batch_limit=16,
+            native_candidate_commands=('research_technology_command',))
+        rows=[]
+        for index in range(2):
+            value=validation().model_copy(update={'candidate_index':index,'candidate_count':2,
+                'decision_frame':NativeValidationFrame(batch_id='f'*64,request_id=f'watch-{index}',
+                    generation=index+8,idle_sequence=42,world_identity=20,game_date=42,frame_stable=True)})
+            rows.append(({'candidate_index':index,'request_id':f'watch-{index}'},value))
+        original=self.provider.register
+        def register(value):
+            if value.candidate_index == 0:
+                raise ValueError('semantic source missing')
+            return original(value)
+        with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
+                'phase2_capabilities.native_provider_page',return_value=tuple(rows)), patch.object(
+                self.provider,'register',side_effect=register):
+            output=Path(self.temp.name)/'watch-page'
+            result=self.provider.command_candidate_page(command='research_technology_command',country_id=0,
+                offset=0,budget=2,limit=2,output=output)
+        self.assertEqual(result['evaluated'],2)
+        self.assertEqual(len(result['candidates']),1)
+        self.assertEqual(result['sources'][0]['candidate_service'],'NativeCandidateService')
+        self.assertFalse(result['domain_complete'])
+        self.assertEqual(result['rejected'][0]['status'],'resolver_gap')
+        self.assertTrue((output/'watch-0-registration-gap.json').is_file())
         self.assertEqual(self.client.submit_calls,0)
 
     def test_research_reuses_status_frames_on_opposite_sides_of_post(self) -> None:

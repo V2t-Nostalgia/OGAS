@@ -1,4 +1,8 @@
 from pathlib import Path
+from contextlib import closing
+import hashlib
+import json
+import sqlite3
 import tempfile
 import unittest
 
@@ -19,6 +23,7 @@ from iag.stellaris.execution.broker import (
 from iag.stellaris.execution.native_capabilities import (
     CapabilityPhase,
     NativeCapabilityContext,
+    NativeCapability,
     NativeCapabilityStore,
     generated_capability,
     operation_identity,
@@ -136,6 +141,54 @@ def manifest():
 
 
 class NativeCapabilityTests(unittest.TestCase):
+    def test_strategy_label_migration_preserves_ids_grades_and_exact_receipts(self):
+        cap = candidate()
+        self.store.validated(cap,validation(cap))
+        self.store.reserve('unresolved-before-migration',cap,0,cap.target)
+        self.store.indeterminate('unresolved-before-migration',cap,'unknown original Post')
+        variant = self.store.variant_identity(cap)
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            original = json.loads(db.execute('SELECT body FROM native_capability_candidates WHERE id=?',
+                                            (cap.candidate_id,)).fetchone()[0])
+            original['construction_source'] = 'constraint_plan'
+            candidate_json = json.dumps(original,indent=2)
+            db.execute('UPDATE native_capability_candidates SET body=? WHERE id=?',(candidate_json,cap.candidate_id))
+            key, contract_json = db.execute('SELECT id,body FROM native_capability_contracts').fetchone()
+            contract = json.loads(contract_json)
+            contract['variants'][variant]['prototype']['construction_source'] = 'constraint_plan'
+            contract_json = json.dumps(contract,indent=2)
+            db.execute('UPDATE native_capability_contracts SET body=? WHERE id=?',(contract_json,key))
+            events = db.execute('SELECT * FROM native_capability_events ORDER BY sequence').fetchall()
+            requests = db.execute('SELECT * FROM native_capability_requests ORDER BY request_id').fetchall()
+        reopened = NativeCapabilityStore(self.store.path,context())
+        migrated = reopened.get(cap.candidate_id)
+        self.assertEqual(migrated.construction_source,'layout_population')
+        self.assertEqual(migrated.candidate_id,cap.candidate_id)
+        self.assertEqual(migrated.phase,CapabilityPhase.INDETERMINATE)
+        self.assertEqual(reopened.variant_identity(migrated),variant)
+        self.assertEqual(reopened.contracts()[0][0],'native_valid')
+        self.assertEqual(len(reopened.pending()),1)
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            archives = db.execute('SELECT sha256,body FROM native_construction_source_archive').fetchall()
+            self.assertEqual({body for _,body in archives},{candidate_json,contract_json})
+            self.assertTrue(all(sha == hashlib.sha256(body.encode()).hexdigest() for sha,body in archives))
+            self.assertEqual(db.execute('SELECT * FROM native_capability_events ORDER BY sequence').fetchall(),events)
+            self.assertEqual(db.execute('SELECT * FROM native_capability_requests ORDER BY request_id').fetchall(),requests)
+        NativeCapabilityStore(self.store.path,context())
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            self.assertEqual(db.execute('SELECT count(*) FROM native_construction_source_archive').fetchone()[0],2)
+
+    def test_legacy_strategy_parses_but_new_unattested_strategies_cannot_promote(self):
+        cap = candidate()
+        legacy = cap.model_dump(mode='json') | {'construction_source':'constraint_plan'}
+        self.assertEqual(NativeCapability.model_validate_json(json.dumps(legacy)).construction_source,
+                         'layout_population')
+        for strategy in ('native_typed_constructor','captured_reader'):
+            self.store = NativeCapabilityStore(Path(self.temp.name)/(strategy+'.sqlite'),context())
+            current = cap.model_copy(update={'construction_source':strategy})
+            with self.subTest(strategy=strategy), self.assertRaisesRegex(ValueError,'construction_complete'):
+                self.store.validated(current,validation(current))
+
     def test_native_incident_fences_contract_across_worlds_without_deleting_positive_evidence(self):
         cap = candidate()
         self.store.validated(cap, validation(cap))

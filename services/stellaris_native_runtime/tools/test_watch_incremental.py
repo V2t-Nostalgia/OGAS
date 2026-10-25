@@ -6,10 +6,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from headless_frontier import CatalogFrontier, plan_constraints
+from headless_frontier import CatalogFrontier
 from headless_watch import DailyCommandWatches, HISTORY_SCHEMA, read_watch_history
 from phase2_state import ReadOnlyWorld, discovery_query
-from test_headless_frontier import command, field, sdk, catalog, SCENARIO, CONTEXT
+from iag.stellaris.execution.native_process import ReadOnlyProcessMemory
+from test_headless_frontier import command, field, sdk, catalog, SCENARIO, CONTEXT, service_plan
 
 
 class ObservationTests(unittest.TestCase):
@@ -28,14 +29,18 @@ class ObservationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"Loaded world changed"):world.refresh()
             self.assertEqual(world.u64.call_count,3)
         with patch("phase2_state.check_process"),patch.object(Path,"read_text",return_value=mappings+"00003000-00004000 rw-p 00000000 00:00 0\n"):
+            world,_=self.fixture()
+            del world.refresh
+            world.context={"executable":"/game/exe","world_identity":11}
+            world.u64=Mock(return_value=11)
             world.u64.return_value=11;world.refresh()
-            self.assertEqual(world.query_metrics["map_parses"],2)
+            self.assertEqual(world.query_metrics["map_parses"],1)
             self.assertEqual(world.regions,[(0x1000,0x2000),(0x3000,0x4000)])
     def test_capacity_evicts_only_cold_observations_and_keeps_the_byte_budget(self):
         world,memory=self.fixture()
         with patch.object(world,"MEMO_MAX_ENTRIES",2),patch.object(world,"MEMO_MAX_BYTES",72), \
-                patch("phase2_state.os.open",return_value=9),patch("phase2_state.os.close"), \
-                patch("phase2_state.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
+                patch("iag.stellaris.execution.native_process.os.open",return_value=9),patch("iag.stellaris.execution.native_process.os.close"), \
+                patch("iag.stellaris.execution.native_process.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
             with world.discovery_window((1,0)):
                 world._observed_query("hot",lambda:world.u32(64))
                 world._observed_query("cold",lambda:world.u32(68))
@@ -51,8 +56,8 @@ class ObservationTests(unittest.TestCase):
     def test_indexed_mapping_lookup_preserves_holes_and_cross_boundary_rejection(self):
         world,memory=self.fixture()
         world.regions=[(0,128),(256,384)];world._region_starts=[0,256];world._last_region=None
-        with patch("phase2_state.os.open",return_value=9),patch("phase2_state.os.close"), \
-                patch("phase2_state.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
+        with patch("iag.stellaris.execution.native_process.os.open",return_value=9),patch("iag.stellaris.execution.native_process.os.close"), \
+                patch("iag.stellaris.execution.native_process.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
             self.assertEqual(len(world.read(124,4)),4)
             self.assertEqual(len(world.read(380,4)),4)
             for address,size in ((125,4),(200,1),(-1,1),(0,1024**2+1)):
@@ -67,11 +72,13 @@ class ObservationTests(unittest.TestCase):
                     raise ValueError("Unstable full generation-bearing reference")
                 return {"reference":a, "enabled":b}
         world = World.__new__(World)
-        world._memory_fd, world._discovery_active, world._observation_epoch = None, False, None
+        world._discovery_active, world._observation_epoch = False, None
         world._query_memo, world._checked_dependencies, world._dependency_frames = {}, {}, []
         world.query_metrics = {k:0 for k in ("read_calls","read_bytes","fd_opens","map_refreshes",
             "refresh_reused","query_hits","query_misses","query_invalidations","dependency_reads","query_evictions","map_parses")}
         world.process, world.regions, world.evaluations = Path("/unused"), [(0,4096)], 0
+        world.memory = ReadOnlyProcessMemory(world.process)
+        self.addCleanup(world.close)
         world.refresh = Mock()
         memory = bytearray(4096)
         struct.pack_into("<II",memory,64,0x01000003,0)
@@ -79,8 +86,8 @@ class ObservationTests(unittest.TestCase):
 
     def test_cross_day_byte_dependencies_invalidate_before_first_new_day_evaluation(self):
         world, memory = self.fixture()
-        with patch("phase2_state.os.open",return_value=9) as opened, patch("phase2_state.os.close"), \
-                patch("phase2_state.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
+        with patch("iag.stellaris.execution.native_process.os.open",return_value=9) as opened, patch("iag.stellaris.execution.native_process.os.close"), \
+                patch("iag.stellaris.execution.native_process.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
             with world.discovery_window((1,0)):
                 self.assertEqual(world.observed()["enabled"],0)
                 world.observed()["enabled"] = 99  # Caller mutation must not poison the memo.
@@ -95,13 +102,14 @@ class ObservationTests(unittest.TestCase):
             with world.discovery_window((1,3)):
                 self.assertEqual(world.observed()["reference"],0x02000003)
             self.assertEqual(world.evaluations,3)
-            self.assertEqual(opened.call_count,4)
+            self.assertEqual(opened.call_count,1)
+            self.assertEqual(world.query_metrics["fd_opens"],1)
             self.assertGreaterEqual(world.query_metrics["query_invalidations"],2)
 
     def test_broker_checks_outside_observation_scope_are_always_fresh_and_post_clears_memos(self):
         world, memory = self.fixture()
-        with patch("phase2_state.os.open",return_value=9), patch("phase2_state.os.close"), \
-                patch("phase2_state.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
+        with patch("iag.stellaris.execution.native_process.os.open",return_value=9), patch("iag.stellaris.execution.native_process.os.close"), \
+                patch("iag.stellaris.execution.native_process.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
             with world.discovery_window((1,0)):
                 world.observed()
             struct.pack_into("<I",memory,68,1)
@@ -114,8 +122,8 @@ class ObservationTests(unittest.TestCase):
 
     def test_another_dispatch_on_the_same_date_cannot_reuse_an_earlier_watch_byte_proof(self):
         world,memory=self.fixture()
-        with patch("phase2_state.os.open",return_value=9),patch("phase2_state.os.close"), \
-                patch("phase2_state.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
+        with patch("iag.stellaris.execution.native_process.os.open",return_value=9),patch("iag.stellaris.execution.native_process.os.close"), \
+                patch("iag.stellaris.execution.native_process.os.pread",create=True,side_effect=lambda fd,size,address:bytes(memory[address:address+size])):
             with world.discovery_window((1,0)):
                 self.assertEqual(world.observed()["enabled"],0)
             struct.pack_into("<I",memory,68,1)
@@ -127,8 +135,8 @@ class ObservationTests(unittest.TestCase):
         world, _memory = self.fixture()
         def failing(fd,size,address):
             raise OSError("process read unavailable")
-        with patch("phase2_state.os.open",return_value=9), patch("phase2_state.os.close") as closed, \
-                patch("phase2_state.os.pread",create=True,side_effect=failing):
+        with patch("iag.stellaris.execution.native_process.os.open",return_value=9), patch("iag.stellaris.execution.native_process.os.close") as closed, \
+                patch("iag.stellaris.execution.native_process.os.pread",create=True,side_effect=failing):
             with self.assertRaises(OSError), world.discovery_window((1,0)):
                 world.observed()
             closed.assert_called_once_with(9)
@@ -181,29 +189,30 @@ class IncrementalWatchTests(unittest.TestCase):
             self.assertTrue(all(row["evaluated"]==1 for row in report["daily_summaries"]))
             self.assertEqual(report["daily_summaries"][1]["ready_to_post_tick_delays"],[0])
 
-    def test_search_moves_beyond_first_four_and_rotates_object_window(self):
+    def test_search_advances_service_pages_without_rotating_an_object_prefix(self):
         document=sdk(command(fields=[field(),field("colony","ref",32,"CColony"),field("setting","bool",36)]))
         frontier=CatalogFrontier(document,catalog(document,revision=12))
-        world=Mock();world.country_colonies.return_value=tuple(range(100,120))
-        a=plan_constraints(frontier,"alpha_command",SCENARIO,CONTEXT,world=world,candidate_limit=4)
-        b=plan_constraints(frontier,"alpha_command",SCENARIO,CONTEXT,world=world,candidate_limit=4,
-            search_offset=a["next_search_offset"])
+        state={}
+        a=service_plan(frontier,"alpha_command",SCENARIO,CONTEXT,references={'colony':tuple(range(100,120))},
+            candidate_limit=4,search_state=state)
+        b=service_plan(frontier,"alpha_command",SCENARIO,CONTEXT,references={'colony':tuple(range(100,120))},
+            candidate_limit=4,search_state=state)
         def tuples(plan):
             return {tuple(str(b["value"]) for b in c["bindings"]) for c in plan["candidates"]}
         self.assertTrue(tuples(a).isdisjoint(tuples(b)))
-        later=plan_constraints(frontier,"alpha_command",SCENARIO,CONTEXT,world=world,candidate_limit=4,domain_offset=8)
+        later=service_plan(frontier,"alpha_command",SCENARIO,CONTEXT,references={'colony':tuple(range(100,120))},
+            candidate_limit=4,search_state=state)
         self.assertTrue(tuples(a).isdisjoint(tuples(later)))
         self.assertTrue(later["parameter_proofs"])
 
     def test_new_object_is_prioritized_and_resets_old_search_cursor_on_its_first_day(self):
         document=sdk(command(fields=[field(),field("colony","ref",32,"CColony"),field("setting","bool",36)]))
         frontier=CatalogFrontier(document,catalog(document,revision=12))
-        world=Mock();world.country_colonies.return_value=tuple(range(100,120))
         state={}
-        first=plan_constraints(frontier,"alpha_command",SCENARIO,CONTEXT,world=world,candidate_limit=4,search_state=state)
-        world.country_colonies.return_value=tuple(range(100,120))+(0x02000021,)
-        following=plan_constraints(frontier,"alpha_command",SCENARIO,CONTEXT,world=world,candidate_limit=4,
-            search_offset=first["next_search_offset"],domain_offset=8,search_state=state)
+        service_plan(frontier,"alpha_command",SCENARIO,CONTEXT,references={'colony':tuple(range(100,120))},
+            candidate_limit=4,search_state=state)
+        following=service_plan(frontier,"alpha_command",SCENARIO,CONTEXT,
+            references={'colony':tuple(range(100,120))+(0x02000021,)},candidate_limit=4,search_state=state)
         # The newly observed generation-bearing object is considered now, not
         # after completing an old Cartesian-product page sequence.
         self.assertTrue(any(c["bindings"][1]["value"]==0x02000021 for c in following["candidates"]))

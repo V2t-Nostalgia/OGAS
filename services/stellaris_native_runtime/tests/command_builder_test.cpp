@@ -640,6 +640,10 @@ int main() {
   const auto denied = research.Control(game, sdk, "bind", 7U, 123U, 1U, 1U, 1U, std::string(64U, 'a'));
   ok &= Expect(denied.outcome == "rejected" && g_constructed == research_factories_before && g_posted == 1,
       "unverified build reached research session functions or a post");
+  const auto read_denied = research.BindReadOnly(game, sdk, 7U, 7U, 123U, 1U, 1U,
+                                                std::string(64U,'a'), sdk.metadata_fingerprint);
+  ok &= Expect(read_denied.outcome == "rejected" && g_constructed == research_factories_before && g_posted == 1,
+               "read-only binding bypassed exact session qualification");
   // A previous IsValid cannot survive a partial native mutation or exception.
   // These fixture functions deliberately mutate first, so checking only a
   // successful setter return would leave a stale submission authorization.

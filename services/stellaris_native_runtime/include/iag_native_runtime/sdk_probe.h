@@ -50,6 +50,15 @@ struct RecoveredConstraintCandidate {
     std::string_view wire);
 [[nodiscard]] std::optional<std::string> DecodeRecoveredConstraintText(std::string_view wire);
 
+struct RecoveredProbeFrame {
+  std::uint64_t expected_world = 0U;
+  std::uint32_t expected_date = 0U;
+  std::string sdk_fingerprint;
+  std::uint64_t expected_instance = 0U;
+};
+[[nodiscard]] std::optional<RecoveredProbeFrame> ParseRecoveredProbeFrame(
+    std::span<const std::string> fields);
+
 struct RecoveredProbeOptions {
   std::optional<std::uint32_t> country_id;
   std::optional<std::uint32_t> leader_id;
@@ -67,6 +76,7 @@ struct RecoveredProbeOptions {
   const std::string* submission_writer = nullptr;
   bool typed_constructor_probe = false;
   std::uintptr_t typed_constructor_rva = 0U;
+  const RecoveredProbeFrame* expected_frame = nullptr;
 };
 
 // Bounded research mapping, not an Action descriptor. Runs on the existing
@@ -77,6 +87,13 @@ struct RecoveredProbeOptions {
 [[nodiscard]] std::string DescribeRecoveredCommands(
     const RecoveredSdk& sdk, std::uint32_t process_id = 0U,
     std::uint64_t instance_id = 0U, const GameApi* game = nullptr);
+
+// Read-only current inputs, not a command construction or an authority grant.
+// Uses the same SDK-bound member/lookup recipe as guarded validation and Post.
+[[nodiscard]] StateQueryResult InspectRecoveredScopedIds(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
+    std::string_view field_name, std::uint32_t country, std::size_t response_budget,
+    std::uint32_t time_budget_us);
 
 // Research uses the existing Idle thread without advancing simulation;
 // production Prepare/Post/Verify retain their original update gate.

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import heapq
 import json
 from collections import Counter
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from iag.stellaris.execution.native_candidates import relation_unknown_fallback
 
 from sdk_recovery.emit_ogas import catalog_fingerprint, field_layout, population_layout_complete, recovered_command_name
 
@@ -194,6 +194,51 @@ def _unary_score(field, ref, hints, evaluator, content, predicates=()):
     return score, outcomes, unknown
 
 
+def evaluate_bound_candidates(command, index, sdk, world, content, snapshot, discovery, native,
+                              tuples, *, sdk_fingerprint=None):
+    """Prune/rank complete service tuples without regenerating their domains.
+
+    Script scope hints remain advisory. Only a proven native rejection guard
+    may remove a tuple; UNKNOWN is retained for the game's actual IsValid.
+    Original tuple indices preserve the corresponding witness after sorting.
+    """
+    name = recovered_command_name(command, index)
+    metadata = {f['name']:f for f in command.get('population_fields', command.get('fields', ()))}
+    hints = scope_hints(command, discovery)
+    evaluator = Evaluator(world, content.family('scripted_triggers'), advisory=True)
+    selected, unknown, pruned = [], set(), 0
+    fingerprint = sdk_fingerprint or catalog_fingerprint(sdk)
+    for position, bindings in enumerate(tuples):
+        if len(bindings) != len(metadata) or {b.field for b in bindings} != set(metadata):
+            raise ValueError('Candidate Service tuple does not cover the SDK fields')
+        score = 0
+        for binding in bindings:
+            field = metadata[binding.field]
+            kind, offset, _, writable = field_layout(field, sdk['platform'])
+            if (not writable or binding.offset != offset or binding.storage_kind != kind
+                    or binding.reference_type != (field.get('ref') or field.get('definition_type'))):
+                raise ValueError('Candidate Service tuple differs from the exact SDK field')
+            if kind == 'ref':
+                value, _, gaps = _unary_score(binding.field,
+                    ObjectRef(binding.reference_type, binding.value), hints, evaluator, content,
+                    discovery.get('predicate_hints', ()))
+                score += value
+                unknown.update(gaps)
+        if any(evaluate_guard(guard, {b.field:b.value for b in bindings}) is False
+               for guard in native.get('guards', ())):
+            pruned += 1
+            continue
+        candidate = Candidate(command_name=name, class_name=command['class'], build_id=sdk['build_id'],
+            sdk_sha256=sdk['sha256'], sdk_metadata_fingerprint=fingerprint, save_sha256=snapshot['sha256'],
+            content_fingerprint=content.fingerprint, state_fingerprint=snapshot.get('state_fingerprint', ''),
+            bindings=tuple(bindings), script_result='unknown', advisory_score=score)
+        selected.append((position, candidate))
+    selected.sort(key=lambda item: (-item[1].advisory_score, item[0]))
+    return {'candidates':[c.model_dump(mode='json') for _,c in selected],
+            'source_indices':[i for i,_ in selected], 'unknown_triggers':sorted(unknown),
+            'proven_native_pruned':pruned, 'current_relation_pruned':0}
+
+
 def plan_command(command: dict, index: int, sdk: dict, world: World, content: Content,
                  snapshot: dict, discovery: dict, native: dict, *, candidate_limit=16,
                  search_limit=256, domain_limit=32, sdk_fingerprint: str | None = None, spatial=None,
@@ -312,55 +357,33 @@ def plan_command(command: dict, index: int, sdk: dict, world: World, content: Co
             search_offset = 0
         search_state["domain_digest"] = digest
         search_state["changed"] = False
-    candidates, examined, pruned, relation_pruned, frontier = [], 0, 0, 0, []
-    visited = 0
-    # Best-first traversal of domain ranks, not a materialized Cartesian product.
-    # Uncertain script associations rank candidates, never delete them.
-    if not blockers and domains:
-        initial = tuple(0 for _ in domains)
-        def priority(indices):
-            return -sum(domains[i][position][0] for i, position in enumerate(indices))
-        heapq.heappush(frontier, (priority(initial), initial))
-        seen = {initial}
-        while frontier and examined < search_limit and len(candidates) < candidate_limit:
-            negative_score, positions = heapq.heappop(frontier)
-            visited += 1
-            if visited > search_offset:
-                examined += 1
-            bindings = tuple(binding for i, position in enumerate(positions) for binding in domains[i][position][1])
-            values = {b.field: b.value for b in bindings}
-            relation = binding_guard(bindings) if binding_guard is not None else None
-            if relation is not None and type(relation) is not bool:
-                raise ValueError("Binding guard must return true, false or unknown")
-            if visited <= search_offset:
-                pass  # Resume the bounded best-first traversal, not its first four tuples.
-            elif any(evaluate_guard(g, values) is False for g in native.get("guards", [])):
-                pruned += 1
-            elif relation is False:
-                relation_pruned += 1
-            else:
-                # Overall legality remains UNKNOWN: hardcoded checks, scope
-                # binding and effective Mod content are not fully established.
-                candidates.append(Candidate(command_name=name, class_name=command["class"],
-                    build_id=sdk["build_id"], sdk_sha256=sdk["sha256"], sdk_metadata_fingerprint=fingerprint, save_sha256=snapshot["sha256"],
-                    content_fingerprint=content.fingerprint,state_fingerprint=snapshot.get("state_fingerprint",""),bindings=bindings,
-                    script_result="unknown", advisory_score=-negative_score).model_dump(mode="json"))
-            for i, position in enumerate(positions):
-                if position + 1 >= len(domains[i]):
-                    continue
-                neighbor = positions[:i] + (position + 1,) + positions[i + 1:]
-                if neighbor not in seen:
-                    seen.add(neighbor)
-                    heapq.heappush(frontier, (priority(neighbor), neighbor))
+    def assess(bindings):
+        relation = binding_guard(bindings) if binding_guard is not None else None
+        if relation is not None and type(relation) is not bool:
+            raise ValueError('Binding guard must return true, false or unknown')
+        if any(evaluate_guard(g,{b.field:b.value for b in bindings}) is False for g in native.get('guards',())):
+            return 'native_rejected'
+        return 'relation_rejected' if relation is False else None
+
+    # Offline save inputs have no current NRG template. The online adapter uses
+    # prune_service_candidates instead; this path is explicitly an unknown-relation proposal.
+    page = relation_unknown_fallback(domains if not blockers else (),templated_exhausted=True,assess=assess,
+        candidate_limit=candidate_limit,search_limit=search_limit,search_offset=search_offset)
+    candidates = [Candidate(command_name=name,class_name=command['class'],build_id=sdk['build_id'],
+        sdk_sha256=sdk['sha256'],sdk_metadata_fingerprint=fingerprint,save_sha256=snapshot['sha256'],
+        content_fingerprint=content.fingerprint,state_fingerprint=snapshot.get('state_fingerprint',''),
+        bindings=bindings,script_result='unknown',advisory_score=score).model_dump(mode='json')
+        for score,bindings in page['tuples']]
     return {"index": index, "command_name": name, "class_name": command["class"],
             "structure_recovered": bool(structural), "layout_recovered": layout,
             "native_rule_paths": discovery, "scope_hints": hints, "native_constraints": native,
             "producer_fields": sum(bool(f.get("callsite_parameter_evidence")) for f in fields),
             "domains": domain_report, "blockers": sorted(set(blockers)), "unknown_triggers": sorted(unknown),
-            "candidates": candidates, "examined": examined, "proven_native_pruned": pruned,
-            "current_relation_pruned": relation_pruned,
-            "search_truncated": bool(frontier), "native_is_valid_calls": 0,
-            "next_search_offset": visited if frontier and visited <= 4096 else 0,
+            "candidates": candidates, "examined": page['examined'], "proven_native_pruned": page['native_rejected'],
+            "current_relation_pruned": page['relation_rejected'],
+            "search_truncated": page['search_truncated'], "native_is_valid_calls": 0,
+            "next_search_offset": page['next_search_offset'],"relation_status":page['relation_status'],
+            "domain_completeness":page['domain_completeness'],
             "spatial_groups": [{"fields": sorted(g["fields"]), "available": g["available"],
                 "used": len(g["values"]), "rejected_not_on_native_lattice": g["rejected_not_on_native_lattice"],
                 "frame": "same_system_local", "height_policy": "native_constructor_zero_no_randomize"}

@@ -650,7 +650,13 @@ class PhaseTwoStateTests(unittest.TestCase):
                 reader.read=lambda address,size:signatures.get(address,spec['mask'].to_bytes(spec['width'],'little'))
                 self.assertTrue(reader.scalar_effect(candidate)['value'])
                 if spec['object_type']=='CBuilding':
-                    reader.check_reference_parameters.assert_called_once_with('CFixture', bindings)
+                    reader.check_reference_parameters.assert_called_once_with(
+                        'CFixture', bindings, parameter_witness=None)
+                    reader.check_reference_parameters.reset_mock()
+                    witness = object()
+                    self.assertTrue(reader.scalar_effect(candidate, parameter_witness=witness)['value'])
+                    reader.check_reference_parameters.assert_called_once_with(
+                        'CFixture', bindings, parameter_witness=witness)
                 if spec['object_type']=='CColony':
                     reader.country_colonies=lambda actor:()
                     with self.assertRaisesRegex(ValueError,'not owned'):

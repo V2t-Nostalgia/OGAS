@@ -7,6 +7,7 @@ does not load modules, and never calls Execute or retries uncertain Posts.
 from __future__ import annotations
 
 import hashlib
+import secrets
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -108,12 +109,36 @@ def reference_query_gaps(candidate):
     }))
 
 
-def ownership_and_snapshot(world, candidate):
+def verify_invocation_witness(candidate, recipe, snapshot, witness):
+    from .native_candidates import native_candidate_bindings
+
+    context, identity = candidate.context, snapshot.graph.identity
+    if (candidate.command_name != witness.command or candidate.actor_country_id != witness.actor.reference
+            or (context.build_id,context.sdk_fingerprint,context.world_identity,context.instance_id) !=
+               (identity.build,identity.sdk,identity.world,identity.instance)):
+        raise ValueError('Invocation witness belongs to another actor or native context')
+    caller = {f.name:witness.values[f.name] for f in recipe.fields if f.source=='caller'}
+    verified = native_candidate_bindings(witness,recipe,snapshot,caller_values=caller)
+
+    def signature(binding):
+        return (binding.field,binding.storage_kind,binding.value,binding.text_value,tuple(binding.reference_ids),
+            binding.reference_type if binding.storage_kind in {'ref','reference_array'} else '')
+
+    if sorted(map(signature,verified)) != sorted(map(signature,candidate.bindings)):
+        raise ValueError('Invocation parameters differ from the exact relation witness')
+
+
+def ownership_and_snapshot(world, candidate, *, parameter_witness=None):
     """Prove every ref, plus ownership where IsValid alone is insufficient."""
     country = candidate.actor_country_id
     world.refresh()
     fields = {b.field: b for b in candidate.bindings}
-    if any(b.reference_type in REFERENCE_ROLE_QUERY_TYPES or b.storage_kind == 'definition_pointer'
+    if parameter_witness is not None:
+        verify_invocation_witness(candidate,*parameter_witness)
+        if any(b.reference_type in REFERENCE_ROLE_QUERY_TYPES or b.storage_kind=='definition_pointer'
+               for b in candidate.bindings):
+            world.check_reference_parameters(candidate.class_name,candidate.bindings,parameter_witness=parameter_witness)
+    elif any(b.reference_type in REFERENCE_ROLE_QUERY_TYPES or b.storage_kind == 'definition_pointer'
            for b in candidate.bindings):
         world.check_reference_parameters(candidate.class_name, candidate.bindings)
     for binding in candidate.bindings:
@@ -178,7 +203,8 @@ def ownership_and_snapshot(world, candidate):
             "value": world.country_ai_needs_stations(country),
         }
     if candidate.command_name in SCALAR_EFFECTS:
-        return world.scalar_effect(candidate)
+        return (world.scalar_effect(candidate,parameter_witness=parameter_witness)
+                if parameter_witness is not None else world.scalar_effect(candidate))
     if candidate.command_name == "set_colony_type_command":
         state = world.colony_designation(fields["colony"].value)
         if fields["designation"].text_value != state["effective"]:
@@ -327,11 +353,329 @@ class PhaseTwoCapabilityProvider:
         self._actor_binding = None
         self._actor_transport = None
         self._probe_revision = None
+        self._native_read_grants = {}
 
     def attach_native_domain(self, provider):
         if (provider.store is not self.store or provider.client is not self.client):
             raise ValueError("Native Providers must share the existing store and client")
         self.native_domain_provider = provider
+
+    def _read_grant(self, actor, operator, frame, directory):
+        """Reuse only the read capability, never a cached state or IsValid result."""
+        catalog = operator.catalog
+        if (frame.get('world_identity') != self.context['world_identity']
+                or frame.get('instance_id') != self.context['instance_id']
+                or catalog.instance_id != self.context['instance_id']
+                or catalog.build_id != self.sdk['build_id']
+                or catalog.sdk_fingerprint != self.context['sdk_fingerprint']):
+            raise ValueError('Read grant context differs from the current invocation')
+        key = (self.context['pid'],self.context['start_ticks'],self.context['world_identity'],
+               self.context['instance_id'],self.context['country_id'],actor,
+               catalog.build_id,catalog.sdk_fingerprint)
+        if key in self._native_read_grants:
+            token, source = self._native_read_grants[key]
+            write_new(directory/'grant-reused.json',{'source':source,'actor':actor,
+                'world':frame['world_identity'],'instance':frame['instance_id'],
+                'date':frame['game_date'],'read_only':True,'state_reused':False})
+            return token
+        token = secrets.token_hex(32)
+        request = 'candidate-read-'+uuid.uuid4().hex
+        write_new(directory/'grant-started.json',dict(request_id=request,actor=actor,frame=frame))
+        result = self.client.bind_native_read(request_id=request,country_id=actor,
+            controller_country_id=self.context['country_id'],catalog=catalog,
+            expected_world=frame['world_identity'],expected_date=frame['game_date'],token=token)
+        completed = directory/'grant-completed.json'
+        write_new(completed,result)
+        self._native_read_grants[key] = (token,str(completed))
+        return token
+
+    def candidate_snapshot(self, command, actor, operator, frame):
+        """Read the recipe's native closure in one final game-thread snapshot.
+
+        Prior graph batches supply selectors only. No historical candidate, raw
+        object scan or process-offset membership query supplies this domain.
+        """
+        from .native_candidates import CandidateSnapshot, sdk_value_domains
+        from .native_instances import InstanceSourceGap, witness_document
+        from .native_object_state import NativeMemberDecoder
+        from .native_relation_graph import capture_native_relation_graph
+
+        recipe = self.store.recipe(command)
+        if recipe is None:
+            raise InstanceSourceGap('instantiation_gap:recipe_missing')
+        if recipe.unresolved:
+            raise InstanceSourceGap('instantiation_gap:recipe_unresolved:' + ';'.join(recipe.unresolved))
+        schema = self.store.relation_schema(recipe.relation_schema_sha256)
+        if schema is None:
+            raise InstanceSourceGap('instantiation_gap:relation_schema_missing')
+        if not owns_frozen_fixture(operator,frame):
+            raise ValueError('Candidate graph requires the authorized frozen window')
+        directory = self.output / ('candidate-snapshot-' + uuid.uuid4().hex)
+        directory.mkdir(exist_ok=False)
+        token = self._read_grant(actor,operator,frame,directory)
+        paths = {}
+        for field in recipe.fields:
+            for constraint in field.constraints:
+                for hop in constraint.hops:
+                    paths.setdefault(hop.owner_class,set()).add(hop.token_path)
+        if 'CCountry' not in paths:
+            paths['CCountry'] = {d.token_path for d in schema.definitions if d.owner_class == 'CCountry'}
+        if not paths['CCountry']:
+            raise InstanceSourceGap('instantiation_gap:actor_serializer_missing')
+
+        def request_id():
+            request = 'candidate-graph-' + uuid.uuid4().hex
+            write_new(directory/(request+'-started.json'),{'request_id':request,'actor':actor})
+            return request
+
+        def observed(request,batch):
+            write_new(directory/(request+'-completed.json'),batch.model_dump(mode='json',by_alias=True))
+
+        capture_revision = self._capture_revision()
+        captured = capture_native_relation_graph(self.client,operator.catalog,schema,
+            NativeMemberDecoder.from_sdk(self.sdk),actor=actor,world=frame['world_identity'],
+            date=frame['game_date'],token=token,request_id=request_id,observe=observed,
+            paths_by_type={kind:tuple(sorted(values)) for kind,values in paths.items()})
+        write_new(directory/'snapshot.json',{'snapshot':witness_document(captured.graph.identity),
+            'status':captured.status,'requests':captured.requests,'recipe_sha256':recipe.sha256,
+            'unresolved_nodes':witness_document(captured.unresolved_nodes)})
+        from .native_sdk import recovered_command_metadata
+        metadata = recovered_command_metadata(self.sdk,command)
+        after = operator.status()
+        if self._frozen_frame(frame) != self._frozen_frame(after) or self._capture_revision() != capture_revision:
+            raise ValueError('Candidate snapshot crossed a frozen state or capture boundary')
+        return CandidateSnapshot(captured.graph,sdk_value_domains(recipe,metadata,captured.graph.identity,
+            controls=self.world.reference_parameter_controls(metadata)),frozen_frame=self._frozen_frame(after),
+            capture_revision=capture_revision,evidence_reference=str(directory/'snapshot.json'))
+
+    @staticmethod
+    def _frozen_frame(frame):
+        return tuple(frame.get(k) for k in ('world_identity','instance_id','game_date','post_invocations','paused'))
+
+    def _capture_revision(self):
+        path = self.context.get('command_log')
+        if not path:
+            return None
+        try:
+            stat = Path(path).stat()
+            return stat.st_ino,stat.st_size,stat.st_mtime_ns
+        except OSError:
+            return None
+
+    def _check_parameter_witness(self, candidate, supplied, operator, state, directory):
+        if supplied is None:
+            return None
+        from .native_instances import witness_document
+        witness, snapshot = supplied
+        recipe = self.store.recipe(candidate.command_name)
+        if recipe is None:
+            raise ValueError('instantiation_gap:recipe_missing')
+        if (not owns_frozen_fixture(operator,state) or (snapshot.graph.identity.world,snapshot.graph.identity.instance,
+                snapshot.graph.identity.date) != (state['world_identity'],state['instance_id'],state['game_date'])
+                or snapshot.frozen_frame is not None and snapshot.frozen_frame != self._frozen_frame(state)
+                or snapshot.capture_revision is not None and snapshot.capture_revision != self._capture_revision()):
+            raise ValueError('Invocation snapshot is stale; regenerate the complete candidate')
+        verify_invocation_witness(candidate,recipe,snapshot,witness)
+        proof = (recipe,snapshot,witness)
+        write_new(directory/'parameter-witness.json',{'candidate_id':candidate.candidate_id,
+            'witness':witness_document(witness),'snapshot_source':snapshot.evidence_reference,
+            'frame':state,'native_validity_reused':False})
+        return proof
+
+    def _current_parameter_witness(self, candidate, operator, state, directory):
+        from .native_candidates import NativeCandidateService
+        recipe = self.store.recipe(candidate.command_name)
+        if recipe is None or recipe.unresolved:
+            return None
+        snapshot = self.candidate_snapshot(candidate.command_name,candidate.actor_country_id,operator,state)
+        witness = NativeCandidateService(self.store.recipe).witness_for_bindings(
+            candidate.command_name,candidate.actor_country_id,snapshot,candidate.bindings)
+        return self._check_parameter_witness(candidate,(witness,snapshot),operator,operator.status(),directory)
+
+    def research_parameter_sources(self, command, actor, operator, frame, *, cache=None):
+        """Current native DB inputs for the service's explicit research fallback.
+
+        This does not grant a recipe, relation, actor authority, or a legal
+        candidate. Source responses are immutable and keep their individual ticks.
+        """
+        from .native_relation_graph import GraphIdentity
+        if not owns_frozen_fixture(operator,frame):
+            raise ValueError('Research parameter reads require an authorized frozen window')
+        schema = self.store.relation_schema()
+        if schema is None:
+            raise ValueError('instantiation_gap:relation_schema_missing')
+        from .native_sdk import recovered_command_metadata
+        metadata = recovered_command_metadata(self.sdk,command)
+        kinds = {'CCountry'} | {f['ref'] for f in metadata.get('population_fields',metadata['fields'])
+                               if f['kind'] in {'ref','reference_array'} and f.get('ref')}
+        directory = self.output/('research-domains-'+uuid.uuid4().hex)
+        directory.mkdir(exist_ok=False)
+        token = self._read_grant(actor,operator,frame,directory)
+        cache = {} if cache is None else cache
+        scope = tuple(frame.get(k) for k in ('world_identity','instance_id','game_date','post_invocations','paused'))
+        results = {}
+        for kind in sorted(kinds):
+            if kind not in operator.catalog.native_reference_query_types:
+                continue
+            key = ('research_native_domain',self.sdk['build_id'],self.context['sdk_fingerprint'],actor,scope,kind)
+            if key in cache:
+                value, evidence = cache[key]
+                write_new(directory/(kind+'-reused.json'),{'source':evidence,'scope':scope,'actor':actor})
+            else:
+                request = 'research-domain-'+uuid.uuid4().hex
+                write_new(directory/(kind+'-started.json'),{'request_id':request,'frame':frame,'actor':actor})
+                value = self.client.enumerate_native_references(request_id=request,country_id=actor,
+                    catalog=operator.catalog,expected_world=frame['world_identity'],
+                    expected_date=frame['game_date'],token=token,native_type=kind,
+                    frozen=True,authorization='read_only')
+                evidence = str(directory/(kind+'-completed.json'))
+                write_new(Path(evidence),value.model_dump(mode='json',by_alias=True))
+                cache[key] = value,evidence
+            results[kind] = value
+        scoped = {}
+        from .native_sdk import field_layout
+        for field in metadata.get('population_fields',metadata['fields']):
+            bindings = [b for b in self.sdk.get('scoped_id_bindings',())
+                if b['command_class']==metadata['class']
+                and b['field_offset']==field_layout(field,self.sdk['platform'])[1]]
+            if not bindings:
+                continue
+            if len(bindings)!=1:
+                raise ValueError('Scoped parameter has ambiguous generated membership recipes')
+            if not getattr(operator.catalog,'native_scoped_parameter_queries',False):
+                continue
+            name = field['name']
+            key = ('research_scoped_domain',self.context['sdk_fingerprint'],actor,scope,command,name)
+            if key in cache:
+                value,evidence = cache[key]
+                write_new(directory/(name+'-scoped-reused.json'),{'source':evidence,'scope':scope,'actor':actor})
+            else:
+                request = 'scoped-domain-'+uuid.uuid4().hex
+                write_new(directory/(name+'-scoped-started.json'),{'request_id':request,'frame':frame,'actor':actor})
+                value = self.client.scoped_native_parameters(request_id=request,country_id=actor,
+                    catalog=operator.catalog,expected_world=frame['world_identity'],
+                    expected_date=frame['game_date'],token=token,command=command,field=name)
+                evidence = str(directory/(name+'-scoped-completed.json'))
+                write_new(Path(evidence),value.model_dump(mode='json',by_alias=True))
+                cache[key] = value,evidence
+            scoped[name] = value
+        after = operator.status()
+        if scope != tuple(after.get(k) for k in ('world_identity','instance_id','game_date','post_invocations','paused')):
+            raise ValueError('Research parameter reads crossed a frozen world/date/Post boundary')
+        countries = results.get('CCountry')
+        if countries is None or actor not in countries.references:
+            raise ValueError('Research actor is absent from the current typed Country database')
+        identity = GraphIdentity(frame['world_identity'],frame['instance_id'],frame['game_date'],countries.tick,
+            self.sdk['build_id'],self.context['sdk_fingerprint'],schema.sha256)
+        write_new(directory/'sources.json',{'command':command,'actor':actor,'frame':frame,'after':after,
+            'source_files':[str(path) for path in sorted(directory.glob('*-completed.json'))],
+            'semantics':'independent current DB inputs; relation_unknown; not an NRG or execution permit'})
+        return identity,results,self.world.reference_parameter_controls(metadata),scoped
+
+    def learn_candidate_recipe(self, candidate, validation, operator, evidence_reference, *, cache=None):
+        """Consume native-positive tuples as generic relation evidence, never replay them."""
+        from .native_candidates import RelationExample, project_relation_example, recipe_inference_paths
+        from .native_instances import witness_document
+        from .native_object_state import NativeMemberDecoder
+        from .native_relation_graph import NativeNode, capture_native_relation_graph
+
+        schema = self.store.relation_schema()
+        if schema is None:
+            return {'status':'recipe_missing','reason':'relation_schema_missing'}
+        if (candidate.context != self.store.context or validation.native_is_valid is not True
+                or validation.world_identity != self.context['world_identity']
+                or validation.instance_id != self.context['instance_id']
+                or validation.sdk_fingerprint != self.context['sdk_fingerprint']
+                or validation.command_name != candidate.command_name
+                or validation.country_id != candidate.actor_country_id
+                or validation.bindings != candidate.bindings or validation.fixture_paused is not True):
+            raise ValueError('Recipe learning requires the exact current positive tuple')
+        frame = operator.status()
+        if (not owns_frozen_fixture(operator,frame) or frame['game_date'] != validation.game_date_before
+                or frame['game_date'] != validation.game_date_after):
+            raise ValueError('Recipe learning observation crossed the validation window')
+        from .native_sdk import recovered_command_metadata
+        command = recovered_command_metadata(self.sdk,candidate.command_name)
+        fields = command.get('population_fields',command['fields'])
+        if {f['name'] for f in fields} != {b.field for b in candidate.bindings}:
+            return {'status':'recipe_unresolved','reason':'positive_parameters_do_not_match_sdk_fields'}
+        paths = recipe_inference_paths(schema,{b.reference_type for b in candidate.bindings
+            if b.storage_kind in {'ref','reference_array'}})
+        if not paths:
+            return {'status':'recipe_unresolved','reason':'native_actor_paths_not_recovered'}
+        directory = self.output/('recipe-observation-'+uuid.uuid4().hex)
+        directory.mkdir(exist_ok=False)
+        token = self._read_grant(candidate.actor_country_id,operator,frame,directory)
+
+        def request_id():
+            request = 'recipe-graph-'+uuid.uuid4().hex
+            write_new(directory/(request+'-started.json'),{'request_id':request,'actor':candidate.actor_country_id})
+            return request
+
+        def observed(request,batch):
+            write_new(directory/(request+'-completed.json'),batch.model_dump(mode='json',by_alias=True))
+
+        def capture_revision():
+            path = self.context.get('command_log')
+            if not path:
+                return None
+            try:
+                stat = Path(path).stat()
+                return stat.st_ino,stat.st_size,stat.st_mtime_ns
+            except OSError:
+                return None
+
+        before_capture = capture_revision()
+        key = (self.context['pid'],self.context['start_ticks'],candidate.actor_country_id,
+            self.sdk['build_id'],self.context['sdk_fingerprint'],schema.sha256,
+            tuple(frame.get(k) for k in ('world_identity','instance_id','game_date','post_invocations','paused')),
+            before_capture,tuple(sorted((kind,tuple(values)) for kind,values in paths.items())))
+        snapshots = cache.setdefault('recipe_graph_snapshots',{}) if cache is not None and before_capture is not None else {}
+        reused = key in snapshots
+        if reused:
+            captured, source_directory = snapshots[key]
+            write_new(directory/'graph-reused.json',{'source':source_directory,
+                'snapshot':witness_document(captured.graph.identity),'frozen_frame':frame,
+                'capture_revision':before_capture,'native_validity_reused':False})
+        else:
+            captured = capture_native_relation_graph(self.client,operator.catalog,schema,
+                NativeMemberDecoder.from_sdk(self.sdk),actor=candidate.actor_country_id,
+                world=frame['world_identity'],date=frame['game_date'],token=token,
+                request_id=request_id,observe=observed,paths_by_type=paths)
+            source_directory = str(directory)
+        after = operator.status()
+        if (any(frame.get(k) != after.get(k) for k in ('world_identity','instance_id','game_date','post_invocations','paused'))
+                or before_capture is not None and capture_revision() != before_capture):
+            raise ValueError('Recipe evidence changed world/date/Post boundary')
+        if not reused and cache is not None and before_capture is not None:
+            snapshots[key] = captured,source_directory
+            while len(snapshots) > 8:
+                snapshots.pop(next(iter(snapshots)))
+        values = {}
+        for binding in candidate.bindings:
+            values[binding.field] = (NativeNode(binding.reference_type,binding.value) if binding.storage_kind=='ref'
+                else tuple(NativeNode(binding.reference_type,r) for r in binding.reference_ids)
+                if binding.storage_kind=='reference_array' else binding.text_value if binding.storage_kind in
+                {'string','native_text_value','definition_pointer'} else bool(binding.value)
+                if binding.storage_kind=='bool' else binding.value)
+        observation = {'candidate_id':candidate.candidate_id,'positive_evidence':str(evidence_reference),
+            'validation':validation.model_dump(mode='json'),'snapshot':witness_document(captured.graph.identity),
+            'requests':captured.requests,'capture_status':captured.status,'before':frame,'after':after,
+            'values':witness_document(values),'native_validity_reused_for_execution':False,
+            'graph_reused':reused,'graph_source':source_directory,'capture_revision':before_capture}
+        write_new(directory/'observation.json',observation)
+        digest = hashlib.sha256(canonical(observation).encode()).hexdigest()
+        example = RelationExample(command=candidate.command_name,graph=captured.graph,
+            observation_snapshot=captured.graph.identity,values=values,
+            evidence_reference=str(directory/'observation.json'),evidence_sha256=digest,source='native_true')
+        projection = project_relation_example(command,schema,example,
+            actor_field=None if derived_actor_field(candidate.actor_field) else candidate.actor_field)
+        write_new(directory/'path-observation.json',projection.model_dump(mode='json'))
+        recipe = self.store.record_recipe_observation(projection,command,schema)
+        write_new(directory/'recipe.json',recipe.model_dump(mode='json'))
+        return {'status':'recipe_unresolved' if recipe.unresolved else 'recipe_recovered',
+            'template_id':recipe.template_id,'version':recipe.version,'sha256':recipe.sha256,
+            'unresolved':list(recipe.unresolved),'source':str(directory/'observation.json')}
 
     def manifest(self, compiled):
         # A type/operation contract is generic. Current ownership, technology
@@ -368,6 +712,8 @@ class PhaseTwoCapabilityProvider:
         return None
 
     def constraint_codec_gap(self, candidate):
+        if candidate.construction_source not in {'layout_population', 'native_domain'}:
+            return 'Mapped Runtime has no production transport for construction strategy: ' + candidate.construction_source
         if (candidate.construction_source == "native_domain" or not any(
                 b["command_class"] == candidate.class_name
                 for b in self.sdk.get("scoped_id_bindings", []))):
@@ -408,13 +754,27 @@ class PhaseTwoCapabilityProvider:
         # This is a binary activation restriction, never negative type evidence.
         return country_id == self.context["country_id"]
 
-    def submission_actor_domain(self):
-        """Invocation domain of the mapped transport, not capability identity."""
-        return tuple(
-            country
-            for country in self.world.references("CCountry", limit=64)
-            if self.can_submit_actor(country)
-        )
+    def submission_actor_domain(self, operator=None):
+        """Complete current native Country domain, never a Python prefix scan."""
+        operator = operator or self._operator
+        if operator is None:
+            raise ValueError('Actor enumeration requires the current invocation operator')
+        frame = operator.status()
+        if not owns_frozen_fixture(operator, frame):
+            raise ValueError('Actor enumeration requires the authorized frozen window')
+        directory = self.output / ('actor-domain-' + uuid.uuid4().hex)
+        directory.mkdir(exist_ok=False)
+        actor = self.context['country_id']
+        token = self._read_grant(actor,operator,frame,directory)
+        request = 'actor-domain-' + uuid.uuid4().hex
+        write_new(directory/'scan-started.json',dict(request_id=request,actor=actor,frame=frame))
+        domain = self.client.enumerate_native_references(request_id=request,country_id=actor,catalog=operator.catalog,
+            expected_world=frame['world_identity'],expected_date=frame['game_date'],token=token,
+            native_type='CCountry',time_budget_us=2_000_000)
+        write_new(directory/'scan-completed.json',domain.model_dump(mode='json',by_alias=True))
+        if not domain.complete:
+            raise ValueError('instantiation_gap:domain_incomplete:'+domain.stop_reason)
+        return tuple(country for country in domain.references if self.can_submit_actor(country))
 
     @contextmanager
     def using_operator(self, operator):
@@ -540,7 +900,7 @@ class PhaseTwoCapabilityProvider:
                 (result.native_reason or result.reason)) from None
         return self.store.get(candidate.candidate_id)
 
-    def prepare_many(self, *, action_type, country_id, targets, operator):
+    def prepare_many(self, *, action_type, country_id, targets, operator, parameter_witnesses=None):
         """One frozen page, with native validations pipelined but never Posts.
 
         Local parameter binding, relation reads, Store changes and evidence
@@ -548,6 +908,8 @@ class PhaseTwoCapabilityProvider:
         """
         if not 1 <= len(targets) <= 16:
             raise ValueError("Invalid candidate page size")
+        if parameter_witnesses is not None and len(parameter_witnesses) != len(targets):
+            raise ValueError('Witness count differs from the candidate page')
         state = operator.status()
         if not state['paused'] or not owns_frozen_fixture(operator, state):
             raise ValueError("Candidate page requires an owned frozen window")
@@ -559,9 +921,12 @@ class PhaseTwoCapabilityProvider:
                     results[index] = self.prepare(action_type=action_type, country_id=country_id,
                         target=target, operator=operator)
                     continue
-                ownership_and_snapshot(self.world, candidate)
                 directory = self.output / ('prepare-' + uuid.uuid4().hex)
                 directory.mkdir(mode=0o700, exist_ok=False)
+                proof = self._check_parameter_witness(candidate,
+                    parameter_witnesses[index] if parameter_witnesses is not None else None,
+                    operator,state,directory)
+                ownership_and_snapshot(self.world,candidate,parameter_witness=proof)
                 request = dict(request_id='capability-prepare-' + uuid.uuid4().hex,
                     command_name=candidate.command_name, expected_world=candidate.context.world_identity,
                     expected_date=state['game_date'], candidate_identity=candidate.candidate_id,
@@ -586,7 +951,8 @@ class PhaseTwoCapabilityProvider:
                 if isinstance(answer, NativeValidationNotStarted):
                     write_new(directory / 'native-completed.json', {'request_id': request['request_id'],
                         'result': {'status': 'not_started', 'reason': str(answer), 'native_is_valid': None},
-                        'submitted': False, 'native_request_sent': False})
+                        'submitted': False, 'native_request_sent': answer.request_sent,
+                        'native_non_execution_evidence': answer.evidence})
                     results[index] = answer
                     continue
                 if isinstance(answer, Exception):
@@ -604,7 +970,7 @@ class PhaseTwoCapabilityProvider:
                     results[index] = error
         return results
 
-    def prepare(self, *, action_type, country_id, target, operator=None):
+    def prepare(self, *, action_type, country_id, target, operator=None, parameter_witness=None):
         """Bind and validate the NEW tuple, never reuse historical legality."""
         candidate = self._bind_target(action_type=action_type, country_id=country_id, target=target)
         if candidate is None:
@@ -627,7 +993,8 @@ class PhaseTwoCapabilityProvider:
             elif not owns_frozen_fixture(op, state):
                 raise ValueError("User pause is not owned by research")
             state = op.status()
-            ownership_and_snapshot(self.world, candidate)
+            proof = self._check_parameter_witness(candidate,parameter_witness,op,state,directory)
+            ownership_and_snapshot(self.world,candidate,parameter_witness=proof)
             native_request_id = "capability-prepare-" + uuid.uuid4().hex
             write_new(
                 directory / "native-started.json",
@@ -665,6 +1032,12 @@ class PhaseTwoCapabilityProvider:
             )
             native_completed = True
             return self._accept_preparation(candidate, result)
+        except NativeValidationNotStarted as error:
+            if native_started:
+                write_new(directory / 'native-completed.json', {'request_id': native_request_id,
+                    'result': {'status':'not_started','reason':str(error),'native_is_valid':None},
+                    'native_request_sent':error.request_sent,'native_non_execution_evidence':error.evidence})
+            raise
         except Exception as error:
             if native_started and not native_completed:
                 self.native_suspended = True
@@ -763,7 +1136,8 @@ class PhaseTwoCapabilityProvider:
             elif not owns_frozen_fixture(op, status):
                 raise ValueError("User pause is not controlled by this operator")
             before = op.status()
-            baseline = ownership_and_snapshot(self.world, candidate)
+            parameter_proof = self._current_parameter_witness(candidate,op,before,directory)
+            baseline = ownership_and_snapshot(self.world,candidate,parameter_witness=parameter_proof)
             write_new(directory / "before-state.json", baseline)
             generic_before = generic_state_witness(self.world, candidate)
             write_new(directory / "generic-before-state.json", generic_before)
@@ -807,8 +1181,14 @@ class PhaseTwoCapabilityProvider:
                     {"native_validation": result.model_dump(mode="json")},
                 )
             self.store.validated(candidate, result, request_id=request_id)
-            # All objects and scope are checked again after the native query.
-            if ownership_and_snapshot(self.world, candidate) != baseline:
+            if parameter_proof is not None:
+                recipe,snapshot,witness = parameter_proof
+                current = op.status()
+                if (snapshot.frozen_frame is not None and self._frozen_frame(current) != snapshot.frozen_frame
+                        or snapshot.capture_revision is not None and self._capture_revision() != snapshot.capture_revision):
+                    raise ValueError('Invocation snapshot changed during native validation; regenerate before Post')
+                verify_invocation_witness(candidate,recipe,snapshot,witness)
+            if ownership_and_snapshot(self.world,candidate,parameter_witness=parameter_proof) != baseline:
                 raise ValueError("Relevant state changed during validation")
             review = {
                 "kind": "source_effect_review",
@@ -824,6 +1204,7 @@ class PhaseTwoCapabilityProvider:
                 "parameter_sources": [
                     b.model_dump(mode="json") for b in candidate.bindings
                 ],
+                "parameter_witness": str(directory/'parameter-witness.json') if parameter_proof is not None else None,
                 "postcondition_query": baseline["kind"],
                 "scope": candidate.scope,
                 "generated_automatically": True,

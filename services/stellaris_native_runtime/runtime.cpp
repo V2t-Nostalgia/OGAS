@@ -64,6 +64,7 @@ enum class RequestKind {
   kResearchConstraint,
   kSerializedBodyProbe,
   kNativeObjectQuery,
+  kNativeReadGrant,
   kInspectOpenEvents,
   kValidateRecoveredCommand,
   kInspectPendingDiplomaticActions
@@ -91,6 +92,10 @@ struct RuntimeRequest {
   std::string probe_affordance_family;
   NativeObjectQuery object_query;
   std::vector<NativeObjectQuery> object_queries;
+  bool object_read_only = false;
+  std::uint32_t object_response_budget = kNativeObjectResponseBudget;
+  std::uint32_t object_time_budget_us = kNativeObjectTimeBudgetUs;
+  std::uint32_t read_controller = UINT32_MAX;
   std::string research_operation;
   std::string research_token;
   std::string research_identity;
@@ -101,6 +106,11 @@ struct RuntimeRequest {
   std::uint64_t research_instance = 0U;
   std::uint32_t research_date = 0U;
   std::optional<RecoveredConstraintCandidate> probe_constraint_candidate;
+  std::optional<RecoveredProbeFrame> probe_expected_frame;
+  std::string decision_batch;
+  std::uint64_t decision_tick = 0, decision_world = 0;
+  std::uint32_t decision_date = 0;
+  bool decision_frame_stable = false;
   std::shared_ptr<ActionInvocation> invocation;
   RequestKind kind = RequestKind::kAction;
   RequestPhase phase = RequestPhase::kPending;
@@ -332,12 +342,24 @@ std::string ToolManifestResponse(std::string_view request_id) {
          "\truntime_tool_manifest\n";
 }
 
+void StampDecisionFrame(RuntimeRequest& request) {
+  if (request.decision_batch.empty()) return;
+  const auto* world = g_game->CurrentGameState();
+  std::uint32_t date = 0;
+  if (world && Profile().claim_war_commands.current_game_date_offset)
+    std::memcpy(&date, static_cast<const unsigned char*>(world) +
+        Profile().claim_war_commands.current_game_date_offset, sizeof(date));
+  request.decision_frame_stable = request.decision_tick != 0 && request.decision_world != 0 &&
+      reinterpret_cast<std::uintptr_t>(world) == request.decision_world && date == request.decision_date;
+}
+
 void FinishRequest(
     std::uint64_t generation,
     std::string outcome,
     std::string detail) {
   g_request_lane.Complete(generation, [&](RuntimeRequest& request) {
     request.result = {std::move(outcome), std::move(detail)};
+    StampDecisionFrame(request);
     g_lane_telemetry.Ready(request.request_id);
   }, BuildResponse);
 }
@@ -348,6 +370,7 @@ void FinishStateQuery(
   g_request_lane.Complete(generation, [&](RuntimeRequest& request) {
     request.target_echo = std::move(result.payload);
     request.result = {std::move(result.outcome), std::move(result.detail)};
+    StampDecisionFrame(request);
     g_lane_telemetry.Ready(request.request_id);
   }, BuildResponse);
 }
@@ -363,6 +386,12 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
     std::string id;
     ~ReturnStamp() { g_lane_telemetry.Returned(id); }
   } stamp{request.request_id};
+  if (request.kind == RequestKind::kNativeReadGrant) {
+    FinishStateQuery(request.generation, g_research_session.BindReadOnly(*g_game, ActiveRecoveredSdk(),
+        request.country_id, request.read_controller, request.research_world, request.research_instance,
+        reinterpret_cast<std::uintptr_t>(&g_request_lane), request.research_token, request.probe_serialized_sdk));
+    return;
+  }
   if (request.kind == RequestKind::kResearchSession) {
     FinishStateQuery(request.generation, g_research_session.Control(*g_game, ActiveRecoveredSdk(),
         request.research_operation, request.country_id, request.research_world,
@@ -385,11 +414,12 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
       FinishStateQuery(request.generation, g_research_session.InspectObjects(
           *g_game, ActiveRecoveredSdk(), request.object_queries, request.country_id,
           request.research_world, request.research_instance, request.research_date,
-          request.research_token, request.probe_serialized_sdk));
+          request.research_token, request.probe_serialized_sdk, g_idle_sequence, request.object_read_only,
+          request.object_response_budget, request.object_time_budget_us));
     } else FinishStateQuery(request.generation, g_research_session.InspectObject(
         *g_game, ActiveRecoveredSdk(), request.object_query, request.country_id,
         request.research_world, request.research_instance, request.research_date,
-        request.research_token, request.probe_serialized_sdk));
+        request.research_token, request.probe_serialized_sdk, g_idle_sequence, request.object_read_only));
     return;
   }
   if (request.kind == RequestKind::kResearchSubmission) {
@@ -454,6 +484,7 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
         {}, request.probe_serialization_roundtrip};
     options.typed_constructor_probe=request.probe_typed_constructor;
     options.typed_constructor_rva=request.probe_constructor_rva;
+    options.expected_frame=request.probe_expected_frame ? &*request.probe_expected_frame : nullptr;
     FinishStateQuery(request.generation, ProbeRecoveredCommand(
         *g_game, ActiveRecoveredSdk(), request.probe_command_name, options));
     return;
@@ -502,17 +533,59 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
 
 void ProcessPendingBeforeUpdate(bool run_game_update) {
   const auto started = std::chrono::steady_clock::now();
+  std::string batch;
+  std::uint64_t frame_world = 0;
+  std::uint32_t frame_date = 0;
+  bool processed = false;
+  std::string cancel_reason = "semantic_batch_budget_not_started";
+  const auto frame_matches = [&] {
+    const auto* world = g_game->CurrentGameState();
+    std::uint32_t date = 0;
+    if (world && Profile().claim_war_commands.current_game_date_offset)
+      std::memcpy(&date, static_cast<const unsigned char*>(world) +
+          Profile().claim_war_commands.current_game_date_offset, sizeof(date));
+    return frame_world != 0 && reinterpret_cast<std::uintptr_t>(world) == frame_world && date == frame_date;
+  };
   do {
     auto request = g_request_lane.Take([&](const RuntimeRequest& queued) {
+      if (processed && queued.decision_batch != batch) return false;
       return ShouldDispatchPending(run_game_update,
           queued.kind == RequestKind::kValidateRecoveredCommand || queued.kind == RequestKind::kResearchSession ||
           queued.kind == RequestKind::kResearchSubmission || queued.kind == RequestKind::kResearchConstraint ||
-          queued.kind == RequestKind::kSerializedBodyProbe || queued.kind == RequestKind::kNativeObjectQuery);
+          queued.kind == RequestKind::kSerializedBodyProbe || queued.kind == RequestKind::kNativeObjectQuery ||
+          queued.kind == RequestKind::kNativeReadGrant);
     });
     if (!request) break;
+    if (!processed && !request->decision_batch.empty()) {
+      batch = request->decision_batch;
+      const auto* world = g_game->CurrentGameState();
+      frame_world = reinterpret_cast<std::uintptr_t>(world);
+      if (world && Profile().claim_war_commands.current_game_date_offset)
+        std::memcpy(&frame_date, static_cast<const unsigned char*>(world) +
+            Profile().claim_war_commands.current_game_date_offset, sizeof(frame_date));
+    }
+    processed = true;
+    if (!batch.empty()) {
+      request->decision_tick = g_idle_sequence;
+      request->decision_world = frame_world;
+      request->decision_date = frame_date;
+      g_request_lane.UpdateActive(request->generation, [&](RuntimeRequest& active) {
+        active.decision_tick = g_idle_sequence;
+        active.decision_world = frame_world;
+        active.decision_date = frame_date;
+      });
+    }
     g_lane_telemetry.Dequeued(request->request_id, g_idle_sequence);
     try { ProcessRequest(*request, run_game_update); }
     catch (...) { FailActiveRequest("action_prepare_exception"); }
+    if (!batch.empty()) {
+      const auto active = g_request_lane.Active();
+      if (!active || !active->decision_frame_stable || active->result.outcome != "confirmed" ||
+          active->target_echo.find("\"status\":\"call_exception\"") != std::string::npos) {
+        cancel_reason = "semantic_batch_isolated_not_started";
+        break;
+      }
+    }
     // Do not let another Post or a state mutation overtake the native dispatch
     // pass. A single native call cannot be preempted; over-budget calls end this drain.
     const bool barrier = request->kind == RequestKind::kAction || request->kind == RequestKind::kResearchSubmission ||
@@ -520,6 +593,20 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
         (request->kind == RequestKind::kResearchSession && request->research_operation != "status");
     if (barrier) break;
   } while (std::chrono::steady_clock::now() - started < kDrainBudget);
+  if (!batch.empty()) {
+    // A semantic decision never spills into a later physical tick. Each
+    // unstarted member keeps its identity and explicit non-execution result.
+    g_request_lane.CancelPending([&](const RuntimeRequest& queued) { return queued.decision_batch == batch; },
+        [&](RuntimeRequest& queued) {
+          queued.decision_tick = g_idle_sequence;
+          queued.decision_world = frame_world;
+          queued.decision_date = frame_date;
+          queued.decision_frame_stable = frame_matches();
+          queued.result = {"rejected", cancel_reason};
+          g_lane_telemetry.Cancelled(queued.request_id);
+          g_lane_telemetry.Ready(queued.request_id);
+        }, BuildResponse);
+  }
 }
 
 void VerifyPostedAfterUpdate() {
@@ -613,8 +700,98 @@ std::optional<std::string> ReceiveLine(int socket) {
   return std::nullopt;
 }
 
-std::string HandleRequest(std::string_view line) {
+std::string HexResponse(std::string_view value) {
+  static constexpr char hex[] = "0123456789abcdef";
+  std::string encoded;
+  encoded.reserve(value.size() * 2U);
+  for (unsigned char byte : value) { encoded += hex[byte >> 4U]; encoded += hex[byte & 15U]; }
+  return encoded;
+}
+
+std::string HandleValidationBatch(std::string_view line, const std::vector<std::string>& fields,
+                                  std::vector<std::string>& written_ids) {
+  constexpr std::size_t width = 12U, maximum = 16U;
+  if (fields.size() <= 4U || fields[3] != "0" || !IsSemanticToken(fields[1], 96U) ||
+      (fields.size()-4U) % width || (fields.size()-4U)/width > maximum || line.size() > 65536U)
+    return ImmediateResponse(fields[1], fields[2], "rejected", "invalid_validation_batch");
+  const auto batch = SerializedBodySha256({reinterpret_cast<const unsigned char*>(line.data()), line.size()});
+  std::vector<RequestLane<RuntimeRequest>::BatchEntry> entries;
+  std::optional<RecoveredProbeFrame> frame;
+  for (std::size_t offset = 4U; offset < fields.size(); offset += width) {
+    const auto row = std::span<const std::string>(fields).subspan(offset, width);
+    const auto country = ParseUint32(row[1]);
+    const bool native_domain = row[5] == "native_domain";
+    const auto index = ParseUint32(row[4]);
+    const auto candidate = native_domain ? std::optional<RecoveredConstraintCandidate>{} :
+        ParseRecoveredConstraintCandidate(row.subspan(6U));
+    const std::array<std::string, 4> frame_fields{row[6], row[7], row[9], row[11]};
+    const auto expected = ParseRecoveredProbeFrame(frame_fields);
+    if (!IsSemanticToken(row[0], 96U) || row[0] == fields[1] || !country ||
+        !IsSemanticToken(row[2], 96U) || row[3] != "auto" || !index || *index >= 16U ||
+        (!native_domain && (row[5] != "constraint_plan" || *index != 0U || !candidate)) ||
+        (native_domain && (row[8] != "-" || row[10] != "-" || *country == UINT32_MAX)) || !expected ||
+        expected->expected_instance != reinterpret_cast<std::uintptr_t>(&g_request_lane))
+      return ImmediateResponse(fields[1], fields[2], "rejected", "invalid_validation_batch_member");
+    if (frame && (frame->expected_world != expected->expected_world || frame->expected_date != expected->expected_date ||
+                  frame->sdk_fingerprint != expected->sdk_fingerprint || frame->expected_instance != expected->expected_instance))
+      return ImmediateResponse(fields[1], fields[2], "rejected", "validation_batch_frame_mismatch");
+    frame = expected;
+    RuntimeRequest request;
+    request.request_id = row[0];
+    request.action_type = kValidateRecoveredCommandAction;
+    request.country_id = *country;
+    request.probe_auto_country = *country == UINT32_MAX;
+    request.probe_command_name = row[2];
+    request.kind = RequestKind::kValidateRecoveredCommand;
+    request.probe_constraint_candidate = candidate;
+    request.probe_expected_frame = expected;
+    request.probe_native_domain = native_domain;
+    request.probe_candidate_index = *index;
+    request.decision_batch = batch;
+    request.target_echo = row[2] + ":" + row[5];
+    entries.push_back({std::move(request), std::string(line)});
+  }
+  const auto admitted = g_request_lane.EnqueueBatch(std::move(entries), [](const RuntimeRequest& request) {
+    g_lane_telemetry.Enqueue(request.request_id, request.action_type, request.generation);
+  });
+  if (!admitted.error.empty()) return ImmediateResponse(fields[1], fields[2],
+      admitted.error == "request_id_payload_conflict" ? "conflict" : "rejected", admitted.error);
+  const auto deadline = std::chrono::steady_clock::now() + kResponseTimeout;
+  std::string payload = "{\"batch_id\":\"" + batch + "\",\"results\":[";
+  bool first = true;
+  for (const auto& ticket : admitted.tickets) {
+    const auto completion = g_request_lane.Wait(ticket, std::max(std::chrono::steady_clock::duration::zero(),
+        deadline - std::chrono::steady_clock::now()), [](RuntimeRequest& request) {
+      request.result = {"rejected", "runtime_queue_timeout_not_started"};
+      g_lane_telemetry.Cancelled(request.request_id);
+      g_lane_telemetry.Ready(request.request_id);
+    }, BuildResponse);
+    const auto request = g_request_lane.Snapshot(ticket);
+    if (!first) payload += ',';
+    first = false;
+    const auto response = completion.response.empty() ?
+        ImmediateResponse(request.request_id, request.action_type, "pending", "runtime_response_timeout") : completion.response;
+    payload += "{\"request_id\":\"" + request.request_id + "\",\"generation\":" + std::to_string(request.generation) +
+        ",\"idle_sequence\":" + std::to_string(request.decision_tick) +
+        ",\"world_identity\":" + std::to_string(request.decision_world) +
+        ",\"game_date\":" + std::to_string(request.decision_date) +
+        ",\"frame_stable\":" + (request.decision_frame_stable ? "true" : "false") +
+        ",\"response_hex\":\"" + HexResponse(response) + "\"}";
+    if (!completion.response.empty()) written_ids.push_back(request.request_id);
+    if (payload.size() > 1024U*1024U-1024U) {
+      written_ids.clear();
+      return ImmediateResponse(fields[1], fields[2], "failed", "validation_batch_response_budget_cached_members");
+    }
+  }
+  payload += "]}";
+  return std::string(kProtocolVersion) + '\t' + fields[1] + '\t' + fields[2] + "\tconfirmed\t" +
+      Profile().build_id + "\t0\t" + payload + "\tsemantic_validation_batch\n";
+}
+
+std::string HandleRequest(std::string_view line, std::vector<std::string>& written_ids) {
   const auto fields = SplitTabs(line);
+  if (fields.size() >= 4U && fields[0] == kProtocolVersion && fields[2] == "validate_constraint_candidates")
+    return HandleValidationBatch(line, fields, written_ids);
   if (fields.size() >= 4U && fields[0] == kProtocolVersion && fields[3] == "0" &&
       (fields[2] == "inspect_runtime_lane" || fields[2] == "inspect_request_lifecycle" ||
        fields[2] == "inspect_request_result")) {
@@ -636,7 +813,17 @@ std::string HandleRequest(std::string_view line) {
       static constexpr char hex[] = "0123456789abcdef";
       payload = "{\"cached_response_hex\":\"";
       for (unsigned char c : response) { payload += hex[c >> 4U]; payload += hex[c & 15U]; }
-      payload += "\",\"lifecycle\":" + g_lane_telemetry.RequestJson(fields[4]) + '}';
+      payload += "\",\"lifecycle\":" + g_lane_telemetry.RequestJson(fields[4]);
+      const auto recorded = g_request_lane.Recorded(fields[4]);
+      if (recorded && !recorded->decision_batch.empty()) {
+        payload += ",\"decision_frame\":{\"batch_id\":\"" + recorded->decision_batch +
+            "\",\"request_id\":\"" + recorded->request_id + "\",\"generation\":" + std::to_string(recorded->generation) +
+            ",\"idle_sequence\":" + std::to_string(recorded->decision_tick) +
+            ",\"world_identity\":" + std::to_string(recorded->decision_world) +
+            ",\"game_date\":" + std::to_string(recorded->decision_date) +
+            ",\"frame_stable\":" + (recorded->decision_frame_stable ? "true" : "false") + '}';
+      }
+      payload += '}';
     }
     if (payload.empty()) return ImmediateResponse(fields[1], fields[2], "rejected", "invalid_telemetry_selector");
     return std::string(kProtocolVersion) + '\t' + fields[1] + '\t' + fields[2] +
@@ -674,8 +861,9 @@ std::string HandleRequest(std::string_view line) {
       fields[2] == kValidateRecoveredCommandAction;
   const bool research_session = fields.size() == 9U && fields[2] == "research_session";
   const bool serialized_body_probe = (fields.size() == 14U || fields.size() == 15U) && fields[2] == "inspect_serialized_command";
-  const bool native_object_query = fields.size() == 14U &&
+  const bool native_object_query = (fields.size() == 14U || fields.size() == 20U) &&
       (fields[2] == "inspect_native_object" || fields[2] == "inspect_native_objects");
+  const bool native_read_grant = fields.size() == 10U && fields[2] == "bind_native_read";
   const bool research_submission = fields.size() == 11U && fields[2] == "submit_recovered_command";
   const bool research_constraint = fields.size() == 18U &&
       (fields[2] == "approve_recovered_candidate" || fields[2] == "post_recovered_candidate");
@@ -719,14 +907,14 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.research_postcondition = fields[16];
     parsed_request.research_evidence_digest = fields[17];
     for (std::size_t i = 4U; i < fields.size(); ++i) parsed_request.target_echo += fields[i] + ":";
-  } else if (research_session || research_submission || serialized_body_probe || native_object_query) {
+  } else if (research_session || research_submission || serialized_body_probe || native_object_query || native_read_grant) {
     const auto number64 = [](const std::string& text) -> std::optional<std::uint64_t> {
       std::uint64_t value = 0U;
       const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
       if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return std::nullopt;
       return value;
     };
-    const std::size_t start = research_session || serialized_body_probe || native_object_query ? 5U : 6U;
+    const std::size_t start = research_session || serialized_body_probe || native_object_query || native_read_grant ? 5U : 6U;
     const auto world = number64(fields[start]);
     const auto instance = number64(fields[start + 1U]);
     const auto date = ParseUint32(fields[start + 2U]);
@@ -738,8 +926,14 @@ std::string HandleRequest(std::string_view line) {
     parsed_request.research_token = fields[start + 3U];
     parsed_request.kind = research_session ? RequestKind::kResearchSession :
         serialized_body_probe ? RequestKind::kSerializedBodyProbe :
-        native_object_query ? RequestKind::kNativeObjectQuery : RequestKind::kResearchSubmission;
+        native_object_query ? RequestKind::kNativeObjectQuery : native_read_grant ? RequestKind::kNativeReadGrant : RequestKind::kResearchSubmission;
     parsed_request.research_operation = fields[4];
+    if (native_read_grant) {
+      const auto controller=ParseUint32(fields[4]);
+      if (!controller || fields[9].size()!=64U) return ImmediateResponse(request_id,action_type,"rejected","invalid_native_read_grant");
+      parsed_request.read_controller=*controller;
+      parsed_request.probe_serialized_sdk=fields[9];
+    }
     if (research_submission) {
       const auto index = ParseUint32(fields[5]);
       if (!index || *index >= 16U || fields[10].empty() || fields[10].size() > 512U)
@@ -769,15 +963,39 @@ std::string HandleRequest(std::string_view line) {
       const auto budget = ParseUint32(fields[13]);
       if (!budget || fields[9].size() != 64U)
         return ImmediateResponse(request_id, action_type, "rejected", "invalid_native_object_selector");
+      const auto mode = fields.size()==20U ? fields[14] : "hash";
+      const auto paths_text = fields.size()==20U ? fields[15] : "-";
+      bool frozen=true;
+      if (fields.size()==20U) {
+        const auto response_budget=ParseUint32(fields[16]), time_budget=ParseUint32(fields[17]);
+        if (!response_budget || *response_budget<4096U || *response_budget>kNativeObjectResponseBudget ||
+            !time_budget || !*time_budget || *time_budget>kNativeObjectFrozenTimeBudgetUs ||
+            (*time_budget>kNativeObjectTimeBudgetUs && fields[19]!="frozen") ||
+            (fields[18]!="research" && fields[18]!="read_only") || (fields[19]!="frozen" && fields[19]!="running"))
+          return ImmediateResponse(request_id,action_type,"rejected","invalid_native_object_budget_or_authorization");
+        parsed_request.object_response_budget=*response_budget;
+        parsed_request.object_time_budget_us=*time_budget;
+        parsed_request.object_read_only=fields[18]=="read_only";
+        frozen=fields[19]=="frozen";
+      }
       if (action_type == "inspect_native_objects") {
-        auto batch = ParseNativeObjectBatch(fields[10], *budget);
+        auto batch = ParseNativeObjectBatch(fields[10], *budget, mode);
         if (!batch || fields[4] != "batch" || fields[11] != "serialize" || fields[12] != "-")
           return ImmediateResponse(request_id, action_type, "rejected", "invalid_native_object_batch");
+        if (paths_text!="-") return ImmediateResponse(request_id,action_type,"rejected","native_object_paths_belong_to_selectors");
+        for (auto& query : *batch) query.require_frozen_date=frozen;
         parsed_request.object_queries = std::move(*batch);
       } else {
         const auto reference = ParseUint32(fields[10]);
         if (!reference) return ImmediateResponse(request_id, action_type, "rejected", "invalid_native_object_selector");
         parsed_request.object_query = {fields[4], *reference, fields[11], fields[12], *budget};
+        auto paths=ParseNativeObjectPaths(paths_text);
+        if (!paths) return ImmediateResponse(request_id,action_type,"rejected","invalid_native_object_paths");
+        parsed_request.object_query.mode=mode;
+        parsed_request.object_query.paths=std::move(*paths);
+        parsed_request.object_query.require_frozen_date=frozen;
+        parsed_request.object_query.response_budget=parsed_request.object_response_budget;
+        parsed_request.object_query.time_budget_us=parsed_request.object_time_budget_us;
         if (!ValidNativeObjectQuery(parsed_request.object_query))
           return ImmediateResponse(request_id, action_type, "rejected", "native_object_query_not_qualified");
       }
@@ -890,6 +1108,7 @@ std::string HandleRequest(std::string_view line) {
         g_lane_telemetry.Cancelled(request.request_id);
         g_lane_telemetry.Ready(request.request_id);
       }, BuildResponse);
+  if (!completion.response.empty()) written_ids.push_back(request_id);
   return completion.response.empty() ?
       ImmediateResponse(request_id, action_type, "pending", "runtime_response_timeout") : completion.response;
 }
@@ -939,16 +1158,15 @@ void SocketServer() {
       std::thread([client] {
         try {
           const auto line = ReceiveLine(client);
-          const auto response = line ? HandleRequest(*line) :
+          std::vector<std::string> written_ids;
+          const auto response = line ? HandleRequest(*line, written_ids) :
               ImmediateResponse("invalid", "unknown", "rejected", "request_read_failed");
           const auto reply_fields = SplitTabs(response);
           if (SendAll(client, response) && line && reply_fields.size() >= 4U &&
               reply_fields[3] != "pending" && reply_fields[3] != "busy" && reply_fields[3] != "conflict") {
-            const auto fields = SplitTabs(*line);
-            // A diagnostic or rejected payload can reuse an ID. Only an exact
-            // cached lane response proves that ticket's response was written.
-            if (fields.size() >= 2 && g_request_lane.Result(fields[1]) == response)
-              g_lane_telemetry.Written(fields[1]);
+            // IDs are collected only from the completed tickets included in
+            // this response, never from an arbitrary echoed diagnostic ID.
+            for (const auto& id : written_ids) g_lane_telemetry.Written(id);
           }
         } catch (...) { Log("socket request handler exception\n"); }
         ::close(client);

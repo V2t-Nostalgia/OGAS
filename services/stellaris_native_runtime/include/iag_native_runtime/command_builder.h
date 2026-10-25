@@ -31,6 +31,13 @@ class NativeCommandBuilder final {
       const RecoveredSdk& sdk,
       std::string_view command_name,
       std::string& error);
+  // Complete-object constructor on the game's raw allocation. The caller must
+  // bind a reviewed constructor and arguments before entering this ownership API.
+  // An exception or unknown dynamic type quarantines the allocation and escapes;
+  // no deleting destructor is called on a partially constructed object.
+  [[nodiscard]] static std::unique_ptr<NativeCommandBuilder> CreateFromConstructor(
+      const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
+      const std::function<void(void*)>& construct, std::string& error);
   ~NativeCommandBuilder();
   NativeCommandBuilder(const NativeCommandBuilder&) = delete;
   NativeCommandBuilder& operator=(const NativeCommandBuilder&) = delete;

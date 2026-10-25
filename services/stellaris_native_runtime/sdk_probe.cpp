@@ -155,6 +155,9 @@ std::optional<ObjectDatabaseProfile> DatabaseFor(
 struct Candidates {
   std::vector<std::uint32_t> ids;
   bool truncated = false;
+  std::size_t member_count = 0U;
+  std::size_t scanned_members = 0U;
+  bool unresolved_members = false;
 };
 
 const RecoveredScopedIdBinding* ScopedBindingFor(
@@ -177,7 +180,9 @@ const RecoveredScopedIdBinding* ScopedBindingFor(
 Candidates EnumerateScoped(
     const GameApi& game, const RecoveredScopedIdBinding& binding, const void* country,
     std::size_t& lookup_calls, std::string& error,
-    std::optional<std::uint32_t> required_id = std::nullopt) {
+    std::optional<std::uint32_t> required_id = std::nullopt,
+    std::size_t result_limit = kCandidateLimit,
+    Clock::time_point deadline = Clock::time_point::max()) {
   constexpr std::size_t kMemberScanLimit = 256U;
   Candidates result;
   const auto global = [&](std::uintptr_t rva) -> const void* {
@@ -204,7 +209,11 @@ Candidates EnumerateScoped(
     error = "scoped_array_bounds_invalid";
     return result;
   }
+  result.member_count = static_cast<std::size_t>(count);
   std::map<const void*, std::uint32_t> definitions;
+  const void* definition_database = nullptr;
+  const unsigned char* definition_data = nullptr;
+  std::int32_t definition_count = 0;
   if (count != 0 && binding.kind == ScopedIdKind::definition_index) {
     if (binding.definition_data_offset > 65535U || binding.definition_count_offset > 65535U) {
       error = "scoped_definition_offsets_invalid";
@@ -219,9 +228,13 @@ Candidates EnumerateScoped(
       error = "scoped_definition_bounds_invalid";
       return result;
     }
+    definition_database = database;
+    definition_data = data;
+    definition_count = size;
     const auto scan = std::min<std::size_t>(static_cast<std::size_t>(size), 4096U);
     result.truncated = static_cast<std::size_t>(size) > scan;
     for (std::size_t index = 0; index < scan; ++index) {
+      if (Clock::now() >= deadline) { result.truncated = true; break; }
       const void* definition = Read<const void*>(data, index * sizeof(void*));
       if (definition != nullptr && definition != null_definition) {
         definitions.emplace(definition, static_cast<std::uint32_t>(index));
@@ -233,6 +246,8 @@ Candidates EnumerateScoped(
   using LookupFn = const void* (*)(const void*, std::uint32_t);
   const auto lookup = game.FunctionAt<LookupFn>(binding.lookup_rva);
   for (std::size_t i = 0; i < scan; ++i) {
+    if (Clock::now() >= deadline) { result.truncated = true; break; }
+    result.scanned_members = i + 1U;
     const auto index = binding.reverse ? static_cast<std::size_t>(count) - i - 1U : i;
     const void* object = Read<const void*>(objects, index * sizeof(void*));
     if (object == nullptr || object == null_object) continue;
@@ -241,7 +256,7 @@ Candidates EnumerateScoped(
     else if (binding.kind == ScopedIdKind::member_u16) id = Read<std::uint16_t>(object, binding.member_offset);
     else if (binding.kind == ScopedIdKind::definition_index) {
       const auto found = definitions.find(Read<const void*>(object, binding.member_offset));
-      if (found == definitions.end()) continue;
+      if (found == definitions.end()) { result.unresolved_members = true; continue; }
       id = found->second;
     } else {
       error = "scoped_identity_kind_unsupported";
@@ -254,9 +269,9 @@ Candidates EnumerateScoped(
       break;
     }
     ++lookup_calls;
-    if (lookup(country, id) != object) continue;
+    if (lookup(country, id) != object) { result.unresolved_members = true; continue; }
     result.ids.push_back(id);
-    if (result.ids.size() == kCandidateLimit) {
+    if (result.ids.size() == result_limit) {
       result.truncated = result.truncated || i + 1U < scan;
       break;
     }
@@ -264,6 +279,12 @@ Candidates EnumerateScoped(
   if (Read<std::int32_t>(country, binding.count_offset) != count ||
       Read<const unsigned char*>(country, binding.data_offset) != objects) {
     error = "scoped_membership_changed_during_lookup";
+    return {};
+  }
+  if (definition_database && (global(binding.definition_database_rva) != definition_database ||
+      Read<std::int32_t>(definition_database, binding.definition_count_offset) != definition_count ||
+      Read<const unsigned char*>(definition_database, binding.definition_data_offset) != definition_data)) {
+    error = "scoped_definition_changed_during_lookup";
     return {};
   }
   return result;
@@ -816,12 +837,76 @@ StateQueryResult Serialize(
 
 }  // namespace
 
+StateQueryResult InspectRecoveredScopedIds(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
+    std::string_view field_name, std::uint32_t country_id, std::size_t response_budget,
+    std::uint32_t time_budget_us) {
+  const auto reject = [](std::string_view error) { return StateQueryResult{"rejected", "{}", std::string(error)}; };
+  if (!time_budget_us || response_budget < 4096U) return reject("scoped_query_budget_invalid");
+  const auto* command = FindRecoveredCommand(sdk, command_name);
+  if (!command) return reject("scoped_query_command_unknown");
+  const RecoveredField* field = nullptr;
+  for (const auto& candidate : command->fields) if (candidate.name == field_name) {
+    if (field) return reject("scoped_query_field_ambiguous");
+    field = &candidate;
+  }
+  const auto* recipe = field ? ScopedBindingFor(sdk, *command, *field) : nullptr;
+  if (!recipe) return reject("scoped_query_recipe_missing_or_ambiguous");
+  const auto db = DatabaseFor(game.profile(), sdk, "CCountry");
+  const void* country = db ? game.ResolvePdxObject(*db, country_id) : nullptr;
+  if (!country) return reject("scoped_query_country_generation_unresolved");
+  const auto started = Clock::now();
+  std::string error;
+  std::size_t lookups = 0U;
+  const auto values = EnumerateScoped(game, *recipe, country, lookups, error, std::nullopt,
+      std::min<std::size_t>(256U, (response_budget - 2048U) / 11U),
+      started + std::chrono::microseconds(time_budget_us));
+  if (!error.empty()) return reject(error);
+  if (game.ResolvePdxObject(*db, country_id) != country) return reject("scoped_query_country_changed");
+  const bool complete = !values.truncated && !values.unresolved_members;
+  std::ostringstream out;
+  out << "{\"schema\":\"ogas.native_scoped_domain.v1\",\"native_type\":" << Quote(command_name)
+      << ",\"command_class\":" << Quote(command->class_name) << ",\"reference\":" << country_id
+      << ",\"operation\":\"scoped_ids\",\"accessor\":" << Quote(field_name)
+      << ",\"storage_kind\":\"u32\",\"output_mode\":\"hash\",\"submitted\":false"
+      << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
+      << ",\"country_field_offset\":" << recipe->country_field_offset
+      << ",\"field_offset\":" << recipe->field_offset << ",\"lookup_rva\":" << recipe->lookup_rva
+      << ",\"member_type\":" << Quote(recipe->class_name) << ",\"member_count\":" << values.member_count
+      << ",\"scanned_members\":" << values.scanned_members << ",\"lookup_calls\":" << lookups
+      << ",\"complete\":" << (complete ? "true" : "false") << ",\"stop_reason\":"
+      << Quote(values.truncated ? "scan_or_response_or_time_budget" : values.unresolved_members ?
+               "member_lookup_unresolved" : "complete") << ",\"values\":[";
+  bool first = true;
+  for (const auto id : values.ids) {
+    if (!field->scalar_candidates.empty() &&
+        std::find(field->scalar_candidates.begin(), field->scalar_candidates.end(), id) == field->scalar_candidates.end()) continue;
+    if (!first) out << ',';
+    first = false;
+    out << id;
+  }
+  out << "],\"elapsed_ns\":" << std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-started).count() << '}';
+  return {"confirmed", out.str(), "native_scoped_domain_read_only"};
+}
+
 std::optional<std::vector<std::uint32_t>> DecodeRecoveredReferenceIds(std::string_view wire) {
   return ConstraintReferences(wire);
 }
 
 std::optional<std::string> DecodeRecoveredConstraintText(std::string_view wire) {
   return ConstraintText(wire);
+}
+
+std::optional<RecoveredProbeFrame> ParseRecoveredProbeFrame(std::span<const std::string> fields) {
+  if (fields.size() != 4U || fields[2].size() != 64U ||
+      !std::all_of(fields[2].begin(), fields[2].end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+      })) return std::nullopt;
+  const auto world = Number<std::uint64_t>(fields[0]);
+  const auto date = Number<std::uint32_t>(fields[1]);
+  const auto instance = Number<std::uint64_t>(fields[3]);
+  if (!world || !*world || !date || !instance || !*instance) return std::nullopt;
+  return RecoveredProbeFrame{*world, *date, fields[2], *instance};
 }
 
 std::optional<RecoveredConstraintCandidate> ParseRecoveredConstraintCandidate(std::span<const std::string> fields) {
@@ -864,15 +949,35 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":21";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":35";
 #if defined(__linux__)
-  out << ",\"request_lane_capacity\":64,\"request_pipeline_limit\":8,\"request_drain_budget_us\":8000";
+  out << ",\"request_lane_capacity\":64,\"request_pipeline_limit\":8,\"request_drain_budget_us\":8000,\"semantic_validation_batch_limit\":16";
+  out << ",\"semantic_validation_sources\":[\"constraint_plan\",\"native_domain\"]";
 #else
-  out << ",\"request_lane_capacity\":1,\"request_pipeline_limit\":1,\"request_drain_budget_us\":0";
+  out << ",\"request_lane_capacity\":1,\"request_pipeline_limit\":1,\"request_drain_budget_us\":0,\"semantic_validation_batch_limit\":0";
 #endif
   if (game && NativeObjectQueriesAvailable(*game, sdk)) {
-    out << ",\"native_object_query_types\":[\"CFleet\",\"CPlanet\",\"CColony\",\"CCountry\"]"
-        << ",\"native_object_query_max_bytes\":24576,\"native_object_query_batch_max_objects\":8";
+    out << ",\"native_object_query_types\":[";
+    bool first_profile = true;
+    for (const auto type : NativeObjectQueryTypes()) {
+      if (!first_profile) out << ',';
+      first_profile = false;
+      out << Quote(type);
+    }
+    out << "],\"native_reference_query_types\":[";
+    bool first_database = true;
+    for (const auto& db : sdk.object_databases) {
+      NativeObjectQuery query{std::string(db.class_name), 0U, "enumerate", "-", 0U};
+      query.time_budget_us = kNativeObjectTimeBudgetUs;
+      if (!ValidNativeObjectQuery(query) || !db.database_rva || !db.null_rva) continue;
+      if (!first_database) out << ',';
+      first_database = false;
+      out << Quote(db.class_name);
+    }
+    out << "],\"native_object_query_max_bytes\":524288,\"native_object_query_batch_max_objects\":0"
+        << ",\"native_object_output_modes\":[\"hash\",\"full\",\"paths\"],\"native_object_response_budget\":2097152"
+        << ",\"native_object_time_budget_us\":8000,\"native_object_frozen_time_budget_us\":2000000"
+        << ",\"native_object_read_only_grants\":true,\"native_scoped_parameter_queries\":true";
   }
   if (game != nullptr && game->profile().platform_id == std::string_view{"linux-x86_64"} &&
       game->profile().build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"}) {
@@ -943,7 +1048,11 @@ StateQueryResult ProbeRecoveredCommand(
   std::string error;
   if (options.native_domain || options.constraint_candidate || options.serialization_roundtrip)
     report.fixture_paused = NativeProducerFixturePaused(game);
-  if (options.candidate_index >= kCandidateLimit) {
+  if (options.expected_frame && (options.expected_frame->sdk_fingerprint != sdk.metadata_fingerprint ||
+      options.expected_frame->expected_world != report.world_identity ||
+      options.expected_frame->expected_date != report.date_before)) {
+    report.reason = "native_domain_decision_frame_changed";
+  } else if (options.candidate_index >= kCandidateLimit) {
     report.reason = "candidate_index_out_of_range";
   } else if (options.transfer_validated && !options.native_domain && !options.constraint_candidate) {
     report.reason = "research_submission_requires_reviewed_native_provider";
@@ -1059,6 +1168,13 @@ StateQueryResult ProbeRecoveredCommand(
     report.valid.reset();
     report.status = "not_tested";
     report.reason = "constraint_plan_fixture_changed_during_validation";
+  }
+  if (options.expected_frame && report.valid &&
+      (game.CurrentGameState() != initial_world || report.date_before != report.date_after ||
+       report.date_after != options.expected_frame->expected_date || NativeProducerFixturePaused(game) != true)) {
+    report.valid.reset();
+    report.status = "not_tested";
+    report.reason = "native_domain_fixture_changed_during_validation";
   }
   return Serialize(sdk, command, command_name, options, report, start);
 }

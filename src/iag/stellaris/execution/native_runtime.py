@@ -16,6 +16,7 @@ import stat
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
@@ -46,6 +47,7 @@ _INSPECT_PENDING_DIPLOMATIC_ACTIONS_ACTION: Final = "inspect_pending_diplomatic_
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _TECHNOLOGY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _MAX_RESPONSE_BYTES = 65_536
+_MAX_BATCH_RESPONSE_BYTES = 1024 * 1024
 
 
 class NativeRuntimeError(RuntimeError):
@@ -53,7 +55,12 @@ class NativeRuntimeError(RuntimeError):
 
 
 class NativeValidationNotStarted(NativeRuntimeError):
-    """The client can prove that this validation was never sent to the Runtime."""
+    """Preflight rejection or explicit native cancellation before execution."""
+
+    def __init__(self, message, *, request_sent=False, evidence=None):
+        super().__init__(message)
+        self.request_sent = request_sent
+        self.evidence = evidence
 
 
 class NativeRuntimePrePostRejection(NativeRuntimeError):
@@ -257,9 +264,24 @@ class NativeRuntimeResponse(FrozenContract):
     outcome: NativeRuntimeOutcome
     build_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     country_id: int = Field(ge=0)
-    target_echo: str = Field(min_length=1, max_length=60_000)
+    target_echo: str = Field(min_length=1, max_length=2*1024*1024)
     detail: str = Field(max_length=240)
     evidence: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode='after')
+    def bounded_payload(self):
+        # Batch/journal envelopes contain hex-encoded individual responses.
+        # Keep each decoded member's ordinary limit; only the envelope has the
+        # larger bound already enforced by the transport.
+        if self.action in {'inspect_native_object', 'inspect_native_objects'}:
+            maximum = 2*1024*1024
+        elif self.action in {'validate_constraint_candidates', 'inspect_request_result'}:
+            maximum = _MAX_BATCH_RESPONSE_BYTES - 1024
+        else:
+            maximum = 60000
+        if len(self.target_echo.encode('utf-8')) > maximum:
+            raise ValueError('Native response exceeds the action payload budget')
+        return self
 
     @property
     def technology_id(self) -> str | None:
@@ -314,6 +336,8 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     probe_revision: int = Field(default=1, ge=1)
     request_lane_capacity: int = Field(default=1, ge=1, le=64)
     request_pipeline_limit: int = Field(default=1, ge=1, le=8)
+    semantic_validation_batch_limit: int = Field(default=0, ge=0, le=16)
+    semantic_validation_sources: tuple[Literal['constraint_plan', 'native_domain'], ...] = ()
     request_drain_budget_us: int = Field(default=0, ge=0, le=8000)
     constraint_codec_version: int = Field(default=1, ge=1)
     constraint_storage_kinds: tuple[str, ...] = ()
@@ -326,8 +350,15 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     typed_constructor_experiments: tuple[str, ...] = ()
     typed_constructor_profiles: Mapping[str, str] = Field(default_factory=dict)
     native_object_query_types: tuple[str, ...] = ()
-    native_object_query_max_bytes: int = Field(default=0, ge=0, le=24576)
+    native_reference_query_types: tuple[str, ...] = ()
+    native_scoped_parameter_queries: bool = False
+    native_object_query_max_bytes: int = Field(default=0, ge=0, le=524288)
     native_object_query_batch_max_objects: int = Field(default=0, ge=0, le=8)
+    native_object_output_modes: tuple[Literal['hash', 'full', 'paths'], ...] = ()
+    native_object_response_budget: int = Field(default=0, ge=0, le=2*1024*1024)
+    native_object_time_budget_us: int = Field(default=0, ge=0, le=8000)
+    native_object_frozen_time_budget_us: int = Field(default=0, ge=0, le=2_000_000)
+    native_object_read_only_grants: bool = False
 
 
 class NativeTypedConstructorProbe(FrozenContract):
@@ -349,6 +380,8 @@ class NativeTypedConstructorProbe(FrozenContract):
     constructed: bool = False
     destroyed: bool = False
     allocation_quarantine_possible: bool = False
+    allocation_strategy: Literal["native_operator_new", "factory_reset"] | None = None
+    factory_invoked: bool | None = None
     serialization_comparison: Mapping[str, Any] | None = None
     elapsed_us: int = Field(default=0, ge=0)
     submitted: Literal[False] = False
@@ -356,6 +389,9 @@ class NativeTypedConstructorProbe(FrozenContract):
 
     @model_validator(mode="after")
     def lifecycle(self):
+        if ((self.allocation_strategy == "native_operator_new" and self.factory_invoked is not False)
+                or (self.allocation_strategy == "factory_reset" and self.factory_invoked is not True)):
+            raise ValueError("Constructor allocator evidence contradicts its Factory status")
         if self.status == "typed_constructor_probe_complete":
             if not (self.constructed and self.destroyed and self.command_name and self.class_name
                     and self.candidate_identity and self.constructor_rva and self.world_identity
@@ -474,6 +510,16 @@ class NativeSerializationComparison(FrozenContract):
     effects_verified: Literal[False] = False
 
 
+class NativeValidationFrame(FrozenContract):
+    batch_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    request_id: str = Field(min_length=1, max_length=96)
+    generation: int = Field(strict=True, ge=1)
+    idle_sequence: int = Field(strict=True, ge=1)
+    world_identity: int = Field(strict=True, ge=1)
+    game_date: int = Field(strict=True, ge=0)
+    frame_stable: Literal[True]
+
+
 class NativeCommandValidation(FrozenContract):
     """Construction/legality evidence, never execution or live_verified evidence."""
 
@@ -542,6 +588,7 @@ class NativeCommandValidation(FrozenContract):
     validate_us: int = Field(ge=0)
     destroy_us: int = Field(ge=0)
     bindings: tuple[NativeProbeBinding, ...]
+    decision_frame: NativeValidationFrame | None = None
 
     @model_validator(mode="after")
     def check_evidence(self) -> NativeCommandValidation:
@@ -675,6 +722,8 @@ class NativeRuntimeClient:
         self._manifest: NativeRuntimeManifest | None = None
         self._manifest_lock = threading.Lock()
         self._pipeline_lock = threading.Lock()
+        self._diagnostic_lock = threading.Lock()
+        self.request_diagnostics: list[dict] = []
         self._capabilities: NativeCapabilityProvider | None = None
 
     def configure_capabilities(self, provider: NativeCapabilityProvider) -> None:
@@ -742,9 +791,9 @@ class NativeRuntimeClient:
         return False
 
     @staticmethod
-    def _receive_line(connection: socket.socket) -> str:
+    def _receive_line(connection: socket.socket, maximum=_MAX_RESPONSE_BYTES) -> str:
         payload = bytearray()
-        while len(payload) <= _MAX_RESPONSE_BYTES:
+        while len(payload) <= maximum:
             chunk = connection.recv(4096)
             if not chunk:
                 break
@@ -753,13 +802,13 @@ class NativeRuntimeClient:
             if newline >= 0:
                 del payload[newline + 1 :]
                 break
-        return NativeRuntimeClient._decode_line(bytes(payload))
+        return NativeRuntimeClient._decode_line(bytes(payload), maximum)
 
     @staticmethod
-    def _decode_line(payload: bytes) -> str:
+    def _decode_line(payload: bytes, maximum=_MAX_RESPONSE_BYTES) -> str:
         if not payload.endswith(b"\n"):
             raise NativeRuntimeError("Native runtime returned an incomplete response.")
-        if len(payload) > _MAX_RESPONSE_BYTES:
+        if len(payload) > maximum:
             raise NativeRuntimeError("Native runtime response exceeded its size limit.")
         try:
             return payload[:-1].decode("utf-8")
@@ -769,13 +818,19 @@ class NativeRuntimeClient:
             ) from error
 
     def _exchange(self, request: bytes) -> str:
+        parts = request.split(b'\t', 3)
+        maximum = (_MAX_BATCH_RESPONSE_BYTES if len(parts) == 4 and parts[2] in {
+                       b'validate_constraint_candidates', b'inspect_request_result'}
+                   else _MAX_RESPONSE_BYTES)
+        if len(parts) == 4 and parts[2] in {b'inspect_native_object', b'inspect_native_objects'}:
+            maximum = 2*1024*1024 + 1024
         if os.name == "posix":
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                     connection.settimeout(self.timeout_seconds)
                     connection.connect(self.endpoint)
                     connection.sendall(request)
-                    return self._receive_line(connection)
+                    return self._receive_line(connection, maximum)
             except OSError as error:
                 raise NativeRuntimeError(
                     f"Native runtime request failed: {error}"
@@ -785,14 +840,14 @@ class NativeRuntimeClient:
                 with open(self.endpoint, "r+b", buffering=0) as pipe:
                     pipe.write(request)
                     payload = bytearray()
-                    while len(payload) <= _MAX_RESPONSE_BYTES:
+                    while len(payload) <= maximum:
                         chunk = pipe.read(4096)
                         if not chunk:
                             break
                         payload.extend(chunk)
                         if b"\n" in chunk:
                             break
-                return self._decode_line(bytes(payload))
+                return self._decode_line(bytes(payload), maximum)
             except OSError as error:
                 raise NativeRuntimeError(
                     f"Native runtime request failed: {error}"
@@ -819,15 +874,20 @@ class NativeRuntimeClient:
             raise NativeRuntimeError(
                 "Native runtime returned an invalid country id."
             ) from error
-        response = NativeRuntimeResponse(
-            request_id=fields[1],
-            action=fields[2],
-            outcome=NativeRuntimeOutcome(fields[3]),
-            build_id=fields[4],
-            country_id=response_country_id,
-            target_echo=fields[6],
-            detail=fields[7],
-        )
+        try:
+            response = NativeRuntimeResponse(
+                request_id=fields[1],
+                action=fields[2],
+                outcome=NativeRuntimeOutcome(fields[3]),
+                build_id=fields[4],
+                country_id=response_country_id,
+                target_echo=fields[6],
+                detail=fields[7],
+            )
+        except ValueError as error:
+            # A received but malformed response does not prove non-execution.
+            # Use the same no-replay journal reconciliation as transport loss.
+            raise NativeRuntimeError('Invalid native response contract: ' + str(error)) from error
         if response.build_id not in SUPPORTED_NATIVE_RUNTIME_BUILD_IDS:
             raise NativeRuntimeError("Native runtime build identity is unsupported.")
         if response.outcome not in {
@@ -859,13 +919,64 @@ class NativeRuntimeClient:
             ).encode("ascii")
             + b"\n"
         )
-        return self._parse_response(
-            self._exchange(request),
-            request_id=request_id,
-            action=action,
-            country_id=country_id,
-            target_echo=target_echo,
-        )
+        try:
+            response = self._parse_response(self._exchange(request), request_id=request_id,
+                action=action, country_id=country_id, target_echo=target_echo)
+        except NativeRuntimeError:
+            if action.startswith('inspect_request_') or action == 'validate_constraint_candidates':
+                raise
+            cached = self.reconcile_request(request_id=request_id, action=action,
+                country_id=country_id, target_echo=target_echo,
+                command_name=target_fields[0] if action in {'validate_recovered_command', 'submit_recovered_command'} else None)
+            if cached is None:
+                raise
+            return cached
+        if response.detail == 'runtime_response_timeout':
+            cached = self.reconcile_request(request_id=request_id, action=action,
+                country_id=country_id, target_echo=target_echo,
+                command_name=target_fields[0] if action in {'validate_recovered_command', 'submit_recovered_command'} else None)
+            if cached is not None:
+                return cached
+        return response
+
+    def reconcile_request(self, *, request_id, action, country_id, target_echo=None, command_name=None):
+        """Read the original ticket only. This cannot enqueue or replay its work."""
+        diagnostic = dict(request_id=request_id, action=action, command_name=command_name,
+            classification='unknown', replayed=False, unix_time=time.time())
+        result = None
+        try:
+            query_id = 'reconcile-' + uuid.uuid4().hex
+            wire = f'IAG1\t{query_id}\tinspect_request_result\t0\t{request_id}\n'.encode('ascii')
+            response = self._parse_response(self._exchange(wire), request_id=query_id,
+                action='inspect_request_result', country_id=0)
+            if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+                raise NativeRuntimeError('Request result inspection was not available')
+            payload = json.loads(response.target_echo)
+            lifecycle = payload['lifecycle']
+            diagnostic['lifecycle'] = lifecycle
+            diagnostic['decision_frame'] = payload.get('decision_frame')
+            if lifecycle.get('known'):
+                if (lifecycle.get('request_id') != request_id or lifecycle.get('action') != action
+                        or type(lifecycle.get('generation')) is not int or lifecycle['generation'] <= 0):
+                    raise NativeRuntimeError('Recorded request identity changed')
+                diagnostic['classification'] = lifecycle['state']
+            raw = bytes.fromhex(payload.get('cached_response_hex', ''))
+            if raw:
+                if not lifecycle.get('known') or not lifecycle.get('response_ready_ns'):
+                    raise NativeRuntimeError('Cached response has no completed request lifecycle')
+                result = self._parse_response(self._decode_line(raw), request_id=request_id,
+                    action=action, country_id=country_id, target_echo=target_echo)
+                diagnostic['classification'] = ('not_started' if lifecycle['state'] == 'not_started'
+                                                else 'returned_response_lost')
+                diagnostic['cached_response'] = result.model_dump(mode='json')
+                diagnostic['cached_response_sha256'] = hashlib.sha256(raw).hexdigest()
+        except (NativeRuntimeError, ValueError, KeyError, TypeError) as error:
+            diagnostic['inspection_error'] = str(error)
+            result = None
+        with self._diagnostic_lock:
+            self.request_diagnostics.append(diagnostic)
+            del self.request_diagnostics[:-128]
+        return result
 
     def describe_tools(self, *, refresh: bool = False) -> NativeRuntimeManifest:
         """Return the runtime-owned catalog, cached for one backend lifetime."""
@@ -1261,7 +1372,19 @@ class NativeRuntimeClient:
             country_id=0xFFFFFFFF if country_id is None else country_id,
             target_fields=fields,
         )
+        return self._constraint_result(response, command_name=command_name, catalog=catalog,
+            expected_world=expected_world, expected_date=expected_date,
+            candidate_identity=candidate_identity, bindings=bindings)
+
+    @staticmethod
+    def _constraint_result(response, *, command_name, catalog, expected_world, expected_date,
+                           candidate_identity, bindings):
         if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            if response.outcome == NativeRuntimeOutcome.REJECTED and response.detail in {
+                    'runtime_queue_timeout_not_started', 'runtime_queue_capacity_reached',
+                    'semantic_batch_budget_not_started', 'semantic_batch_isolated_not_started'}:
+                raise NativeValidationNotStarted(response.detail, request_sent=True,
+                    evidence=response.model_dump(mode='json'))
             raise NativeRuntimeError(f"Constraint-plan validation failed: {response.detail}")
         try:
             result = NativeCommandValidation.model_validate_json(response.target_echo)
@@ -1278,6 +1401,146 @@ class NativeRuntimeClient:
             raise NativeRuntimeError("Constraint-plan state or populated bindings changed.")
         return result.model_copy(update={"sdk_fingerprint": catalog.sdk_fingerprint,
                                          "instance_id": catalog.instance_id})
+
+    def _validation_target_fields(self, *, catalog, row):
+        if row.get('candidate_source') != 'native_domain':
+            return self._constraint_target_fields(catalog=catalog, **{k:v for k,v in row.items() if k != 'request_id'})
+        required = {'request_id', 'command_name', 'country_id', 'candidate_index', 'candidate_source',
+                    'expected_world', 'expected_date'}
+        if (set(row) != required or catalog.probe_revision < 25
+                or 'native_domain' not in catalog.semantic_validation_sources
+                or row['command_name'] not in catalog.native_candidate_commands
+                or type(row['candidate_index']) is not int or not 0 <= row['candidate_index'] < 16
+                or type(row['country_id']) is not int or not 0 <= row['country_id'] < 0xffffffff
+                or type(row['expected_world']) is not int or not 0 < row['expected_world'] < 2**64
+                or type(row['expected_date']) is not int or not 0 <= row['expected_date'] < 2**32
+                or not re.fullmatch(r'[0-9a-f]{64}', catalog.sdk_fingerprint)):
+            raise NativeValidationNotStarted('Invalid or unsupported native-domain decision tuple.')
+        _require_token(row['request_id'], maximum=96, label='request id')
+        _require_token(row['command_name'], maximum=96, label='command name')
+        return (row['command_name'], 'auto', str(row['candidate_index']), 'native_domain',
+                str(row['expected_world']), str(row['expected_date']), '-', catalog.sdk_fingerprint,
+                '-', str(catalog.instance_id))
+
+    def _validation_result(self, response, *, catalog, row):
+        if row.get('candidate_source') != 'native_domain':
+            return self._constraint_result(response, catalog=catalog,
+                **{k:v for k,v in row.items() if k not in {'request_id','country_id'}})
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            if response.outcome == NativeRuntimeOutcome.REJECTED and response.detail in {
+                    'runtime_queue_timeout_not_started', 'runtime_queue_capacity_reached',
+                    'semantic_batch_budget_not_started', 'semantic_batch_isolated_not_started'}:
+                raise NativeValidationNotStarted(response.detail, request_sent=True,
+                    evidence=response.model_dump(mode='json'))
+            raise NativeRuntimeError('Native-domain decision failed: ' + response.detail)
+        result = NativeCommandValidation.model_validate_json(response.target_echo)
+        if (response.build_id != catalog.build_id or result.build_id != catalog.build_id
+                or result.command_name != row['command_name'] or result.candidate_source != 'native_domain'
+                or result.candidate_index != row['candidate_index']
+                or result.sdk_fingerprint not in ('', catalog.sdk_fingerprint)
+                or result.instance_id not in (0, catalog.instance_id)
+                or result.country_id not in (None, row['country_id'])):
+            raise NativeRuntimeError('Native-domain decision identity changed.')
+        if result.native_is_valid is not None and (
+                result.country_id != row['country_id'] or result.world_identity != row['expected_world']
+                or result.game_date_before != row['expected_date'] or result.game_date_after != row['expected_date']
+                or result.fixture_paused is not True):
+            raise NativeRuntimeError('Native-domain decision state changed.')
+        return result.model_copy(update={'sdk_fingerprint':catalog.sdk_fingerprint, 'instance_id':catalog.instance_id})
+
+    def validate_native_candidates(self, *, catalog, requests):
+        """One native Provider page in one Idle frame; no Post or transport retry."""
+        if (type(requests) is not tuple or not requests or len(requests) > catalog.semantic_validation_batch_limit
+                or any(row.get('candidate_source') != 'native_domain' for row in requests)
+                or len({row.get('request_id') for row in requests}) != len(requests)):
+            raise NativeValidationNotStarted('Invalid native-domain validation page.')
+        for row in requests:
+            self._validation_target_fields(catalog=catalog, row=row)
+        with self._pipeline_lock:
+            return self._semantic_validation_batch(catalog=catalog, requests=requests)
+
+    def _semantic_validation_batch(self, *, catalog, requests):
+        if catalog.probe_revision < 22 or len(requests) > catalog.semantic_validation_batch_limit:
+            raise NativeValidationNotStarted('Semantic validation page exceeds the mapped Runtime limit.')
+        if len({(row['expected_world'], row['expected_date']) for row in requests}) != 1:
+            raise NativeValidationNotStarted('Semantic validation requires one world/date decision frame.')
+        targets = []
+        for row in requests:
+            fields = self._validation_target_fields(catalog=catalog, row=row)
+            country = 0xFFFFFFFF if row.get('country_id') is None else row['country_id']
+            targets.extend((row['request_id'], str(country), *fields))
+        transport_id = 'validation-set-' + hashlib.sha256('|'.join(r['request_id'] for r in requests).encode()).hexdigest()
+        wire = '\t'.join((_PROTOCOL_VERSION, transport_id, 'validate_constraint_candidates', '0', *targets))
+        if len(wire.encode('ascii')) > 65_536:
+            raise NativeValidationNotStarted('Semantic validation page exceeds the wire budget.')
+        try:
+            response = self._request(request_id=transport_id, action='validate_constraint_candidates',
+                                     country_id=0, target_fields=tuple(targets))
+        except NativeRuntimeError:
+            recovered = []
+            for row in requests:
+                country = 0xFFFFFFFF if row.get('country_id') is None else row['country_id']
+                cached = self.reconcile_request(request_id=row['request_id'], action='validate_recovered_command',
+                    country_id=country, command_name=row['command_name'])
+                if cached is None:
+                    recovered.append(NativeRuntimeError('Validation result remains uncertain; original request retained'))
+                    continue
+                try:
+                    result = self._validation_result(cached, catalog=catalog, row=row)
+                    with self._diagnostic_lock:
+                        evidence = next(d for d in reversed(self.request_diagnostics) if d['request_id'] == row['request_id'])
+                    frame = NativeValidationFrame.model_validate(evidence['decision_frame'])
+                    if (frame.batch_id != hashlib.sha256(wire.encode('ascii')).hexdigest()
+                            or (frame.world_identity, frame.game_date) != (row['expected_world'],row['expected_date'])):
+                        raise NativeRuntimeError('Recovered semantic frame changed')
+                    recovered.append(result.model_copy(update={'decision_frame':frame}))
+                except (NativeRuntimeError, ValueError, KeyError) as error:
+                    recovered.append(error)
+            frames = {r.decision_frame.idle_sequence for r in recovered if not isinstance(r, Exception)}
+            if len(frames) > 1:
+                raise NativeRuntimeError('Recovered semantic members crossed physical ticks')
+            return tuple(recovered)
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            if response.detail in {'runtime_queue_capacity_reached', 'invalid_validation_batch',
+                    'invalid_validation_batch_member', 'validation_batch_frame_mismatch'}:
+                raise NativeValidationNotStarted(response.detail, request_sent=True,
+                    evidence=response.model_dump(mode='json'))
+            raise NativeRuntimeError('Semantic validation batch failed: ' + response.detail)
+        try:
+            envelope = json.loads(response.target_echo)
+            if (response.build_id != catalog.build_id or envelope['batch_id'] != hashlib.sha256(wire.encode('ascii')).hexdigest()
+                    or len(envelope['results']) != len(requests)):
+                raise ValueError('Decision batch identity changed')
+            frames, results = [], []
+            for row, item in zip(requests, envelope['results'], strict=True):
+                if item['request_id'] != row['request_id']:
+                    raise ValueError('Decision batch member order changed')
+                raw = bytes.fromhex(item['response_hex'])
+                reply = self._parse_response(self._decode_line(raw), request_id=row['request_id'],
+                    action='validate_recovered_command',
+                    country_id=0xFFFFFFFF if row.get('country_id') is None else row['country_id'])
+                if reply.detail in {'runtime_queue_timeout_not_started', 'semantic_batch_budget_not_started',
+                                    'semantic_batch_isolated_not_started'} and reply.outcome == NativeRuntimeOutcome.REJECTED:
+                    results.append(NativeValidationNotStarted(reply.detail, request_sent=True, evidence=item))
+                    continue
+                if reply.outcome != NativeRuntimeOutcome.CONFIRMED:
+                    self.reconcile_request(request_id=row['request_id'], action='validate_recovered_command',
+                        country_id=0xFFFFFFFF if row.get('country_id') is None else row['country_id'],
+                        command_name=row['command_name'])
+                    results.append(NativeRuntimeError('Semantic member uncertain: ' + reply.detail))
+                    continue
+                frame = NativeValidationFrame.model_validate({k:v for k,v in item.items() if k != 'response_hex'} |
+                                                             {'batch_id':envelope['batch_id']})
+                if (frame.world_identity, frame.game_date) != (row['expected_world'], row['expected_date']):
+                    raise ValueError('Decision frame changed')
+                frames.append(frame)
+                result = self._validation_result(reply, catalog=catalog, row=row)
+                results.append(result.model_copy(update={'decision_frame':frame}))
+            if len({(f.idle_sequence, f.world_identity, f.game_date) for f in frames}) > 1:
+                raise ValueError('Semantic validation crossed physical ticks')
+            return tuple(results)
+        except (ValueError, KeyError, TypeError) as error:
+            raise NativeRuntimeError('Invalid semantic validation batch response: ' + str(error)) from error
 
     def validate_constraint_candidates(self, *, catalog: NativeRecoveredCommandCatalog,
                                        requests: tuple[dict, ...], max_in_flight: int = 8):
@@ -1304,6 +1567,9 @@ class NativeRuntimeClient:
             if identity in identities:
                 raise NativeValidationNotStarted("Duplicate validation request ID.")
             identities.add(identity)
+        if catalog.semantic_validation_batch_limit:
+            with self._pipeline_lock:
+                return self._semantic_validation_batch(catalog=catalog, requests=requests)
         width = min(max_in_flight, catalog.request_pipeline_limit, catalog.request_lane_capacity)
         results = []
         with self._pipeline_lock, ThreadPoolExecutor(max_workers=width) as pool:
@@ -1371,15 +1637,145 @@ class NativeRuntimeClient:
             raise NativeRuntimeError("Constructor experiment identity changed")
         return result
 
+    def bind_native_read(self, *, request_id, country_id, controller_country_id, catalog,
+                         expected_world, expected_date, token):
+        if (catalog.probe_revision < 24 or not catalog.native_object_read_only_grants
+                or any(type(v) is not int or not 0 <= v < 0xFFFFFFFF for v in (country_id,controller_country_id))
+                or type(expected_world) is not int or expected_world <= 0
+                or type(expected_date) is not int or not 0 <= expected_date <= 0xFFFFFFFF
+                or not isinstance(token,str) or not re.fullmatch(r'[0-9a-f]{64}',token)):
+            raise NativeRuntimeError('Invalid read-only session authorization')
+        response=self._request(request_id=request_id, action='bind_native_read', country_id=country_id,
+            target_fields=(str(controller_country_id),str(expected_world),str(catalog.instance_id),str(expected_date),
+                           token,catalog.sdk_fingerprint))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id:
+            raise NativeRuntimeError('Read-only session authorization rejected: '+response.detail)
+        try:
+            result=json.loads(response.target_echo)
+            if (result['schema'] != 'ogas.native_read_grant.v1' or result['world_identity'] != expected_world
+                    or result['instance_id'] != catalog.instance_id or result['actor_country_id'] != country_id
+                    or result['controller_country_id'] != controller_country_id or result['read_only'] is not True
+                    or result['submitted'] is not False or result['post_budget'] is not None):
+                raise ValueError('Grant identity changed')
+        except (ValueError,KeyError,TypeError) as error:
+            raise NativeRuntimeError('Invalid native read grant response') from error
+        return result
+
+    @staticmethod
+    def _object_path_fields(paths):
+        if (type(paths) is not tuple or len(paths)>128 or any(type(p) is not tuple or not 1<=len(p)<=64 for p in paths)
+                or any(type(t) is not int or not 4<t<=65535 for p in paths for t in p)
+                or len(set(paths)) != len(paths)):
+            raise NativeRuntimeError('Invalid native token path selectors')
+        return '+'.join('/'.join(str(t) for t in p) for p in paths) or '-'
+
+    @staticmethod
+    def _object_query_options(catalog, *, output_mode, paths, frozen, authorization, response_budget, time_budget_us):
+        path_text=NativeRuntimeClient._object_path_fields(paths)
+        if type(frozen) is not bool or authorization not in {'research','read_only'}:
+            raise NativeRuntimeError('Invalid native query authorization or date policy')
+        if catalog.probe_revision < 24:
+            if output_mode!='hash' or paths or not frozen or authorization!='research' or response_budget is not None or time_budget_us is not None:
+                raise NativeRuntimeError('Mapped Runtime lacks native state query contract v2')
+            return ()
+        if output_mode not in catalog.native_object_output_modes:
+            raise NativeRuntimeError('Native output mode is not supported by mapped Runtime')
+        if authorization=='read_only' and not catalog.native_object_read_only_grants:
+            raise NativeRuntimeError('Mapped Runtime lacks read-only authorization')
+        response_budget=catalog.native_object_response_budget if response_budget is None else response_budget
+        time_budget_us=catalog.native_object_time_budget_us if time_budget_us is None else time_budget_us
+        time_limit = max(catalog.native_object_time_budget_us, catalog.native_object_frozen_time_budget_us
+                         if frozen and catalog.probe_revision >= 29 else 0)
+        if (type(response_budget) is not int or not 4096<=response_budget<=catalog.native_object_response_budget
+                or type(time_budget_us) is not int or not 0<time_budget_us<=time_limit):
+            raise NativeRuntimeError('Native query time/response budget invalid')
+        return (output_mode,path_text,str(response_budget),str(time_budget_us),authorization,'frozen' if frozen else 'running')
+
+    def enumerate_native_references(self, *, request_id, country_id, catalog, expected_world,
+                                    expected_date, token, native_type, frozen=True,
+                                    authorization='read_only', response_budget=None, time_budget_us=None):
+        """Read a typed DB on the existing D2 lane, with no prefix cutoff."""
+        from .native_object_state import NativeReferenceDomain
+        _require_token(request_id, maximum=96, label='request id')
+        _require_token(native_type, maximum=96, label='native object type')
+        options = self._object_query_options(catalog, output_mode='hash', paths=(), frozen=frozen,
+            authorization=authorization, response_budget=response_budget, time_budget_us=time_budget_us)
+        available = (catalog.native_reference_query_types if catalog.probe_revision >= 32
+                     else catalog.native_object_query_types)
+        if (catalog.probe_revision < 31 or native_type not in available
+                or type(country_id) is not int or not 0 <= country_id < 0xffffffff
+                or type(expected_world) is not int or expected_world <= 0
+                or type(expected_date) is not int or not 0 <= expected_date <= 0xffffffff
+                or not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{64}', token)
+                or not re.fullmatch(r'[0-9a-f]{64}', catalog.sdk_fingerprint)):
+            raise NativeRuntimeError('Mapped Runtime/context lacks complete native reference enumeration')
+        response = self._request(request_id=request_id, action='inspect_native_object', country_id=country_id,
+            target_fields=(native_type, str(expected_world), str(catalog.instance_id), str(expected_date),
+                           token, catalog.sdk_fingerprint, '0', 'enumerate', '-', '0', *options))
+        if (response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id
+                or response.country_id != country_id):
+            raise NativeRuntimeError('Native reference enumeration rejected: '+response.detail)
+        try:
+            result = NativeReferenceDomain.model_validate_json(response.target_echo)
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError('Invalid native reference domain response') from error
+        if (result.native_type != native_type or result.sdk_fingerprint != catalog.sdk_fingerprint
+                or result.world_identity != expected_world or result.instance_id != catalog.instance_id
+                or result.actor_country_id != country_id or result.authorization != authorization
+                or result.frozen_date_required != frozen
+                or frozen and result.game_date_before != expected_date
+                or len(response.target_echo.encode()) > int(options[2])):
+            raise NativeRuntimeError('Native reference enumeration identity changed')
+        return result
+
+    def scoped_native_parameters(self, *, request_id, country_id, catalog, expected_world,
+                                 expected_date, token, command, field, response_budget=None,
+                                 time_budget_us=None):
+        """Reuse the D2 read grant and the guarded codec's current-member lookup."""
+        from .native_object_state import NativeScopedDomain
+        _require_token(request_id, maximum=96, label='request id')
+        _require_token(command, maximum=96, label='SDK command')
+        _require_token(field, maximum=96, label='SDK field')
+        options = self._object_query_options(catalog, output_mode='hash', paths=(), frozen=True,
+            authorization='read_only', response_budget=response_budget, time_budget_us=time_budget_us)
+        if (catalog.probe_revision < 35 or not catalog.native_scoped_parameter_queries
+                or type(country_id) is not int or not 0 <= country_id < 0xffffffff
+                or type(expected_world) is not int or expected_world <= 0
+                or type(expected_date) is not int or not 0 <= expected_date <= 0xffffffff
+                or not isinstance(token,str) or not re.fullmatch(r'[0-9a-f]{64}',token)
+                or not re.fullmatch(r'[0-9a-f]{64}',catalog.sdk_fingerprint)):
+            raise NativeRuntimeError('Mapped Runtime/context lacks current scoped parameter queries')
+        response = self._request(request_id=request_id, action='inspect_native_object', country_id=country_id,
+            target_fields=(command,str(expected_world),str(catalog.instance_id),str(expected_date),token,
+                catalog.sdk_fingerprint,str(country_id),'scoped_ids',field,'0',*options))
+        if (response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id
+                or response.country_id != country_id):
+            raise NativeRuntimeError('Native scoped parameter query rejected: '+response.detail)
+        try:
+            result = NativeScopedDomain.model_validate_json(response.target_echo)
+        except (ValueError,TypeError) as error:
+            raise NativeRuntimeError('Invalid native scoped parameter response') from error
+        if ((result.native_type,result.accessor,result.world_identity,result.instance_id,
+             result.game_date_before,result.sdk_fingerprint,result.actor_country_id) !=
+                (command,field,expected_world,catalog.instance_id,expected_date,catalog.sdk_fingerprint,country_id)
+                or len(response.target_echo.encode()) > int(options[2])):
+            raise NativeRuntimeError('Native scoped parameter identity changed')
+        return result
+
     def inspect_native_object(
         self, *, request_id: str, country_id: int, catalog: NativeRecoveredCommandCatalog,
         expected_world: int, expected_date: int, token: str, native_type: str,
         reference: int, operation: Literal["resolve", "accessor", "serialize"] = "serialize",
         accessor: str = "-", max_bytes: int = 8192,
+        output_mode: Literal['hash','full','paths'] = 'hash', paths: tuple[tuple[int,...],...] = (),
+        frozen: bool = True, authorization: Literal['research','read_only'] = 'research',
+        response_budget: int | None = None, time_budget_us: int | None = None,
     ) -> NativeObjectState:
         """Read current native state; never authorizes a Command or accepts an address."""
         _require_token(request_id, maximum=96, label="request id")
         _require_token(native_type, maximum=96, label="native object type")
+        options=self._object_query_options(catalog,output_mode=output_mode,paths=paths,frozen=frozen,
+            authorization=authorization,response_budget=response_budget,time_budget_us=time_budget_us)
         if (catalog.probe_revision < 19 or native_type not in catalog.native_object_query_types
                 or type(country_id) is not int or not 0 <= country_id < 0xFFFFFFFF
                 or type(reference) is not int or not 0 <= reference < 0xFFFFFFFF
@@ -1394,10 +1790,12 @@ class NativeRuntimeClient:
                 or operation != "accessor" and accessor != "-"
                 or operation == "accessor" and accessor not in {"owner_ref", "controller_ref"}):
             raise NativeRuntimeError("Invalid or unsupported native object query context.")
+        if (output_mode=='paths') != bool(paths) or operation!='serialize' and output_mode!='hash':
+            raise NativeRuntimeError('Native path output requires serialize and explicit token paths')
         response = self._request(
             request_id=request_id, action="inspect_native_object", country_id=country_id,
             target_fields=(native_type, str(expected_world), str(catalog.instance_id), str(expected_date),
-                           token, catalog.sdk_fingerprint, str(reference), operation, accessor, str(max_bytes)))
+                           token, catalog.sdk_fingerprint, str(reference), operation, accessor, str(max_bytes), *options))
         if (response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id
                 or response.country_id != country_id):
             raise NativeRuntimeError("Native object query rejected: " + response.detail)
@@ -1408,7 +1806,13 @@ class NativeRuntimeClient:
         if (result.native_type != native_type or result.reference != reference or result.operation != operation
                 or result.accessor != accessor or result.sdk_fingerprint != catalog.sdk_fingerprint
                 or result.world_identity != expected_world or result.instance_id != catalog.instance_id
-                or result.game_date_before != expected_date or result.game_date_after != expected_date
+                or frozen and (result.game_date_before != expected_date or result.game_date_after != expected_date)
+                or result.output_mode != output_mode
+                or catalog.probe_revision>=24 and result.schema_version!='ogas.native_object.v2'
+                or options and len(response.target_echo.encode('utf-8'))>int(options[2])
+                or result.schema_version.endswith('v2') and (result.frozen_date_required!=frozen
+                    or result.authorization!=authorization or result.actor_country_id!=country_id)
+                or any(s.path not in paths for s in result.selections) or any(p not in paths for p in result.missing_paths)
                 or operation == "serialize" and result.max_bytes != max_bytes):
             raise NativeRuntimeError("Native object query identity changed.")
         return result
@@ -1417,28 +1821,58 @@ class NativeRuntimeClient:
         self, *, request_id: str, country_id: int, catalog: NativeRecoveredCommandCatalog,
         expected_world: int, expected_date: int, token: str,
         objects: tuple[tuple[str, int], ...], max_bytes_per_object: int = 4096,
+        output_mode: Literal['hash','full','paths'] = 'hash',
+        paths_by_type: dict[str,tuple[tuple[int,...],...]] | None = None,
+        frozen: bool = True, authorization: Literal['research','read_only'] = 'research',
+        response_budget: int | None = None, time_budget_us: int | None = None,
     ) -> NativeObjectBatch:
-        """One game-thread read window; reject the entire batch on stale input."""
+        """One game-thread read window; revision 34 reports dead selectors in place."""
         _require_token(request_id, maximum=96, label="request id")
+        options=self._object_query_options(catalog,output_mode=output_mode,paths=(),frozen=frozen,
+            authorization=authorization,response_budget=response_budget,time_budget_us=time_budget_us)
+        modern=catalog.probe_revision>=24
         if (catalog.probe_revision < 20 or type(objects) is not tuple
-                or not 0 < len(objects) <= catalog.native_object_query_batch_max_objects
+                or not objects or not modern and len(objects)>catalog.native_object_query_batch_max_objects
                 or any(type(item) is not tuple or len(item) != 2 for item in objects)
                 or any(type(kind) is not str or kind not in catalog.native_object_query_types
                        or type(ref) is not int or not 0 <= ref < 0xFFFFFFFF for kind, ref in objects)
                 or len(set(objects)) != len(objects)
                 or type(max_bytes_per_object) is not int or max_bytes_per_object <= 0
-                or max_bytes_per_object * len(objects) > catalog.native_object_query_max_bytes
+                or max_bytes_per_object > catalog.native_object_query_max_bytes
+                or not modern and max_bytes_per_object * len(objects) > catalog.native_object_query_max_bytes
                 or type(country_id) is not int or not 0 <= country_id < 0xFFFFFFFF
                 or type(expected_world) is not int or expected_world <= 0
                 or type(expected_date) is not int or not 0 <= expected_date <= 0xFFFFFFFF
                 or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token)
                 or not re.fullmatch(r"[0-9a-f]{64}", catalog.sdk_fingerprint)):
             raise NativeRuntimeError("Invalid or unsupported native object batch context.")
-        selectors = ",".join(f"{kind}:{ref}" for kind, ref in objects)
+        paths_by_type={} if paths_by_type is None else paths_by_type
+        if (not isinstance(paths_by_type,dict) or (output_mode=='paths') != bool(paths_by_type)
+                or paths_by_type and set(paths_by_type)!={kind for kind,_ in objects}):
+            raise NativeRuntimeError('Batch paths must cover exactly the selected object types')
+        encoded={kind:self._object_path_fields(paths) for kind,paths in paths_by_type.items()}
+        if any(value=='-' for value in encoded.values()):
+            raise NativeRuntimeError('Empty native batch path selector')
+        if catalog.probe_revision >= 33:
+            groups = []
+            previous = None
+            for kind, ref in objects:
+                if kind == previous:
+                    groups[-1][1].append(str(ref))
+                else:
+                    groups.append((kind + ('~'+encoded[kind] if encoded else ''), [str(ref)]))
+                    previous = kind
+            selectors = 'v2;' + ';'.join(kind+':'+ '+'.join(refs) for kind,refs in groups)
+            selector_budget = 60000
+        else:
+            selectors = ",".join(f"{kind}:{ref}" + ('~'+encoded[kind] if encoded else '') for kind, ref in objects)
+            selector_budget = 32768
+        if len(objects)>16384 or len(selectors)>selector_budget:
+            raise NativeRuntimeError('Native object selectors exceed request wire budget')
         response = self._request(
             request_id=request_id, action="inspect_native_objects", country_id=country_id,
             target_fields=("batch", str(expected_world), str(catalog.instance_id), str(expected_date),
-                           token, catalog.sdk_fingerprint, selectors, "serialize", "-", str(max_bytes_per_object)))
+                           token, catalog.sdk_fingerprint, selectors, "serialize", "-", str(max_bytes_per_object), *options))
         if (response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id
                 or response.country_id != country_id):
             raise NativeRuntimeError("Native object batch rejected: " + response.detail)
@@ -1446,10 +1880,25 @@ class NativeRuntimeClient:
             result = NativeObjectBatch.model_validate_json(response.target_echo)
         except (ValueError, TypeError) as error:
             raise NativeRuntimeError("Invalid native object batch response.") from error
-        if (tuple((item.native_type, item.reference) for item in result.objects) != objects
+        expected_objects=objects[:result.completed_count] if modern else objects
+        expected_schema = 'ogas.native_objects.v3' if catalog.probe_revision >= 34 else 'ogas.native_objects.v2'
+        if (modern and (result.schema_version!=expected_schema
+                or len(response.target_echo.encode('utf-8'))>int(options[2])
+                or result.requested_count!=len(objects) or result.world_identity!=expected_world
+                or result.instance_id!=catalog.instance_id or result.actor_country_id!=country_id
+                or result.sdk_fingerprint!=catalog.sdk_fingerprint or frozen and result.game_date!=expected_date
+                or result.response_budget!=int(options[2]) or result.time_budget_us!=int(options[3]))
+                or tuple((item.native_type, item.reference) for item in result.objects) != expected_objects
                 or any(item.sdk_fingerprint != catalog.sdk_fingerprint or item.world_identity != expected_world
-                       or item.instance_id != catalog.instance_id or item.game_date_before != expected_date
-                       or item.max_bytes != max_bytes_per_object for item in result.objects)):
+                       or item.instance_id != catalog.instance_id or frozen and item.game_date_before != expected_date
+                       or item.max_bytes != max_bytes_per_object or item.output_mode!=output_mode
+                       or modern and (item.schema_version != ('ogas.native_object.v2' if item.resolved
+                                                              else 'ogas.native_object_unresolved.v1')
+                                      or item.actor_country_id!=country_id or item.authorization!=authorization
+                                      or item.frozen_date_required!=frozen)
+                       or item.resolved and (any(s.path not in paths_by_type.get(item.native_type,()) for s in item.selections)
+                           or any(p not in paths_by_type.get(item.native_type,()) for p in item.missing_paths))
+                       for item in result.objects)):
             raise NativeRuntimeError("Native object batch identity changed.")
         return result
 

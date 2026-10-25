@@ -120,12 +120,20 @@ class NativeWriter final {
     const auto bytes = Finish(8192U);
     return {bytes.begin(), bytes.end()};
   }
-  NativeObjectBytes WriteMembers(void* object, std::uintptr_t rva, std::size_t budget) {
+  NativeObjectBytes WriteMembers(void* object, std::uintptr_t rva, std::size_t budget,
+      std::string_view mode, std::span<const CBinPath> paths,
+      const std::function<void(std::size_t)>& observe_size, std::size_t response_budget) {
+    const auto start = std::chrono::steady_clock::now();
     game_.FunctionAt<void (*)(void*, void*)>(rva)(object, writer_.data());
-    return BoundNativeObjectBytes(Finish(16U * 1024U * 1024U), budget);
+    const auto bytes = Finish(16U * 1024U * 1024U, observe_size);
+    const auto written = std::chrono::steady_clock::now();
+    auto result = BoundNativeObjectBytes(bytes, budget, mode, paths, response_budget);
+    result.writer_elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(written-start).count();
+    return result;
   }
  private:
-  std::span<const unsigned char> Finish(std::size_t limit) {
+  std::span<const unsigned char> Finish(std::size_t limit,
+      const std::function<void(std::size_t)>& observe_size = {}) {
     // The caller owns CBlob; both native wrappers explicitly do not own it.
     game_.FunctionAt<void (*)(void*)>(0x42f0e70)(writer_.data());
     writer_ready_ = false;
@@ -133,6 +141,7 @@ class NativeWriter final {
     file_ready_ = false;
     const auto* bytes = Read<const unsigned char*>(blob_.data(), 8U);
     const auto size = Read<std::int32_t>(blob_.data(), 0x14U);
+    if (size > 0 && observe_size) observe_size(static_cast<std::size_t>(size));
     if (!bytes || size <= 0 || static_cast<std::size_t>(size) > limit)
       throw std::runtime_error("serialization_body_outside_budget");
     return {bytes, static_cast<std::size_t>(size)};
@@ -193,18 +202,59 @@ std::string SerializedBodySha256(std::span<const unsigned char> bytes) {
   return Hex(digest);
 }
 
-NativeObjectBytes BoundNativeObjectBytes(std::span<const unsigned char> bytes, std::size_t wire_budget) {
-  if (!wire_budget || wire_budget > 24576U || bytes.empty() || bytes.size() > 16U * 1024U * 1024U)
+NativeObjectBytes BoundNativeObjectBytes(std::span<const unsigned char> bytes, std::size_t wire_budget,
+    std::string_view mode, std::span<const CBinPath> paths, std::size_t response_budget) {
+  if (!wire_budget || wire_budget > 524288U || bytes.empty() || bytes.size() > 16U * 1024U * 1024U ||
+      (mode != "hash" && mode != "full" && mode != "paths") || (mode == "paths") != !paths.empty() ||
+      response_budget < 4096U || response_budget > 2U*1024U*1024U)
     throw std::invalid_argument("native_object_serialization_budget_invalid");
-  const auto prefix = bytes.first(std::min(bytes.size(), wire_budget));
-  return {bytes.size(), {prefix.begin(), prefix.end()}, SerializedBodySha256(bytes)};
+  NativeObjectBytes result;
+  std::size_t metadata = 2048U;
+  for (const auto& path : paths) metadata += path.size()*6U+4U;
+  if (metadata >= response_budget) throw std::invalid_argument("native_object_path_metadata_budget");
+  result.effective_max_bytes = std::min(wire_budget, (response_budget-metadata)/2U);
+  result.total_bytes = bytes.size();
+  const auto digest_start = std::chrono::steady_clock::now();
+  result.sha256 = SerializedBodySha256(bytes);
+  const auto projected_start = std::chrono::steady_clock::now();
+  result.digest_elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(projected_start-digest_start).count();
+  if (mode != "paths") {
+    const auto prefix = bytes.first(std::min(bytes.size(), result.effective_max_bytes));
+    result.prefix.assign(prefix.begin(), prefix.end());
+    result.truncated = prefix.size() != bytes.size();
+    result.projection_elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-projected_start).count();
+    return result;
+  }
+  const auto ranges = SelectCBinPaths(bytes, paths);
+  if (!ranges) throw std::invalid_argument("native_object_path_framing_unresolved");
+  result.matched_paths = ranges->size();
+  std::size_t used = 0;
+  for (const auto& range : *ranges) {
+    const auto size = range.end-range.begin;
+    const auto entry_metadata = 256U+range.path.size()*6U;
+    if (size > result.effective_max_bytes-used ||
+        metadata+entry_metadata+2U*(used+size) > response_budget) { result.truncated = true; continue; }
+    const auto selected = bytes.subspan(range.begin, size);
+    result.selections.push_back({range.path, range.begin, range.end, {selected.begin(), selected.end()}});
+    used += size;
+    metadata += entry_metadata;
+  }
+  for (const auto& path : paths)
+    if (std::none_of(ranges->begin(), ranges->end(), [&](const auto& r) { return r.path == path; }))
+      result.missing_paths.push_back(path);
+  result.projection_elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now()-projected_start).count();
+  return result;
 }
 
 NativeObjectBytes WriteNativeObjectMembers(
-    const GameApi& game, void* object, std::uintptr_t qualified_writer_rva, std::size_t wire_budget) {
-  if (!Exact(game) || !object || !wire_budget || wire_budget > 24576U)
+    const GameApi& game, void* object, std::uintptr_t qualified_writer_rva, std::size_t wire_budget,
+    std::string_view mode, std::span<const CBinPath> paths, const std::function<void(std::size_t)>& observe_size,
+    std::size_t response_budget) {
+  if (!Exact(game) || !object || !wire_budget || wire_budget > 524288U)
     throw std::invalid_argument("native_object_writer_context_invalid");
-  return NativeWriter(game).WriteMembers(object, qualified_writer_rva, wire_budget);
+  return NativeWriter(game).WriteMembers(object, qualified_writer_rva, wire_budget, mode, paths, observe_size, response_budget);
 }
 
 ReaderProbeResult RunOrderedReaderProbe(const ReaderProbeOperations& operations,

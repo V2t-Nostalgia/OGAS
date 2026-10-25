@@ -18,9 +18,7 @@ from phase2_operations import (
     UncertainEffect,
     correlate_captured_submission,
     evidence_levels,
-)
-from phase2_state import (
-    REFERENCE_ROLE_QUERY_TYPES,
+    native_provider_page,
 )
 from sdk_recovery.emit_ogas import (
     field_layout,
@@ -40,12 +38,14 @@ from iag.stellaris.execution.native_capabilities import (
 from iag.stellaris.execution.native_runtime import (
     LEGACY_OBJECT_COUNTRY_TYPES,
     NativeCommandValidation,
+    NativeRecoveredCommandCatalog,
     NativeProbeBinding,
     NativeRuntimeOutcome,
     NativeRuntimeParameter,
     NativeRuntimePrePostRejection,
     NativeRuntimeResponse,
     NativeRuntimeTool,
+    NativeValidationNotStarted,
 )
 
 
@@ -119,7 +119,7 @@ def prepare_parameterless_contract(provider, operator, *, attempted, cooldown=60
         ):
             continue
         attempted[prototype.command_name] = time.time()
-        for actor in provider.submission_actor_domain()[:1]:
+        for actor in provider.submission_actor_domain(operator)[:1]:
             try:
                 return provider.prepare(
                     action_type=prototype.tool.action_type,
@@ -194,9 +194,8 @@ def register_candidate(store, sdk, row, result=None, *, world=None, actor_bindin
         store.context, row["command"], row["class"], bindings, actors[0],
         actor_country_id=actor_country_id,
     )
-    if world is not None and any(b.reference_type in REFERENCE_ROLE_QUERY_TYPES or b.storage_kind == 'definition_pointer'
-            for b in bindings):
-        world.check_reference_parameters(candidate.class_name, bindings)
+    # Relationship knowledge labels a candidate; it cannot override the native
+    # predicate at admission. Invocation authority is checked by the Provider.
     if not persist:
         if result is not None:
             raise ValueError("Native evidence must be persisted, not used as a discovery preview")
@@ -528,6 +527,16 @@ class ResearchNativeDomainProvider:
         if not prototypes:
             raise ValueError("No native-validated Provider contract for this action")
         command = prototypes[0].command_name
+        catalog = self._candidate_catalog()
+        if 'native_domain' in catalog.semantic_validation_sources:
+            page = self._semantic_candidate_page(catalog, command, country_id, 0, 16, 16,
+                Path(self.store.path).parent/('prepare-domain-'+uuid.uuid4().hex))
+            for candidate in page['candidates']:
+                if canonical(candidate.target) == canonical(dict(target)):
+                    return candidate
+            if any(row['status'] == 'not_started' for row in page['rejected']):
+                raise ValueError('Provider decision budget exhausted; requested target remains unevaluated')
+            raise ValueError('Requested arguments have no current legal native Provider candidate')
         for index in range(16):
             result = self.client.validate_recovered_command(
                 request_id="prepare-domain-" + uuid.uuid4().hex, command_name=command,
@@ -543,19 +552,34 @@ class ResearchNativeDomainProvider:
                 break
         raise ValueError("Requested arguments have no current legal native Provider candidate")
 
+    def _candidate_catalog(self):
+        catalog = getattr(self.operator, 'catalog', None)
+        if isinstance(catalog, NativeRecoveredCommandCatalog):
+            return catalog
+        return self.client.describe_recovered_commands(request_id='domain-page-'+uuid.uuid4().hex)
+
     def candidate_page(self, *, action_type, country_id, offset, budget, limit, output):
         """Expose the existing native enumerator, not an SDK-field Cartesian domain."""
-        from iag.stellaris.execution.native_process import write_new
-
-        if type(offset) is not int or offset < 0 or not 1 <= budget <= 256 or not 1 <= limit <= 16:
-            raise ValueError("Invalid native-domain page bounds")
         commands = {c.command_name for _, c in self.store.contracts()
                     if c.tool.action_type == action_type and c.construction_source == "native_domain"}
         if len(commands) != 1:
             raise ValueError("Native-domain action does not identify one recovered command")
+        return self.command_candidate_page(command=next(iter(commands)), country_id=country_id,
+            offset=offset, budget=budget, limit=limit, output=output)
+
+    def command_candidate_page(self, *, command, country_id, offset, budget, limit, output):
+        """Watch and discovery can query the same source before a contract exists."""
+        from iag.stellaris.execution.native_process import write_new
+
+        if type(offset) is not int or offset < 0 or not 1 <= budget <= 256 or not 1 <= limit <= 16:
+            raise ValueError("Invalid native-domain page bounds")
         if self.native_suspended:
             raise ValueError("Native operations isolated")
-        command = next(iter(commands))
+        catalog = self._candidate_catalog()
+        if command not in catalog.native_candidate_commands:
+            raise ValueError('Loaded runtime has no native enumerator for this command')
+        if 'native_domain' in catalog.semantic_validation_sources:
+            return self._semantic_candidate_page(catalog, command, country_id, offset, budget, limit, output)
         candidates, sources, rejected = [], [], []
         index, total = offset, None
         while index < offset + budget and len(candidates) < limit:
@@ -578,7 +602,17 @@ class ResearchNativeDomainProvider:
                 raise UncertainEffect("Native Provider validation raised; isolate this engine")
             total = result.candidate_count
             if result.native_is_valid is True:
-                candidate = self.register(result)
+                try:
+                    candidate = self.register(result)
+                except (ValueError, KeyError, OSError) as error:
+                    gap = dict(candidate_index=index, status='resolver_gap', reason=str(error),
+                        native_rule_false=False, native_is_valid=True, candidate_identity=result.candidate_identity)
+                    write_new(directory/'registration-gap.json', gap)
+                    rejected.append(gap)
+                    index += 1
+                    if index >= total:
+                        break
+                    continue
                 candidates.append(candidate)
                 sources.append({'strategy':'native_domain', 'candidate_index':index,
                     'native_identity':result.candidate_identity, 'request_id':request_id,
@@ -594,6 +628,157 @@ class ResearchNativeDomainProvider:
         return {'candidates':candidates, 'sources':sources, 'rejected':rejected,
             'evaluated':index-offset, 'next_offset':index if total is not None and index < total else None,
             'candidate_count':total}
+
+    def _semantic_candidate_page(self, catalog, command, country_id, offset, budget, limit, output):
+        state = self._state()
+        if state.get('country_id') != country_id:
+            raise ValueError('Provider page actor differs from the invocation')
+        indices = tuple(range(offset, min(16, offset+budget, offset+catalog.semantic_validation_batch_limit)))
+        if not indices:
+            return dict(candidates=[], sources=[], rejected=[], evaluated=0, next_offset=None, candidate_count=16)
+        Path(output).mkdir(parents=True, exist_ok=True)
+        try:
+            page = native_provider_page(self.client, catalog, state, command, indices, output)
+        except UncertainEffect:
+            self.native_suspended = True
+            raise
+        candidates, sources, rejected = [], [], []
+        total, next_offset, evaluated = None, None, 0
+        for row, result in page:
+            index = row['candidate_index']
+            if isinstance(result, NativeValidationNotStarted):
+                if next_offset is None:
+                    next_offset = index
+                rejected.append(dict(candidate_index=index, status='not_started', reason=str(result), native_rule_false=False))
+                continue
+            evaluated += 1
+            total = result.candidate_count
+            if result.native_is_valid is True:
+                try:
+                    candidate = self.register(result)
+                except (ValueError, KeyError, OSError) as error:
+                    from iag.stellaris.execution.native_process import write_new
+                    gap = dict(candidate_index=index, status='resolver_gap', reason=str(error),
+                        native_rule_false=False, native_is_valid=True, candidate_identity=result.candidate_identity)
+                    write_new(Path(output)/(row['request_id']+'-registration-gap.json'), gap)
+                    rejected.append(gap)
+                    continue
+                if len(candidates) < limit:
+                    candidates.append(candidate)
+                    sources.append(dict(strategy='native_domain', candidate_index=index,
+                        native_identity=result.candidate_identity, request_id=row['request_id'],
+                        semantic_projection=candidate.scope, decision_frame=result.decision_frame.model_dump(mode='json'),
+                        validation_evidence=str(Path(output)/(row['request_id']+'-completed.json'))))
+                elif next_offset is None:
+                    next_offset = index
+            else:
+                rejected.append(dict(candidate_index=index, status=result.status,
+                    native_rule_false=result.native_is_valid is False, reason=result.native_reason or result.reason))
+        if next_offset is None and total is not None and indices[-1]+1 < total:
+            next_offset = indices[-1]+1
+        result = dict(candidates=candidates, sources=sources, rejected=rejected, evaluated=evaluated,
+                      next_offset=next_offset, candidate_count=total)
+        return self._candidate_service_page(command, country_id, page, result)
+
+    def _candidate_service_page(self, command, country_id, observations, result):
+        """Adapt one native Provider frame without decomposing its correlated rows."""
+        from types import MappingProxyType
+
+        from iag.stellaris.execution.native_candidates import (
+            CandidateSnapshot, CommandRecipe, NativeCandidateService, NativeTupleDomain,
+            RecipeEvidence, RecipeField, verify_candidate_witness,
+        )
+        from iag.stellaris.execution.native_instances import witness_document
+        from iag.stellaris.execution.native_relation_graph import GraphIdentity, NativeNode, NativeRelationGraph
+
+        schema = self.store.relation_schema()
+        observed = [value for _, value in observations if not isinstance(value, Exception)]
+        if schema is None or not observed or any(value.decision_frame is None for value in observed):
+            reason = 'relation_schema_missing' if schema is None else 'native_tuple_snapshot_missing'
+            return dict(result, candidates=[], sources=[], domain_status='instantiation_gap:'+reason,
+                        domain_complete=False, service_gap=reason)
+        first = observed[0]
+        frame = first.decision_frame
+        context = self.store.context
+        # Generation identifies each request, not the batch's physical Idle frame.
+        for request, value in observations:
+            if isinstance(value, Exception):
+                continue
+            decision = value.decision_frame
+            if (value.command_name != command or value.candidate_source != 'native_domain'
+                    or decision.request_id != request['request_id']
+                    or value.candidate_index != request['candidate_index']
+                    or value.country_id not in (None, country_id)
+                    or (value.build_id, value.sdk_fingerprint, value.instance_id) !=
+                       (context.build_id, context.sdk_fingerprint, context.instance_id)
+                    or (decision.batch_id, decision.idle_sequence,
+                        decision.world_identity, decision.game_date) !=
+                       (frame.batch_id, frame.idle_sequence,
+                        context.world_identity, frame.game_date)):
+                raise ValueError('Native enumerator rows crossed their exact invocation frame')
+        prototypes = [candidate for _, candidate in self.store.contracts()
+                      if candidate.command_name == command and candidate.construction_source == 'native_domain']
+        if not prototypes:
+            return dict(result, candidates=[], sources=[], domain_status='instantiation_gap:recipe_missing',
+                        domain_complete=False, service_gap='native_provider_semantic_contract_missing')
+        prototype = prototypes[0]
+        source = 'native_producer:'+command+':'+prototype.scope
+        evidence = RecipeEvidence(source='producer_attestation', references=(source,
+            'native_domain:'+context.build_id+':'+context.sdk_fingerprint+':'+prototype.class_name))
+        roles = {'ordinary_new_building': {'colony_id':'owned', 'zone_id':'member_of'}}.get(prototype.scope, {})
+        fields = tuple(RecipeField(name=b.field, native_type=b.reference_type or None, storage_kind=b.storage_kind,
+            role='actor' if b.field == prototype.actor_field else roles.get(b.field, 'unconstrained'),
+            source='actor' if b.field == prototype.actor_field else 'native_enumerator',
+            evidence=() if b.field == prototype.actor_field else (evidence,)) for b in prototype.bindings)
+        previous = self.store.recipe(command)
+        recipe = CommandRecipe(command=command, build=schema.build, sdk=schema.sdk,
+            relation_schema_sha256=schema.sha256, version=previous.version if previous else 1,
+            fields=fields, native_tuple_source=source)
+        if previous is None or previous.sha256 != recipe.sha256:
+            if previous is not None:
+                recipe = recipe.model_copy(update={'version':previous.version+1})
+            self.store.put_recipe(recipe)
+        identity = GraphIdentity(context.world_identity, context.instance_id, frame.game_date,
+                                 frame.idle_sequence, schema.build, schema.sdk, schema.sha256)
+        actor = NativeNode('CCountry', country_id)
+        # No graph edges are fabricated for a semantic native enumerator. Its
+        # complete row is the witness; ordinary relation consumers still need D2.
+        graph = NativeRelationGraph(identity, actor, MappingProxyType({}), MappingProxyType({}), (), (actor,))
+        names = tuple(f.name for f in fields)
+        rows, by_row = [], {}
+        for candidate, provenance in zip(result['candidates'], result['sources'], strict=True):
+            if candidate.actor_country_id != country_id:
+                raise ValueError('Native tuple actor differs from the requested actor')
+            bindings = {b.field:b for b in candidate.bindings}
+            if set(bindings) != set(names):
+                raise ValueError('Native tuple fields differ from the semantic contract')
+            row = tuple(NativeNode(bindings[name].reference_type, bindings[name].value)
+                        if bindings[name].storage_kind == 'ref' else bindings[name].text_value for name in names)
+            if row not in by_row:
+                rows.append(row)
+                by_row[row] = (candidate, provenance)
+        total = result['candidate_count']
+        indices = {row['candidate_index'] for row, value in observations if not isinstance(value, Exception)}
+        complete = (type(total) is int and indices >= set(range(total))
+                    and not any(value.candidate_scan_truncated for value in observed)
+                    and result['next_offset'] is None and len(observed) == len(observations)
+                    and not any(row['status'] in {'resolver_gap', 'not_started'} for row in result['rejected']))
+        domain = NativeTupleDomain(identity, names, tuple(rows), complete, source,
+            hashlib.sha256(canonical([value.model_dump(mode='json') for value in observed]).encode()).hexdigest())
+        snapshot = CandidateSnapshot(graph, native_tuples=domain)
+        service = NativeCandidateService(self.store.recipe)
+        page = service.candidates(command, country_id, snapshot, budget=16)
+        candidates, sources = [], []
+        for candidate in page.candidates:
+            if not verify_candidate_witness(candidate, recipe, snapshot):
+                raise ValueError('Native tuple Candidate Service witness changed')
+            original, provenance = by_row[tuple(candidate.values[name] for name in names)]
+            candidates.append(original)
+            sources.append(dict(provenance, candidate_witness=witness_document(candidate),
+                template_id=recipe.template_id, template_version=recipe.version,
+                recipe_sha256=recipe.sha256, candidate_service='NativeCandidateService'))
+        return dict(result, candidates=candidates, sources=sources, domain_status=page.status,
+                    domain_complete=complete, service_gap=','.join(page.gaps))
 
     @staticmethod
     def _native_technology(identity: str) -> tuple[int, str]:

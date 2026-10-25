@@ -12,6 +12,23 @@ from phase2_capture_candidates import (
 
 
 class CaptureCandidateTests(unittest.TestCase):
+    def service_fixture(self, sdk, context, actor):
+        from iag.stellaris.execution.native_candidates import (
+            CandidateSnapshot,CommandRecipe,NativeCandidateService,RecipeEvidence,RecipeField,sdk_value_domains)
+        from iag.stellaris.execution.native_relation_graph import GraphIdentity,NativeNode,NativeRelationGraph
+        from sdk_recovery.emit_ogas import catalog_fingerprint
+        sdk['build_id'] = '1'*40
+        context['instance_id'] = 31
+        identity = GraphIdentity(context['world_identity'],31,context['game_date'],11,'1'*40,catalog_fingerprint(sdk),'a'*64)
+        recipe = CommandRecipe(command='fixture',build=identity.build,sdk=identity.sdk,relation_schema_sha256='a'*64,
+            version=1,fields=(RecipeField(name='country',native_type='CCountry',storage_kind='ref',role='actor',source='actor'),
+                RecipeField(name='setting',storage_kind='bool',role='unconstrained',source='sdk_value',
+                    evidence=(RecipeEvidence(source='producer_attestation',references=('sdk:bool',)),))))
+        root = NativeNode('CCountry',actor)
+        graph = NativeRelationGraph(identity,root,{root:'b'*64},{},(),())
+        snapshot = CandidateSnapshot(graph,sdk_value_domains(recipe,sdk['commands'][0],identity))
+        return {'candidate_service':NativeCandidateService(lambda _:recipe),'snapshot_provider':lambda name,actor:snapshot}
+
     def fixture(self, field):
         country = {
             "name": "country",
@@ -142,7 +159,8 @@ class CaptureCandidateTests(unittest.TestCase):
         sdk["sha256"] = "a" * 64
         sdk["commands"][0].update(factory=100, is_valid=200, deleting_destructor=300)
         context = {"pid": 1, "world_identity": 2, "country_id": 0, "game_date": 42}
-        rows, _, gaps = sdk_candidates(sdk, object(), context, actor_country_id=0)
+        service = self.service_fixture(sdk,context,0)
+        rows, _, gaps = sdk_candidates(sdk, object(), context, actor_country_id=0,**service)
         self.assertEqual(gaps, {})
         self.assertEqual(len(rows), 2)
         self.assertTrue(
@@ -179,17 +197,24 @@ class CaptureCandidateTests(unittest.TestCase):
         sdk["commands"][0].update(factory=100, is_valid=200, deleting_destructor=300)
         context = {"pid": 1, "world_identity": 2, "country_id": 0, "game_date": 42}
 
-        class World:
-            def references(self, kind, *, limit):
-                self.asserted = (kind, limit)
-                return (0, 0x02000007)
-
-        world = World()
-        rows, _, gaps = sdk_candidates(sdk, world, context, start=1)
-        self.assertEqual(world.asserted, ("CCountry", 64))
+        service = self.service_fixture(sdk,context,0x02000007)
+        rows, _, gaps = sdk_candidates(sdk, object(), context, start=1,actor_country_id=0x02000007,**service)
         self.assertEqual(gaps, {})
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(row["bindings"][0]["value"] == 0x02000007 for row in rows))
+        self.assertTrue(all(row['candidate_witness']['actor']['reference'] == 0x02000007 for row in rows))
+
+    def test_service_missing_or_recipe_deleted_is_not_a_product_or_empty_domain(self):
+        sdk,_ = self.fixture({'name':'setting','kind':'bool','linux_off':32,'confidence':'direct_dataflow'})
+        context = {'pid':1,'world_identity':2,'game_date':42}
+        rows,_,gaps = sdk_candidates(sdk,object(),context,actor_country_id=0)
+        self.assertFalse(rows)
+        self.assertEqual(gaps['candidate_service'],'instantiation_gap:candidate_service_missing')
+        service = self.service_fixture(sdk,context,0)
+        service['candidate_service'].recipe_for = lambda _:None
+        rows,_,gaps = sdk_candidates(sdk,object(),context,actor_country_id=0,**service)
+        self.assertFalse(rows)
+        self.assertEqual(gaps['fixture'],'instantiation_gap:recipe_missing')
 
 
 if __name__ == "__main__":

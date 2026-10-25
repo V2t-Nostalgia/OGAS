@@ -201,17 +201,20 @@ class DailyWatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);runner,events,_,plan,day=self.fixture(root,names=("a",))
             plan.update(build_id="build",sdk_fingerprint="sdk",effective_content_identity="content",actor_country_id=9)
-            def checkpoint():
-                events.append(("save",day[0]))
+            def checkpoint(**boundary):
+                events.append(("save",day[0],boundary['phase']))
                 return {"path":"current-native-save.sav","sha256":"a"*64}
             runner.checkpoint=checkpoint
             runner.run(2)
             history=read_watch_history(root/"watches/day-000001/intent-history.json","a"*64)
             self.assertEqual(history["next_tick"],1)
             self.assertEqual(history["intents"],[{"command_name":"a","intent_key":"","phase":"completed","request_ids":["request-a"]}])
-            self.assertLess(events.index(next(e for e in events if e[0]=="post")),events.index(("save",1)))
+            self.assertLess(events.index(next(e for e in events if e[0]=="post")),
+                events.index(("save",1,"after_submissions_before_step")))
             for day in (0,1):
-                self.assertLess(events.index(("save",day)),events.index(("step",day)))
+                self.assertLess(events.index(("save",day,"after_submissions_before_step")),events.index(("step",day)))
+            after = read_watch_history(root/'watches/day-000001/after-step-continuation/intent-history.json','a'*64)
+            self.assertEqual(after['next_tick'],2)
 
     def test_final_confirmed_save_has_its_own_exact_intent_history_without_another_step(self):
         with tempfile.TemporaryDirectory() as folder:

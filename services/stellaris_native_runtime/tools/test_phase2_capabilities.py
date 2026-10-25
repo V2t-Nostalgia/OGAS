@@ -70,7 +70,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
         self.assertEqual(current.target, {"field_is_human_request": True})
         self.assertEqual(next(b.value for b in current.bindings if b.field == "is_human_request"), 1)
 
-    def test_context_definition_registration_uses_exact_sdk_type_and_current_relation(self):
+    def test_registration_checks_sdk_type_but_does_not_override_native_predicate_with_relation_query(self):
         from unittest.mock import Mock
         command = {'class': 'CFixture', 'token_name': 'fixture_definition', 'factory': 100,
             'vtable': 200, 'size': 48, 'lifecycle_probe_safe': True, 'fields': [
@@ -87,15 +87,19 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
         row = {'command': 'fixture_definition', 'class': 'CFixture',
                'bindings': [b.model_dump(mode='json') for b in bindings]}
         before = len(self.store.contracts())
-        with self.assertRaisesRegex(ValueError, 'not a current member'):
-            register_candidate(self.store, {**self.sdk, 'commands': [command]}, row, world=world)
-        world.check_reference_parameters.assert_called_once()
-        world.check_reference_parameters.reset_mock()
+        candidate = register_candidate(self.store, {**self.sdk, 'commands': [command]}, row, world=world)
+        self.assertEqual(candidate.phase, CapabilityPhase.CANDIDATE_GENERATED)
+        self.assertEqual(len(self.store.contracts()), before)
+        result = validation(candidate).model_copy(update={'factory_rva':100,'vtable_rva':200,'object_size':48})
+        candidate = register_candidate(self.store, {**self.sdk, 'commands': [command]}, row, result, world=world)
+        self.assertEqual(candidate.phase, CapabilityPhase.NATIVE_VALID)
+        world.check_reference_parameters.assert_not_called()
+        self.assertEqual(len(self.store.contracts()), before+1)
         row['bindings'][2]['reference_type'] = 'CUnrelatedDefinition'
         with self.assertRaisesRegex(ValueError, 'generated SDK type'):
             register_candidate(self.store, {**self.sdk, 'commands': [command]}, row, world=world)
         world.check_reference_parameters.assert_not_called()
-        self.assertEqual(len(self.store.contracts()), before)
+        self.assertEqual(len(self.store.contracts()), before+1)
 
     def test_definition_context_is_rechecked_before_broker_native_validation(self):
         from test_phase2_state import PhaseTwoStateTests
@@ -280,7 +284,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
         self.assertEqual(self.op.calls, 0)
         world.reference_role.assert_not_called()
 
-    def test_captured_validation_bypass_cannot_register_as_normal_native_valid(self):
+    def test_unvalidated_capture_never_grants_native_valid_or_invocation_authority(self):
         from unittest.mock import Mock
         command = {'class': 'CFixture', 'token_name': 'fixture_role', 'factory': 100,
             'vtable': 200, 'size': 40, 'lifecycle_probe_safe': True, 'fields': [
@@ -292,8 +296,9 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
         world = Mock()
         world.check_reference_parameters.side_effect = ValueError('Native validation bypass')
         before = len(self.store.contracts())
-        with self.assertRaisesRegex(ValueError, 'validation bypass'):
-            register_candidate(self.store, {**self.sdk, 'commands': [command]}, row, world=world)
+        candidate = register_candidate(self.store, {**self.sdk, 'commands': [command]}, row, world=world)
+        self.assertEqual(candidate.phase, CapabilityPhase.CANDIDATE_GENERATED)
+        world.check_reference_parameters.assert_not_called()
         self.assertEqual(len(self.store.contracts()), before)
 
     def test_explicit_actor_owner_queries_do_not_extend_native_derived_actor_support(self):
@@ -508,14 +513,90 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
         from unittest.mock import Mock
         description=self.client.describe_tools()
         self.client.describe_tools=Mock(return_value=description)
-        self.world.references=lambda kind,limit:tuple(range(32))
-        first=self.provider.submission_actor_domain()
-        second=self.provider.submission_actor_domain()
+        self.world.references=Mock(side_effect=AssertionError('retired Python prefix scan'))
+        self.client.bind_native_read=Mock(return_value={'read_only':True})
+        domain=Mock(complete=True,references=tuple(range(600)))
+        domain.model_dump.return_value={'complete':True,'references':list(range(600))}
+        self.client.enumerate_native_references=Mock(return_value=domain)
+        operator=Mock()
+        operator.status.return_value={'paused':True,'pause_owned':True,'world_identity':20,'instance_id':30,'game_date':30}
+        operator.catalog.instance_id=30
+        operator.catalog.build_id=self.sdk['build_id']
+        operator.catalog.sdk_fingerprint=self.context['sdk_fingerprint']
+        first=self.provider.submission_actor_domain(operator)
+        second=self.provider.submission_actor_domain(operator)
         self.assertEqual(first,second)
+        self.assertEqual(first,(0,))  # This fixture's older transport authorizes only its controller.
+        self.assertEqual(len(domain.references),600)
         self.client.describe_tools.assert_called_once()
+        self.client.bind_native_read.assert_called_once()
+        self.assertEqual(self.client.enumerate_native_references.call_count,2)
+        self.provider._actor_binding='command_parameter'
+        self.assertEqual(len(self.provider.submission_actor_domain(operator)),600)
         self.assertFalse(self.provider.can_submit_actor(True))
         self.assertFalse(self.provider.can_submit_actor(-1))
+        domain.complete=False
+        domain.stop_reason='time_budget'
+        with self.assertRaisesRegex(ValueError,'domain_incomplete'):
+            self.provider.submission_actor_domain(operator)
 
+    def test_read_grant_survives_many_fresh_reads_but_not_identity_changes(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        self.client.bind_native_read=Mock(return_value={'read_only':True})
+        operator=SimpleNamespace(catalog=SimpleNamespace(instance_id=30,build_id=self.sdk['build_id'],
+            sdk_fingerprint=self.context['sdk_fingerprint']))
+        tokens=[]
+        for day in range(140):
+            directory=Path(self.temp.name)/('fresh-read-'+str(day))
+            directory.mkdir()
+            frame={'world_identity':20,'instance_id':30,'game_date':day}
+            tokens.append(self.provider._read_grant(42,operator,frame,directory))
+        self.assertEqual(len(set(tokens)),1)
+        self.client.bind_native_read.assert_called_once()
+        directory=Path(self.temp.name)/'new-actor'
+        directory.mkdir()
+        other=self.provider._read_grant(43,operator,frame,directory)
+        self.assertNotEqual(other,tokens[0])
+        self.assertEqual(self.client.bind_native_read.call_count,2)
+        with self.assertRaisesRegex(ValueError,'context differs'):
+            self.provider._read_grant(42,operator,dict(frame,world_identity=21),directory)
+        self.assertEqual(self.client.bind_native_read.call_count,2)
+
+    def test_research_domains_reuse_only_same_frozen_boundary_and_keep_full_native_ids(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from iag.stellaris.execution.native_relation_graph import GraphIdentity
+        from iag.stellaris.execution.tests.test_native_candidates import research_domain
+        metadata={'token_name':'research_fixture','fields':[
+            {'name':'country','kind':'ref','ref':'CCountry'},
+            {'name':'colony','kind':'ref','ref':'CColony'}]}
+        self.sdk['commands'].append(metadata)
+        identity=GraphIdentity(20,30,42,1,self.sdk['build_id'],self.context['sdk_fingerprint'],'a'*64)
+        countries=research_domain(identity,'CCountry',(0,))
+        colonies=research_domain(identity,'CColony',tuple(0x1000000+i for i in range(300)),tick=2)
+        self.client.bind_native_read=Mock(return_value={'read_only':True})
+        self.client.enumerate_native_references=Mock(side_effect=lambda **kw:
+            countries if kw['native_type']=='CCountry' else colonies)
+        self.world.reference_parameter_controls=Mock(return_value={})
+        frame={'world_identity':20,'instance_id':30,'game_date':42,'post_invocations':0,'paused':True,'pause_owned':True}
+        op=SimpleNamespace(catalog=SimpleNamespace(instance_id=30,build_id=self.sdk['build_id'],
+            sdk_fingerprint=self.context['sdk_fingerprint'],native_reference_query_types=('CCountry','CColony')),
+            status=Mock(return_value=frame))
+        cache={}
+        with patch.object(self.store,'relation_schema',return_value=SimpleNamespace(sha256='a'*64)):
+            first=self.provider.research_parameter_sources('research_fixture',0,op,frame,cache=cache)
+            second=self.provider.research_parameter_sources('research_fixture',0,op,frame,cache=cache)
+            self.assertEqual(first,second)
+            self.assertEqual(len(first[1]['CColony'].references),300)
+            self.assertEqual(first[1]['CColony'].references[-1],0x1000000+299)
+            self.assertEqual(self.client.enumerate_native_references.call_count,2)
+            changed=dict(frame,post_invocations=1)
+            op.status.return_value=changed
+            self.provider.research_parameter_sources('research_fixture',0,op,changed,cache=cache)
+            self.assertEqual(self.client.enumerate_native_references.call_count,4)
+            with self.assertRaisesRegex(ValueError,'world/date/Post boundary'):
+                self.provider.research_parameter_sources('research_fixture',0,op,frame,cache=cache)
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -548,6 +629,15 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
             def describe_tools(self):
                 return manifest()
 
+            def bind_native_read(self, **kwargs):
+                return {'read_only':True}
+
+            def enumerate_native_references(self, **kwargs):
+                from unittest.mock import Mock
+                result=Mock(complete=True,references=(0,42))
+                result.model_dump.return_value={'complete':True,'references':[0,42]}
+                return result
+
             def validate_constraint_candidate(self, **kwargs):
                 self.calls += 1
                 cap = generated_capability(
@@ -560,7 +650,9 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
                 return self.result or validation(cap).model_copy(update={'country_id':cap.actor_country_id})
 
         class Operator:
-            catalog = object()
+            from types import SimpleNamespace
+            catalog = SimpleNamespace(instance_id=30,build_id=outer.sdk['build_id'],
+                sdk_fingerprint=outer.context['sdk_fingerprint'])
             output = Path(outer.temp.name) / "operator"
             calls = 0
             fail = False

@@ -7,6 +7,7 @@
 #include <vector>
 #include <functional>
 #include <span>
+#include "iag_native_runtime/command_body_scope.h"
 
 namespace iag::native_runtime {
 class GameApi;
@@ -33,16 +34,33 @@ struct ReaderProbeResult {
 [[nodiscard]] std::string SerializedBodySha256(std::span<const unsigned char> bytes);
 struct NativeObjectBytes {
   std::size_t total_bytes = 0;
+  std::size_t effective_max_bytes = 0;
   std::vector<unsigned char> prefix;
   std::string sha256;
+  struct Selection {
+    CBinPath path;
+    std::size_t begin, end;
+    std::vector<unsigned char> bytes;
+  };
+  std::vector<Selection> selections;
+  std::vector<CBinPath> missing_paths;
+  std::size_t matched_paths = 0;
+  bool truncated = false;
+  std::uint64_t writer_elapsed_ns = 0;
+  std::uint64_t digest_elapsed_ns = 0;
+  std::uint64_t projection_elapsed_ns = 0;
 };
 // The wire budget bounds the returned prefix, not the native Writer's allocation.
 // An over-limit native result is rejected rather than hashed as a complete object.
 [[nodiscard]] NativeObjectBytes BoundNativeObjectBytes(
-    std::span<const unsigned char> bytes, std::size_t wire_budget);
+    std::span<const unsigned char> bytes, std::size_t wire_budget,
+    std::string_view mode = "hash", std::span<const CBinPath> paths = {},
+    std::size_t response_budget = 2U*1024U*1024U);
 [[nodiscard]] NativeObjectBytes WriteNativeObjectMembers(
     const GameApi& game, void* object, std::uintptr_t qualified_writer_rva,
-    std::size_t wire_budget);
+    std::size_t wire_budget, std::string_view mode = "hash", std::span<const CBinPath> paths = {},
+    const std::function<void(std::size_t)>& observe_size = {},
+    std::size_t response_budget = 2U*1024U*1024U);
 [[nodiscard]] ReaderProbeResult RunOrderedReaderProbe(
     const ReaderProbeOperations& operations, BodyProvenance provenance,
     bool check_validity, const BodyProbeTrace& trace = {});

@@ -10,6 +10,130 @@ import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_watch_shares_only_proven_frozen_inputs_and_never_reuses_native_validity(self):
+        from script_candidates.constraints import World
+        with tempfile.TemporaryDirectory() as folder:
+            capture=Path(folder)/'commands.jsonl';capture.write_text('{}\n')
+            v=Validator.__new__(Validator)
+            v.context=dict(pid=1,start_ticks=2,instance_id=3,sdk_fingerprint='sdk',world_identity=4,
+                game_date=5,command_log=str(capture))
+            v.watch_frontier=SimpleNamespace(rows={'command':{'routes':{'constraint_plan':{'available':True}}}})
+            v.provider=Mock();v.provider.world.query_metrics={};v.provider.world.discovery_window=MagicMock()
+            v.watch_revision=0;v.watch_cache={};v.watch_facts=World()
+            frame=dict(instance_id=3,world_identity=4,game_date=5,post_invocations=0,paused=True)
+            expensive_read=Mock(return_value=object());native_validate=Mock()
+            def resolve(*args):
+                v.watch_input_frame(frame)
+                if 'input' not in v.watch_cache:
+                    v.watch_cache['input']=expensive_read()
+                native_validate()
+                return {'assessment':{'status':'parameter_resolvable'},'execute':True}
+            v._resolve_watch=resolve
+            def tick():
+                return v.resolve_watch({'command_name':'command'},Path(folder),0)
+            tick();tick()
+            self.assertEqual(expensive_read.call_count,1)
+            self.assertEqual(native_validate.call_count,2)
+            frame['post_invocations']+=1
+            tick()
+            self.assertEqual(expensive_read.call_count,2)
+            capture.write_text('{}\n{}\n')
+            tick()
+            self.assertEqual(expensive_read.call_count,3)
+            frame['game_date']+=24;v.context['game_date']=frame['game_date']
+            tick()
+            self.assertEqual(expensive_read.call_count,4)
+            frame['instance_id']+=1;v.context['instance_id']=frame['instance_id']
+            tick()
+            self.assertEqual(expensive_read.call_count,5)
+            capture.unlink()
+            self.assertFalse(tick()['execute'])
+            self.assertFalse(tick()['execute'])
+            self.assertEqual(expensive_read.call_count,7)
+            self.assertEqual(native_validate.call_count,8)
+
+    def test_generic_execution_consumes_shared_pages_and_discards_snapshot_after_post(self):
+        from iag.stellaris.execution.native_instances import InstanceSourceGap
+
+        for missing in (False, True):
+            with self.subTest(recipe_missing=missing), tempfile.TemporaryDirectory() as folder:
+                v = Validator.__new__(Validator)
+                v.args = SimpleNamespace(generic_rounds=1, catalog_rounds=0)
+                v.output = Path(folder)
+                (v.output/'executions').mkdir()
+                v.sdk = {}; v.context = {'game_date':10}
+                v.store = Mock(); v.provider = Mock(); v.engine = Mock(); v.broker = Mock()
+                v.client = Mock()
+                v.metrics = MagicMock(); v.results = []; v.gaps = []
+                v.provider.native_suspended = False
+                v.provider.submission_actor_domain.return_value = (0,)
+                prototype = SimpleNamespace(command_name='command', construction_source='layout_population',
+                    tool=SimpleNamespace(action_type='native_command'))
+                v.store.contracts.return_value = [('native_valid',prototype)]
+                v.store.variant_identity.return_value = 'variant'
+                v.store.pending.return_value = ()
+                v.store.candidates.side_effect = AssertionError('Historical candidates are not current domains')
+                current = SimpleNamespace(command_name='command',candidate_id='current',
+                    phase=SimpleNamespace(value='execution_observed'))
+                v.store.get.return_value = current
+                v.provider.prepare.return_value = current
+                v.discover_generic = lambda operator, directory: directory.mkdir()
+                state = {'paused':True,'pause_owned':True,'game_date':10}
+                operator = Mock(); operator.status.return_value = state
+                snapshot = object()
+                v.provider.candidate_snapshot.return_value = snapshot
+                if missing:
+                    v.provider.candidate_snapshot.side_effect = InstanceSourceGap('instantiation_gap:recipe_missing')
+                page = {'targets':[{'object':7},{'object':8}], 'next_cursor':None,
+                    'next_offset':None,'continuation_domain':'a'*64,'domain_status':'parameter_resolvable',
+                    'variant_gaps':[]}
+                result = SimpleNamespace(run_id='one-post',model_dump=lambda **_: {'status':'execution_observed'})
+                with patch('headless_validation.PhaseTwoOperator',return_value=operator), \
+                        patch('iag.stellaris.execution.native_instances.current_variant_targets',return_value=page) as pages, \
+                        patch('headless_validation.ownership_and_snapshot',return_value={}), \
+                        patch('headless_validation.effect_already_satisfied',return_value=False), \
+                        patch('headless_validation.dispatch_via_broker',return_value=result) as dispatch:
+                    v.generic_capabilities()
+                if missing:
+                    pages.assert_not_called(); dispatch.assert_not_called()
+                    self.assertEqual(v.gaps[0]['reason'],'instantiation_gap:recipe_missing')
+                else:
+                    self.assertIs(pages.call_args.args[1],snapshot)
+                    v.provider.prepare.assert_called_once_with(action_type='native_command',country_id=0,
+                        target={'object':7},operator=operator)
+                    dispatch.assert_called_once()
+                    self.assertEqual(len(v.results),1)
+                v.store.candidates.assert_not_called()
+                v.provider.world.references.assert_not_called()
+                operator.resume.assert_called_once()
+
+    def test_native_provider_watch_page_keeps_budget_tail_and_consumes_all_completed_results(self):
+        validator=Validator.__new__(Validator)
+        validator.watch_frontier=SimpleNamespace(rows={START:{'routes':{'native_domain':{'available':True}}}})
+        validator.watch_search={};validator.args=SimpleNamespace(candidates=4,country=0)
+        validator.watch_operator=Mock();validator.domain_provider=Mock();validator.watch_runner=Mock()
+        validator.watch_operator.catalog=SimpleNamespace(semantic_validation_sources=('native_domain',))
+        validator.watch_runner.intent_allowed.side_effect=[False,True,True]
+        candidates=[SimpleNamespace(candidate_id=str(i),phase=SimpleNamespace(value='native_valid'),
+            target={'technology_id':str(i)},construction_source='native_domain',
+            model_dump=lambda **_: {'construction_source':'native_domain'}) for i in range(3)]
+        validator.domain_provider.command_candidate_page.return_value = dict(candidates=candidates,
+            sources=[{'candidate_service':'NativeCandidateService'}]*3, evaluated=3,
+            next_offset=3, candidate_count=8, domain_complete=False, domain_status='parameter_resolvable',
+            rejected=[dict(candidate_index=3,status='not_started',reason='native budget')])
+        with tempfile.TemporaryDirectory() as folder:
+            result=validator._resolve_watch({'command_name':START},Path(folder),0)
+        self.assertEqual(result['assessment']['native_is_valid_calls'],3)
+        validator.domain_provider.register.assert_not_called()
+        self.assertEqual(validator.domain_provider.command_candidate_page.call_args.kwargs['command'],START)
+        self.assertEqual(validator.domain_provider.command_candidate_page.call_args.kwargs['budget'],4)
+        self.assertEqual(validator.watch_search[START]['provider_offset'],3)
+        self.assertEqual(validator.watch_search[START]['provider_count'],8)
+        self.assertIs(result['candidate'],candidates[1])
+        self.assertTrue(result['execute'])
+        validator.watch_operator.probe_provider.assert_not_called()
+        validator.watch_operator.probe_provider_candidates.assert_not_called()
+
     def test_gap_budget_deferral_records_unknown_without_stopping_other_work(self):
         from iag.stellaris.execution.capability_gaps import ObservationBudgetExceeded
         validator = Validator.__new__(Validator)
@@ -158,18 +282,20 @@ class ScenarioTests(unittest.TestCase):
             with self.subTest(all_missing=all_missing),tempfile.TemporaryDirectory() as folder:
                 validator=Validator.__new__(Validator)
                 validator.watch_frontier=SimpleNamespace(rows={START:{"routes":{"native_domain":{"available":True}}}})
-                validator.watch_search={};validator.args=SimpleNamespace(candidates=4)
+                validator.watch_search={};validator.args=SimpleNamespace(candidates=4,country=0)
                 validator.watch_operator=Mock();validator.domain_provider=Mock();validator.watch_runner=Mock()
                 validator.watch_runner.intent_allowed.return_value=True
-                validator.watch_operator.probe_provider.side_effect=[SimpleNamespace(native_is_valid=True,
-                    candidate_identity=f"candidate-{i}",candidate_count=2,reason="valid") for i in range(2)]
                 candidate=SimpleNamespace(candidate_id="ok",phase=SimpleNamespace(value="native_valid"),
-                    target={"technology_id":"known"},construction_source="native_domain")
-                validator.domain_provider.register.side_effect=[ValueError("Missing semantic source"),
-                    ValueError("Still missing") if all_missing else candidate]
+                    target={"technology_id":"known"},construction_source="native_domain",
+                    model_dump=lambda **_: {'construction_source':'native_domain'})
+                validator.domain_provider.command_candidate_page.return_value = dict(
+                    candidates=[] if all_missing else [candidate], sources=[], evaluated=2, next_offset=None,
+                    candidate_count=2, domain_status='instantiation_gap:domain_incomplete', domain_complete=False,
+                    service_gap='semantic_source_unresolved',
+                    rejected=[dict(candidate_index=0,status='resolver_gap',reason='Missing semantic source')])
                 result=validator._resolve_watch({"command_name":START},Path(folder),0)
                 self.assertEqual(result["assessment"]["native_is_valid_calls"],2)
-                self.assertEqual((Path(folder)/START/"registration-gap-0.json").is_file(),True)
+                self.assertEqual((Path(folder)/START/"current-provider-page.json").is_file(),True)
                 if all_missing:
                     self.assertEqual(result["assessment"]["status"],"resolver_gap")
                     self.assertNotIn("candidate",result)
@@ -222,22 +348,24 @@ class ScenarioTests(unittest.TestCase):
             self.assertFalse(recoverable_watch_read_failure(RuntimeError(detail)))
     def test_unobserved_parameter_variant_does_not_hide_a_later_executable_scope(self):
         import test_headless_frontier as fixtures
-        from headless_frontier import CatalogFrontier,plan_constraints
+        from headless_frontier import CatalogFrontier
         document=fixtures.sdk(fixtures.command(fields=[fixtures.field(),fixtures.field("setting","bool",32)]))
         frontier=CatalogFrontier(document,fixtures.catalog(document))
-        world=Mock();plan=plan_constraints(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
+        world=Mock();plan=fixtures.service_plan(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
         with tempfile.TemporaryDirectory() as folder:
             v=Validator.__new__(Validator);v.context=dict(fixtures.CONTEXT);v.sdk=document;v.catalog=fixtures.catalog(document)
             v.watch_frontier=frontier;v.watch_cache={};v.watch_facts=Mock();v.knowledge=Mock();v.watch_search={};v.watch_domains={}
             v.watch_runner=Mock();v.watch_runner.intent_allowed.return_value=True
             v.args=SimpleNamespace(country=0,candidates=2);v.provider=Mock(world=world);v.provider.actor_types.return_value=()
+            v.watch_operator=Mock()
             v.provider.submission_gap.return_value=None;v.store=Mock();v.client=Mock()
             from iag.stellaris.execution.tests.test_native_capabilities import context
             v.store.context=context()
             result=v.client.validate_constraint_candidate.return_value
             result.status="native_valid";result.native_is_valid=True;result.model_dump.return_value={"native_is_valid":True}
-            candidates=[SimpleNamespace(candidate_id="unobserved",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="candidate_generated")),
-                SimpleNamespace(candidate_id="observed",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid"))]
+            v.provider.learn_candidate_recipe.return_value={'status':'recipe_recovered','version':1}
+            candidates=[SimpleNamespace(candidate_id="unobserved",command_name='alpha_command',actor_country_id=0,construction_source="layout_population",phase=SimpleNamespace(value="candidate_generated")),
+                SimpleNamespace(candidate_id="observed",command_name='alpha_command',actor_country_id=0,construction_source="layout_population",phase=SimpleNamespace(value="native_valid"))]
             with patch("headless_validation.register_candidate",side_effect=[candidates[0],candidates[1],candidates[0],candidates[1]]), \
                     patch("headless_frontier.plan_constraints",return_value=plan), \
                     patch("headless_validation.has_effect_query",side_effect=lambda c:c.candidate_id=="observed"), \
@@ -247,6 +375,8 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(ready["candidate"].candidate_id,"observed")
             self.assertTrue(ready["execute"])
             self.assertEqual(v.client.validate_constraint_candidate.call_count, 2)
+            self.assertEqual(v.provider.learn_candidate_recipe.call_count,2)
+            self.assertEqual(len(list(Path(folder).rglob('*-relation-learning.json'))),2)
     def test_completed_prerequisite_is_not_a_watch_intent_but_unknown_other_callers_still_fence(self):
         validator=Validator.__new__(Validator);validator.store=Mock()
         rows=[{"request_id":"scenario-setup-known","phase":"live_verified"},
@@ -255,6 +385,37 @@ class ScenarioTests(unittest.TestCase):
         validator.store.request_history.return_value=rows
         self.assertEqual(validator.watch_request_history(),tuple(rows[1:]))
         self.assertEqual(validator.store.request_history.return_value,rows)
+    def test_positive_recipe_learning_is_evidence_not_an_admission_gate_and_keeps_transport_faults_visible(self):
+        validator=Validator.__new__(Validator);validator.store=Mock();validator.provider=Mock()
+        candidate=SimpleNamespace(candidate_id='exact',command_name='alpha_command',phase='native_valid')
+        validation=SimpleNamespace(native_is_valid=True)
+        operator=object()
+        with tempfile.TemporaryDirectory() as folder:
+            first=Path(folder)/'first-completed.json'
+            validator.provider.learn_candidate_recipe.return_value={'status':'recipe_recovered','version':2}
+            result=validator.learn_validated_recipe(candidate,validation,operator,first)
+            self.assertEqual(result['version'],2)
+            validator.provider.learn_candidate_recipe.assert_called_once_with(candidate,validation,operator,first,cache=None)
+            validator.watch_operator=operator;validator.watch_cache={}
+            validator.learn_validated_recipe(candidate,validation,operator,Path(folder)/'watch-completed.json')
+            self.assertIs(validator.provider.learn_candidate_recipe.call_args.kwargs['cache'],validator.watch_cache)
+            validator.learn_validated_recipe(candidate,validation,object(),Path(folder)/'other-completed.json')
+            self.assertIsNone(validator.provider.learn_candidate_recipe.call_args.kwargs['cache'])
+            saved=json.loads((Path(folder)/'first-relation-learning.json').read_text())
+            self.assertEqual(saved['validation_evidence'],str(first))
+            self.assertEqual(saved['candidate_id'],'exact')
+            validator.provider.learn_candidate_recipe.side_effect=ValueError('snapshot relation incomplete')
+            gap=validator.learn_validated_recipe(candidate,validation,operator,Path(folder)/'gap-completed.json')
+            self.assertEqual(gap,{'status':'recipe_unresolved','reason':'snapshot relation incomplete'})
+            self.assertEqual(candidate.phase,'native_valid')
+            validator.provider.learn_candidate_recipe.side_effect=RuntimeError('native timeout, outcome uncertain')
+            with self.assertRaisesRegex(RuntimeError,'outcome uncertain'):
+                validator.learn_validated_recipe(candidate,validation,operator,Path(folder)/'fault-completed.json')
+            self.assertFalse((Path(folder)/'fault-relation-learning.json').exists())
+            with self.assertRaisesRegex(ValueError,'native-positive'):
+                validator.learn_validated_recipe(candidate,SimpleNamespace(native_is_valid=False),operator,first)
+            validator.store.relation_schema.return_value=None
+            self.assertEqual(validator.learn_validated_recipe(candidate,validation,operator,first)['status'],'recipe_missing')
     def test_forced_retirement_requires_exact_checkpoint_and_unchanged_owned_pid(self):
         for digest,expected in ((None,None),("wrong",None),("exact",9)):
             with self.subTest(digest=digest),tempfile.TemporaryDirectory() as folder:
@@ -314,11 +475,15 @@ class ScenarioTests(unittest.TestCase):
                 "build_id":"b","sdk_fingerprint":"s","effective_content_identity":"c","actor_country_id":0,
                 "search_cursors":{},"intents":[]}
             (checkpoint/"intent-history.json").write_text(json.dumps(history))
-            (checkpoint/"continuation-save.json").write_text(json.dumps({"path":str(save),"sha256":digest}))
+            identity = dict(pid=17,start_ticks='19',world_identity=11,instance_id=23)
+            (checkpoint/"continuation-save.json").write_text(json.dumps({"path":str(save),"sha256":digest,
+                "session_identity":identity,"logical_tick":4,"post_counter":9,"recorded_ns":12}))
             validator=Validator.__new__(Validator)
             validator.output=root;validator.args=SimpleNamespace(watch_days=10,watch_intent_history=None)
-            validator.watch_runner=SimpleNamespace(last_checkpoint=checkpoint)
-            validator.context={"world_identity":11};validator.engine=Mock();validator.watch_operator=Mock()
+            validator.watch_runner=SimpleNamespace(last_checkpoint=checkpoint,first_tick=0,total_days=4)
+            validator.context=identity;validator.engine=Mock();validator.watch_operator=Mock()
+            validator.catalog=SimpleNamespace(build_id='b',sdk_fingerprint='s')
+            validator.native_incidents={};validator.recovery_root=root/'incident-recovery'
             validator.engine.run=root/"recovered-engine"
             validator.store=Mock();validator.store.request_history.return_value=[{
                 "command_name":"op","request_id":"unconfirmed","phase":"indeterminate",
@@ -338,24 +503,40 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(record["new_context"]["world_identity"],22)
             self.assertFalse(record["step_or_post_replayed"])
 
+    def test_unconfirmed_step_cannot_trigger_old_save_reload_even_if_native_is_isolated(self):
+        from headless_validation import UncertainHeadlessStep
+        with tempfile.TemporaryDirectory() as folder:
+            validator=Validator.__new__(Validator)
+            validator.output=Path(folder)
+            validator.args=SimpleNamespace(watch_days=3,watch_intent_history=None)
+            validator.engine=Mock()
+            validator.provider=Mock(native_suspended=True)
+            validator.client=Mock(request_diagnostics=[{'classification':'in_native_call'}])
+            validator._run_playable_once=Mock(side_effect=UncertainHeadlessStep('unconfirmed Step'))
+            with self.assertRaisesRegex(UncertainHeadlessStep,'unconfirmed Step'):
+                validator.run_playable()
+            validator.engine.reload.assert_not_called()
+            self.assertFalse(recoverable_watch_read_failure(UncertainHeadlessStep('unconfirmed Step')))
+
     def test_unknown_native_watch_completion_isolated_without_another_probe(self):
         import test_headless_frontier as fixtures
-        from headless_frontier import CatalogFrontier, plan_constraints
+        from headless_frontier import CatalogFrontier
         document=fixtures.sdk()
         frontier=CatalogFrontier(document,fixtures.catalog(document))
         world=Mock()
-        plan=plan_constraints(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=1)
+        plan=fixtures.service_plan(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=1)
         with tempfile.TemporaryDirectory() as folder:
             validator=Validator.__new__(Validator)
             validator.context=dict(fixtures.CONTEXT);validator.sdk=document;validator.catalog=fixtures.catalog(document)
             validator.watch_frontier=frontier;validator.watch_cache={};validator.watch_facts=Mock();validator.knowledge=Mock()
             validator.watch_search={};validator.watch_domains={};validator.watch_runner=Mock();validator.watch_runner.intent_allowed.return_value=True
             validator.args=SimpleNamespace(country=0,candidates=2);validator.provider=Mock(world=world)
+            validator.watch_operator=Mock()
             validator.provider.actor_types.return_value=();validator.store=Mock();validator.client=Mock()
             from iag.stellaris.execution.tests.test_native_capabilities import context
             validator.store.context=context()
             validator.client.validate_constraint_candidate.side_effect=TimeoutError("reply lost")
-            candidate=SimpleNamespace(candidate_id="fresh",actor_country_id=0,construction_source="constraint_plan")
+            candidate=SimpleNamespace(candidate_id="fresh",actor_country_id=0,construction_source="layout_population")
             with patch("headless_validation.register_candidate",return_value=candidate), patch(
                     "headless_frontier.plan_constraints",return_value=plan), patch(
                     "headless_validation.has_effect_query",return_value=True), patch(
@@ -370,17 +551,18 @@ class ScenarioTests(unittest.TestCase):
 
     def test_every_complete_proofless_tuple_reaches_native_before_registration(self):
         import test_headless_frontier as fixtures
-        from headless_frontier import CatalogFrontier, plan_constraints
+        from headless_frontier import CatalogFrontier
         from iag.stellaris.execution.tests.test_native_capabilities import context
         document=fixtures.sdk(fixtures.command(fields=[fixtures.field(),fixtures.field('setting','bool',32)]))
         frontier=CatalogFrontier(document,fixtures.catalog(document))
         world=Mock()
-        plan=plan_constraints(frontier,'alpha_command',fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
+        plan=fixtures.service_plan(frontier,'alpha_command',fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
         plan['parameter_proofs']={}
         with tempfile.TemporaryDirectory() as folder:
             v=Validator.__new__(Validator);v.context=dict(fixtures.CONTEXT);v.sdk=document;v.catalog=fixtures.catalog(document)
             v.watch_frontier=frontier;v.watch_cache={};v.watch_facts=Mock();v.knowledge=Mock();v.watch_search={};v.watch_domains={}
             v.watch_runner=Mock();v.args=SimpleNamespace(country=0,candidates=2);v.provider=Mock(world=world)
+            v.watch_operator=Mock()
             v.provider.actor_types.return_value=();v.store=Mock(context=context());v.client=Mock()
             v.client.validate_constraint_candidate.return_value=fixtures.result(document,source='constraint_plan')
             with patch('headless_frontier.plan_constraints',return_value=plan), patch('headless_validation.register_candidate') as register:
@@ -394,13 +576,50 @@ class ScenarioTests(unittest.TestCase):
                 self.assertIsNone(evidence['proof'])
                 self.assertFalse(evidence['parameter_relationships_understood'])
 
+    def test_missing_recipe_watch_uses_real_service_fallback_and_native_validation(self):
+        import test_headless_frontier as fixtures
+        from headless_frontier import CatalogFrontier
+        from iag.stellaris.execution.native_relation_graph import GraphIdentity
+        from iag.stellaris.execution.tests.test_native_candidates import research_domain
+        from iag.stellaris.execution.tests.test_native_capabilities import context
+        document=fixtures.sdk(fixtures.command(fields=[fixtures.field(),fixtures.field('setting','bool',32)]))
+        frontier=CatalogFrontier(document,fixtures.catalog(document))
+        identity=GraphIdentity(fixtures.CONTEXT['world_identity'],fixtures.CONTEXT['instance_id'],
+            fixtures.CONTEXT['game_date'],1,document['build_id'],frontier.fingerprint,'a'*64)
+        countries=research_domain(identity,'CCountry',(0,))
+        with tempfile.TemporaryDirectory() as folder:
+            v=Validator.__new__(Validator)
+            v.context=dict(fixtures.CONTEXT);v.sdk=document;v.catalog=fixtures.catalog(document)
+            v.watch_frontier=frontier;v.watch_cache={};v.watch_facts=None;v.knowledge=None
+            v.watch_search={};v.watch_domains={};v.watch_runner=Mock()
+            v.args=SimpleNamespace(country=0,candidates=2);v.provider=Mock();v.watch_operator=Mock()
+            v.provider.actor_types.return_value=();v.store=Mock(context=context());v.store.recipe.return_value=None
+            v.provider.research_parameter_sources.return_value=(identity,{'CCountry':countries},{},{})
+            v.client=Mock()
+            v.client.validate_constraint_candidate.return_value=fixtures.result(document,source='constraint_plan')
+            with patch('headless_validation.register_candidate') as register:
+                outcome=v._resolve_watch({'command_name':'alpha_command'},Path(folder),0)
+            self.assertEqual(v.client.validate_constraint_candidate.call_count,2)
+            self.assertEqual(outcome['assessment']['native_is_valid_calls'],2)
+            self.assertEqual(outcome['assessment']['status'],'parameter_resolvable')
+            self.assertFalse(outcome['assessment']['domain_complete'])
+            v.provider.candidate_snapshot.assert_not_called()
+            register.assert_not_called()
+            plans=json.loads((Path(folder)/'alpha_command/current-plan.json').read_text())
+            self.assertEqual(plans['relation_status'],'relation_unknown')
+            self.assertEqual(len(plans['parameter_proofs']),2)
+            for path in Path(folder).glob('*/*-started.json'):
+                evidence=json.loads(path.read_text())
+                self.assertFalse(evidence['parameter_relationships_understood'])
+                self.assertEqual(evidence['proof']['relationships']['status'],'relation_unknown')
+
     def test_watch_tries_next_proven_tuple_when_first_valid_setting_already_present(self):
         import test_headless_frontier as fixtures
-        from headless_frontier import CatalogFrontier, plan_constraints
+        from headless_frontier import CatalogFrontier
         document=fixtures.sdk(fixtures.command(fields=[fixtures.field(),fixtures.field("setting","bool",32)]))
         frontier=CatalogFrontier(document,fixtures.catalog(document))
         world=Mock()
-        plan=plan_constraints(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
+        plan=fixtures.service_plan(frontier,"alpha_command",fixtures.SCENARIO,fixtures.CONTEXT,world=world,candidate_limit=2)
         self.assertEqual(len(plan["parameter_proofs"]),2)
         with tempfile.TemporaryDirectory() as folder:
             validator=Validator.__new__(Validator)
@@ -408,14 +627,16 @@ class ScenarioTests(unittest.TestCase):
             validator.watch_frontier=frontier;validator.watch_cache={};validator.watch_facts=Mock();validator.knowledge=Mock()
             validator.watch_search={};validator.watch_domains={};validator.watch_runner=Mock();validator.watch_runner.intent_allowed.return_value=True
             validator.args=SimpleNamespace(country=0,candidates=2);validator.provider=Mock(world=world)
+            validator.watch_operator=Mock()
             validator.provider.actor_types.return_value=();validator.provider.submission_gap.return_value=None
             validator.store=Mock();validator.client=Mock()
             from iag.stellaris.execution.tests.test_native_capabilities import context
             validator.store.context=context()
             response=validator.client.validate_constraint_candidate.return_value
             response.status="native_valid";response.native_is_valid=True;response.model_dump.return_value={"native_is_valid":True}
-            candidates=[SimpleNamespace(candidate_id="false",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid")),
-                        SimpleNamespace(candidate_id="true",actor_country_id=0,construction_source="constraint_plan",phase=SimpleNamespace(value="native_valid"))]
+            validator.provider.learn_candidate_recipe.side_effect=ValueError('current relation path not recovered')
+            candidates=[SimpleNamespace(candidate_id="false",command_name='alpha_command',actor_country_id=0,construction_source="layout_population",phase=SimpleNamespace(value="native_valid")),
+                        SimpleNamespace(candidate_id="true",command_name='alpha_command',actor_country_id=0,construction_source="layout_population",phase=SimpleNamespace(value="native_valid"))]
             with patch("headless_validation.register_candidate",side_effect=[candidates[0],candidates[0],candidates[1],candidates[1]]), patch(
                     "headless_frontier.plan_constraints",return_value=plan), patch("headless_validation.has_effect_query",return_value=True), patch(
                     "headless_validation.ownership_and_snapshot",return_value={}), patch(
@@ -587,6 +808,9 @@ class ScenarioTests(unittest.TestCase):
             validator.gap_ledger = CapabilityGapLedger(Path(folder)/'gaps.sqlite', document)
             validator.gap_versions = {'complete': False}
             validator.engine = Mock(); validator.provider = Mock()
+            validator.provider.candidate_snapshot.side_effect = ValueError('instantiation_gap:recipe_missing')
+            validator.store.recipe.return_value = None
+            validator.provider.research_parameter_sources.side_effect = ValueError('native_domain_unavailable')
             validator.provider.submission_actor_domain.return_value = (0,)
             validator.provider.world.resources.return_value = {}
             validator.args = SimpleNamespace(candidates=4)
@@ -598,7 +822,7 @@ class ScenarioTests(unittest.TestCase):
             fixture = SimpleNamespace(sha256="a" * 64, objects=[])
             with patch("headless_scenarios.inspect_fixture", return_value=fixture), patch(
                     "headless_frontier.probe_frontier_round", return_value=report):
-                validator.discover_catalog(SimpleNamespace(catalog=catalog), Path(folder))
+                validator.discover_catalog(SimpleNamespace(catalog=catalog,status=Mock()), Path(folder))
             self.assertIsNone(validator.search_history)
             self.assertIn("history_import", validator.frontier.state)
             self.assertNotIn("source_offsets", validator.discovery_state)
@@ -607,7 +831,7 @@ class ScenarioTests(unittest.TestCase):
     def test_catalog_loop_connects_existing_constraint_planner_to_native_runner(self):
         import test_headless_frontier as fixtures
         from headless_frontier import CatalogFrontier
-        document=fixtures.sdk();catalog=fixtures.catalog(document)
+        document=fixtures.sdk();document['build_id']='a'*40;catalog=fixtures.catalog(document)
         with tempfile.TemporaryDirectory() as folder:
             validator=Validator.__new__(Validator)
             validator.sdk=document;validator.catalog=catalog;validator.frontier=CatalogFrontier(document,catalog)
@@ -617,6 +841,16 @@ class ScenarioTests(unittest.TestCase):
             validator.gap_ledger = CapabilityGapLedger(Path(folder)/'gaps.sqlite', document)
             validator.gap_versions = {'complete': False}
             validator.engine=Mock();validator.provider=Mock();validator.provider.submission_actor_domain.return_value=(0,)
+            from iag.stellaris.execution.native_candidates import CandidateSnapshot, CommandRecipe, RecipeField
+            from iag.stellaris.execution.native_relation_graph import GraphIdentity, NativeNode, NativeRelationGraph
+            identity=GraphIdentity(99,8,130,1,document['build_id'],catalog.sdk_fingerprint,'f'*64)
+            actor=NativeNode('CCountry',0)
+            graph=NativeRelationGraph(identity,actor,{actor:'e'*64},{},(),())
+            recipe=CommandRecipe(command='alpha_command',build=identity.build,sdk=identity.sdk,
+                relation_schema_sha256=identity.schema_sha256,version=1,fields=(
+                    RecipeField(name='country',native_type='CCountry',storage_kind='ref',role='actor',source='actor'),))
+            validator.store.recipe.return_value=recipe
+            validator.provider.candidate_snapshot.return_value=CandidateSnapshot(graph)
             validator.provider.world.resources.return_value={}
             validator.args=SimpleNamespace(candidates=4)
             validator.context=dict(fixtures.CONTEXT)
@@ -627,10 +861,12 @@ class ScenarioTests(unittest.TestCase):
             fixture=SimpleNamespace(sha256='a'*64,objects=[])
             with patch('headless_scenarios.inspect_fixture',return_value=fixture),patch(
                     'headless_frontier.probe_frontier_round',return_value=report) as runner:
-                validator.discover_catalog(SimpleNamespace(catalog=catalog),Path(folder))
+                validator.discover_catalog(SimpleNamespace(catalog=catalog,status=Mock()),Path(folder))
             plan=runner.call_args.kwargs['constraint_plans']['alpha_command']
             self.assertTrue(plan['candidates'])
             self.assertTrue(plan['parameter_proofs'])
+            self.assertEqual(plan['candidate_snapshot']['tick'],1)
+            validator.provider.world.references.assert_not_called()
             self.assertTrue((Path(folder)/'constraint-plans.json').exists())
             validator.discover_generic.assert_called_once()
 

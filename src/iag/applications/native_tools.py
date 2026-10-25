@@ -16,8 +16,10 @@ INSPECT = _schema('inspect_native_capabilities',
     'List promoted actions assigned to this Application. A contract is not current legality; query instances next.', {})
 INSTANCES = _schema('inspect_native_instances',
     'Resolve current parameters for the authorized Country and run native IsValid. Choose a returned instance_id; never invent references. '
-    'Empty domains or rule-false results may become available later. More pages use next_offset.',
+    'Empty domains or rule-false results may become available later. More pages use next_offset and the returned continuation. '
+    'If the current domain changed, restart at offset zero.',
     {'action_type': {'type': 'string'}, 'offset': {'type': 'integer', 'minimum': 0},
+     'continuation': {'type':'string','pattern':'^[0-9a-f]{32}$'},
      'caller_values': {'type': 'object', 'description': 'Explicit text inputs only when the recovered contract requests them.'}},
     ('action_type',))
 EXECUTE = _schema('execute_native_instance',
@@ -69,7 +71,7 @@ class NativeApplicationToolbox:
                 raise ValueError('Unexpected capability-query arguments')
             result = {'capabilities': self.service.capabilities()}
         elif name == 'inspect_native_instances':
-            if set(arguments) - {'action_type', 'offset', 'caller_values'}:
+            if set(arguments) - {'action_type', 'offset', 'caller_values', 'continuation'}:
                 raise ValueError('Unexpected instance-query arguments')
             result = self.service.available_instances(**arguments)
         elif name == 'execute_native_instance':

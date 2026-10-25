@@ -11,11 +11,11 @@ from enum import Enum
 import hashlib
 import re
 from pathlib import Path
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from sdk_recovery.emit_ogas import field_layout, population_layout_complete, recovered_command_name
+from sdk_recovery.emit_ogas import field_layout, population_layout_complete
+from iag.stellaris.execution.native_sdk import caller_text_evidence
 
 
 class ParameterSource(str, Enum):
@@ -168,13 +168,12 @@ def field_contract(field, domain, command, sdk, snapshot, callers):
         else:
             source = ParameterSource.SPATIAL
             requirement = None
-    elif kind == "native_text_value" and (field.get("native_copy_parameter_evidence") or
-            field.get("name") in command.get("observed_text_input_fields", [])):
+    elif kind == "native_text_value" and caller_text_evidence(field,command,callers=callers):
         # A native text-valued by-reference input, copied into this field by the
         # real constructor. This is caller data, not a required existing object.
         source = ParameterSource.CALLER
         requirement = "caller_text_required"
-    elif kind == "string" and any("RenameDialog::DoRename(" in c.get("caller", "") for c in callers):
+    elif kind == "string" and caller_text_evidence(field,command,callers=callers):
         source = ParameterSource.CALLER
         requirement = "caller_text_required"
         evidence += [{"source": "native_edit_dialog_producer", **c} for c in callers if "RenameDialog::DoRename(" in c.get("caller", "")]

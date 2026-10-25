@@ -17,7 +17,7 @@ from iag.stellaris.execution.native_runtime import NativeCommandValidation, Nati
 
 ROOT = Path(__file__).resolve().parents[3]
 SDK = ROOT / ".runtime-evidence/coordinate-reuse-4.5.2-20261020-01/pass-02/recovered_linux_sdk.json"
-BUILD = "fixture-exact-build"
+BUILD = "a" * 40
 SCENARIO = {"fixture_sha256": "a" * 64, "actor_country_id": 0, "facts": {"colonies": [17]}}
 CONTEXT = {"pid": 17, "instance_id": 8, "world_identity": 99, "game_date": 130, "country_id": 0}
 
@@ -92,6 +92,56 @@ def generic(document, name="alpha_command", grade="native_valid", **context):
         "build_id": document["build_id"], "sdk_fingerprint": catalog_fingerprint(document),
         "country_id": 456, "world_identity": 987, "process_id": 777, **context,
     }}
+
+
+def service_fixture(frontier, context=CONTEXT, *, name='alpha_command', references=None, controls=None,
+                    incomplete=(), caller_fields=()):
+    """Synthetic Writer-edge fixture, not an adapter to the retired raw-offset resolver."""
+    from iag.stellaris.execution.native_candidates import (
+        CandidateSnapshot,CommandRecipe,NativeCandidateService,RecipeConstraint,RecipeEvidence,
+        RecipeField,RecipeHop,sdk_value_domains,
+    )
+    from iag.stellaris.execution.native_relation_graph import (
+        GraphIdentity,NativeNode,NativeRelationGraph,NativeCollection,RelationEdge,
+    )
+    identity=GraphIdentity(context['world_identity'],context['instance_id'],context['game_date'],1,
+        frontier.sdk['build_id'],frontier.fingerprint,'c'*64)
+    actor=NativeNode('CCountry',context['country_id'])
+    command=frontier.sdk['commands'][frontier.rows[name]['index']]
+    fields,members,objects,gaps=[],{},{actor:'a'*64},[]
+    proof=RecipeEvidence(source='isvalid_static',references=('test:typed-writer-fixture',))
+    for index,f in enumerate(command['fields']):
+        if f['kind']=='ref' and f['ref']=='CCountry':
+            fields.append(RecipeField(name=f['name'],storage_kind='ref',native_type='CCountry',source='actor',role='actor'))
+        elif f['kind'] in ('ref','reference_array') and f['name'] in (references or {}):
+            path=(100+index,)
+            edges=tuple(RelationEdge(actor,NativeNode(f['ref'],ref),path,i,(0,4),'a'*64,(1000,))
+                for i,ref in enumerate(references[f['name']]))
+            complete=f['name'] not in incomplete
+            members[actor,path]=NativeCollection(actor,path,f['ref'],'list',edges,complete,
+                () if complete else ('truncated',))
+            fields.append(RecipeField(name=f['name'],storage_kind=f['kind'],native_type=f['ref'],
+                source='relation',role='member_of',array_policy='singleton' if f['kind']=='reference_array' else 'none',
+                constraints=(RecipeConstraint(anchor='$actor',evidence=(proof,),hops=(
+                    RecipeHop(owner_class='CCountry',token_path=path,element_class=f['ref']),)),)))
+        elif f['kind'] in ('bool','game_date32') or f.get('scalar_candidates'):
+            fields.append(RecipeField(name=f['name'],storage_kind=f['kind'],role='unconstrained',source='sdk_value',evidence=(proof,)))
+        elif f['name'] in caller_fields and f['kind'] in ('string','native_text_value'):
+            fields.append(RecipeField(name=f['name'],storage_kind=f['kind'],role='unconstrained',source='caller',evidence=(proof,)))
+        else:
+            gaps.append('field_source_unrecovered:'+f['name']+':'+f['kind'])
+    graph=NativeRelationGraph(identity,actor,objects,members,(),())
+    recipe=CommandRecipe(command=name,build=identity.build,sdk=identity.sdk,relation_schema_sha256=identity.schema_sha256,
+        version=1,fields=tuple(fields) if not gaps else (),unresolved=tuple(gaps))
+    snapshot=CandidateSnapshot(graph,sdk_value_domains(recipe,command,identity,controls=controls))
+    return {'candidate_service':NativeCandidateService(lambda _:recipe),'candidate_snapshot':snapshot}
+
+
+def service_plan(frontier,name,scenario,context,**options):
+    fixture_keys={'references','controls','incomplete','caller_fields'}
+    fixture={key:options.pop(key) for key in tuple(options) if key in fixture_keys}
+    return plan_constraints(frontier,name,scenario,context,
+        **service_fixture(frontier,context,name=name,**fixture),**options)
 
 
 class CatalogTests(unittest.TestCase):
@@ -410,139 +460,87 @@ class BoundedStateTests(unittest.TestCase):
 
 
 class ProvenanceAndRunnerTests(unittest.TestCase):
-    def test_context_definition_domains_join_before_candidate_budget_and_bind_each_proof(self):
-        fields = [field('actor'), field('arbitrary_context', 'ref', 32, 'CColony'),
-                  field('arbitrary_key', 'definition_pointer', 40, definition_type='CJobType')]
-        document = sdk(command('unrelated_fixture', fields=fields))
-        document['definition_databases'] = [{'class': 'CJobType', 'database_rva': 111}]
-        frontier = CatalogFrontier(document, catalog(document, revision=12))
-        actor, first, second = 0x03000005, 0x02000006, 0x04000007
-        world = Mock()
-        world.country_colonies.return_value = (first, second)
-        members = {first: {'first_job': {'context_reference': first, 'member_reference': 0x06000008}},
-                   second: {'second_job': {'context_reference': second, 'member_reference': 0x07000009}}}
-        world.definition_context_candidates.side_effect = lambda typ, ref: members[ref]
-        cache = {}
-        plans = [plan_constraints(frontier, 'unrelated_fixture', SCENARIO,
-                    {**CONTEXT, 'country_id': actor}, world=world, candidate_limit=2, domain_cache=cache)
-                 for _ in range(2)]
-        for plan in plans:
-            self.assertEqual(len(plan['candidates']), 2)
-            pairs = {(c['bindings'][1]['value'], c['bindings'][2]['value']) for c in plan['candidates']}
-            self.assertEqual(pairs, {(first, 'first_job'), (second, 'second_job')})
-            self.assertEqual(set(plan['parameter_proofs']), {'0', '1'})
-            self.assertNotEqual(plan['parameter_proofs']['0']['bindings_sha256'],
-                                plan['parameter_proofs']['1']['bindings_sha256'])
-            self.assertGreater(plan['current_relation_pruned'], 0)
-        self.assertEqual(world.definition_context_candidates.call_count, 2)
-        world.definitions.assert_not_called()
-        self.assertEqual(plans[0], plans[1])
-
-    def test_broken_context_query_cannot_fall_back_to_an_independent_definition_pool(self):
-        fields = [field(), field('host', 'ref', 32, 'CColony'),
-                  field('key', 'definition_pointer', 40, definition_type='CJobType')]
-        document = sdk(command(fields=fields))
-        frontier = CatalogFrontier(document, catalog(document, revision=12))
-        world = Mock()
-        world.country_colonies.return_value = (0x02000003,)
-        world.definition_context_candidates.side_effect = ValueError('native collection changed')
-        plan = plan_constraints(frontier, 'alpha_command', SCENARIO, CONTEXT, world=world)
+    def test_context_definitions_require_a_recovered_recipe_not_independent_pools(self):
+        document=sdk(command(fields=[field(),field('host','ref',32,'CColony'),
+            field('key','definition_pointer',40,definition_type='CJobType')]))
+        frontier=CatalogFrontier(document,catalog(document,revision=12))
+        world=Mock()
+        plan=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,references={'host':(31,32)})
+        self.assertEqual(plan['domain_status'],'instantiation_gap:recipe_unresolved')
+        self.assertIn('field_source_unrecovered:key:definition_pointer',plan['blockers'])
         self.assertFalse(plan['candidates'])
-        self.assertFalse(plan['parameter_proofs'])
-        self.assertEqual(plan['query_gaps'][0]['reason'], 'native collection changed')
-        world.definitions.assert_not_called()
-        # Other definition types retain UNKNOWN relationships, not this proof.
-        document['commands'][0]['fields'][2]['definition_type'] = 'CUnrecoveredDefinition'
-        frontier = CatalogFrontier(document, catalog(document, revision=12))
-        world.definitions.return_value = {'independent': 100}
-        plan = plan_constraints(frontier, 'alpha_command', SCENARIO, CONTEXT, world=world)
-        self.assertTrue(plan['candidates'])
-        self.assertFalse(plan['parameter_proofs'])
+        self.assertFalse(world.mock_calls)
 
-    def test_recovered_object_country_domains_are_correlated_not_global_pools(self):
+    def test_missing_service_snapshot_never_falls_back_to_a_raw_object_scan(self):
+        frontier=CatalogFrontier(sdk(),catalog(sdk()))
+        world=Mock()
+        with self.assertRaisesRegex(ValueError,'current snapshot'):
+            plan_constraints(frontier,'alpha_command',SCENARIO,CONTEXT,world=world)
+        self.assertFalse(world.mock_calls)
+
+    def test_object_types_require_explicit_graph_membership_not_default_ownership(self):
         for typ in ('CLeader','CArmy','CShip','CPopFaction','CPlanet','CPopJob','CPopGroup','CStarbase'):
             with self.subTest(typ=typ):
                 document=sdk(command(fields=[field(),field('object','ref',32,typ),field('enabled','bool',36)]))
                 frontier=CatalogFrontier(document,catalog(document,revision=10))
-                actor=0x03000005
-                world=Mock();world.references.return_value=(0x01000001,0x02000002)
-                world.object_country.side_effect=lambda kind,ref:actor if ref==0x02000002 else 0
-                plan=plan_constraints(frontier,'alpha_command',SCENARIO,{**CONTEXT,'country_id':actor},world=world)
+                context={**CONTEXT,'country_id':0x03000005}
+                world=Mock()
+                plan=service_plan(frontier,'alpha_command',SCENARIO,context,world=world,references={'object':(0x02000002,)})
                 self.assertEqual(len(plan['candidates']),2)
-                self.assertTrue(plan['parameter_proofs'])
                 self.assertTrue(all(c['bindings'][1]['value']==0x02000002 for c in plan['candidates']))
-                self.assertEqual(world.object_country.call_count,2)
+                self.assertEqual(len(plan['parameter_proofs']),2)
+                self.assertFalse(world.mock_calls)
+                missing=service_plan(frontier,'alpha_command',SCENARIO,context,world=world)
+                self.assertEqual(missing['domain_status'],'instantiation_gap:recipe_unresolved')
 
-    def test_colony_domain_keeps_existing_owned_list_query_not_global_carrier_scan(self):
-        document = sdk(command(fields=[field(), field('colony', 'ref', 32, 'CColony'),
-                                       field('enabled', 'bool', 36)]))
-        frontier = CatalogFrontier(document, catalog(document, revision=10))
-        world = Mock()
-        world.country_colonies.return_value = (0x02000003,)
-        plan = plan_constraints(frontier, 'alpha_command', SCENARIO, CONTEXT, world=world)
-        self.assertEqual(len(plan['candidates']), 2)
+    def test_colony_domain_uses_writer_collection_without_a_carrier_scan(self):
+        document=sdk(command(fields=[field(),field('colony','ref',32,'CColony'),field('enabled','bool',36)]))
+        frontier=CatalogFrontier(document,catalog(document,revision=10))
+        world=Mock()
+        plan=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,references={'colony':(0x02000003,)})
+        self.assertEqual(len(plan['candidates']),2)
         self.assertTrue(plan['parameter_proofs'])
-        world.country_colonies.assert_called_once_with(CONTEXT['country_id'])
-        world.references.assert_not_called()
-        world.object_country.assert_not_called()
+        self.assertFalse(world.mock_calls)
 
-    def test_text_inputs_require_recovered_caller_semantics_not_field_name(self):
-        text=field('name','native_text_value',32,assignment_rva=144,native_size=32)
-        document=sdk(command(fields=[field(),text]))
+    def test_text_inputs_require_explicit_recipe_caller_semantics(self):
+        document=sdk(command(fields=[field(),field('name','native_text_value',32,assignment_rva=144,native_size=32)]))
         frontier=CatalogFrontier(document,catalog(document,revision=8))
-        blocked=plan_constraints(frontier,'alpha_command',SCENARIO,CONTEXT,world=Mock(),caller_text='Research')
+        blocked=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,caller_text='Research')
         self.assertFalse(blocked['candidates'])
-        document['commands'][0]['observed_text_input_fields']=['name']
-        frontier=CatalogFrontier(document,catalog(document,revision=8))
-        supplied=plan_constraints(frontier,'alpha_command',SCENARIO,CONTEXT,world=Mock(),caller_text='Research')
+        supplied=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,caller_fields=('name',),caller_text='Research')
         self.assertTrue(supplied['parameter_proofs'])
         self.assertEqual(supplied['candidates'][0]['bindings'][1]['source'],'caller_input')
         self.assertEqual(supplied['candidates'][0]['bindings'][1]['value'],'Research')
 
-    def test_owned_fleet_constraints_join_full_actor_refs_and_bind_each_proof(self):
-        document=sdk(command(fields=[field(),field("fleet","ref",32,"CFleet"),field("enabled","bool",36)]))
+    def test_graph_fleet_proofs_bind_each_tuple_without_an_admission_proof_gate(self):
+        document=sdk(command(fields=[field(),field('fleet','ref',32,'CFleet'),field('enabled','bool',36)]))
         frontier=CatalogFrontier(document,catalog(document))
-        actor=0x03000004;context={**CONTEXT,"country_id":actor}
-        scenario={**SCENARIO,"actor_country_id":actor}
-        world=Mock();world.references.return_value=(0x02000001,0x04000002)
-        world.fleet_controller.side_effect=lambda ref: actor if ref==0x04000002 else 0
-        plan=plan_constraints(frontier,"alpha_command",scenario,context,world=world)
-        self.assertEqual(len(plan["candidates"]),2)
-        self.assertEqual(plan["candidates"][0]["bindings"][1]["value"],0x04000002)
-        self.assertEqual(set(plan["parameter_proofs"]),{"0","1"})
-        self.assertNotEqual(plan["parameter_proofs"]["0"]["bindings_sha256"],
-                            plan["parameter_proofs"]["1"]["bindings_sha256"])
+        actor=0x03000004
+        scenario={**SCENARIO,'actor_country_id':actor}
+        plan=service_plan(frontier,'alpha_command',scenario,{**CONTEXT,'country_id':actor},references={'fleet':(0x04000002,)})
+        self.assertEqual(len(plan['candidates']),2)
+        self.assertNotEqual(plan['parameter_proofs']['0']['bindings_sha256'],plan['parameter_proofs']['1']['bindings_sha256'])
         from script_candidates.planner import Candidate
         from script_candidates.pipeline import native_bindings
-        from iag.stellaris.execution.native_capabilities import canonical
-        value=Candidate.model_validate_json(canonical(plan["candidates"][1]))
-        response=result(document,status="native_valid",source="constraint_plan",country_id=actor,bindings=[
-            b.model_dump(mode="json") for b in native_bindings(value)])
-        item=frontier.select(scenario,constraint_plans={"alpha_command":plan})[0]
+        value=Candidate.model_validate_json(json.dumps(plan['candidates'][1]))
+        response=result(document,status='native_valid',source='constraint_plan',country_id=actor,
+            bindings=[b.model_dump(mode='json') for b in native_bindings(value)])
+        item=frontier.select(scenario,constraint_plans={'alpha_command':plan})[0]
         item['parameter_proof']=plan['parameter_proofs']['1']
         self.assertTrue(validation_provenance(frontier.rows['alpha_command'],response,item=item)['can_register'])
         item['parameter_proof']=plan['parameter_proofs']['0']
-        provenance = validation_provenance(frontier.rows['alpha_command'],response,item=item)
-        self.assertTrue(provenance['can_register'])
-        self.assertFalse(provenance['parameter_relationships_understood'])
+        labels=validation_provenance(frontier.rows['alpha_command'],response,item=item)
+        self.assertTrue(labels['can_register'])
+        self.assertFalse(labels['parameter_relationships_understood'])
 
-    def test_owned_reference_array_domain_is_typed_cached_and_bounded(self):
-        fields=[field(),field("fleets","reference_array",32,"CFleet",assignment_rva=144,native_size=24)]
-        document=sdk(command(fields=fields))
-        payload=catalog(document,revision=8).model_dump(mode="json")
-        payload.update(constraint_codec_version=2,constraint_storage_kinds=['reference_array'])
-        frontier=CatalogFrontier(document,NativeRecoveredCommandCatalog.model_validate_json(json.dumps(payload)))
-        world=Mock();world.references.return_value=(0x01000001,0x02000002)
-        world.fleet_controller.return_value=0
-        cache={}
-        first=plan_constraints(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,domain_cache=cache)
-        second=plan_constraints(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,domain_cache=cache)
-        self.assertTrue(first['parameter_proofs'])
-        self.assertEqual(first['candidates'],second['candidates'])
-        self.assertEqual(world.references.call_count,1)
-        values=[c['bindings'][1]['value'] for c in first['candidates']]
-        self.assertIn((0x01000001,0x02000002),[tuple(v) for v in values])
-        self.assertTrue(all(len(v)<=16 for v in values))
+    def test_array_policy_preserves_members_and_never_invents_unproven_groups(self):
+        document=sdk(command(fields=[field(),field('fleets','reference_array',32,'CFleet',assignment_rva=144,native_size=24)]))
+        frontier=CatalogFrontier(document,catalog(document,revision=8))
+        world=Mock()
+        plan=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,references={'fleets':(0x01000001,0x02000002)})
+        self.assertEqual([c['bindings'][1]['value'] for c in plan['candidates']],[[0x01000001],[0x02000002]])
+        self.assertTrue(plan['parameter_proofs'])
+        self.assertFalse(world.mock_calls)
 
     def test_legacy_scenario_budget_cannot_exhaust_a_new_constraint_route(self):
         document=sdk()
@@ -553,7 +551,7 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         cursor=frontier.state['cursor']
         self.assertEqual(frontier.constraint_plan_names(changed),['alpha_command'])
         self.assertEqual(frontier.state['cursor'],cursor)
-        plan=plan_constraints(frontier,'alpha_command',changed,CONTEXT,world=Mock())
+        plan=service_plan(frontier,'alpha_command',changed,CONTEXT,world=Mock())
         self.assertEqual(frontier.select(changed,constraint_plans={'alpha_command':plan})[0]['source'],'constraint_plan')
 
     def test_scenario_budget_decays_for_new_evidence_not_date_only_or_same_tuple(self):
@@ -578,7 +576,7 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         document = sdk()
         frontier = CatalogFrontier(document, catalog(document), max_scenarios=1,
                                    scenario_window_seconds=60)
-        plan = plan_constraints(frontier, 'alpha_command', SCENARIO, CONTEXT, world=Mock())
+        plan = service_plan(frontier, 'alpha_command', SCENARIO, CONTEXT, world=Mock())
         item = frontier.select(SCENARIO, constraint_plans={'alpha_command': plan}, now=100)[0]
         frontier.record_result(item, result(document, source='constraint_plan', status='native_invalid'), now=100)
         changed = {**SCENARIO, 'facts': {'colonies': [44]}}
@@ -587,7 +585,7 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
             'legacy_bounded': {'attempts': [{'at': 155}]}}
         self.assertEqual(frontier.constraint_plan_names(changed, now=159), [])
         self.assertEqual(frontier.constraint_plan_names(changed, now=161), ['alpha_command'])
-        changed_plan = plan_constraints(frontier, 'alpha_command', changed, CONTEXT, world=Mock())
+        changed_plan = service_plan(frontier, 'alpha_command', changed, CONTEXT, world=Mock())
         selected = frontier.select(changed, constraint_plans={'alpha_command': changed_plan}, now=161)
         self.assertEqual(selected[0]['source'], 'constraint_plan')
         # Unknown old timestamps are retained conservatively, not fabricated as old.
@@ -698,136 +696,85 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         row["parameters"].append(dict(row["parameters"][0], field="target"))
         self.assertFalse(validation_provenance(row, bad)["can_register"])
 
-    def test_planner_reuses_all_recovered_reference_domains(self):
-        document = sdk(command("ship", [field(), field("ship", "ref", 32, "CShip")]))
-        frontier = CatalogFrontier(document, catalog(document))
-        world = Mock()
-        world.references.return_value = (51, 52)
-        world.object_country.return_value = CONTEXT['country_id']
-        plan = plan_constraints(frontier, "ship", SCENARIO, CONTEXT, world=world)
-        world.references.assert_called_once_with("CShip", limit=256)
-        self.assertTrue(plan['parameter_proofs'])
-        self.assertTrue(plan["candidates"])
-        self.assertEqual(plan["candidates"][0]["bindings"][1]["value"], 51)
-        item = frontier.select(SCENARIO, constraint_plans={"ship": plan})[0]
-        self.assertEqual(item["source"], "constraint_plan")
-        self.assertFalse(plan["blockers"])
+    def test_service_pages_reach_objects_beyond_the_old_256_prefix(self):
+        document=sdk(command('ship',[field(),field('ship','ref',32,'CShip')]))
+        frontier=CatalogFrontier(document,catalog(document))
+        refs=tuple(0x01000000+i for i in range(1,301))
+        options=service_fixture(frontier,name='ship',references={'ship':refs})
+        state,observed={},[]
+        while True:
+            plan=plan_constraints(frontier,'ship',SCENARIO,CONTEXT,candidate_limit=64,search_state=state,**options)
+            observed.extend(c['bindings'][1]['value'] for c in plan['candidates'])
+            if not plan['search_truncated']:
+                break
+        self.assertEqual(observed,list(refs))
 
-    def test_query_only_owner_types_supply_typed_parameters_without_new_actor_support(self):
+    def test_query_only_types_do_not_acquire_actor_authority_from_recipe_membership(self):
         from iag.stellaris.execution.native_capabilities import OBJECT_COUNTRY_TYPES
         for kind in ('CSector','CSituation','CConstructionQueue','CConstructionQueueItem'):
             with self.subTest(kind=kind):
                 self.assertNotIn(kind,OBJECT_COUNTRY_TYPES)
                 document=sdk(command(fields=[field(),field('target','ref',32,kind)]))
                 frontier=CatalogFrontier(document,catalog(document))
-                actor=0x03000004
-                world=Mock();world.references.return_value=(0x02000001,0x04000002)
-                world.object_country.side_effect=lambda typ,ref:actor if ref==0x04000002 else 0
-                context={**CONTEXT,'country_id':actor}
-                plan=plan_constraints(frontier,'alpha_command',SCENARIO,context,world=world)
-                self.assertEqual(len(plan['candidates']),1)
+                context={**CONTEXT,'country_id':0x03000004}
+                plan=service_plan(frontier,'alpha_command',SCENARIO,context,references={'target':(0x04000002,)})
                 self.assertEqual(plan['candidates'][0]['bindings'][1]['value'],0x04000002)
-                self.assertTrue(plan['parameter_proofs'])
-                self.assertEqual(plan['parameter_proofs']['0']['relationships']['evidence'][1]['country'],actor)
+                proof=plan['parameter_proofs']['0']['candidate_witness']
+                self.assertEqual(proof['actor']['reference'],context['country_id'])
+                self.assertEqual(proof['witnesses']['target']['source'],'native_relation_graph')
 
-    def test_no_scalar_guess_when_existing_planner_lacks_domain(self):
-        document = sdk(command(fields=[field(), field("amount", "i32", 32)]))
-        frontier = CatalogFrontier(document, catalog(document))
-        plan = plan_constraints(frontier, "alpha_command", SCENARIO, CONTEXT, world=Mock())
-        self.assertEqual(plan["candidates"], [])
-        self.assertIn("candidate_domain_missing:amount:i32", plan["blockers"])
+    def test_no_scalar_guess_when_service_lacks_recovered_domain(self):
+        document=sdk(command(fields=[field(),field('amount','i32',32)]))
+        frontier=CatalogFrontier(document,catalog(document))
+        plan=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT)
+        self.assertFalse(plan['candidates'])
+        self.assertIn('field_source_unrecovered:amount:i32',plan['blockers'])
 
-    def test_reference_role_domains_keep_original_actor_and_prove_each_tuple(self):
-        for kind in ('CMission', 'CResolution'):
+    def test_role_domains_require_explicit_graph_relations_not_an_owner_default(self):
+        for kind in ('CMission','CResolution'):
             with self.subTest(kind=kind):
-                document = sdk(command(fields=[field(), field('target', 'ref', 32, kind)]))
-                frontier = CatalogFrontier(document, catalog(document))
-                actor = 0x03000004
-                world = Mock()
-                world.reference_parameter_controls.return_value = {}
-                world.references.return_value = (0x01000001, 0x02000002)
-                def role(typ, ref, country):
-                    self.assertEqual((typ, country), (kind, actor))
-                    if ref == 0x01000001:
-                        raise ValueError('not eligible')
-                    return {'role': 'fixture_native_role', 'country': country, 'reference': ref}
-                world.reference_role.side_effect = role
-                context = {**CONTEXT, 'country_id': actor}
-                cache = {}
-                plan = plan_constraints(frontier, 'alpha_command', SCENARIO, context, world=world, domain_cache=cache)
-                self.assertEqual(len(plan['candidates']), 1)
-                self.assertEqual(plan['candidates'][0]['bindings'][1]['value'], 0x02000002)
-                proof = plan['parameter_proofs']['0']['relationships']['evidence'][1]
-                self.assertEqual(proof['kind'], 'current_native_participation_role')
-                self.assertEqual(proof['country'], actor)
-                self.assertEqual(proof['roles'][0]['reference'], 0x02000002)
-                self.assertEqual(world.reference_role.call_count, 2)
-                world.object_country.assert_not_called()
-                again = plan_constraints(frontier, 'alpha_command', SCENARIO, context, world=world, domain_cache=cache)
-                self.assertEqual(again['parameter_proofs'], plan['parameter_proofs'])
-                self.assertEqual(world.reference_role.call_count, 2)
+                document=sdk(command(fields=[field(),field('target','ref',32,kind)]))
+                frontier=CatalogFrontier(document,catalog(document))
+                context={**CONTEXT,'country_id':0x03000004}
+                world=Mock()
+                missing=service_plan(frontier,'alpha_command',SCENARIO,context,world=world)
+                self.assertEqual(missing['domain_status'],'instantiation_gap:recipe_unresolved')
+                present=service_plan(frontier,'alpha_command',SCENARIO,context,world=world,references={'target':(0x02000002,)})
+                self.assertEqual(present['candidates'][0]['bindings'][1]['value'],0x02000002)
+                self.assertEqual(present['parameter_proofs']['0']['candidate_witness']['actor']['reference'],context['country_id'])
+                self.assertFalse(world.mock_calls)
 
-    def test_member_domains_join_parent_context_before_spending_native_candidate_budget(self):
-        document = sdk(command(fields=[field(), field('host', 'ref', 32, 'CColony'),
-                                        field('target', 'ref', 36, 'CBuilding')]))
-        frontier = CatalogFrontier(document, catalog(document))
-        actor = 0x03000004
-        world = Mock()
-        world.reference_parameter_controls.return_value = {}
-        world.country_colonies.return_value = (31, 32)
-        world.reference_role_candidates.return_value = {
-            13: {'role': 'owned_colony_zone_building', 'country': actor, 'reference': 13, 'colony': 32},
-            14: {'role': 'owned_colony_zone_building', 'country': actor, 'reference': 14, 'colony': 31}}
-        context = {**CONTEXT, 'country_id': actor}
-        cache = {}
-        plan = plan_constraints(frontier, 'alpha_command', SCENARIO, context, world=world,
-                                candidate_limit=1, domain_cache=cache)
-        self.assertEqual(len(plan['candidates']), 1)
-        values = {b['field']: b['value'] for b in plan['candidates'][0]['bindings']}
-        self.assertEqual((values['host'], values['target']), (31, 14))
-        self.assertEqual(plan['current_relation_pruned'], 1)
+    def test_incomplete_graph_collection_cannot_be_reported_as_gameplay_empty(self):
+        document=sdk(command(fields=[field(),field('target','ref',32,'CBuilding')]))
+        frontier=CatalogFrontier(document,catalog(document))
+        plan=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,references={'target':()},incomplete=('target',))
+        self.assertFalse(plan['candidates'])
+        self.assertEqual(plan['domain_status'],'instantiation_gap:domain_incomplete')
+        self.assertFalse(plan['domain_complete'])
+        complete=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,references={'target':()})
+        self.assertEqual(complete['domain_status'],'domain_empty')
+        self.assertTrue(complete['domain_complete'])
+
+    def test_design_membership_preserves_graph_witness_without_global_pool(self):
+        document=sdk(command(fields=[field(),field('target','ref',32,'CShipDesign')]))
+        frontier=CatalogFrontier(document,catalog(document))
+        world=Mock()
+        plan=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,world=world,references={'target':(0x02000003,)})
+        self.assertEqual(plan['candidates'][0]['bindings'][1]['value'],0x02000003)
         self.assertTrue(plan['parameter_proofs']['0'])
-        self.assertEqual(plan['parameter_proofs']['0']['relationships']['evidence'][-1]['roles'][0]['colony'], 31)
-        world.reference_role_candidates.assert_called_once_with('CBuilding', actor)
-        world.references.assert_not_called()
-        again = plan_constraints(frontier, 'alpha_command', SCENARIO, context, world=world,
-                                 candidate_limit=1, domain_cache=cache)
-        self.assertEqual(again['parameter_proofs'], plan['parameter_proofs'])
-        world.reference_role_candidates.assert_called_once()
+        self.assertFalse(world.mock_calls)
 
-    def test_design_membership_domain_does_not_need_a_country_owner_field_or_global_pool(self):
-        document = sdk(command(fields=[field(), field('target', 'ref', 32, 'CShipDesign')]))
-        frontier = CatalogFrontier(document, catalog(document))
-        world = Mock()
-        world.reference_parameter_controls.return_value = {}
-        world.reference_role_candidates.return_value = {
-            0x02000003: {'role': 'country_design_collection_member', 'country': CONTEXT['country_id'],
-                         'reference': 0x02000003, 'owner_type': 0}}
-        plan = plan_constraints(frontier, 'alpha_command', SCENARIO, CONTEXT, world=world)
-        self.assertEqual(plan['candidates'][0]['bindings'][1]['value'], 0x02000003)
-        self.assertTrue(plan['parameter_proofs']['0'])
-        world.object_country.assert_not_called()
-        world.references.assert_not_called()
-
-    def test_native_role_control_constraint_precedes_external_scalar_domains(self):
-        fields = [field(), field('target', 'ref', 32, 'CResolution'),
-                  field('choice', 'i32', 36, scalar_candidates=[{'value': 0}]),
-                  field('neutral_control', 'bool', 40)]
-        document = sdk(command(fields=fields))
-        frontier = CatalogFrontier(document, catalog(document))
-        world = Mock()
-        world.references.return_value = (0x02000002,)
-        world.reference_role.return_value = {'role': 'community_member', 'country': 0}
-        world.reference_parameter_controls.return_value = {'neutral_control': {
-            'kind': 'bool', 'value': 0, 'source': 'native_validation_bypass_disabled', 'rva': 400}}
-        plan = plan_constraints(frontier, 'alpha_command', SCENARIO, CONTEXT, world=world)
+    def test_native_control_constraints_intersect_service_scalar_domains(self):
+        document=sdk(command(fields=[field(),field('target','ref',32,'CResolution'),
+            field('choice','i32',36,scalar_candidates=[{'value':0}]),field('neutral_control','bool',40)]))
+        frontier=CatalogFrontier(document,catalog(document))
+        controls={'neutral_control':{'kind':'bool','value':0,'source':'native_validation_bypass_disabled','rva':400}}
+        plan=service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,references={'target':(0x02000002,)},controls=controls)
         self.assertTrue(plan['parameter_proofs'])
         self.assertTrue(all(c['bindings'][3]['value'] is False for c in plan['candidates']))
-        proof = plan['parameter_proofs']['0']['fields']['neutral_control']['evidence'][0]
-        self.assertEqual(proof['native_control_constraint']['value'], 0)
-        world.reference_parameter_controls.return_value['neutral_control']['kind'] = 'u32'
-        with self.assertRaisesRegex(ValueError, 'storage differs'):
-            plan_constraints(frontier, 'alpha_command', SCENARIO, CONTEXT, world=world)
+        controls['neutral_control']['kind']='u32'
+        with self.assertRaisesRegex(ValueError,'differs'):
+            service_plan(frontier,'alpha_command',SCENARIO,CONTEXT,references={'target':(0x02000002,)},controls=controls)
 
     def test_runner_reuses_native_legacy_calls_and_stops_on_first_valid(self):
         document = sdk()
@@ -849,7 +796,7 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         document = sdk()
         cat = catalog(document)
         frontier = CatalogFrontier(document, cat)
-        plan = plan_constraints(frontier, "alpha_command", SCENARIO, CONTEXT, world=Mock())
+        plan = service_plan(frontier, "alpha_command", SCENARIO, CONTEXT, world=Mock())
         client = Mock()
         client.describe_recovered_commands.return_value = cat
         client.validate_constraint_candidate.return_value = result(document, status="native_valid", source="constraint_plan", count=1)
@@ -866,7 +813,7 @@ class ProvenanceAndRunnerTests(unittest.TestCase):
         document = sdk()
         cat = catalog(document)
         frontier = CatalogFrontier(document, cat)
-        plan = plan_constraints(frontier, "alpha_command", SCENARIO, CONTEXT, world=Mock())
+        plan = service_plan(frontier, "alpha_command", SCENARIO, CONTEXT, world=Mock())
         plan["invocation"]["world_identity"] = 999
         client = Mock()
         client.describe_recovered_commands.return_value = cat

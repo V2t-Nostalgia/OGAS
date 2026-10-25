@@ -26,11 +26,6 @@ from sdk_recovery.emit_ogas import (
     catalog_fingerprint, field_layout, population_layout_complete, recovered_command_name,
 )
 from script_candidates.semantic_audit import field_contract
-from phase2_state import (
-    OBJECT_COUNTRY_QUERY_TYPES, REFERENCE_ROLE_QUERY_TYPES, REFERENCE_MEMBER_QUERY_TYPES,
-    DEFINITION_CONTEXT_QUERIES,
-)
-
 SCHEMA = "iag.headless_catalog_frontier.v1"
 SEARCH_HISTORY_SCHEMA = "iag.headless_frontier_search_history.v1"
 UNSAFE_NATIVE_REASONS = frozenset({
@@ -369,7 +364,7 @@ def validation_provenance(row, result, *, item=None):
     actor = countries[0]["value"] if len(countries) == 1 else result.get("country_id")
     candidate = {"command_name":row["command_name"], "class_name":row["class_name"],
         "context":context, "actor_country_id":actor, "bindings":bindings,
-        "construction_source":"native_domain" if producer else "constraint_plan",
+        "construction_source":"native_domain" if producer else "layout_population",
         "native_identity":result.get("candidate_identity"), "candidate_index":result.get("candidate_index")}
     admission = admit_native_valid(candidate,result,{"context":context, "metadata":metadata,
         "native_identity":result.get("candidate_identity"), "complete_typed_inputs":complete,
@@ -827,328 +822,191 @@ class CatalogFrontier:
                 "submitted": False, "execution_verified": False}
 
 
-def plan_constraints(frontier, command_name, scenario, context, *, world=None, domain_provider=None,
-                     candidate_limit=4, search_limit=64, domain_limit=8, spatial=None, parameter_proof=None,
-                     caller_text=None, domain_cache=None, knowledge=None, script_world=None,
-                     search_offset=0, domain_offset=0, search_state=None):
-    """Reuse the existing planner. Native bounded probing does not depend on this.
+def plan_service_constraints(frontier, command_name, scenario, context, *, service, snapshot,
+                             candidate_limit=4, caller_text=None, search_state=None,
+                             knowledge=None, script_world=None, world=None, domain_cache=None):
+    """Adapt the single Candidate Service to the existing validation contract.
 
-    world is the existing ReadOnlyWorld. All recovered reference databases are
-    eligible, without the old four-reference-type restriction. No synthetic IDs,
-    strings or scalar defaults are introduced when a domain is unavailable.
+    No fields are enumerated here. Rules evaluate already-associated tuples;
+    their source indices keep each proof attached to its original candidate.
     """
+    from iag.stellaris.execution.native_candidates import candidate_search_position, native_candidate_bindings
+    from iag.stellaris.execution.native_instances import witness_document
+    from iag.stellaris.execution.native_relation_graph import NativeNode
     from script_candidates.constraints import World
     from script_candidates.content import Content
-    from script_candidates.planner import Binding, plan_command
+    from script_candidates.planner import Binding, evaluate_bound_candidates
+
     row = frontier.rows[command_name]
-    command = frontier.sdk["commands"][row["index"]]
-    if knowledge is not None:
-        if script_world is None or world is None:
-            raise ValueError('Online rule knowledge requires a current script-state projection')
-        paths, native_guards = knowledge.inputs(command_name)
-        content = knowledge.content
+    from iag.stellaris.execution.native_sdk import recovered_command_metadata
+    command = recovered_command_metadata(frontier.sdk,command_name)
+    actor, identity = context['country_id'], snapshot.graph.identity
+    if ((identity.world, identity.instance, identity.date, identity.sdk, identity.build) !=
+            (context['world_identity'], context['instance_id'], context['game_date'],
+             frontier.fingerprint, frontier.sdk['build_id'])):
+        raise ValueError('Candidate snapshot differs from the invocation context')
+    recipe = service.recipe_for(command_name)
+    caller = ({field.name:caller_text for field in recipe.fields if field.source == 'caller'}
+              if recipe is not None and caller_text is not None else {})
+    digest,offset,preferred = (candidate_search_position(recipe,actor,snapshot,
+        search_state if search_state is not None else {},caller_values=caller) if recipe is not None else (None,0,()))
+    cursor = None
+    if digest and offset:
+        cursor = service.continuation_cursor(command_name,actor,snapshot,
+            offset=offset,domain_sha256=digest,caller_values=caller,preferred_nodes=preferred)
+    page = service.candidates(command_name,actor,snapshot,cursor=cursor,budget=candidate_limit,
+        caller_values=caller,preferred_nodes=preferred)
+    facts = script_world if script_world is not None else World()
+    if knowledge is None:
+        paths, guards, content = {'rules':[]}, {'guards':[]}, Content()
     else:
-        paths, native_guards, content = {'rules': []}, {'guards': []}, Content()
-    fields = command.get("population_fields", command["fields"])
-    cache, query_gaps = ({} if domain_cache is None else domain_cache), []
-    scenario_key = scenario_fingerprint(scenario)
-    actor = context.get("country_id")
-    if type(actor) is not int or not 0 <= actor < 0xFFFFFFFF:
-        raise ValueError("A full invocation Country reference is required")
-    parameters = {p["field"]:p for p in row["parameters"]}
-    role_controls = world.reference_parameter_controls(command) if world is not None and any(
-        f.get("ref") in REFERENCE_ROLE_QUERY_TYPES for f in fields) else {}
+        if world is None or script_world is None:
+            raise ValueError('Online rule knowledge requires a current script-state projection')
+        paths, guards = knowledge.inputs(command_name)
+        content = knowledge.content
+    metadata = {f['name']:f for f in command.get('population_fields',command['fields'])}
+    recipe_fields = {f.name:f for f in recipe.fields} if recipe else {}
+    tuples, sources, query_gaps = [], [], []
+    cache = {} if domain_cache is None else domain_cache
+    for candidate in page.candidates:
+        native = native_candidate_bindings(candidate,recipe,snapshot,caller_values=caller)
+        bindings = []
+        for binding in native:
+            field = metadata[binding.field]
+            kind, offset, _, writable = field_layout(field,frontier.sdk['platform'])
+            if not writable or kind != binding.storage_kind:
+                raise ValueError('Candidate recipe differs from SDK population field')
+            value = candidate.values[binding.field]
+            if isinstance(value,NativeNode):
+                value = value.reference
+            elif isinstance(value,tuple):
+                value = tuple(item.reference if isinstance(item,NativeNode) else item for item in value)
+            origin = ('current_native_reference_array' if kind == 'reference_array' else
+                      'current_native_reference' if kind == 'ref' else
+                      'current_native_definition' if kind == 'definition_pointer' else
+                      'current_native_game_date' if kind == 'game_date32' else
+                      'caller_input' if recipe_fields[binding.field].source == 'caller'
+                      else 'producer_literal')
+            bindings.append(Binding(field=binding.field,offset=offset,storage_kind=kind,
+                reference_type=field.get('ref') or field.get('definition_type'),value=value,source=origin))
+            if knowledge is not None and kind in {'ref','reference_array'} and binding.reference_type in knowledge.document.get('object_projections',{}):
+                for ref in binding.reference_ids if kind == 'reference_array' else (binding.value,):
+                    key = 'service_script_facts', identity, binding.reference_type, ref
+                    if key not in cache:
+                        try:
+                            cache[key] = world.script_state(knowledge,((binding.reference_type,ref),))
+                        except (ValueError,KeyError,OSError) as error:
+                            cache[key] = None
+                            query_gaps.append({'native_type':binding.reference_type,'reference':ref,'reason':str(error)})
+                    if cache[key] is not None:
+                        current, gaps = cache[key]
+                        facts.facts.update(current.facts)
+                        facts.links.update(current.links)
+                        query_gaps.extend(gaps)
+        tuples.append(tuple(bindings))
+        sources.append({'command_name':command_name,'sdk_fingerprint':frontier.fingerprint,
+            'scenario_key':scenario_fingerprint(scenario),'bindings_sha256':bindings_fingerprint(native),
+            'fields':{f.name:{'source':candidate.witnesses[f.name].source,
+                'evidence':witness_document(candidate.provenance[f.name])} for f in recipe.fields},
+            'relationships':{'status':'proven','evidence':[witness_document(candidate)]},
+            'candidate_witness':witness_document(candidate)})
+    evaluated = evaluate_bound_candidates(command,row['index'],frontier.sdk,facts,content,
+        {'sha256':scenario.get('fixture_sha256',''),'state_fingerprint':scenario_fingerprint(scenario)},
+        paths,guards,tuples,sdk_fingerprint=frontier.fingerprint)
+    if search_state is not None:
+        search_state.update(service_domain=digest,service_offset=page.next_cursor.offset if page.next_cursor else 0)
+    return {**evaluated,'sdk_fingerprint':frontier.fingerprint,'scenario_key':scenario_fingerprint(scenario),
+        'invocation':{k:context.get(k) for k in ('pid','instance_id','world_identity','game_date','country_id')},
+        'parameter_proof':None,'parameter_proofs':{str(i):sources[source_index]
+            for i,source_index in enumerate(evaluated['source_indices'])},
+        'blockers':list(page.gaps) + ([page.status] if page.status.startswith('instantiation_gap:') else []),
+        'query_gaps':query_gaps,'domains':[], 'domain_status':page.status,
+        'domain_complete':page.exhausted and not page.gaps,'candidate_snapshot':witness_document(identity),
+        'search_truncated':not page.exhausted,'next_search_offset':page.next_cursor.offset if page.next_cursor else 0,
+        'domain_offset':0,'rule_knowledge':None if knowledge is None else {
+            'sdk_fingerprint':knowledge.document['sdk_fingerprint'],
+            'effective_content_identity':knowledge.document['effective_content_identity'],
+            'content_fingerprint':content.fingerprint,'native_rule_count':len(paths.get('rules',())),
+            'native_guard_count':len(guards.get('guards',())),
+            'unknown_triggers':evaluated['unknown_triggers'],'proven_native_pruned':evaluated['proven_native_pruned']}}
 
-    selections = {}
-    def window(values, label=None):
-        values = list(values)
-        if not values:
-            if search_state is not None and label is not None:
-                previous = search_state.setdefault("domains",{}).get(label)
-                if previous:
-                    search_state["changed"] = True
-                search_state["domains"][label] = ()
-            return []
-        if label in selections:
-            return selections[label]
-        new = []
-        if search_state is not None and label is not None:
-            domains = search_state.setdefault("domains",{})
-            previous = domains.get(label)
-            if previous is not None and tuple(values) != previous:
-                search_state["changed"] = True
-                new = [value for value in values if value not in previous]
-            domains[label] = tuple(values)
-        start = domain_offset % len(values)
-        chosen = (new+[value for value in values[start:]+values[:start] if value not in new])[:domain_limit]
-        if label is not None:
-            selections[label] = chosen
-        return chosen
 
-    def owned(typ):
-        key = ("owned", actor, typ)
-        if key not in cache:
-            if typ == "CColony":
-                values = list(world.country_colonies(actor))
-            elif typ in REFERENCE_MEMBER_QUERY_TYPES:
-                roles = world.reference_role_candidates(typ, actor)
-                values = list(roles)
-                for ref, role in roles.items():
-                    cache['role', actor, typ, ref] = role
-            elif typ in REFERENCE_ROLE_QUERY_TYPES:
-                values = []
-                for ref in world.references(typ, limit=256):
-                    try:
-                        role = world.reference_role(typ, ref, actor)
-                    except ValueError:
-                        continue
-                    cache["role", actor, typ, ref] = role
-                    values.append(ref)
-            elif typ in OBJECT_COUNTRY_QUERY_TYPES:
-                values = []
-                for ref in world.references(typ, limit=256):
-                    try:
-                        country = world.fleet_controller(ref) if typ == "CFleet" else world.object_country(typ,ref)
-                        if country == actor:
-                            values.append(ref)
-                    except ValueError:
-                        continue  # Unresolvable/null controllers are not invocation actors.
-            elif typ == "CFleetTemplate":
-                values = []
-                for ref in world.fleet_templates(actor):
-                    state = world.fleet_template_state(ref)
-                    if not state["design_entries"] and not state["marked_for_removal"]:
-                        values.append(ref)
-            else:
-                return None
-            cache[key] = tuple(values)
-        return cache[key]
+def plan_constraints(frontier, command_name, scenario, context, *, world=None,
+                     candidate_limit=4, caller_text=None, domain_cache=None,
+                     knowledge=None, script_world=None, search_state=None,
+                     candidate_service=None, candidate_snapshot=None, research_sources=None):
+    """Thin online adapter. Acquisition and Watch share the relation service."""
+    if candidate_service is None:
+        raise ValueError('Candidate Service and current snapshot are required')
+    recipe = candidate_service.recipe_for(command_name)
+    if candidate_snapshot is None and research_sources is not None and (recipe is None or recipe.unresolved):
+        return plan_research_constraints(frontier,command_name,scenario,context,service=candidate_service,
+            sources=research_sources,candidate_limit=candidate_limit,search_state=search_state,
+            knowledge=knowledge,script_world=script_world,caller_text=caller_text)
+    if candidate_snapshot is None:
+        raise ValueError('Candidate Service and current snapshot are required')
+    return plan_service_constraints(frontier,command_name,scenario,context,service=candidate_service,
+        snapshot=candidate_snapshot,candidate_limit=candidate_limit,caller_text=caller_text,
+        search_state=search_state,knowledge=knowledge,script_world=script_world,world=world,domain_cache=domain_cache)
 
-    def definition_contexts(typ):
-        query = DEFINITION_CONTEXT_QUERIES.get(typ)
-        if world is None or query is None or sum(
-                f.get('kind') == 'ref' and f.get('ref') == query['context_type'] for f in fields) != 1:
-            return None
-        result = {}
-        try:
-            parents = window(owned(query['context_type']),('owned',query['context_type']))
-        except (ValueError, KeyError, OSError) as error:
-            query_gaps.append({'native_type': typ, 'context_type': query['context_type'], 'reason': str(error)})
-            return result
-        for parent in parents:
-            key = 'context_definitions', actor, typ, parent
-            if key not in cache:
-                try:
-                    cache[key] = world.definition_context_candidates(typ, parent)
-                except (ValueError, KeyError, OSError) as error:
-                    cache[key] = {}
-                    query_gaps.append({'native_type': typ, 'context_reference': parent, 'reason': str(error)})
-            result[parent] = cache[key]
-        return result
 
-    def resolve_domain(field, kind, offset):
-        if field["name"] in role_controls:
-            control = role_controls[field["name"]]
-            if kind != control["kind"]:
-                raise ValueError("Native validation-control storage differs from SDK")
-            return [Binding(field=field["name"], offset=offset, storage_kind=kind,
-                            value=bool(control["value"]) if kind == "bool" else control["value"],
-                            source="sdk_enum")]
-        if domain_provider is not None:
-            supplied = domain_provider(field, kind, offset)
-            if supplied is not None:
-                return supplied
-        typ = field.get("ref") or field.get("definition_type")
-        if kind in {"string", "native_text_value"} and caller_text is not None:
-            if parameters[field["name"]].get("requirement") == "caller_text_required":
-                return [Binding(field=field["name"],offset=offset,storage_kind=kind,
-                                reference_type=typ,value=caller_text,source="caller_input")]
-        if world is not None and kind == "game_date32":
-            return [Binding(field=field["name"],offset=offset,storage_kind=kind,
-                            reference_type=typ,value=context["game_date"],source="current_native_game_date")]
-        if world is None or kind not in {"ref", "reference_array", "definition_pointer"}:
-            return None
-        if kind in {"ref", "reference_array"} and typ in OBJECT_COUNTRY_QUERY_TYPES | REFERENCE_ROLE_QUERY_TYPES | {"CColony", "CFleetTemplate"}:
-            try:
-                values = window(owned(typ),('owned',typ))
-            except (ValueError,KeyError,OSError) as error:
-                query_gaps.append({"field":field["name"],"native_type":typ,"reason":str(error)})
-                return []
-            if kind == "reference_array":
-                groups = []
-                for index, ref in enumerate(values):
-                    groups.append((ref,))
-                    if index+1 < len(values):
-                        groups.append(tuple(values[index:index+2]))
-                if values and tuple(values) not in groups:
-                    groups.append(tuple(values))
-                return [Binding(field=field["name"],offset=offset,storage_kind=kind,reference_type=typ,
-                                value=ids,source="current_native_reference_array") for ids in groups]
-            return [Binding(field=field["name"],offset=offset,storage_kind=kind,reference_type=typ,
-                            value=ref,source="current_native_reference") for ref in values]
-        if kind == "reference_array":
-            return []  # An independent array pool is not an ownership/selection relationship.
-        if kind == 'definition_pointer':
-            contexts = definition_contexts(typ)
-            if contexts is not None:
-                # Interleave actual context members before the planner's domain
-                # limit, then prune cross-context pairs before candidate_limit.
-                pools = [sorted(values)[:domain_limit] for values in contexts.values()]
-                values = list(dict.fromkeys(pool[index] for index in range(domain_limit)
-                    for pool in pools if index < len(pool)))[:domain_limit]
-                return [Binding(field=field['name'], offset=offset, storage_kind=kind,
-                    reference_type=typ, value=value, source='current_native_definition') for value in values]
-        key = kind, typ, actor if typ == "CCountry" else None
-        if key not in cache:
-            try:
-                if kind == "definition_pointer":
-                    cache[key] = sorted(world.definitions(typ))
-                elif typ == "CCountry" and sum(f.get("ref") == "CCountry" for f in fields) == 1:
-                    # Explicit invocation actor, never guessed from a field name.
-                    country = context.get("country_id")
-                    cache[key] = [country] if type(country) is int and 0 <= country < 0xFFFFFFFF else []
-                else:
-                    cache[key] = list(world.references(typ, limit=min(256, domain_limit+domain_offset)))
-            except (ValueError, KeyError, OSError) as error:
-                cache[key] = []
-                query_gaps.append({"field": field["name"], "native_type": typ, "reason": str(error)})
-        return [Binding(field=field["name"], offset=offset, storage_kind=kind, reference_type=typ,
-                        value=value, source="current_native_definition" if kind == "definition_pointer" else "current_native_reference")
-                for value in window(cache[key],key)]
+def plan_research_constraints(frontier, command_name, scenario, context, *, service, sources,
+                              candidate_limit, search_state=None, knowledge=None, script_world=None,
+                              caller_text=None):
+    """Prune complete service fallback tuples; absence remains an engineering gap."""
+    from script_candidates.constraints import World
+    from script_candidates.content import Content
+    from script_candidates.planner import Binding, Candidate, evaluate_bound_candidates
+    from script_candidates.pipeline import native_bindings
 
-    def domain(field, kind, offset):
-        values = resolve_domain(field, kind, offset)
-        if knowledge is None or not values or kind not in {'ref', 'reference_array'}:
-            return values
-        typ = field.get('ref')
-        if typ not in knowledge.document.get('object_projections', {}):
-            return values
-        references = tuple(dict.fromkeys(ref for binding in values
-            if binding.reference_type == typ and binding.storage_kind == kind
-            for ref in (binding.value if kind == 'reference_array' else (binding.value,))))
-        for reference in references:
-            key = 'script_facts', typ, reference
-            if key not in cache:
-                try:
-                    cache[key] = world.script_state(knowledge, ((typ,reference),))
-                except (ValueError,KeyError,OSError) as error:
-                    cache[key] = None
-                    query_gaps.append({'native_type':typ,'reference':reference,'reason':str(error)})
-            if cache[key] is not None:
-                facts, gaps = cache[key]
-                script_world.facts.update(facts.facts)
-                script_world.links.update(facts.links)
-                query_gaps.extend(gaps)
-        return values
-    def current_relation(bindings):
-        checks = []
-        children = [b for b in bindings if b.storage_kind in {'ref', 'reference_array'}
-                    and b.reference_type == 'CBuilding']
-        parents = [b for b in bindings if b.storage_kind == 'ref' and b.reference_type == 'CColony']
-        if children and len(parents) == 1:
-            refs = tuple(ref for b in children for ref in
-                         (b.value if b.storage_kind == 'reference_array' else (b.value,)))
-            if not refs:
-                return False
-            roles = [cache.get(('role', actor, 'CBuilding', ref)) for ref in refs]
-            if all(role is not None for role in roles):
-                checks.append(all(role['colony'] == parents[0].value for role in roles))
-        for binding in bindings:
-            if binding.storage_kind != 'definition_pointer':
-                continue
-            contexts = definition_contexts(binding.reference_type)
-            if contexts is None:
-                continue
-            typ = DEFINITION_CONTEXT_QUERIES[binding.reference_type]['context_type']
-            parents = [b for b in bindings if b.storage_kind == 'ref' and b.reference_type == typ]
-            if len(parents) == 1:
-                checks.append(binding.value in contexts.get(parents[0].value, {}))
-        return all(checks) if checks else None
-
-    plan = plan_command(command, row["index"], frontier.sdk, script_world if script_world is not None else World(), content,
-                        {"sha256": scenario.get("fixture_sha256", ""), "state_fingerprint": scenario_key},
-                        paths, native_guards, candidate_limit=candidate_limit,
-                        search_limit=search_limit, domain_limit=domain_limit, sdk_fingerprint=frontier.fingerprint,
-                        domain_provider=domain, spatial=spatial, binding_guard=current_relation,
-                        search_offset=search_offset,search_state=search_state,
-                        prefer_current_domain_order=search_state is not None)
+    identity,domains,controls,scoped = sources()
+    if ((identity.world,identity.instance,identity.date,identity.build,identity.sdk) !=
+            (context['world_identity'],context['instance_id'],context['game_date'],
+             frontier.sdk['build_id'],frontier.fingerprint)):
+        raise ValueError('Research sources differ from the current invocation')
+    row = frontier.rows[command_name]
+    from iag.stellaris.execution.native_sdk import caller_text_evidence, recovered_command_metadata
+    command = recovered_command_metadata(frontier.sdk,command_name)
+    fields = command.get('population_fields',command['fields'])
+    actor = scenario.get('actor_country_id',context['country_id'])
+    caller = {field['name']:caller_text for field in fields
+              if caller_text is not None and caller_text_evidence(field,command)}
+    page = service.research_candidates(command,actor,identity,domains,
+        templated_exhausted=True,budget=candidate_limit,search_state=search_state,controls=controls,
+        caller_values=caller,scoped_domains=scoped)
+    tuples = []
+    for values in page['tuples']:
+        bindings = []
+        for field in fields:
+            kind,offset,_,writable = field_layout(field,frontier.sdk['platform'])
+            if not writable or kind != field['kind']:
+                raise ValueError('Research field differs from the recovered SDK codec')
+            bindings.append(Binding(field=field['name'],offset=offset,storage_kind=kind,
+                reference_type=field.get('ref') or field.get('definition_type'),value=values[field['name']],
+                source=page['sources'][field['name']]['source']))
+        tuples.append(tuple(bindings))
+    paths,guards = knowledge.inputs(command_name) if knowledge is not None else ({'rules':[]},{'guards':[]})
+    content = knowledge.content if knowledge is not None else Content()
+    evaluated = evaluate_bound_candidates(command,row['index'],frontier.sdk,
+        script_world if script_world is not None else World(),content,
+        {'sha256':scenario.get('fixture_sha256',''),'state_fingerprint':scenario_fingerprint(scenario)},
+        paths,guards,tuples,sdk_fingerprint=frontier.fingerprint)
     proofs = {}
-    if world is not None and parameter_proof is None:
-        from script_candidates.planner import Candidate
-        from script_candidates.pipeline import native_bindings
-        for index, value in enumerate(plan["candidates"]):
-            candidate = Candidate.model_validate_json(json.dumps(value))
-            sources, relations, understood = {}, [], True
-            for binding in candidate.bindings:
-                p = parameters[binding.field]
-                evidence = {"storage_kind":binding.storage_kind,"native_type":binding.reference_type}
-                if binding.storage_kind in {"ref", "reference_array"}:
-                    refs = binding.value if binding.storage_kind == "reference_array" else (binding.value,)
-                    typ = binding.reference_type
-                    if typ == "CCountry" and len([f for f in fields if f.get("ref") == "CCountry"]) == 1:
-                        understood &= refs == (actor,)
-                        relations.append({"field":binding.field,"kind":"invocation_country","reference":actor})
-                    elif typ in OBJECT_COUNTRY_QUERY_TYPES | {"CColony", "CFleetTemplate"}:
-                        members = owned(typ)
-                        understood &= all(ref in members for ref in refs)
-                        relations.append({"field":binding.field,"kind":"current_native_ownership",
-                                          "native_type":typ,"country":actor,"references":list(refs),
-                                          "query":"CFleet::GetControllerRef" if typ == "CFleet" else
-                                                  "exact_native_object_country_query" if typ in OBJECT_COUNTRY_QUERY_TYPES else "owned_native_ref_list"})
-                    elif typ in REFERENCE_ROLE_QUERY_TYPES:
-                        members = owned(typ)
-                        understood &= all(ref in members for ref in refs)
-                        relations.append({"field": binding.field, "kind": "current_native_participation_role",
-                            "native_type": typ, "country": actor, "references": list(refs),
-                            "roles": [cache["role", actor, typ, ref] for ref in refs],
-                            "query": "exact_native_reference_role_query"})
-                    else:
-                        understood = False
-                elif binding.storage_kind == 'definition_pointer':
-                    contexts = definition_contexts(binding.reference_type)
-                    query = DEFINITION_CONTEXT_QUERIES.get(binding.reference_type, {})
-                    parents = [b for b in candidate.bindings if b.storage_kind == 'ref'
-                               and b.reference_type == query.get('context_type')]
-                    relation = (contexts.get(parents[0].value, {}).get(binding.value)
-                                if contexts is not None and len(parents) == 1 else None)
-                    if relation is None:
-                        understood = False
-                    else:
-                        relations.append({'field': binding.field, **relation})
-                        evidence['domain'] = 'current_native_member_definition'
-                elif binding.storage_kind == "bool" or p.get("scalar_candidates"):
-                    evidence["domain"] = "intrinsic_bool" if binding.storage_kind == "bool" else "recovered_sdk_enum"
-                    if binding.field in role_controls:
-                        evidence["native_control_constraint"] = role_controls[binding.field]
-                elif binding.storage_kind == "game_date32" and binding.value == context["game_date"]:
-                    evidence["domain"] = "current_native_game_date"
-                elif binding.source == "caller_input" and p.get("requirement") == "caller_text_required":
-                    evidence["domain"] = "explicit_research_caller_input"
-                else:
-                    understood = False
-                sources[binding.field] = {"source":binding.source,"evidence":[evidence]}
-            if understood and relations:
-                proofs[str(index)] = {"command_name":command_name,"sdk_fingerprint":frontier.fingerprint,
-                    "scenario_key":scenario_key,"bindings_sha256":bindings_fingerprint(native_bindings(candidate)),
-                    "fields":sources,"relationships":{"status":"proven","evidence":relations}}
-    return {"sdk_fingerprint": frontier.fingerprint, "scenario_key": scenario_key,
-            "invocation": {k: context.get(k) for k in ("pid", "instance_id", "world_identity", "game_date", "country_id")},
-            "candidates": plan["candidates"], "blockers": plan["blockers"], "parameter_proof": parameter_proof,
-            "parameter_proofs":proofs,
-            "domains": plan["domains"], "query_gaps": query_gaps,
-            "rule_knowledge": None if knowledge is None else {
-                'sdk_fingerprint':knowledge.document['sdk_fingerprint'],
-                'effective_content_identity':knowledge.document['effective_content_identity'],
-                'content_fingerprint':content.fingerprint,
-                'current_fact_objects':len(script_world.facts),
-                'current_fact_fields':sum(len(values) for values in script_world.facts.values()),
-                'native_rule_count':len(paths.get('rules', ())),
-                'native_guard_count':len(native_guards.get('guards', ())),
-                'unknown_triggers':plan['unknown_triggers'],
-                'proven_native_pruned':plan['proven_native_pruned']},
-            "current_relation_pruned": plan["current_relation_pruned"],
-            "search_truncated": plan["search_truncated"],
-            "next_search_offset":plan["next_search_offset"], "domain_offset":domain_offset}
+    for index,value in enumerate(evaluated['candidates']):
+        bindings = native_bindings(Candidate.model_validate_json(json.dumps(value)))
+        proofs[str(index)] = {'command_name':command_name,'sdk_fingerprint':frontier.fingerprint,
+            'scenario_key':scenario_fingerprint(scenario),'bindings_sha256':bindings_fingerprint(bindings),
+            'fields':page['sources'],'relationships':{'status':'relation_unknown','evidence':[]},
+            'native_revalidation_required':True}
+    return {**evaluated,'sdk_fingerprint':frontier.fingerprint,'scenario_key':scenario_fingerprint(scenario),
+        'invocation':{**{k:context.get(k) for k in ('pid','instance_id','world_identity','game_date','country_id')},
+            'actor_country_id':actor},
+        'parameter_proof':None,'parameter_proofs':proofs,'blockers':list(page['gaps']),
+        'query_gaps':[],'domains':page['sources'],'domain_status':page['domain_status'],'domain_complete':False,
+        'relation_status':'relation_unknown','search_truncated':page['search_truncated'],
+        'next_search_offset':page['next_search_offset'],'domain_offset':0,
+        'templated_route_exhausted':True,'recipe_gap':'recipe_missing' if service.recipe_for(command_name) is None
+            else 'recipe_unresolved'}
 
 
 def probe_frontier_round(frontier, client, context, scenario, *, command_limit=8,

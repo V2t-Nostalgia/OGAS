@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <optional>
@@ -60,10 +61,13 @@ struct CommandMemberScope {
   std::size_t member_begin=0,member_end=0,header_begin=0,header_end=0;
   std::vector<unsigned char> canonical;
 };
-inline std::optional<CommandMemberScope> CanonicalCommandMembers(std::span<const unsigned char> body) {
-  if(body.size()<2U || body.size()>8192U) return std::nullopt;
-  struct Token {std::uint16_t code;std::size_t begin,end;};
-  std::vector<Token> tokens;
+struct CBinToken {std::uint16_t code;std::size_t begin,end;};
+inline std::optional<std::vector<CBinToken>> LexCBinMembers(
+    std::span<const unsigned char> body, std::size_t byte_budget = 8192U,
+    std::size_t token_budget = 4096U) {
+  if(body.size()<2U || body.size()>byte_budget) return std::nullopt;
+  std::vector<CBinToken> tokens;
+  tokens.reserve(std::min(body.size()/4U, token_budget));
   const auto word=[&](std::size_t at){return static_cast<std::uint16_t>(body[at]|(body[at+1U]<<8U));};
   for(std::size_t at=0;at<body.size();) {
     const auto begin=at;
@@ -81,8 +85,62 @@ inline std::optional<CommandMemberScope> CanonicalCommandMembers(std::span<const
     }
     if(at>body.size()) return std::nullopt;
     tokens.push_back({code,begin,at});
-    if(tokens.size()>4096U) return std::nullopt;
+    if(tokens.size()>token_budget) return std::nullopt;
   }
+  return tokens;
+}
+
+using CBinPath = std::vector<std::uint16_t>;
+struct CBinPathRange { CBinPath path; std::size_t begin, end; };
+inline std::optional<std::vector<CBinPathRange>> SelectCBinPaths(
+    std::span<const unsigned char> body, std::span<const CBinPath> paths) {
+  const auto lexed = LexCBinMembers(body, 16U*1024U*1024U, 2U*1024U*1024U);
+  if (!lexed) return std::nullopt;
+  const auto& tokens = *lexed;
+  std::vector<CBinPathRange> selected;
+  CBinPath path;
+  path.reserve(64U);
+  std::size_t index = 0;
+  const auto walk = [&](auto&& self, unsigned depth, bool scoped) -> bool {
+    if (depth > 64U) return false;
+    while (index < tokens.size()) {
+      if (tokens[index].code == 4U) {
+        if (!scoped) return false;
+        ++index;
+        return true;
+      }
+      const auto begin = index;
+      const bool assignment = index+1U < tokens.size() && tokens[index+1U].code == 1U;
+      const bool label = assignment && tokens[index].end-tokens[index].begin == 2U && tokens[index].code > 4U;
+      if (assignment) {
+        // Dynamic scalar keys do not become fabricated numeric token paths.
+        if (tokens[index].code <= 4U) return false;
+        if (label) path.push_back(tokens[index].code);
+        index += 2U;
+        if (index == tokens.size()) return false;
+      }
+      if (tokens[index].code == 3U) {
+        ++index;
+        if (!self(self, depth+1U, true)) return false;
+      } else {
+        if (tokens[index].code == 1U || tokens[index].code == 4U) return false;
+        ++index;
+      }
+      if (label && std::find(paths.begin(), paths.end(), path) != paths.end())
+        selected.push_back({path, tokens[begin].begin, tokens[index-1U].end});
+      if (label) path.pop_back();
+    }
+    return !scoped;
+  };
+  if (!walk(walk, 0U, false)) return std::nullopt;
+  std::sort(selected.begin(), selected.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+  return selected;
+}
+
+inline std::optional<CommandMemberScope> CanonicalCommandMembers(std::span<const unsigned char> body) {
+  const auto lexed = LexCBinMembers(body);
+  if (!lexed) return std::nullopt;
+  const auto& tokens = *lexed;
   if(tokens.size()<11U || tokens[1].code!=1U || tokens[2].code!=3U) return std::nullopt;
   CommandMemberScope result;
   std::size_t index=3U;

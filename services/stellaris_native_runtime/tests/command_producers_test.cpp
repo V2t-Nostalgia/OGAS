@@ -16,6 +16,7 @@
 #include "iag_native_runtime/serialization_probe.h"
 #include "iag_native_runtime/affordance_probe.h"
 #include "iag_native_runtime/native_object_query.h"
+#include "iag_native_runtime/native_object_profiles_4_5_2.h"
 
 namespace {
 using namespace iag::native_runtime;
@@ -78,11 +79,19 @@ const void* g_scoped_country = nullptr;
 const void* g_scoped_object = nullptr;
 std::uint32_t g_scoped_id = 0;
 int g_scoped_lookups = 0;
-bool g_scoped_mismatch = false, g_scoped_mutate = false;
+bool g_scoped_mismatch = false, g_scoped_mutate = false, g_scoped_all_members = false;
 
 const void* ScopedLookup(const void* country, std::uint32_t id) {
   ++g_scoped_lookups;
   if (g_scoped_mutate) Put(g_country.data(), 0x10cU, std::int32_t{0});
+  if (g_scoped_all_members && !g_scoped_mismatch && country == g_scoped_country) {
+    const void* const* members = *reinterpret_cast<const void* const* const*>(g_country.data()+0x100U);
+    const auto count = *reinterpret_cast<const std::int32_t*>(g_country.data()+0x10cU);
+    for (std::int32_t i=0; i<count; ++i) {
+      if (members[i] && *reinterpret_cast<const std::uint32_t*>(static_cast<const unsigned char*>(members[i])+0x10U)==id)
+        return members[i];
+    }
+  }
   return !g_scoped_mismatch && country == g_scoped_country && id == g_scoped_id ? g_scoped_object : nullptr;
 }
 
@@ -254,11 +263,68 @@ int main(int argc, char** argv) {
   }
   bool ok = true;
   {
+    BuildProfile profile{};
+    profile.platform_id = "linux-x86_64";
+    profile.build_id = object_profiles::kBuild.data();
+    std::array<unsigned char, 64> image{};
+    std::vector<std::array<unsigned char, 32>> objects(600U);
+    std::vector<Entry> entries(600U);
+    for (std::uint32_t i = 0; i < objects.size(); ++i) {
+      Put(objects[i].data(), 16U, 0x04000000U + i);
+      entries[i] = {0U, objects[i].data()};
+    }
+    entries[0].object = nullptr;
+    ObjectDb database{{}, entries.data(), static_cast<std::uint32_t>(entries.size())};
+    Put(image.data(), 8U, &database);
+    const RecoveredObjectDatabase definitions[] = {{"CCountry", 8U, 24U, 16U},
+        {"CReferenceOnlyFixture", 8U, 24U, 16U}};
+    RecoveredSdk sdk{};
+    sdk.build_id = object_profiles::kBuild;
+    sdk.binary_sha256 = object_profiles::kBinary;
+    sdk.metadata_fingerprint = object_profiles::kSdk;
+    sdk.object_databases = definitions;
+    GameApi game(reinterpret_cast<std::uintptr_t>(image.data()), profile);
+    NativeObjectQuery query{"CCountry", 0U, "enumerate", "-", 0U};
+    query.time_budget_us = kNativeObjectFrozenTimeBudgetUs;
+    auto result = InspectNativeObject(game, sdk, query);
+    ok &= Expect(result.outcome == "confirmed" && result.payload.find("\"scanned_slots\":600") != std::string::npos &&
+        result.payload.find("\"complete\":true") != std::string::npos &&
+        result.payload.find(std::to_string(0x04000000U + 599U)) != std::string::npos,
+        "native reference scan lost objects after the old global prefix");
+    query.native_type = "CReferenceOnlyFixture";
+    result = InspectNativeObject(game, sdk, query);
+    ok &= Expect(result.outcome == "confirmed" && result.payload.find("\"complete\":true") != std::string::npos,
+        "typed reference enumeration incorrectly requires a recovered Writer");
+    query.native_type = "CNoRecoveredDatabase";
+    ok &= Expect(InspectNativeObject(game, sdk, query).detail == "native_object_database_missing",
+        "reference enumeration accepted an unbound database");
+    query.native_type = "CCountry";
+    const auto manifest = DescribeRecoveredCommands(sdk, 1U, 2U, &game);
+    ok &= Expect(manifest.find("\"native_reference_query_types\":[\"CCountry\",\"CReferenceOnlyFixture\"]") != std::string::npos,
+        "manifest omitted independent reference enumeration support");
+    query.response_budget = 4096U;
+    result = InspectNativeObject(game, sdk, query);
+    ok &= Expect(result.outcome == "confirmed" && result.payload.find("\"complete\":false") != std::string::npos &&
+        result.payload.find("\"stop_reason\":\"response_budget\"") != std::string::npos,
+        "bounded reference scan claimed complete emptiness");
+    query.response_budget = kNativeObjectResponseBudget;
+    Put(objects[599].data(), 16U, 0x04000002U);
+    ok &= Expect(InspectNativeObject(game, sdk, query).detail == "native_reference_database_generation_mismatch",
+        "native reference scan accepted an invalid full generation reference");
+    query.reference = 1U;
+    ok &= Expect(!ValidNativeObjectQuery(query), "enumerator accepted an object address/index selector");
+  }
+  {
     ok &= Expect(ValidNativeObjectQuery({"CFleet", 0x04000001U, "serialize", "-", 8192U}),
                  "generation-bearing native object query rejected");
     ok &= Expect(ValidNativeObjectQuery({"CFleet", 0U, "accessor", "owner_ref", 0U}), "qualified getter rejected");
+    for (const auto type : NativeObjectQueryTypes())
+      ok &= Expect(ValidNativeObjectQuery({std::string(type), 0x02000001U, "serialize", "-", 524288U}),
+                   "compiled Writer profile and query parser disagree");
+    ok &= Expect(!ValidNativeObjectQuery({"CSlaveMarketManager", 0U, "serialize", "-", 8192U}),
+                 "global manager without a typed reference resolver was invented");
     for (const auto& invalid : std::vector<NativeObjectQuery>{
-        {"CFleet", UINT32_MAX, "resolve", "-", 0U}, {"CFleet", 1U, "serialize", "-", 24577U},
+        {"CFleet", UINT32_MAX, "resolve", "-", 0U}, {"CFleet", 1U, "serialize", "-", 524289U},
         {"CFleet", 1U, "accessor", "0x2916560", 0U}, {"CFleet", 1U, "execute", "-", 0U},
         {"CColony", 1U, "accessor", "owner_ref", 0U}, {"Unknown", 1U, "resolve", "-", 0U}})
       ok &= Expect(!ValidNativeObjectQuery(invalid), "unqualified object query accepted");
@@ -275,8 +341,85 @@ int main(int argc, char** argv) {
     ok &= Expect(batch && batch->size() == 3U && (*batch)[0].reference == 67108865U,
                  "bounded batch lost type or generation");
     for (const auto selectors : {"", "CFleet:1,CFleet:1", "CFleet:4294967296", "CFleet:-1",
-        "CFleet:1,", "CFleet:1junk", "CFleet:0x1", "Unqualified:1", "CFleet:1,CPlanet:2,CCountry:0,CColony:3"})
+        "CFleet:1,", "CFleet:1junk", "CFleet:0x1", "Unqualified:1"})
       ok &= Expect(!ParseNativeObjectBatch(selectors, 8192U), "malformed or over-budget query batch accepted");
+    ok &= Expect(ParseNativeObjectBatch("CFleet:1,CPlanet:2,CCountry:0,CColony:3",524288U).has_value(),
+                 "wire parser imposed the retired 24 KiB combined bound");
+    const auto paths=ParseNativeObjectPaths("100/101+102");
+    ok &= Expect(paths && paths->size()==2U && paths->at(0)==CBinPath{100U,101U}, "token path parse lost nesting");
+    for (const auto invalid : {"", "100/", "+100", "100+", "100/1", "100+100", "65536", "-1", "100//101"})
+      ok &= Expect(!ParseNativeObjectPaths(invalid), "invalid token path accepted");
+    ok &= Expect(ParseNativeObjectBatch("CFleet:1~100/101+102,CCountry:0~100",4096U,"paths").has_value(),
+                 "per-object path selectors rejected");
+    ok &= Expect(!ParseNativeObjectBatch("CFleet:1",4096U,"paths"), "paths without a selector accepted");
+    const auto compact = ParseNativeObjectBatch("v2;CFleet~100/101+102:67108865+83886082;CCountry~100:0;CFleet~102:3",4096U,"paths");
+    ok &= Expect(compact && compact->size()==4U && compact->at(1).reference==83886082U &&
+        compact->at(1).paths==*paths && compact->at(2).native_type=="CCountry" &&
+        compact->at(3).paths==std::vector<CBinPath>{{102U}}, "grouped selectors lost order, generation or per-run paths");
+    for (const auto invalid : {"v2;", "v2;CFleet:1;", "v2;CFleet:1+", "v2;CFleet:+1",
+        "v2;CFleet:1++2", "v2;CFleet:4294967295", "v2;CFleet:4294967296", "v2;CFleet:1;CFleet:1",
+        "v2;CFleet:1+1", "v2;CFleet:-1", "v2;CFleet~100:1", "v2;Unknown:1", "v2;CFleet:1junk"})
+      ok &= Expect(!ParseNativeObjectBatch(invalid,4096U), "invalid grouped selector accepted");
+    std::string large_selectors="v2;CFleet~100/101+102:";
+    for (unsigned i=0;i<4096U;++i) {
+      if (i) large_selectors+='+';
+      large_selectors+=std::to_string(0xfe000000U+i);
+    }
+    const auto large_batch = ParseNativeObjectBatch(large_selectors,4096U,"paths");
+    ok &= Expect(large_batch && large_batch->size()==4096U && large_batch->back().reference==0xfe000fffU,
+                 "complete grouped snapshot retained the legacy wire prefix limit");
+    ok &= Expect(!ParseNativeObjectBatch("v2;CFleet:"+std::string(60000U,'1'),4096U), "grouped wire budget bypassed");
+    const auto unresolved = NativeObjectUnresolvedJson(
+        {"CFleet",0xfe000001U,"serialize","-",8192U}, std::string(64U,'a'),0x03000002U,9U,10U,11U,12U,true);
+    ok &= Expect(unresolved.find("\"resolved\":false")!=std::string::npos &&
+        unresolved.find("\"reference\":4261412865")!=std::string::npos &&
+        unresolved.find("\"tick\":12")!=std::string::npos &&
+        unresolved.find("native_object_reference_stale")!=std::string::npos &&
+        unresolved.find("data_hex")==std::string::npos && unresolved.find("sha256")==std::string::npos,
+        "stale selector was disguised as a complete serialized object");
+    rejected=false;
+    try { (void)NativeObjectUnresolvedJson({"CFleet",UINT32_MAX,"serialize","-",8192U},
+        std::string(64U,'a'),0U,9U,10U,11U,12U,true); }
+    catch (const std::invalid_argument&) { rejected=true; }
+    ok &= Expect(rejected,"unresolved selector discarded full-reference validation");
+    std::vector<unsigned char> members;
+    const auto word=[&](unsigned n) {
+      members.push_back(static_cast<unsigned char>(n&255U));
+      members.push_back(static_cast<unsigned char>(n>>8U));
+    };
+    word(100);word(1);word(3);word(101);word(1);word(0x17);word(4);
+    word(3);word(4);  // Braces are string bytes, not scopes.
+    word(4);word(102);word(1);word(0x14);word(0xffff);word(0xffff);
+    const auto selected=BoundNativeObjectBytes(members,4096U,"paths",*paths);
+    ok &= Expect(selected.selections.size()==2U && selected.missing_paths.empty() && !selected.truncated &&
+        selected.selections[0].path==CBinPath{100U,101U}, "path lexer interpreted string bytes as braces");
+    const auto limited=BoundNativeObjectBytes(members,1U,"paths",*paths);
+    ok &= Expect(limited.selections.empty() && limited.matched_paths==2U && limited.truncated,
+                 "partial field was presented as complete path data");
+    const auto broken=std::span<const unsigned char>(members).first(19U);
+    ok &= Expect(!SelectCBinPaths(broken,*paths), "incomplete CBin was accepted");
+    std::vector<unsigned char> repeated;
+    for (int i=0;i<1000;++i) { repeated.insert(repeated.end(),members.begin(),members.end()); }
+    const auto bounded=BoundNativeObjectBytes(repeated,524288U,"paths",*paths,4096U);
+    ok &= Expect(bounded.truncated && bounded.selections.size()<10U && bounded.matched_paths==2000U,
+                 "path metadata bypassed response budget");
+    const auto full=BoundNativeObjectBytes(repeated,524288U,"full",{},4096U);
+    ok &= Expect(full.truncated && full.prefix.size()==1024U && full.effective_max_bytes==1024U,
+                 "full content bypassed response budget");
+    members.clear();
+    word(100);word(1);word(3);
+    word(0x17);word(1);members.push_back('k');word(1);word(3);
+    word(101);word(1);word(0x14);word(1);word(0);word(4);
+    word(3);word(101);word(1);word(0x14);word(2);word(0);word(4);
+    word(4);word(101);word(1);word(0x14);word(3);word(0);
+    const CBinPath sibling_paths[]={{100U,101U},{101U}};
+    const auto siblings=SelectCBinPaths(members,sibling_paths);
+    ok &= Expect(siblings && siblings->size()==3U && siblings->at(0).path==sibling_paths[0] &&
+        siblings->at(1).path==sibling_paths[0] && siblings->at(2).path==sibling_paths[1],
+        "mutable path leaked across anonymous, dynamic-key or sibling scopes");
+    auto unterminated=members;
+    unterminated.resize(unterminated.size()-1U);
+    ok &= Expect(!SelectCBinPaths(unterminated,sibling_paths), "truncated scalar accepted by path projection");
   }
   {
     RecoveredField fields[] = {
@@ -595,6 +738,38 @@ int main(int argc, char** argv) {
   // IsValid/destructor lane. No native producer or session submission is used.
   const std::string fingerprint(64U, 'a');
   sdk.metadata_fingerprint = fingerprint;
+  {
+    const std::array<std::string,4> values{std::to_string(reinterpret_cast<std::uintptr_t>(state)),
+        "12345",fingerprint,"99"};
+    auto frame=ParseRecoveredProbeFrame(values);
+    ok &= Expect(frame.has_value(),"native Provider decision frame did not parse");
+    for (const auto index : {0U,2U,3U}) {
+      auto invalid=values;invalid[index]="0";
+      ok &= Expect(!ParseRecoveredProbeFrame(invalid),"invalid Provider frame accepted");
+    }
+    auto overflow=values;overflow[1]="4294967296";
+    ok &= Expect(!ParseRecoveredProbeFrame(overflow),"date overflow accepted");
+    if (!frame) return 1;
+    options.expected_frame=&*frame;
+    const auto before=g_factories;
+    ++frame->expected_world;
+    auto result=ProbeRecoveredCommand(game,sdk,"building",options);
+    ok &= Expect(result.payload.find("native_domain_decision_frame_changed")!=std::string::npos && g_factories==before,
+                 "stale world reached Provider construction");
+    --frame->expected_world;++frame->expected_date;
+    result=ProbeRecoveredCommand(game,sdk,"building",options);
+    ok &= Expect(result.payload.find("native_domain_decision_frame_changed")!=std::string::npos && g_factories==before,
+                 "stale date reached Provider construction");
+    --frame->expected_date;frame->sdk_fingerprint=std::string(64U,'b');
+    result=ProbeRecoveredCommand(game,sdk,"building",options);
+    ok &= Expect(result.payload.find("native_domain_decision_frame_changed")!=std::string::npos && g_factories==before,
+                 "changed SDK reached Provider construction");
+    frame->sdk_fingerprint=fingerprint;
+    result=ProbeRecoveredCommand(game,sdk,"building",options);
+    ok &= Expect(result.payload.find("\"native_is_valid\":true")!=std::string::npos && g_factories==before+1,
+                 "matching Provider frame lost native validity");
+    options.expected_frame=nullptr;
+  }
   const std::array<std::string, 6> constraint_fields{{
       std::to_string(reinterpret_cast<std::uintptr_t>(state)), "12345", std::string(64U, 'b'), fingerprint,
       "country~ref~" + std::to_string(kCountry) + "|queue~ref~" + std::to_string(kQueue), "99"}};
@@ -663,6 +838,31 @@ int main(int argc, char** argv) {
     Put(g_country.data(), 0x10cU, std::int32_t{25});
     sdk.scoped_id_bindings = scoped;
     commands[0].fields = scoped_fields;
+    const auto read_domain = [&]() { return InspectRecoveredScopedIds(game,sdk,"building","member",kCountry,65536U,2000000U); };
+    const auto factory_count = g_factories;
+    auto domain = read_domain();
+    ok &= Expect(domain.outcome=="confirmed" && domain.payload.find("\"complete\":false")!=std::string::npos &&
+        domain.payload.find("member_lookup_unresolved")!=std::string::npos &&
+        domain.payload.find(std::to_string(g_scoped_id))!=std::string::npos,
+        "scoped domain hid unmatched membership or masked the scoped ID");
+    g_scoped_all_members = true;
+    domain = read_domain();
+    ok &= Expect(domain.outcome=="confirmed" && domain.payload.find("\"complete\":true")!=std::string::npos &&
+        domain.payload.find("\"scanned_members\":25")!=std::string::npos &&
+        domain.payload.find(std::to_string(g_scoped_id))!=std::string::npos && g_factories==factory_count,
+        "read-only scoped domain stopped at the legacy first-16 limit or constructed an object");
+    Put(g_country.data(),0x10cU,std::int32_t{257});
+    domain = read_domain();
+    ok &= Expect(domain.payload.find("\"complete\":false")!=std::string::npos &&
+        domain.payload.find("\"scanned_members\":256")!=std::string::npos,
+        "scoped member budget was reported as a complete domain");
+    Put(g_country.data(),0x10cU,std::int32_t{25});
+    g_scoped_all_members = false;
+    ok &= Expect(InspectRecoveredScopedIds(game,sdk,"building","member",3U,65536U,2000000U).outcome=="rejected",
+        "scoped domain accepted a stale Country generation");
+    ok &= Expect(ValidNativeObjectQuery({"building",kCountry,"scoped_ids","member",0U}) &&
+        !ValidNativeObjectQuery({"building",kCountry,"scoped_ids","member;address",0U}),
+        "scoped query selector validation failed");
     auto input = constraint_fields;
     input[4] = "member~u32~" + std::to_string(g_scoped_id) + "|scope~ref~" + std::to_string(kCountry);
     auto parsed = ParseRecoveredConstraintCandidate(input);
@@ -761,6 +961,9 @@ int main(int argc, char** argv) {
     ok &= Expect(probe().payload.find("\"native_is_valid\":true") != std::string::npos, "scoped definition-index recipe was not reused");
     const std::array<std::int64_t, 1> restricted_domain{2};
     scoped_fields[0].scalar_candidates = restricted_domain;
+    domain = read_domain();
+    ok &= Expect(domain.payload.find("\"values\":[]")!=std::string::npos,
+        "scoped read bypassed the additional recovered scalar domain");
     ok &= Expect(rejected("constraint_plan_scalar_without_recovered_domain"), "scoped membership bypassed an additional recovered scalar domain");
     scoped_fields[0].scalar_candidates = {};
     scoped[0].country_field_offset = 0x2cU;

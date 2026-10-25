@@ -62,7 +62,7 @@ const void* ResolveDefinitionKey(
   return result;
 }
 
-bool VerifyVtable(const GameApi& game, const RecoveredCommand& command) {
+bool VerifyVtable(const GameApi& game, const RecoveredCommand& command, bool factory = true) {
   const auto* table = reinterpret_cast<const std::uintptr_t*>(
       game.Address(command.vtable_rva));
   if (!game.IsModulePointer(table) ||
@@ -71,7 +71,7 @@ bool VerifyVtable(const GameApi& game, const RecoveredCommand& command) {
       !game.IsModulePointer(table + command.is_valid_slot) ||
       !game.IsModulePointer(table + command.deleting_destructor_slot) ||
       !game.IsModulePointer(table + command.token_slot) ||
-      !game.IsTextPointer(reinterpret_cast<const void*>(game.Address(command.factory_rva))) ||
+      (factory && !game.IsTextPointer(reinterpret_cast<const void*>(game.Address(command.factory_rva)))) ||
       !game.IsTextPointer(reinterpret_cast<const void*>(game.Address(command.is_valid_rva))) ||
       !game.IsTextPointer(reinterpret_cast<const void*>(game.Address(command.deleting_destructor_rva))) ||
       !game.IsTextPointer(reinterpret_cast<const void*>(game.Address(command.token_getter_rva)))) {
@@ -106,6 +106,27 @@ void Destroy(const GameApi& game, const RecoveredCommand& metadata, void* comman
   } else {
     game.FunctionAt<LinuxDeletingDestructorFn>(metadata.deleting_destructor_rva)(command);
   }
+}
+
+bool ExactAnchor(const GameApi& game, const FunctionAnchor& anchor, bool allocator_stub = false) {
+  if (!anchor.offset || !anchor.prefix || !anchor.prefix_size || anchor.prefix_size > 4096U) return false;
+  const auto* code = reinterpret_cast<const unsigned char*>(game.Address(anchor.offset));
+  const auto& allocation = game.profile().command_allocation;
+  const bool in_plt = allocator_stub && allocation.executable_plt_rva &&
+      anchor.offset >= allocation.executable_plt_rva &&
+      anchor.prefix_size <= allocation.executable_plt_size &&
+      anchor.offset-allocation.executable_plt_rva <= allocation.executable_plt_size-anchor.prefix_size &&
+      game.IsModulePointer(code) && game.IsModulePointer(code+anchor.prefix_size-1U);
+  return ((game.IsTextPointer(code) && game.IsTextPointer(code+anchor.prefix_size-1U)) || in_plt) &&
+      std::memcmp(code, anchor.prefix, anchor.prefix_size) == 0;
+}
+
+bool AllocationCall(const GameApi& game, const FunctionAnchor& call, std::uintptr_t target) {
+  if (!ExactAnchor(game, call) || call.prefix_size < 5U) return false;
+  const auto* instruction = reinterpret_cast<const unsigned char*>(game.Address(call.offset))+call.prefix_size-5U;
+  if (instruction[0] != 0xe8U) return false;
+  const auto displacement = Read<std::int32_t>(instruction, 1U);
+  return reinterpret_cast<std::uintptr_t>(instruction+5U)+displacement == game.Address(target);
 }
 
 }  // namespace
@@ -173,6 +194,43 @@ std::unique_ptr<NativeCommandBuilder> NativeCommandBuilder::Create(
   error.clear();
   return std::unique_ptr<NativeCommandBuilder>(
       new NativeCommandBuilder(game, sdk, *metadata, command));
+}
+
+std::unique_ptr<NativeCommandBuilder> NativeCommandBuilder::CreateFromConstructor(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
+    const std::function<void(void*)>& construct, std::string& error) {
+  if (sdk.build_id != game.profile().build_id || sdk.platform != game.profile().platform_id ||
+      sdk.platform != "linux-x86_64") {
+    error = "native_typed_allocation_build_or_abi_mismatch";
+    return nullptr;
+  }
+  const auto* metadata = FindRecoveredCommand(sdk, command_name);
+  if (!metadata || !construct || metadata->size < 0x20U || metadata->size > 1024U*1024U ||
+      !metadata->is_valid_rva || !metadata->deleting_destructor_rva || !metadata->token_getter_rva ||
+      metadata->deleting_destructor_slot != 1U || !VerifyVtable(game, *metadata, false)) {
+    error = "native_typed_allocation_lifecycle_unresolved";
+    return nullptr;
+  }
+  const auto& allocation = game.profile().command_allocation;
+  if (!ExactAnchor(game, allocation.operator_new, true) ||
+      !AllocationCall(game, allocation.factory_call, allocation.operator_new.offset) ||
+      !AllocationCall(game, allocation.clone_call, allocation.operator_new.offset)) {
+    error = "native_typed_allocator_signature_mismatch";
+    return nullptr;
+  }
+  void* command = game.FunctionAt<void* (*)(std::size_t)>(allocation.operator_new.offset)(metadata->size);
+  if (!command) throw std::runtime_error("native_typed_allocator_returned_null");
+  construct(command);
+  if (Read<std::uintptr_t>(command, 0U) != game.Address(metadata->vtable_rva))
+    throw std::runtime_error("native_typed_constructor_vtable_mismatch_quarantined");
+  auto builder = std::unique_ptr<NativeCommandBuilder>(new NativeCommandBuilder(game, sdk, *metadata, command));
+  const auto token = game.FunctionAt<int (*)(const void*)>(metadata->token_getter_rva)(command);
+  const auto expected = metadata->token_global_rva ?
+      Read<std::uint32_t>(reinterpret_cast<const void*>(game.Address(metadata->token_global_rva)), 0U) : metadata->token;
+  if (static_cast<std::uint32_t>(token) != expected)
+    throw std::runtime_error("native_typed_constructor_token_mismatch");
+  error.clear();
+  return builder;
 }
 
 NativeCommandBuilder::~NativeCommandBuilder() {

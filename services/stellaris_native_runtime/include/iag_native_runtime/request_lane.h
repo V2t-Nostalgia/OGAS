@@ -12,6 +12,8 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
+#include <set>
 
 namespace iag::native_runtime {
 
@@ -28,6 +30,8 @@ class RequestLane {
     bool permanent = false;
   };
   struct Admission { std::shared_ptr<Ticket> ticket; std::string error; bool fresh = false; };
+  struct BatchEntry { Request request; std::string fingerprint; };
+  struct BatchAdmission { std::vector<std::shared_ptr<Ticket>> tickets; std::string error; bool fresh = false; };
   struct Completion { std::string response; bool cancelled = false; };
   static constexpr std::size_t kPendingCapacity = 64, kEffectCapacity = 4096;
   static constexpr std::size_t kReadCacheCapacity = 256, kReadCacheBytes = 16 * 1024 * 1024;
@@ -51,6 +55,41 @@ class RequestLane {
     return {ticket, {}, true};
   }
 
+  // Admission is atomic: the game thread cannot take a prefix of a page before
+  // its other members arrive. Existing tickets must all match, never a mixture
+  // of cached old results and newly executed requests from another tick.
+  BatchAdmission EnqueueBatch(std::vector<BatchEntry> entries,
+                             std::function<void(const Request&)> enqueued = {}) {
+    std::lock_guard lock(mutex_);
+    if (entries.empty() || entries.size() > kPendingCapacity) return {{}, "invalid_validation_batch_size"};
+    std::set<std::string> ids;
+    std::vector<std::shared_ptr<Ticket>> existing;
+    for (const auto& entry : entries) {
+      if (!ids.insert(entry.request.request_id).second) return {{}, "duplicate_batch_request_id"};
+      if (auto found = records_.find(entry.request.request_id); found != records_.end()) {
+        if (found->second->fingerprint != entry.fingerprint) return {{}, "request_id_payload_conflict"};
+        existing.push_back(found->second);
+      }
+    }
+    if (!existing.empty()) {
+      if (existing.size() != entries.size()) return {{}, "partial_validation_batch_cache"};
+      return {std::move(existing), {}, false};
+    }
+    if (pending_.size() + (active_ && active_->request.phase != RequestPhase::kDone ? 1U : 0U) + entries.size() > kPendingCapacity)
+      return {{}, "runtime_queue_capacity_reached"};
+    std::vector<std::shared_ptr<Ticket>> tickets;
+    tickets.reserve(entries.size());
+    for (auto& entry : entries) {
+      entry.request.generation = ++generation_;
+      auto ticket = std::make_shared<Ticket>(Ticket{std::move(entry.request), std::move(entry.fingerprint), {}, false});
+      if (enqueued) enqueued(ticket->request);
+      records_.emplace(ticket->request.request_id, ticket);
+      pending_.push_back(ticket);
+      tickets.push_back(std::move(ticket));
+    }
+    return {std::move(tickets), {}, true};
+  }
+
   template <class Allowed>
   std::optional<Request> Take(Allowed allowed) {
     std::lock_guard lock(mutex_);
@@ -68,6 +107,29 @@ class RequestLane {
     return active_ ? std::optional<Request>(active_->request) : std::nullopt;
   }
 
+  Request Snapshot(const std::shared_ptr<Ticket>& ticket) const {
+    std::lock_guard lock(mutex_);
+    return ticket->request;
+  }
+
+  std::optional<Request> Recorded(const std::string& id) const {
+    std::lock_guard lock(mutex_);
+    const auto found = records_.find(id);
+    return found == records_.end() ? std::nullopt : std::optional<Request>(found->second->request);
+  }
+
+  template <class Match, class Cancel, class Respond>
+  void CancelPending(Match match, Cancel cancel, Respond respond) {
+    std::lock_guard lock(mutex_);
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      if (!match((*it)->request)) { ++it; continue; }
+      auto ticket = *it;
+      it = pending_.erase(it);
+      cancel(ticket->request);
+      Seal(ticket, respond);
+    }
+  }
+
   template <class Update>
   bool UpdateActive(std::uint64_t generation, Update update) {
     std::lock_guard lock(mutex_);
@@ -75,6 +137,7 @@ class RequestLane {
     update(active_->request);
     return true;
   }
+
 
   template <class Update, class Respond>
   void Complete(std::uint64_t generation, Update update, Respond respond) {

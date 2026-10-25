@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <fstream>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -225,6 +226,51 @@ StateQueryResult InspectFederationNullObject(const GameApi& game, const Recovere
 
 }  // namespace
 
+StateQueryResult ResearchSession::BindReadOnly(
+    const GameApi& game, const RecoveredSdk& sdk, std::uint32_t actor, std::uint32_t controller,
+    std::uint64_t world, std::uint64_t instance, std::uint64_t actual_instance,
+    std::string_view token, std::string_view sdk_fingerprint) {
+  if (!NativeObjectQueriesAvailable(game,sdk) || sdk_fingerprint != sdk.metadata_fingerprint ||
+      !ExactSession(game) || !SinglePlayerController(game,controller) || !LiveExecutionCountry(game,actor) ||
+      !world || world != reinterpret_cast<std::uintptr_t>(game.CurrentGameState()) ||
+      !instance || instance != actual_instance || !Token(token)) return Rejected("native_read_grant_identity_or_authority_mismatch");
+  for (auto it=read_grants_.begin(); it!=read_grants_.end();) {
+    if (it->second.world!=world || it->second.instance!=instance) it=read_grants_.erase(it);
+    else ++it;
+  }
+  const auto key=std::string(token);
+  const auto found=read_grants_.find(key);
+  if (found!=read_grants_.end() && (found->second.actor!=actor || found->second.controller!=controller))
+    return Rejected("native_read_grant_token_conflict");
+  if (found==read_grants_.end() && read_grants_.size()>=128U) return Rejected("native_read_grant_capacity");
+  read_grants_[key]={actor,controller,world,instance};
+  return {"confirmed", "{\"schema\":\"ogas.native_read_grant.v1\",\"world_identity\":" + std::to_string(world) +
+      ",\"instance_id\":" + std::to_string(instance) + ",\"actor_country_id\":" + std::to_string(actor) +
+      ",\"controller_country_id\":" + std::to_string(controller) + ",\"game_date\":" + std::to_string(Date(game)) +
+      ",\"read_only\":true,\"submitted\":false,\"post_budget\":null}", "native_read_only_session_grant"};
+}
+
+bool ResearchSession::AuthorizeRead(
+    const GameApi& game, std::uint32_t country, std::uint64_t world, std::uint64_t instance,
+    std::string_view token, bool read_only, std::string& error) const {
+  std::uint32_t controller=country_;
+  if (read_only) {
+    const auto found=read_grants_.find(std::string(token));
+    if (found==read_grants_.end() || found->second.actor!=country ||
+        found->second.world!=world || found->second.instance!=instance) {
+      error="native_read_grant_mismatch"; return false;
+    }
+    controller=found->second.controller;
+  } else if (world!=world_ || instance!=instance_ || token!=token_) {
+    error="native_read_research_grant_mismatch"; return false;
+  }
+  if (!ExactSession(game) || !SinglePlayerController(game,controller) || !LiveExecutionCountry(game,country) ||
+      !world || reinterpret_cast<std::uintptr_t>(game.CurrentGameState())!=world) {
+    error="native_read_session_authority_changed"; return false;
+  }
+  return true;
+}
+
 StateQueryResult ResearchSession::Control(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view operation,
     std::uint32_t country, std::uint64_t world, std::uint64_t instance,
@@ -319,41 +365,88 @@ StateQueryResult ResearchSession::InspectSerializedCommand(
 StateQueryResult ResearchSession::InspectObject(
     const GameApi& game, const RecoveredSdk& sdk, const NativeObjectQuery& query,
     std::uint32_t country, std::uint64_t world, std::uint64_t instance,
-    std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint) const {
+    std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
+    std::uint64_t tick, bool read_only) const {
   if (sdk.metadata_fingerprint != sdk_fingerprint) return Rejected("native_object_sdk_mismatch");
   std::string error;
-  if (!AuthorizeContext(game, country, world, instance, date, token, error)) return Rejected(error);
+  if (!AuthorizeRead(game, country, world, instance, token, read_only, error)) return Rejected(error);
+  if (query.operation == "scoped_ids" && query.reference != country)
+    return Rejected("scoped_query_actor_mismatch");
+  const auto before=Date(game);
+  if (query.require_frozen_date && (before!=date || NativeProducerFixturePaused(game)!=true))
+    return Rejected("native_object_fixed_date_required");
   auto result = InspectNativeObject(game, sdk, query);
-  if (!AuthorizeContext(game, country, world, instance, date, token, error)) return Rejected(error);
+  if (!AuthorizeRead(game, country, world, instance, token, read_only, error)) return Rejected(error);
+  const auto after=Date(game);
+  if (before!=after) return Rejected("native_object_changed_inside_game_thread_query");
   if (result.outcome != "confirmed") return result;
   result.payload.pop_back();
   result.payload += ",\"world_identity\":" + std::to_string(world) + ",\"instance_id\":" + std::to_string(instance) +
-      ",\"game_date_before\":" + std::to_string(date) + ",\"game_date_after\":" + std::to_string(Date(game)) + '}';
+      ",\"game_date_before\":" + std::to_string(before) + ",\"game_date_after\":" + std::to_string(after) +
+      ",\"tick\":" + std::to_string(tick) + ",\"actor_country_id\":" + std::to_string(country) +
+      ",\"frozen_date_required\":" + (query.require_frozen_date ? "true" : "false") +
+      ",\"authorization\":\"" + (read_only ? "read_only" : "research") + "\"}";
+  if (result.payload.size()>query.response_budget) return Rejected("native_object_response_metadata_budget");
   return result;
 }
 
 StateQueryResult ResearchSession::InspectObjects(
     const GameApi& game, const RecoveredSdk& sdk, std::span<const NativeObjectQuery> queries,
     std::uint32_t country, std::uint64_t world, std::uint64_t instance,
-    std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint) const {
-  if (queries.empty() || queries.size() > 8U) return Rejected("native_object_batch_outside_budget");
-  std::size_t budget = 0;
+    std::uint32_t date, std::string_view token, std::string_view sdk_fingerprint,
+    std::uint64_t tick, bool read_only, std::uint32_t response_budget, std::uint32_t time_budget_us) const {
+  if (queries.empty() || response_budget<4096U || response_budget>kNativeObjectResponseBudget ||
+      !time_budget_us || time_budget_us>kNativeObjectFrozenTimeBudgetUs) return Rejected("native_object_batch_outside_budget");
   for (const auto& query : queries) {
-    if (!ValidNativeObjectQuery(query) || query.operation != "serialize")
+    if (!ValidNativeObjectQuery(query) || query.operation != "serialize" ||
+        (time_budget_us>kNativeObjectTimeBudgetUs && !query.require_frozen_date))
       return Rejected("native_object_batch_query_not_qualified");
-    budget += query.max_bytes;
   }
-  if (budget > 24576U) return Rejected("native_object_batch_outside_budget");
-  std::string payload = "{\"schema\":\"ogas.native_objects.v1\",\"submitted\":false,\"objects\":[";
+  std::string error;
+  if (sdk.metadata_fingerprint!=sdk_fingerprint || !NativeObjectQueriesAvailable(game,sdk)) return Rejected("native_object_sdk_mismatch");
+  if (!AuthorizeRead(game,country,world,instance,token,read_only,error)) return Rejected(error);
+  const auto before=Date(game);
+  for (const auto& query : queries)
+    if (query.require_frozen_date && (before!=date || NativeProducerFixturePaused(game)!=true))
+      return Rejected("native_object_fixed_date_required");
+  const auto started=std::chrono::steady_clock::now();
+  std::string payload = "{\"schema\":\"ogas.native_objects.v3\",\"submitted\":false,\"objects\":[";
   bool first = true;
-  for (const auto& query : queries) {
-    auto result = InspectObject(game, sdk, query, country, world, instance, date, token, sdk_fingerprint);
+  std::size_t completed=0, unresolved=0;
+  std::string stopped="complete";
+  for (auto query : queries) {
+    if (completed && std::chrono::steady_clock::now()-started>=std::chrono::microseconds(time_budget_us)) {
+      stopped="time_budget"; break;
+    }
+    // Each member consumes the remaining wire budget, including its metadata.
+    if (payload.size()+5120U>response_budget) { stopped="response_budget"; break; }
+    query.response_budget=static_cast<std::uint32_t>(response_budget-payload.size()-1024U);
+    auto result = InspectObject(game, sdk, query, country, world, instance, date, token, sdk_fingerprint, tick, read_only);
+    // Serialized collections may retain dead references. Preserve the failed
+    // selector in this same Idle snapshot; never substitute a different generation.
+    if (result.outcome == "rejected" && result.detail == "native_object_reference_stale") {
+      result = {"confirmed", NativeObjectUnresolvedJson(query, sdk_fingerprint, country, world, instance,
+          before, tick, read_only), "native_object_reference_stale"};
+      ++unresolved;
+    }
     if (result.outcome != "confirmed") return result;
+    if (payload.size()+result.payload.size()+1024U>response_budget) return Rejected("native_object_response_metadata_budget");
     if (!first) payload += ',';
     first = false;
     payload += result.payload;
+    ++completed;
   }
-  payload += "]}";
+  if (!AuthorizeRead(game,country,world,instance,token,read_only,error) || Date(game)!=before)
+    return Rejected("native_object_batch_context_changed");
+  payload += "],\"world_identity\":" + std::to_string(world) + ",\"instance_id\":" + std::to_string(instance) +
+      ",\"game_date\":" + std::to_string(before) + ",\"tick\":" + std::to_string(tick) +
+      ",\"actor_country_id\":" + std::to_string(country) + ",\"sdk_fingerprint\":\"" + std::string(sdk_fingerprint) +
+      "\",\"requested_count\":" + std::to_string(queries.size()) + ",\"completed_count\":" + std::to_string(completed) +
+      ",\"unresolved_count\":" + std::to_string(unresolved) +
+      ",\"next_index\":" + (completed<queries.size() ? std::to_string(completed) : "null") +
+      ",\"stop_reason\":\"" + stopped + "\",\"response_budget\":" + std::to_string(response_budget) +
+      ",\"time_budget_us\":" + std::to_string(time_budget_us) + ",\"elapsed_ns\":" +
+      std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count()) + '}';
   return {"confirmed", std::move(payload), "native_objects_read_only_batch"};
 }
 

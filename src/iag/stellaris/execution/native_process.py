@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import struct
+import weakref
 from pathlib import Path
 from dataclasses import dataclass
 
@@ -18,6 +19,44 @@ def write_new(path: Path, value: object) -> None:
 
 class SessionChanged(RuntimeError):
     """Native research must not follow a new process, runtime or world."""
+
+
+class ReadOnlyProcessMemory:
+    """One lazy read-only descriptor for an explicitly bounded process session.
+
+    Retaining the descriptor does not cache bytes or authorize a new identity.
+    Callers still check their process/world before and after each observation.
+    """
+
+    def __init__(self, process: Path) -> None:
+        self.process = process
+        self._fd = None
+        self._finalizer = None
+        self._closed = False
+        self.open_count = 0
+
+    def read(self, address: int, size: int) -> bytes:
+        if self._closed:
+            raise SessionChanged("Process-memory session is closed")
+        if self._fd is None:
+            self._fd = os.open(self.process / "mem", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            self._finalizer = weakref.finalize(self, os.close, self._fd)
+            self.open_count += 1
+        value = os.pread(self._fd, size, address)
+        if len(value) != size:
+            raise OSError("Short process-memory read")
+        return value
+
+    def release(self) -> None:
+        """Release after a failed observation; reopening still needs caller checks."""
+        if self._finalizer is not None:
+            self._finalizer()
+            self._finalizer = None
+        self._fd = None
+
+    def close(self) -> None:
+        self._closed = True
+        self.release()
 
 
 @dataclass(frozen=True)
@@ -73,12 +112,27 @@ class ProcessObservation:
             raise SessionChanged("Executable fingerprint changed")
         self.executable = str(executable)
         self.databases = sdk.get("object_databases", [])
+        self.memory = ReadOnlyProcessMemory(self.process)
+
+    def close(self) -> None:
+        self.memory.close()
+
+    def _check_identity(self) -> None:
+        check_process({"pid": self.s.pid, "start_ticks": self.s.process_start_ticks,
+                       "executable": self.executable})
 
     def snapshot(self, relevant_types: set[str]) -> dict:
-        if (self.process / "stat").read_text().split()[
-            21
-        ] != self.s.process_start_ticks:
-            raise SessionChanged("PID identity changed")
+        try:
+            return self._snapshot(relevant_types)
+        except SessionChanged:
+            self.close()
+            raise
+        except OSError:
+            self.memory.release()
+            raise
+
+    def _snapshot(self, relevant_types: set[str]) -> dict:
+        self._check_identity()
         mappings = (self.process / "maps").read_text().splitlines()
         bases = {
             int(line.split()[0].split("-")[0], 16)
@@ -88,13 +142,7 @@ class ProcessObservation:
         if len(bases) != 1:
             raise SessionChanged("ELF image mapping changed")
         base = bases.pop()
-        fd = os.open(self.process / "mem", os.O_RDONLY)
-
-        def read(address: int, size: int) -> bytes:
-            data = os.pread(fd, size, address)
-            if len(data) != size:
-                raise OSError("Short process-memory read")
-            return data
+        read = self.memory.read
 
         def u64(address: int) -> int:
             return struct.unpack("<Q", read(address, 8))[0]
@@ -144,7 +192,7 @@ class ProcessObservation:
                 raise OSError("GameDate advanced during observation; defer this sample")
             return {"world_identity": world, "raw_game_date": date, "objects": objects}
         finally:
-            os.close(fd)
+            self._check_identity()
 
 
 def check_process(context: dict) -> None:

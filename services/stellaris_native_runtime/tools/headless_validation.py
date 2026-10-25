@@ -53,6 +53,10 @@ CANCEL = "cancel_research_technology_command"
 BUILD = "add_buildable_to_queue_command"
 
 
+class UncertainHeadlessStep(RuntimeError):
+    """A step may have executed; an older save cannot authorize its repetition."""
+
+
 def provider_candidate_window(probe, start, limit):
     """Wrap a shrinking native domain within the existing per-day call budget."""
     if not 0 <= start < 16 or not 1 <= limit <= 4:
@@ -73,13 +77,14 @@ def provider_candidate_window(probe, start, limit):
 
 
 def recoverable_watch_read_failure(error):
+    if isinstance(error, UncertainHeadlessStep):
+        return False
     if isinstance(error, TimeoutError):
         return True
     detail = str(error)
     return detail in {
         "No current single-player research status: runtime_response_timeout",
         "No current single-player research status: runtime_request_active",
-        "Headless step confirmation unavailable; no automatic step replay",
     }
 
 
@@ -121,8 +126,37 @@ class MeasuredClient(NativeRuntimeClient):
                 payload = json.loads(response.target_echo)
                 timing["native_us"] = {k: payload[k] for k in
                     ("elapsed_us", "create_us", "populate_us", "validate_us", "destroy_us") if k in payload}
+                if payload.get('status') == 'call_exception':
+                    with self._diagnostic_lock:
+                        self.request_diagnostics.append(dict(request_id=kwargs['request_id'],action=action,
+                            command_name=payload.get('command_name'),classification='native_call_exception',
+                            replayed=False,unix_time=time.time(),response=value))
             write_new(self.measurements.output / "responses" / (kwargs["request_id"] + ".json"), value)
             return response
+
+    def validate_constraint_candidates(self, *, catalog, requests, **kwargs):
+        try:
+            answers = super().validate_constraint_candidates(catalog=catalog,requests=requests,**kwargs)
+        except Exception:
+            for row in requests:
+                self.reconcile_request(request_id=row['request_id'],action='validate_recovered_command',
+                    country_id=0xFFFFFFFF if row.get('country_id') is None else row['country_id'],
+                    command_name=row['command_name'])
+            raise
+        for row, answer in zip(requests,answers,strict=True):
+            if isinstance(answer,NativeValidationNotStarted):
+                continue
+            if isinstance(answer,Exception):
+                if not any(d['request_id'] == row['request_id'] for d in self.request_diagnostics):
+                    self.reconcile_request(request_id=row['request_id'],action='validate_recovered_command',
+                        country_id=0xFFFFFFFF if row.get('country_id') is None else row['country_id'],
+                        command_name=row['command_name'])
+            elif answer.status == 'call_exception':
+                with self._diagnostic_lock:
+                    self.request_diagnostics.append(dict(request_id=row['request_id'],action='validate_recovered_command',
+                        command_name=row['command_name'],classification='native_call_exception',
+                        replayed=False,unix_time=time.time(),response=answer.model_dump(mode='json')))
+        return answers
 
 
 class ScenarioPlanner:
@@ -279,7 +313,7 @@ class Engine:
                 "classification":"runtime_unresponsive" if after is None else
                     "step_not_observed_no_retry" if after["days"]==before["days"] else "unexpected_progress",
                 "step_replayed":False})
-            raise RuntimeError("Headless step confirmation unavailable; no automatic step replay")
+            raise UncertainHeadlessStep("Headless step confirmation unavailable; no automatic step replay")
         write_new(intent/"completed.json", {"after":after,"step_error":step_error,
             "confirmation_recovered":step_error is not None or len(observations)>1,
             "observations":observations,"step_replayed":False})
@@ -402,6 +436,12 @@ class Validator:
             self.load_rule_knowledge()
         self.resources_before = self.engine.resources()
         self.bind(json.loads(args.session.read_text()) if args.session else None)
+        self.native_incidents = dict(getattr(args,'native_incidents',None) or {})
+        self.recovery_root = Path(getattr(args,'stop_root',self.output))/'incident-recovery'
+        from headless_recovery import incident_history
+        for record in incident_history(self.recovery_root/'incidents', build_id=self.catalog.build_id,
+                                       sdk_fingerprint=self.catalog.sdk_fingerprint):
+            self.native_incidents.update({name:record for name in record['command_names']})
         if checkpoint:
             prior = json.loads(checkpoint.read_text())
             if (prior["process_id"] != self.context["pid"]
@@ -435,6 +475,9 @@ class Validator:
             command_name=name, country_id=self.args.country, candidate_index=index, candidate_source="native_domain")
 
     def bind(self, context=None):
+        old_world = getattr(getattr(self, "provider", None), "world", None)
+        if old_world is not None:
+            old_world.close()
         self.client = MeasuredClient(self.engine.run / "runtime.sock", self.metrics)
         self.catalog = self.client.describe_recovered_commands(request_id="catalog-" + uuid.uuid4().hex)
         sample = self.probe(START)
@@ -543,6 +586,11 @@ class Validator:
                 "sha256":headless.sha256(seed), "destination":str(ledger),
                 "concrete_candidates_replayed":False})
         self.store = NativeCapabilityStore(ledger, context)
+        relation_schema = getattr(self.args,'relation_schema',None)
+        if relation_schema is not None:
+            schema = self.store.put_relation_schema(json.loads(Path(relation_schema).read_text()))
+            write_new(self.output/'relation-knowledge.json',dict(source=str(relation_schema),
+                sha256=schema.sha256,build=schema.build,sdk=schema.sdk))
         if self.store.pending():
             self.gaps.append({"reason":"unresolved_effects_retained_validation_only",
                               "request_ids":[p["request_id"] for p in self.store.pending()]})
@@ -565,14 +613,19 @@ class Validator:
             raise RuntimeError("Destructive Headless test needs a frozen exact-save checkpoint")
         save = self.engine.snapshot("before-test-"+request_id)
         after = self.status()
-        keys = ("world_identity", "instance_id", "country_id", "game_date", "paused")
+        keys = ("world_identity", "instance_id", "country_id", "game_date", "paused", "post_invocations")
         if any(before.get(k) != after.get(k) for k in keys):
             raise RuntimeError("World/date changed while saving destructive test boundary")
+        continuation = {}
+        if hasattr(self,'watch_tick'):
+            continuation = dict(logical_tick=self.watch_tick, post_counter=after['post_invocations'],
+                recorded_ns=time.time_ns(), observed_request_ids=[r['request_id'] for r in self.store.request_history()],
+                session_identity={k:self.context[k] for k in ('pid','start_ticks','world_identity','instance_id')})
         write_new(self.output/"test-checkpoints"/(request_id+".json"), {
             "request_id":request_id, "candidate_id":candidate.candidate_id,
             "risk_class":candidate.tool.risk_class, "context":candidate.context.model_dump(mode="json"),
             "state":after, "path":str(save), "sha256":headless.sha256(save),
-            "purpose":"headless_test_intent_only", "post_invoked":False})
+            "purpose":"headless_test_intent_only", "post_invoked":False, **continuation})
 
     def status(self, operation="status"):
         check_process(self.context)
@@ -696,9 +749,12 @@ class Validator:
         rounds = max(getattr(self.args, "generic_rounds", 0), getattr(self.args, "catalog_rounds", 0))
         if not rounds:
             return
-        from itertools import islice, product
+        from iag.stellaris.execution.native_candidates import NativeCandidateService
+        from iag.stellaris.execution.native_instances import current_variant_targets
 
         tried = set()
+        positions = {}
+        service = NativeCandidateService(self.store.recipe)
         completed_types = {c.command_name for grade, c in self.store.contracts()
                            if grade in {"execution_observed", "live_verified"}}
         for round_index in range(rounds):
@@ -734,43 +790,42 @@ class Validator:
                     # read-only construction can continue, but never replay Post.
                     if self.store.pending():
                         continue
-                    ready_inputs = {(c.tool.action_type,c.actor_country_id,canonical(c.target)):c
-                                    for c in self.store.candidates() if c.validation or c.effect_evidence}
-                    for actor in self.provider.submission_actor_domain()[:8]:
+                    for actor in self.provider.submission_actor_domain(operator):
                         for grade, prototype in self.store.contracts():
                             if (prototype.command_name in completed_types
-                                    or prototype.construction_source != "constraint_plan"):
+                                    or prototype.construction_source != "layout_population"):
                                 continue
                             key = (actor, self.store.variant_identity(prototype), self.context["game_date"])
                             if key in tried:
                                 continue
                             tried.add(key)
                             try:
-                                domains = []
-                                for parameter in prototype.tool.parameters:
-                                    field = prototype.parameter_fields[parameter.name]
-                                    binding = next(b for b in prototype.bindings if b.field == field)
-                                    if binding.storage_kind == "definition_pointer":
-                                        values = sorted(world.definitions(binding.reference_type))[:4]
-                                    elif binding.storage_kind == "ref":
-                                        if binding.reference_type == "CColony":
-                                            values = world.country_colonies(actor)
-                                        elif binding.reference_type == "CFleetTemplate":
-                                            values = world.fleet_templates(actor)
-                                        else:
-                                            values = world.references(binding.reference_type, limit=4)
-                                    elif binding.storage_kind == "bool":
-                                        values = (bool(binding.value), not bool(binding.value))
-                                    else:
-                                        values = (prototype.target[parameter.name],)
-                                    domains.append([(parameter.name, value) for value in values])
-                                for pairs in islice(product(*domains), 2):
-                                    target = dict(pairs)
-                                    candidate = ready_inputs.get((prototype.tool.action_type,actor,canonical(target)))
-                                    if candidate is None:
-                                        candidate = self.provider.prepare(action_type=prototype.tool.action_type,
-                                            country_id=actor, target=target, operator=operator)
-                                        ready_inputs[(candidate.tool.action_type,actor,canonical(target))] = candidate
+                                frame = operator.status()
+                                snapshot = self.provider.candidate_snapshot(prototype.command_name, actor, operator, frame)
+                                position_key = actor, self.store.variant_identity(prototype)
+                                previous = positions.get(position_key, {})
+                                try:
+                                    page = current_variant_targets(service, snapshot, (prototype,), actor,
+                                        budget=2, offset=previous.get('offset', 0),
+                                        continuation_domain=previous.get('domain'))
+                                except ValueError:
+                                    if not previous:
+                                        raise
+                                    # Continue a position only in an equal, complete domain.
+                                    # Never carry old validity, references or witnesses forward.
+                                    page = current_variant_targets(service, snapshot, (prototype,), actor, budget=2)
+                                write_new(directory/('candidate-page-'+uuid.uuid4().hex+'.json'), {
+                                    'command':prototype.command_name, 'actor':actor,
+                                    'page':{k:v for k,v in page.items() if k != 'next_cursor'}})
+                                positions[position_key] = {'offset':page['next_offset'] or 0,
+                                                           'domain':page['continuation_domain']}
+                                if not page['targets']:
+                                    self.gaps.append({'command':prototype.command_name,'country':actor,
+                                        'reason':page['domain_status'],'details':page['variant_gaps'],
+                                        'date':frame['game_date']})
+                                for target in page['targets']:
+                                    candidate = self.provider.prepare(action_type=prototype.tool.action_type,
+                                        country_id=actor, target=target, operator=operator)
                                     before = ownership_and_snapshot(world, candidate)
                                     if effect_already_satisfied(candidate, before):
                                         continue
@@ -787,7 +842,9 @@ class Validator:
                                         return
                                     if current.phase.value in {"execution_observed", "live_verified"}:
                                         completed_types.add(candidate.command_name)
-                                        break
+                                    # Any Post invalidates the rest of this native snapshot,
+                                    # including a rejected or unconfirmed operation.
+                                    break
                             except (ValueError, KeyError, OSError) as error:
                                 self.gaps.append({"command":prototype.command_name,"country":actor,
                                     "reason":str(error),"date":self.context["game_date"]})
@@ -886,10 +943,11 @@ class Validator:
                 quarantines.get(self.store.variant_identity(candidate)))
         self.frontier.configure_gap_schedule(self.gap_ledger, self.gap_versions,
             tick=self.context['game_date'],
-            quarantines={name: incidents[0] for name, incidents in by_name.items() if all(incidents)})
+            quarantines={**{name: incidents[0] for name, incidents in by_name.items() if all(incidents)},
+                         **getattr(self,'native_incidents',{})})
         snapshot = self.engine.snapshot("frontier-state")
         fixture = inspect_fixture(snapshot, self.sdk)
-        actors = self.provider.submission_actor_domain()
+        actors = self.provider.submission_actor_domain(operator)
         actor_position = self.discovery_state.get("actor_position", 0)
         actor = actors[actor_position % len(actors)] if actors else self.context["country_id"]
         self.discovery_state["actor_position"] = actor_position + 1
@@ -909,10 +967,18 @@ class Validator:
         plans, domain_cache, script_world = {}, {}, World()
         for name in self.frontier.constraint_plan_names(scenario,limit=16):
             try:
+                from iag.stellaris.execution.native_candidates import NativeCandidateService
+                recipe = self.store.recipe(name)
+                frame = operator.status()
+                candidate_snapshot = (self.provider.candidate_snapshot(name,actor,operator,frame)
+                    if recipe is not None and not recipe.unresolved else None)
                 plans[name] = plan_constraints(self.frontier,name,scenario,invocation,
                     world=self.provider.world,candidate_limit=self.args.candidates,
                     caller_text="OGAS capability probe",domain_cache=domain_cache,
-                    knowledge=getattr(self,"knowledge",None),script_world=script_world)
+                    knowledge=getattr(self,"knowledge",None),script_world=script_world,
+                    candidate_service=NativeCandidateService(self.store.recipe),candidate_snapshot=candidate_snapshot,
+                    research_sources=lambda:self.provider.research_parameter_sources(name,actor,operator,frame,
+                        cache=domain_cache),search_state=self.discovery_state.setdefault('service_search',{}).setdefault(name,{}))
             except (ValueError,KeyError,OSError) as error:
                 plans[name] = {"sdk_fingerprint":self.frontier.fingerprint,
                     "scenario_key":scenario_fingerprint(scenario),"candidates":[],
@@ -934,6 +1000,7 @@ class Validator:
             if not (item["provenance"]["can_register"] or item["provenance"].get("needs_bound_validation")):
                 return
             try:
+                evidence = directory/(item['request_id']+'-completed.json')
                 if result.candidate_source == "native_domain":
                     result = result.model_copy(update={"sdk_fingerprint":operator.catalog.sdk_fingerprint,
                         "instance_id":operator.catalog.instance_id})
@@ -955,10 +1022,14 @@ class Validator:
                             expected_world=self.context["world_identity"], expected_date=self.context["game_date"],
                             candidate_identity=candidate.candidate_id, bindings=candidate.bindings,
                             country_id=candidate.actor_country_id)
-                        write_new(directory/(request+"-completed.json"),result.model_dump(mode="json"))
+                        evidence = directory/(request+'-completed.json')
+                        write_new(evidence,result.model_dump(mode="json"))
                     candidate = register_candidate(self.store, self.sdk, row, result, **registration)
-                events.append({"command":candidate.command_name,"candidate_id":candidate.candidate_id,
-                               "phase":candidate.phase.value,"broker_registered":True})
+                event = {"command":candidate.command_name,"candidate_id":candidate.candidate_id,
+                         "phase":candidate.phase.value,"broker_registered":True}
+                if candidate.construction_source != 'native_domain':
+                    event['relation_learning'] = self.learn_validated_recipe(candidate,result,operator,evidence)
+                events.append(event)
                 self.frontier.refresh_coverage(self.store.contracts())
             except (ValueError, KeyError) as error:
                 self.frontier.state["types"][item["command_name"]].pop("coverage",None)
@@ -1029,9 +1100,24 @@ class Validator:
             return definitions[kind][pointer]
         # An isolated native incident must exclude every acquisition route,
         # including natural samples, without granting a capability contract.
+        excluded_commands = set(excluded_commands) | set(getattr(self,'native_incidents',{}))
         covered={c.command_name for _,c in self.store.contracts()} | set(excluded_commands)
-        rows, position, gaps = sdk_candidates(self.sdk, world, self.context,
-            start=self.discovery_state["sdk_position"],limit=16,exclude=covered) if include_sdk else ([],self.discovery_state["sdk_position"],{})
+        rows, position, gaps = [], self.discovery_state['sdk_position'], {}
+        learning = self.store.relation_schema() is not None
+        natural_observations = []
+        if include_sdk:
+            from iag.stellaris.execution.native_candidates import NativeCandidateService
+            actors = self.provider.submission_actor_domain(operator)
+            actor_position = self.discovery_state.get('sdk_actor_position',0)
+            if actors:
+                actor = actors[actor_position % len(actors)]
+                previous = position
+                rows, position, gaps = sdk_candidates(self.sdk,world,self.context,start=position,limit=16,exclude=covered,
+                    actor_country_id=actor,candidate_service=NativeCandidateService(self.store.recipe),
+                    snapshot_provider=lambda name,actor:self.provider.candidate_snapshot(name,actor,operator,operator.status()),
+                    search_state=self.discovery_state.setdefault('sdk_candidate_positions',{}))
+                if position <= previous:
+                    self.discovery_state['sdk_actor_position'] = (actor_position+1) % len(actors)
         self.discovery_state["sdk_position"] = position
         cursor = SourceCursor(); cursor.offsets = self.discovery_state["source_offsets"]
         def observe(event):
@@ -1039,11 +1125,15 @@ class Validator:
                 return
             try:
                 row = decode_candidate(self.sdk,event,definition_key,sdk_fingerprint=self.catalog.sdk_fingerprint)
-                if len(rows) < 48 and row["command"] not in covered:
+                natural_observations.append(row)
+                if len(rows) < 48 and row['command'] not in excluded_commands and (
+                        row['command'] not in covered or learning):
                     rows.append(row)
             except (KeyError,ValueError,OSError):
                 pass
         cursor.poll([self.log,*self.log.parent.glob(self.log.name+".*.ready")],observe,budget=2*1024**2)
+        write_new(directory/'natural-relation-observations.json',{'observations':natural_observations,
+            'registered_types_excluded_from_recipe_learning':False,'inference_enabled':learning})
         self.discovery_state["source_offsets"] = cursor.offsets
         selected,_ = select_validation_batch(rows,limit=8)
         outcomes = []
@@ -1054,7 +1144,7 @@ class Validator:
             except (ValueError,KeyError) as error:
                 outcomes.append({"command":row["command"],"status":"construction_gap","reason":str(error)})
                 continue
-            if candidate.validation or candidate.effect_evidence:
+            if (candidate.validation or candidate.effect_evidence) and not learning:
                 continue
             previous = self.discovery_state["attempts"].get(candidate.candidate_id)
             if previous is not None and self.context["game_date"]-previous < 180*24:
@@ -1078,8 +1168,32 @@ class Validator:
                         world=world,actor_binding=self.provider.actor_binding(),actor_types=self.provider.actor_types())
                 except ValueError as error:
                     outcomes.append({"command":row["command"],"status":"evidence_gap","reason":str(error)})
+                if learning:
+                    outcomes.append({'command':row['command'],'relation_learning':self.learn_validated_recipe(
+                        candidate,result,operator,directory/(request_id+'-completed.json'))})
         write_new(directory/"discovery.json",{"outcomes":outcomes,"planner_gaps":gaps,
             "excluded_native_incident_commands":sorted(excluded_commands)})
+
+    def learn_validated_recipe(self, candidate, validation, operator, evidence):
+        """All acquisition routes retain native-positive relation observations.
+
+        Learning is not admission and cannot erase native validity when the
+        current graph lacks a path. Native transport faults still propagate.
+        """
+        if validation.native_is_valid is not True:
+            raise ValueError('Only current native-positive observations can teach a recipe')
+        if self.store.relation_schema() is None:
+            return {'status':'recipe_missing','reason':'relation_schema_missing'}
+        try:
+            cache = getattr(self,'watch_cache',None) if operator is getattr(self,'watch_operator',None) else None
+            result = self.provider.learn_candidate_recipe(candidate,validation,operator,evidence,cache=cache)
+        except (ValueError,KeyError,OSError) as error:
+            result = {'status':'recipe_unresolved','reason':str(error)}
+        evidence = Path(evidence)
+        write_new(evidence.with_name(evidence.name.replace('-completed.json','-relation-learning.json')),
+            {'candidate_id':candidate.candidate_id,'command':candidate.command_name,
+             'validation_evidence':str(evidence),'relation_learning':result})
+        return result
 
     def checkpoint_discovery(self):
         write_new(self.output/"discovery-checkpoint.json", {
@@ -1101,6 +1215,10 @@ class Validator:
         return exported
 
     def resolve_watch(self, watch, directory, tick):
+        incident = getattr(self,'native_incidents',{}).get(watch['command_name'])
+        if incident is not None:
+            return {'assessment':dict(status='resolver_gap',reason='native_incident_requires_review',
+                native_is_valid_calls=0,native_incident=incident,retry=False,not_a_gameplay_illegality_result=True)}
         if watch.get('operation_domain') in {'session', 'script'}:
             return {'assessment': {'status': 'not_gameplay', 'reason': 'architect_frozen_non_gameplay_scope',
                 'native_is_valid_calls': 0, 'operation_domain': watch['operation_domain'], 'static_plan_reused': True}}
@@ -1113,8 +1231,6 @@ class Validator:
         before = dict(self.provider.world.query_metrics)
         start = time.perf_counter()
         from script_candidates.constraints import World
-        self.watch_cache.clear()
-        self.watch_facts = World()
         # Natural AI dispatch can also change a paused world. File growth or
         # rotation conservatively expires the shared dependency-read epoch;
         # no parsing or native hook is needed on this observation path.
@@ -1123,8 +1239,13 @@ class Validator:
             capture_revision = capture.st_ino,capture.st_size,capture.st_mtime_ns
         except FileNotFoundError:
             capture_revision = None
-        epoch = (self.context["world_identity"], self.context["game_date"], self.watch_revision,
-                 capture_revision)
+        epoch = (self.context['pid'],self.context['start_ticks'],self.context['instance_id'],
+                 self.context['sdk_fingerprint'],self.context["world_identity"],
+                 self.context["game_date"],self.watch_revision,capture_revision)
+        if capture_revision is None or getattr(self,'watch_cache_epoch',None) != epoch:
+            self.watch_cache.clear()
+            self.watch_facts = World()
+            self.watch_cache_epoch = epoch
         with self.provider.world.discovery_window(epoch):
             result = self._resolve_watch(watch, directory, tick)
         if capture_revision is None:
@@ -1151,63 +1272,65 @@ class Validator:
         cursor = self.watch_search.setdefault(name, {"search_offset":0,"domain_offset":0,"provider_offset":0})
         stage_seconds = {}
         if name in {START, CANCEL, BUILD} and row["routes"]["native_domain"]["available"]:
-            provider_state = self.watch_operator.status()
-            for index, validation in provider_candidate_window(
-                    lambda index:self.watch_operator.probe_provider(name, index, before_state=provider_state),
-                    cursor["provider_offset"], min(4, self.args.candidates)):
-                calls += 1
-                if validation.native_is_valid is True:
-                    try:
-                        current = self.domain_provider.register(validation)
-                    except (ValueError, KeyError, OSError) as error:
-                        gap = {"status":"resolver_gap", "reason":str(error),
-                               "candidate_identity":validation.candidate_identity,
-                               "candidate_index":index, "native_is_valid":True,
-                               "source":"native_domain_semantic_registration"}
-                        write_new(directory/f"registration-gap-{index}.json",gap)
-                        assessment = gap
-                        continue
+            started = time.perf_counter()
+            page = self.domain_provider.command_candidate_page(command=name, country_id=self.args.country,
+                offset=cursor['provider_offset'], budget=min(4, self.args.candidates),
+                limit=min(4, self.args.candidates), output=directory/'native-domain')
+            stage_seconds['native_provider_and_candidate_service'] = time.perf_counter()-started
+            write_new(directory/'current-provider-page.json', {
+                key:[c.model_dump(mode='json') for c in value] if key == 'candidates' else value
+                for key,value in page.items()})
+            calls = page['evaluated']
+            cursor['provider_count'] = max(1, page['candidate_count'] or 1)
+            cursor['provider_offset'] = page['next_offset'] if page['next_offset'] is not None else 0
+            assessment.update(reason=page.get('service_gap') or 'current_native_provider_domain_incomplete',
+                domain_status=page.get('domain_status'), domain_complete=page.get('domain_complete', False),
+                rejected=page['rejected'], candidate_sources=page['sources'])
+            for current in page['candidates']:
+                if self.watch_runner.intent_allowed(current, name) and candidate is None:
                     candidate = current
-                    if self.watch_runner.intent_allowed(current, name):
-                        candidate = current
-                        break
-                    assessment = {"status":"parameter_resolvable", "reason":"exact_intent_already_completed_or_pending"}
-                assessment = {"status":"rule_not_satisfied", "reason":validation.reason}
-            count = max(1,min(16,validation.candidate_count))
-            cursor["provider_offset"] = 0 if index >= count else (index+1) % count
+                assessment.update(status='parameter_resolvable', reason='exact_intent_already_completed_or_pending')
+            if (not page['candidates'] and page.get('domain_status') == 'domain_empty'
+                    and page.get('domain_complete') is True):
+                assessment.update(status='rule_not_satisfied', reason='complete_current_native_provider_domain_empty')
         elif not row["routes"]["constraint_plan"]["available"]:
             assessment = {"status":"construction_gap", "reason":row["routes"]["constraint_plan"]["gap"],
                           "gaps":row["gaps"]}
         else:
             try:
                 started = time.perf_counter()
+                from iag.stellaris.execution.native_candidates import NativeCandidateService
+                recipe = self.store.recipe(name)
+                frame = self.watch_operator.status()
+                self.watch_input_frame(frame)
+                candidate_snapshot = (self.provider.candidate_snapshot(name,self.args.country,self.watch_operator,frame)
+                    if recipe is not None and not recipe.unresolved else None)
                 plan = plan_constraints(self.watch_frontier, name,
                     {"actor_country_id":self.args.country, "facts":{"daily_watch":True}}, self.context,
                     world=self.provider.world, candidate_limit=self.args.candidates,
                     domain_cache=self.watch_cache, knowledge=self.knowledge, script_world=self.watch_facts,
-                    search_offset=cursor["search_offset"],domain_offset=cursor["domain_offset"],
-                    search_state=self.watch_domains.setdefault(name,{}))
+                    search_state=self.watch_domains.setdefault(name,{}),
+                    candidate_service=NativeCandidateService(self.store.recipe),candidate_snapshot=candidate_snapshot,
+                    research_sources=lambda:self.provider.research_parameter_sources(name,self.args.country,
+                        self.watch_operator,frame,cache=self.watch_cache))
                 stage_seconds["parameter_and_rule_planning"] = time.perf_counter()-started
                 cursor["search_offset"] = plan["next_search_offset"]
-                if not plan["search_truncated"]:
-                    cursor["domain_offset"] = (cursor["domain_offset"]+8) % 4096
                 started = time.perf_counter()
                 write_new(directory/"current-plan.json", plan)
                 stage_seconds["plan_evidence_write"] = time.perf_counter()-started
                 assessment["reason"] = ";".join(plan["blockers"]) or "parameter_relationship_or_current_object_gap"
                 assessment["query_gaps"] = plan["query_gaps"]
-                # An empty recovered object domain is a normal scene condition;
-                # an unknown scalar/definition/owning source is an engineering gap.
-                empty = [d for d in plan["domains"] if not d["available"]]
-                if empty and not plan["query_gaps"] and all(d["kind"] in {"ref", "reference_array"}
-                        and d["reference_type"] in self.provider.actor_types()+(
-                            "CColony","CFleetTemplate") for d in empty):
-                    assessment["status"] = "rule_not_satisfied"
+                # Only the complete current service domain can prove absence.
+                # A truncated legacy object scan is not a gameplay prerequisite.
+                if (plan.get('domain_status') == 'domain_empty' and plan.get('domain_complete') is True
+                        and not plan['query_gaps']):
+                    assessment.update(status='rule_not_satisfied',reason='complete_current_domain_empty')
                 prepared = []
                 for index, value in enumerate(plan["candidates"]):
                     proof = plan["parameter_proofs"].get(str(index))
                     bindings = native_bindings(Candidate.model_validate_json(json.dumps(value)))
-                    proof_matches = bool(proof and proof.get("bindings_sha256") == bindings_fingerprint(bindings))
+                    proof_matches = bool(proof and proof.get("bindings_sha256") == bindings_fingerprint(bindings)
+                        and proof.get('relationships',{}).get('status')=='proven')
                     data = {"command":name, "class":row["class_name"],
                             "bindings":[b.model_dump(mode="json") for b in bindings]}
                     registration = {"world":self.provider.world,"actor_binding":self.provider.actor_binding(),
@@ -1243,7 +1366,9 @@ class Validator:
                 for (request, identity, data, bindings), validation in zip(prepared, validations, strict=True):
                     if isinstance(validation, NativeValidationNotStarted):
                         write_new(directory/(request+'-completed.json'), {'status': 'not_started',
-                            'reason': str(validation), 'native_is_valid': None, 'native_request_sent': False})
+                            'reason': str(validation), 'native_is_valid': None,
+                            'native_request_sent': validation.request_sent,
+                            'native_non_execution_evidence': validation.evidence})
                         assessment = {'status': 'resolver_gap', 'reason': str(validation)}
                         continue
                     calls += 1
@@ -1264,6 +1389,8 @@ class Validator:
                             if current.actor_country_id != self.args.country:
                                 raise ValueError("Resolved actor differs from this invocation Country")
                             registered = register_candidate(self.store,self.sdk,data,validation,**registration)
+                            assessment['relation_learning'] = self.learn_validated_recipe(registered,validation,
+                                self.watch_operator,directory/(request+'-completed.json'))
                             if self.watch_runner.intent_allowed(registered, name) and not effect_already_satisfied(registered,
                                     ownership_and_snapshot(self.provider.world,registered)):
                                 if candidate is None or candidate.phase.value == 'candidate_generated':
@@ -1276,7 +1403,10 @@ class Validator:
                             assessment = {'status':'resolver_gap','reason':str(error),'native_is_valid':True}
                             write_new(directory/(request+'-registration-gap.json'),assessment)
                     elif candidate is None:
-                        assessment = {'status':'rule_not_satisfied', 'reason':validation.reason}
+                        assessment = {'status':'rule_not_satisfied' if plan.get('domain_complete') is True
+                            and not plan.get('search_truncated') else 'parameter_resolvable',
+                            'reason':validation.reason,'domain_status':plan.get('domain_status'),
+                            'domain_complete':plan.get('domain_complete',False)}
                 stage_seconds['native_validation_and_evidence'] = time.perf_counter()-started
                 if uncertain:
                     raise RuntimeError('Native Watch completion uncertain; isolate engine') from uncertain[0]
@@ -1308,6 +1438,16 @@ class Validator:
                     assessment.update(status="rule_not_satisfied",reason="requested_state_already_present")
         return {"assessment":assessment,"candidate":candidate,"execute":ready,
                 "request_id":"watch-"+uuid.uuid4().hex}
+
+    def watch_input_frame(self, frame):
+        """An observed Post expires inputs even before asynchronous Probe output arrives."""
+        from script_candidates.constraints import World
+        scope = tuple(frame.get(key) for key in (
+            'world_identity','instance_id','game_date','post_invocations','paused'))
+        if None in scope or getattr(self,'watch_native_input_scope',None) != scope:
+            self.watch_cache.clear()
+            self.watch_facts = World()
+        self.watch_native_input_scope = scope
 
     def dispatch_watch(self, candidate, request_id):
         result = dispatch_via_broker(self.broker,self.provider,self.watch_operator,candidate,request_id=request_id)
@@ -1399,44 +1539,52 @@ class Validator:
                         "final_output":str(self.output),"result":result,"unknown_operations_replayed":False})
                 return result
             except (TimeoutError, OSError, RuntimeError) as error:
+                if isinstance(error, UncertainHeadlessStep):
+                    raise
                 text = str(error)
                 runner = getattr(self,"watch_runner",None)
                 checkpoint = getattr(runner,"last_checkpoint",None)
-                recoverable = recoverable_watch_read_failure(error)
+                diagnostics = list(getattr(getattr(self,'client',None),'request_diagnostics',()))
+                isolated = bool(getattr(getattr(self,'provider',None),'native_suspended',False)
+                    or getattr(getattr(self,'domain_provider',None),'native_suspended',False))
+                recoverable = recoverable_watch_read_failure(error) or isolated and bool(diagnostics)
                 if not recoverable or not checkpoint or attempt == 3:
                     raise
-                from headless_watch import read_watch_history
-                saved = json.loads((checkpoint/"continuation-save.json").read_text())
+                from headless_recovery import record_incident, select_boundary, suppress_after_boundary
+                confirmed_tick = runner.first_tick+runner.total_days
+                saved, history, selected_record = select_boundary(self.output,self.context,checkpoint,
+                    confirmed_tick=confirmed_tick)
                 path = Path(saved["path"])
                 digest = headless.sha256(path)
                 if digest != saved["sha256"]:
                     raise RuntimeError("Continuation save changed; automatic recovery refused") from error
-                history = read_watch_history(checkpoint/"intent-history.json",digest)
-                known = set(saved.get("observed_request_ids",())) | {
-                    r for item in history["intents"] for r in item["request_ids"]}
-                # Any request after the exact saved-world boundary remains
-                # suppressed. Even a known old-world effect is not claimed to
-                # exist in the restored save.
-                for request in self.store.request_history():
-                    if request["request_id"] in known or request["phase"] == "rejected_before_post":
-                        continue
-                    key = request["acceptance_intent_key"]
-                    item = next((item for item in history["intents"] if item["intent_key"] == key
-                                 and item["command_name"] == request["command_name"]), None)
-                    if item is None:
-                        item = {"command_name":request["command_name"],"phase":"pending",
-                                "intent_key":key,"request_ids":[]}
-                        history["intents"].append(item)
-                    item["phase"] = "pending"
-                    item["request_ids"].append(request["request_id"])
+                dispatch_intents = [json.loads(p.read_text()) for p in self.output.glob('watches/day-*/*-dispatch-intent.json')]
+                history, added = suppress_after_boundary(history,saved,self.store.request_history(),dispatch_intents)
+                loss, fences, incident_path = record_incident(self.recovery_root/'incidents',
+                    build_id=self.catalog.build_id,sdk_fingerprint=self.catalog.sdk_fingerprint,
+                    context=self.context,diagnostics=diagnostics,failure=type(error).__name__+': '+text)
+                self.native_incidents.update(fences)
+                if not loss['continuation_allowed']:
+                    raise RuntimeError('Automatic continuation stopped: '+loss['stop_reason']) from error
                 directory = original_output/("recovery-"+str(attempt+1))
                 directory.mkdir(mode=0o700)
                 write_new(directory/"intent-history.json",history)
-                record = {"failure":type(error).__name__+": "+text,"old_context":self.context,
+                record = {"failure":type(error).__name__+": "+text,"old_context":{k:v for k,v in self.context.items() if k!='token'},
                     "checkpoint":str(checkpoint),"save":saved,"step_or_post_replayed":False,
-                    "restored_boundary":"exact_pre_step_save_not_unsaved_progress"}
+                    "selected_save_record":str(selected_record),"selected_save_sha256":digest,
+                    "old_post_invocations_at_save":saved['post_counter'],"next_tick":confirmed_tick,
+                    "confirmed_steps":runner.total_days,"conservatively_fenced_after_checkpoint":added,
+                    "native_incident_record":str(incident_path),"native_incidents":self.native_incidents,
+                    "old_ledger_receipts_changed":False,"old_world_refs_requests_and_coverage_migrated":False,
+                    "restored_boundary":"exact_native_save_after_last_confirmed_step"}
                 write_new(directory/"started.json",record)
                 self.watch_operator.close()
+                if any(d.get('classification') == 'in_native_call' for d in diagnostics):
+                    from headless_recovery import sample_owned_stack
+                    try:
+                        record['stack_sample'] = sample_owned_stack(self.engine.manifest['game'],directory/'native-stack')
+                    except (RuntimeError,OSError,TimeoutError) as sample_error:
+                        record['stack_sample'] = {'unavailable':str(sample_error),'security_settings_changed':False}
                 self.engine.reload(path,continuation_sha256=digest)
                 self.output = directory/"validation"
                 self.output.mkdir(mode=0o700)
@@ -1445,10 +1593,17 @@ class Validator:
                 self.log = self.engine.run/"commands.jsonl"
                 self.args.watch_intent_history = history
                 self.args.watch_days = max(1,desired-(history["next_tick"]-first_tick))
+                # The failed world's request offsets and suspension remain in
+                # its evidence. A new world gets fresh discovery plus the fence.
+                write_new(directory/'old-discovery-state.json',getattr(self,'discovery_state',{}))
+                self.frontier = None
+                self.discovery_state = {'sdk_position':0,'source_offsets':{},'attempts':{}}
+                self.search_history = None
                 self.load_rule_knowledge()
                 self.bind()
-                record["new_context"] = self.context
+                record["new_context"] = {k:v for k,v in self.context.items() if k!='token'}
                 write_new(directory/"completed.json",record)
+                write_new(directory/'audit.json',record)
                 recoveries.append(record)
 
     def _run_playable_once(self):
@@ -1469,6 +1624,7 @@ class Validator:
             if not self.watch_operator.owns_frozen_fixture(value):
                 raise RuntimeError("Dedicated Headless frozen-fixture ownership no longer matches")
             self.context["game_date"] = value["game_date"]
+            self.watch_last_state = value
             if self.watch_date != value["game_date"]:
                 self.watch_cache.clear()
                 self.watch_facts = World()
@@ -1477,16 +1633,25 @@ class Validator:
         def advance():
             # One driver call, exactly one day, no implicit UI ticks or coarse steps.
             result = self.engine.advance(1,persist=False)
-            state()
             return result
-        def checkpoint():
-            if hasattr(self, 'gap_ledger'):
+        def checkpoint(*, phase, tick, step=None):
+            if phase == 'after_submissions_before_step' and hasattr(self, 'gap_ledger'):
                 assessed = self.output/"watches"/f"day-{self.watch_tick:06d}"/"evaluated.json"
                 self.ingest_gap_observation(assessed)
                 self.gap_ledger.refresh(contracts=self.store.contracts())
-            path = self.engine.snapshot("watch-before-advance")
+            previous = self.watch_last_state
+            path = self.engine.snapshot('watch-'+phase)
+            # Step has completed and its journal is durable before this save.
+            # The serialized controller has issued no Runtime Post since the
+            # last status. Human AI uses the game Session, not this grant counter.
+            # A lost following status must not discard the confirmed-day save.
             return {"path":str(path), "sha256":headless.sha256(path),
-                    "source_date":self.context["game_date"], "phase":"after_submissions_before_step",
+                    "source_date":previous['game_date'] if step is None else None,
+                    "native_save_metadata":load_save_metadata(path),
+                    "phase":phase,"logical_tick":tick,"recorded_ns":time.time_ns(),
+                    "post_counter":previous['post_invocations'],"confirmed_step":step,
+                    "post_counter_basis":"last_status_no_runtime_posts_during_serialized_step_and_save",
+                    "session_identity":{k:self.context[k] for k in ('pid','start_ticks','world_identity','instance_id')},
                     "observed_request_ids":[r["request_id"] for r in self.store.request_history()]}
         def begin_day(before, tick):
             self.watch_tick = tick
@@ -1604,6 +1769,7 @@ def main():
     parser.add_argument("--watch-history",type=Path,
                         help="Exact-save completed/pending intent suppression, never old parameters or qualification")
     parser.add_argument("--rule-knowledge",type=Path,help="Exact-build CWTools/ELF content knowledge artifact")
+    parser.add_argument('--relation-schema',type=Path,help='Exact-build typed native Writer relation evidence')
     parser.add_argument("--sdk",type=Path,required=True)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--session",type=Path,help="Continue an already bound session; never invent its token")
