@@ -1,0 +1,1 @@
+"""Meeting business objects."""

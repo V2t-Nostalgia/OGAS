@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>OGAS · Unified Platform</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stars" aria-hidden="true"></div>
+  <div class="app-shell" id="app-shell">
+    <header class="topbar">
+      <div class="brand-block">
+        <span class="brand-mark">O</span>
+        <div>
+          <p class="eyebrow">OGAS / IMPERIAL COMMAND</p>
+          <h1>统一平台</h1>
+        </div>
+      </div>
+      <div class="topbar-session" id="session-chip">
+        <span class="signal" id="backend-signal" data-state="starting"></span>
+        <div><small id="backend-label">正在启动本地后端</small><strong id="session-label">等待会话</strong></div>
+      </div>
+      <div class="topbar-actions">
+        <span class="status-tag neutral" id="version-label">oglas —</span>
+        <button class="quiet-button" id="refresh-button" type="button" title="刷新当前视图">刷新</button>
+        <button class="quiet-button" id="restart-button" type="button" title="重启本地平台后端">重启后端</button>
+      </div>
+    </header>
+
+    <div class="app-layout">
+      <aside class="sidebar">
+        <nav class="primary-nav" aria-label="主导航">
+          <button type="button" class="nav-item active" data-route="overview"><span class="nav-glyph">◈</span><span>总览</span></button>
+          <button type="button" class="nav-item" data-route="empires"><span class="nav-glyph">♜</span><span>帝国与角色</span></button>
+          <button type="button" class="nav-item" data-route="capabilities"><span class="nav-glyph">⌁</span><span>能力目录</span></button>
+          <button type="button" class="nav-item" data-route="rules"><span class="nav-glyph">⌕</span><span>规则查询</span></button>
+          <button type="button" class="nav-item" data-route="military"><span class="nav-glyph">⚑</span><span>银河作战</span></button>
+          <button type="button" class="nav-item" data-route="diplomacy"><span class="nav-glyph">✉</span><span>外交事务</span></button>
+          <button type="button" class="nav-item" data-route="modules"><span class="nav-glyph">▣</span><span>可选模块</span></button>
+          <button type="button" class="nav-item" data-route="settings"><span class="nav-glyph">⚙</span><span>设置与诊断</span></button>
+        </nav>
+        <div class="sidebar-empire" id="sidebar-empire">
+          <p class="kicker">ACTIVE EMPIRE</p>
+          <strong>尚未选择</strong>
+          <small>在“帝国与角色”中选择</small>
+        </div>
+        <div class="sidebar-footer">
+          <span class="status-tag neutral" id="backend-footer-state">offline</span>
+          <small id="backend-footer-detail">本地进程</small>
+        </div>
+      </aside>
+
+      <main class="workspace" id="workspace" tabindex="-1">
+        <div class="view-loading"><span class="spinner"></span>正在载入工作区…</div>
+      </main>
+    </div>
+  </div>
+
+  <dialog class="setup-dialog" id="setup-dialog" aria-labelledby="setup-title">
+    <form id="setup-form" method="dialog">
+      <header class="setup-heading">
+        <div><p class="eyebrow">FIRST RUN / LOCAL CONFIGURATION</p><h2 id="setup-title">建立指挥链</h2></div>
+        <span class="status-tag good">本机配置</span>
+      </header>
+      <p class="setup-intro">OGAS 只连接随客户端启动的本地后端。密钥由系统安全存储加密；安装包不包含现有用户配置。</p>
+      <div class="setup-steps">
+        <section>
+          <span class="step-index">01</span>
+          <h3>游戏与存档</h3>
+          <label>游戏路径<div class="input-action"><input id="setup-game-root" autocomplete="off" placeholder="选择 Stellaris 可执行文件"><button type="button" id="pick-game-root">选择</button></div></label>
+          <label>存档目录<div class="input-action"><input id="setup-save-directory" autocomplete="off" placeholder="选择 save games 目录"><button type="button" id="pick-save-directory">选择</button></div></label>
+          <label>当前存档<input id="setup-save-path" autocomplete="off" placeholder="可选：具体 .sav 文件"></label>
+          <label>原生运行时端点<input id="setup-native-endpoint" autocomplete="off" placeholder="留空使用默认命名管道，或填写 \\.\pipe\… / Unix socket"></label>
+        </section>
+        <section>
+          <span class="step-index">02</span>
+          <h3>模型凭据</h3>
+          <label>API 地址<input id="setup-model-base-url" autocomplete="off" placeholder="https://api.example.invalid/v1"></label>
+          <label>模型名称<input id="setup-model-name" autocomplete="off" placeholder="模型 ID"></label>
+          <div class="two-fields">
+            <label>协议<select id="setup-model-provider"><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic</option></select></label>
+            <label>传输<select id="setup-model-transport"><option value="responses">Responses</option><option value="messages">Messages</option><option value="chat_completions">Chat completions</option></select></label>
+          </div>
+          <label>API 密钥<input id="setup-model-key" type="password" autocomplete="new-password" placeholder="留空表示稍后配置"></label>
+          <p class="field-note">仅在需要时由主进程填入角色配置；渲染页面无法读取已保存的明文。</p>
+        </section>
+      </div>
+      <section class="setup-session">
+        <span class="step-index">03</span>
+        <h3>会话标识</h3>
+        <div class="two-fields">
+          <label>会话名称<input id="setup-session-name" autocomplete="off" placeholder="例如：双帝国研究局"></label>
+          <label>会话 ID<input id="setup-session-id" autocomplete="off" placeholder="可留空由后端生成"></label>
+        </div>
+        <div class="setup-result" id="setup-result" role="status"></div>
+      </section>
+      <footer class="setup-actions">
+        <button type="button" id="setup-cancel" class="quiet-button">稍后设置</button>
+        <button type="submit" id="setup-submit" class="primary">保存并连接</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

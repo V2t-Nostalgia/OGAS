@@ -1,0 +1,5 @@
+﻿l_simp_chinese:
+ casus_belli_cb_ogas_diplomatic_dispute:0 "外交争端"
+ casus_belli_cb_ogas_diplomatic_dispute_acquire_hint:0 "仅由 OGAS 外交桥为一次具体争端授予，并在有限期限后失效。"
+ war_goal_wg_ogas_enforce_demands:0 "强制执行要求"
+ war_goal_wg_ogas_enforce_demands_desc:0 "迫使本次外交争端得出结论。该战争目标使用常规战争疲劳与和平提议；宣战理由不会提供普遍适用范围，其本身也不会转移星系或宣称。"

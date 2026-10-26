@@ -1,0 +1,4 @@
+node_modules/
+tests/output/
+build/icon.ico
+build/icon.png

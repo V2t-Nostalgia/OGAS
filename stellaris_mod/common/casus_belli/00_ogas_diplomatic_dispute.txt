@@ -1,0 +1,18 @@
+# Script-only casus belli for one explicitly authorized diplomatic dispute.
+#
+# Neither trigger can create this CB through ordinary diplomacy or AI rules.
+# This follows vanilla cb_event: add_casus_belli can still grant the script-only
+# CB to the exact scoped actor and target. The grant effect is intentionally the
+# only code path that adds it.
+cb_ogas_diplomatic_dispute = {
+	show_in_diplomacy = no
+	show_notification = no
+
+	potential = {
+		always = no
+	}
+
+	is_valid = {
+		always = no
+	}
+}

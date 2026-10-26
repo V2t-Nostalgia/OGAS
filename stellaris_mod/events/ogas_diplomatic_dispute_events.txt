@@ -1,0 +1,105 @@
+namespace = ogas_diplomatic_dispute
+
+# Fixed hidden-event bridge. The Runtime invokes these commands synchronously
+# inside one already-authorized game-thread request; they are not a user-facing
+# two-window protocol. No player selection is changed.
+#
+#   event ogas_diplomatic_dispute.10 <target_country_id>
+#   event ogas_diplomatic_dispute.11 <actor_country_id>
+#   event ogas_diplomatic_dispute.12 <target_country_id>  # optional cleanup
+
+# Stage exactly one ordinary target. Clear every old staging flag first so a
+# stale or failed request cannot be selected by the following grant event.
+country_event = {
+	id = ogas_diplomatic_dispute.10
+	hide_window = yes
+	is_triggered_only = yes
+
+	trigger = {
+		is_country_type = default
+	}
+
+	immediate = {
+		every_country = {
+			limit = { has_country_flag = ogas_diplomatic_dispute_target_staged }
+			remove_country_flag = ogas_diplomatic_dispute_target_staged
+		}
+		set_timed_country_flag = {
+			flag = ogas_diplomatic_dispute_target_staged
+			days = 1
+		}
+	}
+}
+
+# Grant only when exactly one ordinary staged target remains. Cleanup is
+# unconditional so a guard failure or malformed request cannot leave a flag
+# available to a later request.
+country_event = {
+	id = ogas_diplomatic_dispute.11
+	hide_window = yes
+	is_triggered_only = yes
+
+	trigger = {
+		is_country_type = default
+	}
+
+	immediate = {
+		if = {
+			limit = {
+				any_country = {
+					has_country_flag = ogas_diplomatic_dispute_target_staged
+					is_country_type = default
+					NOT = { is_same_value = root }
+				}
+			}
+
+			random_country = {
+				limit = {
+					has_country_flag = ogas_diplomatic_dispute_target_staged
+					is_country_type = default
+					NOT = { is_same_value = root }
+				}
+				save_event_target_as = ogas_diplomatic_dispute_target
+			}
+
+			if = {
+				limit = {
+					exists = event_target:ogas_diplomatic_dispute_target
+					NOT = {
+						any_country = {
+							has_country_flag = ogas_diplomatic_dispute_target_staged
+							is_country_type = default
+							NOT = {
+								is_same_value = event_target:ogas_diplomatic_dispute_target
+							}
+						}
+					}
+					event_target:ogas_diplomatic_dispute_target = {
+						is_country_type = default
+					}
+				}
+				ogas_grant_diplomatic_dispute_cb_effect = yes
+			}
+		}
+
+		every_country = {
+			limit = { has_country_flag = ogas_diplomatic_dispute_target_staged }
+			remove_country_flag = ogas_diplomatic_dispute_target_staged
+		}
+	}
+}
+
+# Optional native-exception cleanup, invoked on the staged target country.
+country_event = {
+	id = ogas_diplomatic_dispute.12
+	hide_window = yes
+	is_triggered_only = yes
+
+	trigger = {
+		is_country_type = default
+	}
+
+	immediate = {
+		remove_country_flag = ogas_diplomatic_dispute_target_staged
+	}
+}

@@ -33,11 +33,11 @@ overlay = ["PySide6>=6.8,<7"]
 harness = ["pydantic-monty>=1.2,<2"]
 
 [tool.setuptools]
-package-dir = {"" = "src"}
+package-dir = {"" = "src", "ogas_galaxy_meeting" = "modules/galaxy_meeting/ogas_galaxy_meeting"}
 
 [tool.setuptools.packages.find]
-where = ["src"]
-include = ["iag*"]
+where = ["src", "modules/galaxy_meeting"]
+include = ["iag*", "ogas_galaxy_meeting*"]
 
 [tool.setuptools.package-data]
 "iag.applications.economy_governance" = ["*.toml", "prompts/*.md", "schemas/*.json"]

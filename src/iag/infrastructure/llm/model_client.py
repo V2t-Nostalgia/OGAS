@@ -16,6 +16,10 @@ from iag.infrastructure.llm.anthropic_adapter import (
     anthropic_message_to_assistant,
 )
 from iag.infrastructure.llm.model_pool import ModelEndpoint
+from iag.infrastructure.llm.responses_adapter import (
+    responses_message_body,
+    responses_message_to_assistant,
+)
 from iag.infrastructure.llm.providers import (
     LLMTransport,
     api_headers,
@@ -121,7 +125,7 @@ def chat_completion_body(
             {
                 key: value
                 for key, value in message.items()
-                if key != "anthropic_content"
+                if key not in {"anthropic_content", "responses_output", "usage"}
             }
             for message in messages
         ],
@@ -162,6 +166,23 @@ async def async_chat_completion_message(
 ) -> dict[str, Any]:
     """Return one normalized assistant message for a persistent tool loop."""
     selected = transport or transport_from_endpoint(endpoint)
+    if endpoint.provider == "responses_compatible":
+        body = responses_message_body(
+            endpoint,
+            messages,
+            options=request_options or {},
+            overrides=request_body_overrides(request_options),
+            tools=tools,
+        )
+        method = getattr(selected, "create_response", None)
+        if not callable(method):
+            raise NotImplementedError(
+                "The selected transport does not implement Responses."
+            )
+        message = responses_message_to_assistant(await method(endpoint, body))
+        if visible_delta_callback is not None and message["content"]:
+            visible_delta_callback(message["content"])
+        return message
     if endpoint.provider == "anthropic_messages_compatible":
         body = anthropic_message_body(
             endpoint,
@@ -314,9 +335,7 @@ async def async_call_model(
                 "The selected transport does not implement Chat Completions."
             )
         raw = await method(endpoint, body)
-        return parse_model_json(
-            str(raw["choices"][0]["message"]["content"])
-        )
+        return parse_model_json(str(raw["choices"][0]["message"]["content"]))
 
     if provider == "anthropic_messages_compatible":
         message = await async_chat_completion_message(

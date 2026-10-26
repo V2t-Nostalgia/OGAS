@@ -1,0 +1,2 @@
+PyInstaller>=6.14,<7
+pydantic-monty>=1.2,<2

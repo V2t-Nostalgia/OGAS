@@ -1,0 +1,159 @@
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+const DEFAULT_SETTINGS = Object.freeze({
+  schemaVersion: 1,
+  setupComplete: false,
+  session: {
+    session_id: "",
+    name: "",
+    save_path: "",
+    save_directory: "",
+    game_root: "",
+    native_endpoint: "",
+  },
+  model: {
+    base_url: "",
+    model: "",
+    provider: "openai",
+    transport: "responses",
+  },
+});
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function cleanString(value, max = 4096) {
+  if (value === undefined || value === null) return "";
+  return String(value).trim().slice(0, max);
+}
+
+function validateUrl(value, label, allowEmpty = true) {
+  const text = cleanString(value);
+  if (!text && allowEmpty) return "";
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new Error(`${label}必须是有效的 HTTP(S) URL`);
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    throw new Error(`${label}只允许 HTTP(S) URL`);
+  }
+  return text;
+}
+
+function validateNativeEndpoint(value) {
+  const text = cleanString(value);
+  if (!text) return "";
+  if (/^https?:\/\//i.test(text) || /^\\\\\.\\pipe\\[^\\]+/i.test(text) || text.startsWith("/")) {
+    return text;
+  }
+  throw new Error("原生运行时端点必须是 Windows 命名管道、Unix socket 路径或 HTTP(S) URL");
+}
+
+class SettingsStore {
+  constructor(filePath, options = {}) {
+    if (!filePath) throw new Error("SettingsStore 需要文件路径");
+    this.filePath = filePath;
+    this.fs = options.fsImpl || fs;
+    this.safeStorage = options.safeStorage || null;
+    this.settings = clone(DEFAULT_SETTINGS);
+    this.encryptedApiKey = "";
+    this.lastError = null;
+  }
+
+  load() {
+    this.settings = clone(DEFAULT_SETTINGS);
+    this.encryptedApiKey = "";
+    this.lastError = null;
+    try {
+      const raw = JSON.parse(this.fs.readFileSync(this.filePath, "utf8"));
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("设置文件不是对象");
+      this.settings.setupComplete = raw.setupComplete === true;
+      for (const group of ["session", "model"]) {
+        if (!raw[group] || typeof raw[group] !== "object") continue;
+        for (const key of Object.keys(DEFAULT_SETTINGS[group])) {
+          if (typeof raw[group][key] === "string") {
+            this.settings[group][key] = cleanString(raw[group][key]);
+          }
+        }
+      }
+      if (typeof raw.modelApiKeyEncrypted === "string") {
+        this.encryptedApiKey = raw.modelApiKeyEncrypted;
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") this.lastError = error.message;
+    }
+    return this.publicSettings();
+  }
+
+  publicSettings() {
+    return {
+      ...clone(this.settings),
+      hasModelApiKey: Boolean(this.encryptedApiKey),
+    };
+  }
+
+  getModelApiKey() {
+    if (!this.encryptedApiKey) return "";
+    if (!this.safeStorage?.isEncryptionAvailable) return "";
+    try {
+      return this.safeStorage.decryptString(Buffer.from(this.encryptedApiKey, "base64"));
+    } catch {
+      this.lastError = "无法解密已保存的模型密钥";
+      return "";
+    }
+  }
+
+  save(input) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("设置内容无效");
+    }
+    const next = clone(this.settings);
+    next.setupComplete = input.setupComplete === true;
+    const session = input.session && typeof input.session === "object" ? input.session : input;
+    const model = input.model && typeof input.model === "object" ? input.model : {};
+    for (const key of Object.keys(DEFAULT_SETTINGS.session)) {
+      if (session[key] !== undefined) next.session[key] = cleanString(session[key]);
+    }
+    for (const key of Object.keys(DEFAULT_SETTINGS.model)) {
+      if (model[key] !== undefined) next.model[key] = cleanString(model[key]);
+    }
+    next.model.base_url = validateUrl(next.model.base_url, "模型 API 地址");
+    next.session.native_endpoint = validateNativeEndpoint(next.session.native_endpoint);
+    next.model.provider = cleanString(next.model.provider, 80) || "openai";
+    next.model.transport = cleanString(next.model.transport, 80) || "responses";
+
+    let encryptedApiKey = this.encryptedApiKey;
+    if (input.modelApiKey !== undefined) {
+      const key = cleanString(input.modelApiKey, 16_384);
+      if (!key) {
+        encryptedApiKey = "";
+      } else {
+        if (!this.safeStorage?.isEncryptionAvailable?.()) {
+          throw new Error("系统安全存储不可用，无法保存模型密钥");
+        }
+        encryptedApiKey = this.safeStorage.encryptString(key).toString("base64");
+      }
+    }
+
+    this.fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const temporary = `${this.filePath}.${process.pid}.tmp`;
+    const payload = { ...next, modelApiKeyEncrypted: encryptedApiKey };
+    this.fs.writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    this.fs.renameSync(temporary, this.filePath);
+    this.settings = next;
+    this.encryptedApiKey = encryptedApiKey;
+    this.lastError = null;
+    return this.publicSettings();
+  }
+}
+
+module.exports = { DEFAULT_SETTINGS, SettingsStore, validateNativeEndpoint, validateUrl };

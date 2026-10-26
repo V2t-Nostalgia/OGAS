@@ -345,9 +345,7 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
         def client_factory(**kwargs: Any) -> AsyncAnthropic:
             return AsyncAnthropic(
                 **kwargs,
-                http_client=httpx2.AsyncClient(
-                    transport=httpx2.MockTransport(handler)
-                ),
+                http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
             )
 
         message = await async_chat_completion_message(
@@ -569,6 +567,85 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"actions": []})
         self.assertEqual(len(transport.response_calls), 1)
         self.assertEqual(transport.chat_calls, [])
+
+    async def test_responses_tool_roundtrip_preserves_reasoning_and_call_identity(
+        self,
+    ) -> None:
+        output = [
+            {
+                "id": "rs-1",
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": "opaque-fixture",
+            },
+            {
+                "id": "fc-1",
+                "type": "function_call",
+                "call_id": "call-1",
+                "name": "observe_empire",
+                "arguments": "{}",
+            },
+        ]
+        transport = StubTransport({"status": "completed", "output": output})
+        endpoint = base_endpoint(provider="responses_compatible")
+        first = await async_chat_completion_message(
+            endpoint,
+            [
+                {"role": "system", "content": "Scoped empire"},
+                {"role": "user", "content": "Observe"},
+            ],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "observe_empire",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+            request_options={"reasoning_effort": "low"},
+            transport=transport,
+        )
+        self.assertEqual(first["tool_calls"][0]["id"], "call-1")
+        body = transport.response_calls[0]
+        self.assertEqual(body["tools"][0]["name"], "observe_empire")
+        self.assertFalse(body["tools"][0]["strict"])
+        self.assertFalse(body["store"])
+        self.assertEqual(body["reasoning"], {"effort": "low"})
+        await async_chat_completion_message(
+            endpoint,
+            [
+                {"role": "user", "content": "Observe"},
+                first,
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": '{"country_id":7}',
+                },
+            ],
+            transport=transport,
+        )
+        replay = transport.response_calls[1]["input"]
+        self.assertEqual(replay[1:3], output)
+        self.assertEqual(
+            replay[3],
+            {
+                "type": "function_call_output",
+                "call_id": "call-1",
+                "output": '{"country_id":7}',
+            },
+        )
+        self.assertEqual(len(replay), 4)
+
+    async def test_responses_incomplete_output_is_not_a_successful_plan(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            await async_chat_completion_message(
+                base_endpoint(provider="responses_compatible"),
+                [{"role": "user", "content": "Observe"}],
+                transport=StubTransport(
+                    {"status": "incomplete", "output_text": '{"actions":[]}'}
+                ),
+            )
 
     async def test_sdk_serializes_responses_protocol(self) -> None:
         observed: dict[str, Any] = {}

@@ -1,0 +1,5 @@
+﻿l_english:
+ casus_belli_cb_ogas_diplomatic_dispute:0 "Diplomatic Dispute"
+ casus_belli_cb_ogas_diplomatic_dispute_acquire_hint:0 "Granted only for one specific dispute by the OGAS diplomacy bridge, for a finite period."
+ war_goal_wg_ogas_enforce_demands:0 "Enforce Demands"
+ war_goal_wg_ogas_enforce_demands_desc:0 "Bring this diplomatic dispute to a decision. This war goal uses ordinary war exhaustion and peace offers; the casus belli grants no blanket eligibility and transfers no systems or claims by itself."

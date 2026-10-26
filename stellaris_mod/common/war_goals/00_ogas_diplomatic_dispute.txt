@@ -1,0 +1,33 @@
+# Ordinary, non-total war goal for the script-granted diplomatic-dispute CB.
+# It uses vanilla war exhaustion and peace handling. There is deliberately no
+# custom on_accept transfer, peace lock, or total-war flag.
+wg_ogas_enforce_demands = {
+	casus_belli = cb_ogas_diplomatic_dispute
+	hide = no_cb
+	cede_claims = no
+	surrender_acceptance = 0
+	war_exhaustion = 1.0
+
+	potential = {
+		# OGAS-managed AI actors are valid. The CB remains Runtime-authorized;
+		# vanilla autonomous goal selection is gated by ai_weight = 0 below.
+		is_country_type = default
+		exists = from
+		from = {
+			is_country_type = default
+			NOT = { is_same_value = root }
+		}
+	}
+
+	possible = {
+		from = { is_country_type = default }
+		NOT = { is_at_war_with = from }
+	}
+
+	ai_weight = {
+		# The Runtime's explicit declare_war action supplies this war-goal key
+		# directly and does not consult this weight. Zero keeps autonomous
+		# vanilla AI goal selection from choosing it.
+		weight = 0
+	}
+}

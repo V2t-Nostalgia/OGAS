@@ -1,0 +1,41 @@
+# Reusable, exact-pair CB grant.
+#
+# Contract:
+#   * Current country scope is the actor A.
+#   * event_target:ogas_diplomatic_dispute_target is the target B.
+#   * The duration is fixed at 360 game days.
+#
+# The Runtime bridge invokes this effect from event ogas_diplomatic_dispute.11
+# after saving the exact staged target as ogas_diplomatic_dispute_target.
+# Numeric country scopes are not claimed as a supported invocation form here.
+#
+# The actor may be human or OGAS-managed AI. The effect adds no broad or
+# automatic CB, rejects duplicate grants, and only grants A -> B. This file is
+# the canonical production invocation target for a Runtime that explicitly
+# establishes both country scopes.
+ogas_grant_diplomatic_dispute_cb_effect = {
+	if = {
+		limit = {
+			is_country_type = default
+			exists = event_target:ogas_diplomatic_dispute_target
+			NOT = { is_same_value = event_target:ogas_diplomatic_dispute_target }
+			has_communications = event_target:ogas_diplomatic_dispute_target
+			NOT = {
+				has_casus_belli = {
+					target = event_target:ogas_diplomatic_dispute_target
+					type = cb_ogas_diplomatic_dispute
+				}
+			}
+			NOT = { is_at_war_with = event_target:ogas_diplomatic_dispute_target }
+			event_target:ogas_diplomatic_dispute_target = {
+				is_country_type = default
+			}
+		}
+
+		add_casus_belli = {
+			type = cb_ogas_diplomatic_dispute
+			who = event_target:ogas_diplomatic_dispute_target
+			days = 360
+		}
+	}
+}
