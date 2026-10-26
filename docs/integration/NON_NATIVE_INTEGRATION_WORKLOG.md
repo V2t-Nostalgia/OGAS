@@ -137,3 +137,18 @@ The authoritative final test files, synchronization verification and exact
 checkpoint SHA are recorded in the English coordination delivery. The local
 working tree deliberately retains the original executor's unrelated native
 changes. They are not part of this integration checkpoint. No push is allowed.
+
+### Exported-Commit Portability Follow-up
+
+The signed integration commit `5cb039c70e313fc2388cb248e8182309a054b06e`
+was fast-forwarded to R730 and all 844 tracked blobs were checked. A second
+test run against an exported commit, rather than the shared dirty workspace,
+found a raw-byte provenance hash sensitive to Git newline normalization and
+CWTools first-build diagnostics on the JSON stream. The follow-up normalizes
+vendored hashes to UTF-8/LF and builds development parser projects in an
+isolated temporary copy before starting the protocol executable. It does not
+modify the existing parser implementation or another worker's build outputs.
+The original failing exported test XML is retained. The overly long initial
+export path also exceeded a Windows/.NET file mapping limit; the independent
+checkpoint test uses a short temporary path. Tests and final synchronization
+for the follow-up are recorded separately in the coordination delivery.

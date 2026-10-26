@@ -34,7 +34,7 @@ class ResearchProvenanceTests(unittest.TestCase):
         for name, item in manifest["files"].items():
             included = Path(__file__).resolve().parents[1] / "research" / name
             self.assertEqual(
-                hashlib.sha256(included.read_bytes()).hexdigest(),
+                hashlib.sha256(included.read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
                 item["vendored_sha256"],
             )
             source = root / item["source_path"]

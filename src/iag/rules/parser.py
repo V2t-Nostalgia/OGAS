@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,7 +122,7 @@ class CwtoolsParser:
     """One isolated CWTools bridge process.
 
     ``bridge`` may be a built DLL, an executable, or the bridge ``.csproj``.
-    Project mode builds through ``dotnet run`` and is suitable for development;
+    Project mode builds an isolated copy before starting the JSON protocol;
     release packaging should ship a prebuilt DLL and pass it explicitly.
     """
 
@@ -138,15 +139,19 @@ class CwtoolsParser:
         if command is not None:
             invocation = command
         elif selected.suffix.lower() == ".csproj":
-            invocation = (
-                "dotnet",
-                "run",
-                "--project",
-                str(selected),
-                "--no-launch-profile",
-                "--verbosity", "quiet",
-                "-p:WarningLevel=0",
+            # Keep build diagnostics off the protocol stream and do not rebuild
+            # another executor's parser binaries in the shared source tree.
+            build_root = Path(tempfile.mkdtemp(prefix="ogas-cwtools-"))
+            copied = build_root / "source"
+            shutil.copytree(selected.parent, copied, ignore=shutil.ignore_patterns("bin", "obj", ".git"))
+            output = build_root / "output"
+            built = subprocess.run(
+                ["dotnet", "build", str(copied / selected.name), "-o", str(output), "--verbosity", "quiet"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
             )
+            if built.returncode:
+                raise ParserUnavailableError(f"CWTools build failed ({build_root}): {(built.stdout + built.stderr)[-4000:]}")
+            invocation = ("dotnet", str(output / (selected.stem + ".dll")))
         elif selected.suffix.lower() == ".dll":
             dotnet = shutil.which("dotnet")
             if dotnet is None:

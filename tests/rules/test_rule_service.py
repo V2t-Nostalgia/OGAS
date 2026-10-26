@@ -598,6 +598,19 @@ class RuleServiceFixtureTests(unittest.TestCase):
 
 @unittest.skipUnless(default_cwtools_bridge(), "Optional CWTools bridge unavailable")
 class CwtoolsRuleServiceTests(unittest.TestCase):
+    def test_project_build_diagnostics_are_not_protocol_messages(self):
+        import shutil
+
+        from iag.rules.parser import CwtoolsParser
+
+        project = Path(__file__).resolve().parents[2] / "services/stellaris_native_runtime/tools/script_candidates/parser/CwtoolsBridge.csproj"
+        if not project.is_file() or not shutil.which("dotnet"):
+            self.skipTest("CWTools development project unavailable")
+        with CwtoolsParser(project) as parser:
+            nodes = parser.parse("alpha={always=yes}", "cold-start.txt")
+            self.assertEqual(nodes[0].key, "alpha")
+            self.assertEqual(nodes[0].children[0].value, "yes")
+
     @unittest.skipUnless(
         os.name == "nt" and PARSER_EXE.is_file(), "Win-x64 parser package absent"
     )
