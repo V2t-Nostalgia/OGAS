@@ -9,6 +9,7 @@
 
 #include "iag_native_runtime/command_builder.h"
 #include "iag_native_runtime/game_api.h"
+#include "iag_native_runtime/sdk_probe.h"
 
 namespace iag::native_runtime {
 namespace {
@@ -349,9 +350,9 @@ NativeProducerCandidate BuildingCandidate(
 
 }  // namespace
 
-std::optional<std::uint32_t> NativeObjectCountryRef(
+static std::optional<std::uint32_t> ObjectCountryRef(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view type,
-    std::uint32_t identity) {
+    std::uint32_t identity, bool fleet_owner) {
   if (game.profile().platform_id == nullptr || game.profile().build_id == nullptr ||
       game.profile().platform_id != std::string_view{"linux-x86_64"} ||
       game.profile().build_id != std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} ||
@@ -360,6 +361,14 @@ std::optional<std::uint32_t> NativeObjectCountryRef(
   if (object == nullptr) return std::nullopt;
   if (type == "CColony") return ColonyCountryRef(game, sdk, object, identity);
   if (type == "CFleet") {
+    if (fleet_owner) {
+      static constexpr unsigned char owner[] = {0x8b,0x87,0x4c,0x04,0x00,0x00,0xc3};
+      if (!BytesMatch(game,0x2917940U,owner)) return std::nullopt;
+      const auto country = Read<std::uint32_t>(object,0x44cU);
+      if (Object(game,sdk,"CCountry",country)==nullptr || Object(game,sdk,type,identity)!=object ||
+          Read<std::uint32_t>(object,0x44cU)!=country) return std::nullopt;
+      return country;
+    }
     const auto country = game.FleetControllerRef(object);
     if (!country || Object(game, sdk, "CCountry", *country) == nullptr ||
         Object(game, sdk, type, identity) != object ||
@@ -399,7 +408,7 @@ std::optional<std::uint32_t> NativeObjectCountryRef(
     if (!projection.through_type.empty() && (child == nullptr ||
         (projection.virtual_target && !VirtualMatches(game, child, projection.virtual_slot, projection.virtual_target)))) return std::nullopt;
     const auto country = !projection.through_type.empty()
-        ? NativeObjectCountryRef(game, sdk, projection.through_type, reference)
+        ? ObjectCountryRef(game, sdk, projection.through_type, reference, fleet_owner)
         : std::optional<std::uint32_t>{reference};
     if (!country || Object(game, sdk, "CCountry", *country) == nullptr ||
         Object(game, sdk, type, identity) != object ||
@@ -409,6 +418,56 @@ std::optional<std::uint32_t> NativeObjectCountryRef(
     return country;
   }
   return std::nullopt;
+}
+
+std::optional<std::uint32_t> NativeObjectCountryRef(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view type, std::uint32_t identity) {
+  return ObjectCountryRef(game,sdk,type,identity,false);
+}
+
+std::optional<std::uint32_t> NativeObjectRoleCountryRef(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view type,
+    std::uint32_t identity, std::string_view role) {
+  if ((type!="CFleet" && type!="CShip") || (role!="owned" && role!="controlled")) return std::nullopt;
+  return ObjectCountryRef(game,sdk,type,identity,role=="owned");
+}
+
+bool NativeRoleActorMatches(
+    const GameApi& game, const RecoveredSdk& sdk, const RecoveredCommand& command,
+    const RecoveredConstraintCandidate& candidate, std::string_view selector, std::uint32_t country) {
+  if (!selector.starts_with("object_roles.") || selector.size()>96U) return false;
+  selector.remove_prefix(std::string_view{"object_roles."}.size());
+  std::string_view previous;
+  std::size_t count=0U;
+  while (!selector.empty()) {
+    const auto end=selector.find(':');
+    const auto item=selector.substr(0U,end);
+    const auto split=item.find('.');
+    if (split==std::string_view::npos) return false;
+    const auto role=item.substr(0U,split), name=item.substr(split+1U);
+    if (name.empty() || (!previous.empty() && name<=previous) || ++count>16U) return false;
+    previous=name;
+    const RecoveredField* field=nullptr;
+    for (const auto& value:command.fields) if (value.name==name) {
+      if (field) return false;
+      field=&value;
+    }
+    const RecoveredConstraintBinding* binding=nullptr;
+    for (const auto& value:candidate.bindings) if (value.field==name) {
+      if (binding) return false;
+      binding=&value;
+    }
+    if (!field || !binding || field->storage_kind!=binding->storage_kind ||
+        (binding->storage_kind!="ref" && binding->storage_kind!="reference_array")) return false;
+    const auto refs=DecodeRecoveredReferenceIds(binding->value);
+    if (!refs || refs->empty() || (binding->storage_kind=="ref" && refs->size()!=1U)) return false;
+    for (auto ref:*refs) if (NativeObjectRoleCountryRef(game,sdk,field->reference_type,ref,role)!=
+        std::optional<std::uint32_t>{country}) return false;
+    if (end==std::string_view::npos) break;
+    selector.remove_prefix(end+1U);
+    if (selector.empty()) return false;
+  }
+  return count>0U;
 }
 
 std::optional<bool> NativeProducerFixturePaused(const GameApi& game) {

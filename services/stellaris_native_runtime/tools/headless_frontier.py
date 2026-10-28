@@ -231,6 +231,8 @@ def classify_catalog(sdk, catalog=None):
         constraint = bool(runtime and codec and revision >= (8 if expanded else 7 if "i64" in kinds else 6)
                           and (not expanded or runtime.get("constraint_codec_version", 1) >= 2
                                and expanded.issubset(runtime.get("constraint_storage_kinds", []))))
+        typed = [p for p in runtime.get('qualified_typed_constructors',())
+                 if p['command']==name and p['class_name']==command['class']] if runtime and revision>=37 else []
         gaps = []
         if missing:
             gaps.append({"kind": "construction_metadata_missing", "members": missing})
@@ -262,9 +264,10 @@ def classify_catalog(sdk, catalog=None):
                                    "resolver_gaps": legacy_gaps,
                                    "intent": "parameter_probe" if legacy and not legacy_gaps else "lifecycle_diagnostic",
                                    "gap": None if legacy else "layout_lifecycle_or_construction_gap"},
-                "constraint_plan": {"available": constraint, "sdk_codec_eligible": codec,
+                "constraint_plan": {"available": bool(constraint or typed), "sdk_codec_eligible": codec,
+                                    "qualified_constructor_selectors":typed,
                                     "support": "existing_script_candidates_planner_and_native_codec",
-                                    "gap": "current_typed_candidates_required" if constraint else
+                                    "gap": "current_typed_candidates_required" if constraint or typed else
                                     "layout_lifecycle_field_count_kind_or_probe_revision_unsupported"},
             },
             "historical_evidence": {"populated": any(o.get("parameters_populated") is True for o in histories),
@@ -285,10 +288,36 @@ def validation_provenance(row, result, *, item=None):
     Caller proof is labelled only when it covers the exact SDK/scenario/fields.
     """
     result = _plain(result)
+    supplied = (item or {}).get('admission_candidate')
+    if supplied is not None and _plain(supplied).get('construction_source') == 'captured_reader':
+        from iag.stellaris.execution.native_capabilities import admit_native_valid
+        admission = admit_native_valid(supplied, result, {
+            'context':item.get('admission_context', {}), 'metadata':row['construction_metadata'],
+            'unresolved_request':bool(item.get('unresolved_request'))}).as_dict()
+        conditions = admission['conditions']
+        return dict(native_is_valid_true=result.get('native_is_valid') is True,
+            nonconstant_validator=conditions['native_predicate'],
+            complete_typed_parameters=conditions['candidate_bound'],
+            parameter_relationships_understood=False, within_recovered_value_domains=False,
+            construction_matches_sdk=conditions['construction_complete'],
+            candidate_source='captured_reader', parameter_source='native_writer_receipt',
+            can_register=admission['admitted'], admission=admission, needs_bound_validation=False,
+            gaps=admission['reasons'], execution_verified=False)
     native_true = result.get("status") == "native_valid" and result.get("native_is_valid") is True
     nonconstant = result.get("validator_kind") == "native_predicate" and not row["context_free_validator"]
     bindings = result.get("bindings", [])
     fields = {p["field"]: p for p in row["parameters"]}
+    construction = (item or {}).get('construction_evidence')
+    transport = None
+    if construction is not None:
+        from iag.stellaris.execution.native_capabilities import qualify_constructor_evidence
+        context = item['admission_context']
+        transport = qualify_constructor_evidence(construction,build_id=context['build_id'],
+            sdk_fingerprint=context['sdk_fingerprint'],command=row['command_name'],class_name=row['class_name'])
+        if transport.model_dump(mode='json') not in row['routes']['constraint_plan']['qualified_constructor_selectors']:
+            raise ValueError('Typed constructor is not advertised by this loaded Runtime')
+        fields = {p.field:dict(field=p.field,storage_kind=p.storage_kind,native_type=p.native_type,
+            scalar_candidates=[],scoped_id_bindings=[]) for p in transport.parameters}
     source = result.get("candidate_source")
     producer = (source == "native_domain" and row["routes"]["native_domain"]["available"]
                 and result.get("parameter_source") in NATIVE_RELATIONSHIP_SOURCES
@@ -305,6 +334,15 @@ def validation_provenance(row, result, *, item=None):
                             and result.get("structure_checked") is True
                             and result.get("constructed_from_generated_metadata") is True
                             and result.get("destroyed") is True)
+    if transport is not None:
+        construction_matches = (result.get('construction_source')=='native_typed_constructor'
+            and result.get('allocation_strategy')=='native_operator_new' and result.get('factory_invoked') is False
+            and result.get('constructor_rva')==transport.constructor_rva
+            and result.get('constructor_profile_sha256')==transport.profile_sha256
+            and result.get('parameter_map_sha256')==transport.parameter_map_sha256
+            and result.get('vtable_rva')==metadata['vtable'] and result.get('object_size')==metadata['size']
+            and result.get('constructed') is True and result.get('destroyed') is True
+            and result.get('fixture_unchanged') is True)
     gaps = []
     if not construction_matches:
         gaps.append("native_construction_does_not_match_sdk")
@@ -361,11 +399,18 @@ def validation_provenance(row, result, *, item=None):
     from iag.stellaris.execution.native_capabilities import admit_native_valid
     context = (item or {}).get("admission_context", {})
     countries = [b for b in bindings if b["storage_kind"] == "ref" and b["reference_type"] == "CCountry"]
-    actor = countries[0]["value"] if len(countries) == 1 else result.get("country_id")
+    # The acquisition query's controller is not an actor derivation rule.
+    # Native-domain enumerators bind their own actor; other object subjects
+    # require the same qualified candidate used by Store and Provider.
+    actor = countries[0]["value"] if len(countries) == 1 else result.get("country_id") if producer else None
     candidate = {"command_name":row["command_name"], "class_name":row["class_name"],
         "context":context, "actor_country_id":actor, "bindings":bindings,
-        "construction_source":"native_domain" if producer else "layout_population",
+        "construction_source":"native_typed_constructor" if transport else "native_domain" if producer else "layout_population",
+        **({'construction_evidence':construction,'actor_field':transport.actor_field,
+            'candidate_id':(item or {}).get('constructed_candidate_identity')} if transport else {}),
         "native_identity":result.get("candidate_identity"), "candidate_index":result.get("candidate_index")}
+    if (item or {}).get('admission_candidate') is not None:
+        candidate = _plain(item['admission_candidate'])
     admission = admit_native_valid(candidate,result,{"context":context, "metadata":metadata,
         "native_identity":result.get("candidate_identity"), "complete_typed_inputs":complete,
         "unresolved_request":bool((item or {}).get("unresolved_request"))}).as_dict()
@@ -824,13 +869,15 @@ class CatalogFrontier:
 
 def plan_service_constraints(frontier, command_name, scenario, context, *, service, snapshot,
                              candidate_limit=4, caller_text=None, search_state=None,
-                             knowledge=None, script_world=None, world=None, domain_cache=None):
+                             knowledge=None, script_world=None, world=None, domain_cache=None,
+                             candidate_witnesses=None):
     """Adapt the single Candidate Service to the existing validation contract.
 
     No fields are enumerated here. Rules evaluate already-associated tuples;
     their source indices keep each proof attached to its original candidate.
     """
-    from iag.stellaris.execution.native_candidates import candidate_search_position, native_candidate_bindings
+    from iag.stellaris.execution.native_candidates import (candidate_search_position, native_candidate_bindings,
+                                                         recipe_parameter_metadata)
     from iag.stellaris.execution.native_instances import witness_document
     from iag.stellaris.execution.native_relation_graph import NativeNode
     from script_candidates.constraints import World
@@ -846,6 +893,11 @@ def plan_service_constraints(frontier, command_name, scenario, context, *, servi
              frontier.fingerprint, frontier.sdk['build_id'])):
         raise ValueError('Candidate snapshot differs from the invocation context')
     recipe = service.recipe_for(command_name)
+    constructor = recipe.constructor_transport() if recipe is not None else None
+    if constructor is not None:
+        if constructor.model_dump(mode='json') not in row['routes']['constraint_plan']['qualified_constructor_selectors']:
+            raise ValueError('Recipe constructor is not advertised by the current Runtime')
+        command = recipe_parameter_metadata(frontier.sdk,recipe)
     caller = ({field.name:caller_text for field in recipe.fields if field.source == 'caller'}
               if recipe is not None and caller_text is not None else {})
     digest,offset,preferred = (candidate_search_position(recipe,actor,snapshot,
@@ -873,7 +925,8 @@ def plan_service_constraints(frontier, command_name, scenario, context, *, servi
         bindings = []
         for binding in native:
             field = metadata[binding.field]
-            kind, offset, _, writable = field_layout(field,frontier.sdk['platform'])
+            kind, offset, _, writable = ((field['kind'],None,None,True) if constructor else
+                                        field_layout(field,frontier.sdk['platform']))
             if not writable or kind != binding.storage_kind:
                 raise ValueError('Candidate recipe differs from SDK population field')
             value = candidate.values[binding.field]
@@ -907,12 +960,19 @@ def plan_service_constraints(frontier, command_name, scenario, context, *, servi
         sources.append({'command_name':command_name,'sdk_fingerprint':frontier.fingerprint,
             'scenario_key':scenario_fingerprint(scenario),'bindings_sha256':bindings_fingerprint(native),
             'fields':{f.name:{'source':candidate.witnesses[f.name].source,
-                'evidence':witness_document(candidate.provenance[f.name])} for f in recipe.fields},
+                'evidence':witness_document(candidate.provenance[f.name]) + ([{
+                    'source':'current_actor_domain','actor':witness_document(candidate.actor),
+                    'snapshot':witness_document(candidate.snapshot),'recipe_sha256':candidate.recipe_sha256}]
+                    if f.source=='actor' else [])} for f in recipe.fields},
             'relationships':{'status':'proven','evidence':[witness_document(candidate)]},
             'candidate_witness':witness_document(candidate)})
     evaluated = evaluate_bound_candidates(command,row['index'],frontier.sdk,facts,content,
         {'sha256':scenario.get('fixture_sha256',''),'state_fingerprint':scenario_fingerprint(scenario)},
-        paths,guards,tuples,sdk_fingerprint=frontier.fingerprint)
+        paths,guards,tuples,sdk_fingerprint=frontier.fingerprint,
+        construction_evidence=recipe.construction_evidence if constructor else None)
+    if candidate_witnesses is not None:
+        candidate_witnesses.update({i:page.candidates[source_index]
+            for i,source_index in enumerate(evaluated['source_indices'])})
     if search_state is not None:
         search_state.update(service_domain=digest,service_offset=page.next_cursor.offset if page.next_cursor else 0)
     return {**evaluated,'sdk_fingerprint':frontier.fingerprint,'scenario_key':scenario_fingerprint(scenario),
@@ -934,7 +994,8 @@ def plan_service_constraints(frontier, command_name, scenario, context, *, servi
 def plan_constraints(frontier, command_name, scenario, context, *, world=None,
                      candidate_limit=4, caller_text=None, domain_cache=None,
                      knowledge=None, script_world=None, search_state=None,
-                     candidate_service=None, candidate_snapshot=None, research_sources=None):
+                     candidate_service=None, candidate_snapshot=None, research_sources=None,
+                     candidate_witnesses=None):
     """Thin online adapter. Acquisition and Watch share the relation service."""
     if candidate_service is None:
         raise ValueError('Candidate Service and current snapshot are required')
@@ -947,7 +1008,8 @@ def plan_constraints(frontier, command_name, scenario, context, *, world=None,
         raise ValueError('Candidate Service and current snapshot are required')
     return plan_service_constraints(frontier,command_name,scenario,context,service=candidate_service,
         snapshot=candidate_snapshot,candidate_limit=candidate_limit,caller_text=caller_text,
-        search_state=search_state,knowledge=knowledge,script_world=script_world,world=world,domain_cache=domain_cache)
+        search_state=search_state,knowledge=knowledge,script_world=script_world,world=world,domain_cache=domain_cache,
+        candidate_witnesses=candidate_witnesses)
 
 
 def plan_research_constraints(frontier, command_name, scenario, context, *, service, sources,
@@ -967,10 +1029,18 @@ def plan_research_constraints(frontier, command_name, scenario, context, *, serv
     row = frontier.rows[command_name]
     from iag.stellaris.execution.native_sdk import caller_text_evidence, recovered_command_metadata
     command = recovered_command_metadata(frontier.sdk,command_name)
+    recipe = service.recipe_for(command_name)
+    constructor = recipe.constructor_transport() if recipe is not None else None
+    if constructor is not None:
+        from iag.stellaris.execution.native_candidates import recipe_parameter_metadata
+        if constructor.model_dump(mode='json') not in row['routes']['constraint_plan']['qualified_constructor_selectors']:
+            raise ValueError('Research constructor is not advertised by the current Runtime')
+        command = recipe_parameter_metadata(frontier.sdk,recipe)
     fields = command.get('population_fields',command['fields'])
     actor = scenario.get('actor_country_id',context['country_id'])
     caller = {field['name']:caller_text for field in fields
-              if caller_text is not None and caller_text_evidence(field,command)}
+              if caller_text is not None and (caller_text_evidence(field,command)
+                  or constructor is not None and field['kind']=='string')}
     page = service.research_candidates(command,actor,identity,domains,
         templated_exhausted=True,budget=candidate_limit,search_state=search_state,controls=controls,
         caller_values=caller,scoped_domains=scoped)
@@ -978,19 +1048,22 @@ def plan_research_constraints(frontier, command_name, scenario, context, *, serv
     for values in page['tuples']:
         bindings = []
         for field in fields:
-            kind,offset,_,writable = field_layout(field,frontier.sdk['platform'])
+            kind,offset,_,writable = ((field['kind'],None,None,True) if constructor is not None
+                                     else field_layout(field,frontier.sdk['platform']))
             if not writable or kind != field['kind']:
                 raise ValueError('Research field differs from the recovered SDK codec')
             bindings.append(Binding(field=field['name'],offset=offset,storage_kind=kind,
                 reference_type=field.get('ref') or field.get('definition_type'),value=values[field['name']],
-                source=page['sources'][field['name']]['source']))
+                source=('caller_input' if page['sources'][field['name']]['source']=='explicit_caller_value'
+                        else page['sources'][field['name']]['source'])))
         tuples.append(tuple(bindings))
     paths,guards = knowledge.inputs(command_name) if knowledge is not None else ({'rules':[]},{'guards':[]})
     content = knowledge.content if knowledge is not None else Content()
     evaluated = evaluate_bound_candidates(command,row['index'],frontier.sdk,
         script_world if script_world is not None else World(),content,
         {'sha256':scenario.get('fixture_sha256',''),'state_fingerprint':scenario_fingerprint(scenario)},
-        paths,guards,tuples,sdk_fingerprint=frontier.fingerprint)
+        paths,guards,tuples,sdk_fingerprint=frontier.fingerprint,
+        construction_evidence=recipe.construction_evidence if constructor is not None else None)
     proofs = {}
     for index,value in enumerate(evaluated['candidates']):
         bindings = native_bindings(Candidate.model_validate_json(json.dumps(value)))
@@ -1060,11 +1133,16 @@ def probe_frontier_round(frontier, client, context, scenario, *, command_limit=8
                             or candidate.state_fingerprint != item["scenario_key"]):
                         raise ValueError("constraint candidate identity mismatch")
                     current["constraint_index"] = index
+                    constructor = candidate.constructor_transport()
+                    if constructor is not None:
+                        current['construction_evidence'] = candidate.construction_evidence
+                        current['constructed_candidate_identity'] = candidate.identity
                     result = client.validate_constraint_candidate(request_id=request_id,
                         command_name=item["command_name"], catalog=frontier.catalog,
                         expected_world=context["world_identity"], expected_date=context["game_date"],
                         candidate_identity=candidate.identity, bindings=native_bindings(candidate),
-                        country_id=context.get("country_id"))
+                        country_id=context.get("country_id"),
+                        **({'constructor':constructor} if constructor is not None else {}))
                 else:
                     result = client.validate_recovered_command(request_id=request_id,
                         command_name=item["command_name"], country_id=context.get("country_id"),

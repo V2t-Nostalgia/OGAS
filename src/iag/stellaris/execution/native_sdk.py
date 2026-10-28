@@ -51,6 +51,19 @@ def caller_text_evidence(field: dict, command: dict, *, callers=None) -> tuple[d
     return ()
 
 
+def direct_producer_literals(field: dict) -> tuple[dict, ...]:
+    """Field-bound by-value observations, not addresses of native arguments.
+
+    Recovery retains literal registers even for reference parameters. Their
+    pointee values are unknown here; neither consumer may treat the addresses
+    as scalar candidates. These observations do not establish a closed domain.
+    """
+    return tuple(evidence for evidence in field.get('callsite_parameter_evidence', ())
+                 if evidence.get('dereferenced') is False
+        and isinstance(evidence.get('literal'), dict)
+        and type(evidence['literal'].get('value')) is int)
+
+
 def field_layout(field: dict, platform: str) -> tuple[str, int, int, bool]:
     kind = field.get("storage_kind", field.get("kind", "other"))
     if field.get("indirect") or field.get("linux_indirect"):

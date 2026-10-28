@@ -24,6 +24,7 @@ from pydantic import ConfigDict, Field, field_validator
 from iag.core.contracts import FrozenContract
 from iag.stellaris.execution.native_runtime import (
     NativeCommandValidation,
+    NativeConstructorTransport,
     NativeProbeBinding,
     NativeRuntimeManifest,
     NativeRuntimeOutcome,
@@ -34,14 +35,29 @@ from iag.stellaris.execution.native_runtime import (
 )
 
 OBJECT_COUNTRY_TYPES = frozenset((*LEGACY_OBJECT_COUNTRY_TYPES, "CColony", "CStarbase"))
+OBJECT_ROLE_TYPES = frozenset(('CFleet.controlled', 'CFleet.owned', 'CShip.controlled', 'CShip.owned'))
+
+
+def actor_role_fields(field: str) -> tuple[tuple[str, str], ...]:
+    if not field.startswith('object_roles.') or len(field)>96:
+        raise ValueError('Invalid qualified actor role selector')
+    subjects = []
+    for item in field.removeprefix('object_roles.').split(':'):
+        role, separator, name = item.partition('.')
+        if role not in {'controlled','owned'} or not separator or not re.fullmatch(r'[A-Za-z0-9_.-]+',name):
+            raise ValueError('Invalid qualified actor subject')
+        subjects.append((name,role))
+    if not 1<=len(subjects)<=16 or len({name for name,_ in subjects})!=len(subjects) or subjects!=sorted(subjects):
+        raise ValueError('Actor subjects must be unique and canonical')
+    return tuple(subjects)
 
 
 def derived_actor_field(field: str) -> bool:
-    return field.startswith(("fleet_controller.", "object_country."))
+    return field.startswith(("fleet_controller.", "object_country.", "object_roles."))
 
 
 def actor_binding_supports(field: str, mode: str | None) -> bool:
-    if field.startswith("object_country."):
+    if field.startswith(("object_country.", "object_roles.")):
         return mode == "command_parameter_or_object_country"
     if field.startswith("fleet_controller."):
         return mode in {"command_parameter_or_fleet_controller", "command_parameter_or_object_country"}
@@ -53,6 +69,10 @@ def actor_transport_supports(candidate, transport) -> bool:
         return True
     if transport is None or not actor_binding_supports(candidate.actor_field, transport.actor_binding):
         return False
+    if candidate.actor_field.startswith('object_roles.'):
+        bindings = {b.field:b for b in candidate.bindings}
+        return all(name in bindings and bindings[name].reference_type+'.'+role in transport.object_role_types
+                   for name,role in actor_role_fields(candidate.actor_field))
     if candidate.actor_field.startswith("object_country."):
         name = candidate.actor_field.removeprefix("object_country.")
         return any(b.field == name and b.reference_type in transport.object_country_types for b in candidate.bindings)
@@ -97,6 +117,7 @@ class NativeCapability(FrozenContract):
     actor_field: str
     actor_country_id: int = Field(ge=0, lt=0xFFFFFFFF)
     construction_source: Literal["layout_population", "native_typed_constructor", "captured_reader", "native_domain"] = "layout_population"
+    construction_evidence: dict[str, Any] = Field(default_factory=dict)
     candidate_index: int = Field(default=0, ge=0, le=15)
     native_identity: str = Field(default="", max_length=1024)
     bindings: tuple[NativeProbeBinding, ...]
@@ -122,6 +143,159 @@ class NativeCapability(FrozenContract):
 
 def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def validate_static_constructor_mapping(mapping, profile):
+    """Require the exact A2-calibrated extractor, not an unchecked static flag.
+
+    The compiled Runtime pins the resulting map SHA. This verifies the same
+    source evidence at compilation and admission without trusting an Agent's
+    choice of argument positions or promoting a comparison oracle's lifecycle.
+    """
+    digest = lambda v: hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    is_sha = lambda v: isinstance(v,str) and re.fullmatch('[0-9a-f]{64}',v) is not None
+    static, calibration = mapping.get('static_map',{}),mapping.get('calibration',{})
+    if (mapping.get('schema')!='ogas.native_constructor_parameter_map.v2'
+            or mapping.get('mapping_strategy')!='calibrated_static'
+            or static.get('schema')!='ogas.static_constructor_field_map.v1'
+            or static.get('complete') is not True or static.get('unresolved')
+            or static.get('grants_capability') is not False or static.get('standalone_qualified') is not False
+            or static.get('profile_sha256')!=digest(profile)
+            or static.get('class_name')!=profile['class']
+            or any(static.get(k)!=mapping.get(k) for k in
+                   ('build_id','sdk_fingerprint','command','constructor_rva','profile_sha256'))
+            or static.get('constructor_sha256')!=profile.get('constructor_sha256')
+            or hashlib.sha256(bytes.fromhex(profile['signature'])).hexdigest()!=profile.get('constructor_sha256')
+            or not is_sha(static.get('extractor_sha256'))):
+        raise ValueError('Typed constructor static map identity is not qualified')
+    if (calibration.get('schema')!='ogas.static_constructor_calibration.v1'
+            or any(calibration.get(k)!=static.get(k) for k in ('build_id','sdk_fingerprint','extractor_sha256'))
+            or calibration.get('case_count')!=9 or len(calibration.get('cases',()))!=9
+            or calibration.get('all_equal') is not True
+            or calibration.get('capability_grants')!=0
+            or not is_sha(calibration.get('original_archive_sha256'))):
+        raise ValueError('Static constructor extractor lacks the nine-object calibration')
+    comparisons = {}
+    for row in calibration.get('comparisons',()):
+        observed, predicted = row.get('differential',{}),row.get('static_map',{})
+        rva = row.get('constructor_rva')
+        if (type(rva) is not int or rva<=0 or rva in comparisons
+                or digest(predicted)!=row.get('static_map_sha256')
+                or digest(observed)!=row.get('differential_sha256')
+                or predicted.get('extractor_sha256')!=static['extractor_sha256']
+                or predicted.get('complete') is not True or observed.get('complete') is not True
+                or predicted.get('unresolved') or observed.get('unresolved')
+                or any(predicted.get(k)!=observed.get(k) for k in
+                       ('build_id','sdk_fingerprint','command','constructor_rva','profile_sha256'))
+                or any(predicted.get(k)!=row.get(k) for k in ('command','constructor_rva','profile_sha256'))
+                or predicted.get('build_id')!=static['build_id']
+                or predicted.get('sdk_fingerprint')!=static['sdk_fingerprint']):
+            raise ValueError('Static constructor comparison identity changed')
+        expected = {f['argument_index']:f['writer_paths'] for f in predicted['fields']}
+        actual = {f['argument_index']:f['writer_paths'] for f in observed['fields']}
+        if (len(expected)!=len(predicted['fields']) or len(actual)!=len(observed['fields'])
+                or expected!=actual or sorted(expected)!=list(range(len(expected)))
+                or any(not f.get('observations') for f in observed['fields'])):
+            raise ValueError('Static constructor map differs from its differential oracle')
+        comparisons[rva] = row
+    if len(comparisons)<3:
+        raise ValueError('Static constructor calibration omitted an original profile')
+    seen = set()
+    for case in calibration['cases']:
+        row = comparisons.get(case.get('constructor_rva'))
+        request = case.get('request_id')
+        if (not row or not isinstance(request,str) or not request or request in seen
+                or case.get('equivalent') is not True or case.get('exact_constructor_abi_equal') is not True
+                or case.get('profile_sha256')!=row['profile_sha256'] or case.get('command')!=row['command']
+                or request not in row.get('requests',())
+                or any(not is_sha(case.get(k)) for k in
+                       ('started_sha256','completed_sha256','body_sha256','member_sha256','old_profile_sha256'))):
+            raise ValueError('Static constructor calibration object is missing or duplicated')
+        fields = case.get('field_values',())
+        if (len(fields)!=len(row['static_map']['fields'])
+                or any(value.get('argument_index')!=expected['argument_index']
+                       or value.get('writer_paths')!=expected['writer_paths']
+                       or value.get('input_matches') is not True or not is_sha(value.get('bytes_sha256'))
+                       for value,expected in zip(fields,row['static_map']['fields'],strict=True))):
+            raise ValueError('Static constructor calibration object field mismatch')
+        seen.add(request)
+    if seen!={request for row in comparisons.values() for request in row.get('requests',())}:
+        raise ValueError('Static constructor calibration has unmatched observations')
+    fields = mapping.get('fields',())
+    if len(fields)!=len(static['fields']):
+        raise ValueError('Static constructor map fields were changed after calibration')
+    for field, predicted, argument in zip(fields,static['fields'],profile['arguments'],strict=True):
+        if (any(field.get(k)!=predicted.get(k) for k in
+                ('argument_index','kind','native_type','parameter_type','writer_paths'))
+                or any(field.get(k)!=argument.get(k) for k in ('kind','native_type','parameter_type'))
+                or field.get('observations') or predicted.get('composite_member') is not False
+                or not predicted.get('stores') or len(predicted['writer_paths'])!=1):
+            raise ValueError('Static constructor field is not backed by complete store evidence')
+        if argument['kind']=='object_const' and not predicted.get('object_identity'):
+            raise ValueError('Static constructor object identity load is not proven')
+
+
+def qualify_constructor_evidence(evidence, *, build_id, sdk_fingerprint, command, class_name):
+    """Shared compiler/admission check of the original qualified field map."""
+    profile, mapping, actor = (evidence[key] for key in ('profile','parameter_map','actor_rule'))
+    digest = lambda value: hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    expected = {'build_id':build_id, 'sdk_fingerprint':sdk_fingerprint,
+        'command':command, 'class':class_name, 'constructor_rva':profile.get('constructor_rva'),
+        'profile_sha256':digest(profile), 'abi_family':profile.get('signature_class')}
+    if (profile.get('command')!=command or profile.get('class')!=class_name
+            or not profile.get('raw_allocation_binder_supported')
+            or mapping.get('schema') not in {'ogas.native_constructor_parameter_map.v1',
+                                           'ogas.native_constructor_parameter_map.v2'}
+            or mapping.get('grants_capability') is not False
+            or mapping.get('complete') is not True or mapping.get('unresolved')
+            or any(mapping.get(key)!=value for key,value in expected.items())):
+        raise ValueError('Typed constructor profile and parameter map are not qualified for this contract')
+    if not 1 <= len(mapping['fields']) <= 5:
+        raise ValueError('Typed constructor has missing or extra arguments')
+    static = mapping['schema']=='ogas.native_constructor_parameter_map.v2'
+    if static:
+        validate_static_constructor_mapping(mapping,profile)
+    parameters, paths = [], set()
+    for index,(argument,field) in enumerate(zip(profile['arguments'],mapping['fields'],strict=True)):
+        if (field.get('argument_index')!=index or argument.get('index')!=index
+                or any(field.get(key)!=argument.get(key) for key in ('kind','native_type','parameter_type'))
+                or not field.get('writer_paths')
+                or not static and (not field.get('observations') or field.get('support')!=len(field['observations']))):
+            raise ValueError('Typed constructor parameter map is incomplete')
+        current = [tuple(path) for path in field['writer_paths']]
+        if (len(set(current))!=len(current) or paths.intersection(current)
+                or any(not path or path[0]!=65 or any(type(token) is not int or not 0<=token<=65535
+                    for token in path) for path in current)):
+            raise ValueError('Typed constructor map has ambiguous Writer paths')
+        paths.update(current)
+        for row in field.get('observations',()):
+            if (not row.get('paths') or any(tuple(path) not in current for path in row['paths'])
+                    or any(not re.fullmatch('[0-9a-f]{64}',row.get(key,''))
+                        for key in ('pair_sha256','before_sha256','after_sha256'))):
+                raise ValueError('Typed constructor map lacks original differential support')
+        parameters.append({key:field[key] for key in ('field','kind','native_type')})
+    if actor.get('kind') not in {'country_parameter','fleet_controller'} or not actor.get('evidence'):
+        raise ValueError('Typed constructor actor rule is unresolved')
+    if any(row.get('kind') not in {'constructor_callsite','native_producer','isvalid_static','architect_ruling'}
+            or not re.fullmatch('[0-9a-f]{64}',row.get('sha256','')) for row in actor['evidence']):
+        raise ValueError('Typed constructor actor rule lacks original evidence')
+    return NativeConstructorTransport.model_validate_json(canonical(dict(command=command,class_name=class_name,
+        constructor_rva=profile['constructor_rva'],profile_sha256=expected['profile_sha256'],
+        parameter_map_sha256=digest(mapping),actor_proof_sha256=digest(actor),parameters=parameters,
+        actor_field=('fleet_controller.' if actor['kind']=='fleet_controller' else '')+actor['field'])))
+
+
+def typed_constructor_transport(evidence, context, command, class_name):
+    """Reconstruct the immutable compiled selector from its original evidence."""
+    return qualify_constructor_evidence(evidence,build_id=context.build_id,
+        sdk_fingerprint=context.sdk_fingerprint,command=command,class_name=class_name)
+
+
+def constructor_options(candidate):
+    if candidate.construction_source != 'native_typed_constructor':
+        return {}
+    return {'constructor':typed_constructor_transport(candidate.construction_evidence,candidate.context,
+        candidate.command_name,candidate.class_name)}
 
 
 def native_domain_identity(candidate: NativeCapability) -> str:
@@ -248,13 +422,31 @@ def generated_capability(
     actor_field: str,
     *,
     actor_country_id: int | None = None,
+    construction_evidence: dict | None = None,
 ) -> NativeCapability:
     if not bindings or len({b.field for b in bindings}) != len(bindings):
         raise ValueError("Missing or duplicate generated fields")
+    constructor = (typed_constructor_transport(construction_evidence,context,command,class_name)
+                   if construction_evidence is not None else None)
+    if constructor is not None and (not constructor.matches_bindings(bindings) or constructor.actor_field!=actor_field):
+        raise ValueError('Typed constructor actor or semantic inputs differ from the qualified map')
     actor = next((b for b in bindings if b.field == actor_field), None)
     derived_actor = derived_actor_field(actor_field)
-    if derived_actor:
-        refs = [b for b in bindings if b.storage_kind in {"ref", "reference_array"}]
+    if actor_field.startswith('object_roles.'):
+        by_name = {b.field:b for b in bindings}
+        for name,role in actor_role_fields(actor_field):
+            binding = by_name.get(name)
+            if (binding is None or binding.storage_kind not in {'ref','reference_array'}
+                    or binding.reference_type+'.'+role not in OBJECT_ROLE_TYPES):
+                raise ValueError('Actor subject lacks a supported native role projection')
+            refs = binding.reference_ids if binding.storage_kind=='reference_array' else (binding.value,)
+            if not 1<=len(refs)<=16 or len(set(refs))!=len(refs) or any(not 0<=ref<0xffffffff for ref in refs):
+                raise ValueError('Actor subject needs full unique non-null references')
+        if type(actor_country_id) is not int or not 0<=actor_country_id<0xffffffff:
+            raise ValueError('Qualified actor role has no resolved Country')
+    elif derived_actor:
+        refs = [b for b in bindings if b.storage_kind in {"ref", "reference_array"}
+                and (constructor is None or b.field==actor_field.split('.',1)[1])]
         if (len(refs) != 1 or refs[0].field != actor_field.split(".", 1)[1]
                 or refs[0].reference_type not in OBJECT_COUNTRY_TYPES
                 or actor_field.startswith("fleet_controller.") and (
@@ -283,7 +475,7 @@ def generated_capability(
     ):
         raise ValueError("Loaded submission codec cannot construct these fields")
     by_field = {b.field: b for b in bindings}
-    alias = _ALIASES.get(command)
+    alias = _ALIASES.get(command) if constructor is None else None
     if (
         command == "create_new_fleet_template_command"
         and by_field.get("is_human_request", actor).value != 1
@@ -360,6 +552,8 @@ def generated_capability(
     identity = candidate_identity(context, command, bindings)
     if derived_actor:
         identity = hashlib.sha256(canonical([identity, actor_field, actor_country_id]).encode()).hexdigest()
+    if constructor is not None:
+        identity = hashlib.sha256(canonical([identity,constructor.model_dump(mode='json')]).encode()).hexdigest()
     application = (
         "economy_governance"
         if scope == "market_trade"
@@ -394,6 +588,8 @@ def generated_capability(
         target=target,
         parameter_fields=parameter_fields,
         scope=scope,
+        construction_source='native_typed_constructor' if constructor is not None else 'layout_population',
+        construction_evidence=construction_evidence or {},
     )
 
 
@@ -431,7 +627,8 @@ def admit_native_valid(candidate, result, strategy_evidence):
 
     Evidence context is the caller's independently bound session. SDK/instance
     in the result attest the transport, not values inferred from an old tuple.
-    Typed-constructor/Reader strategy attestations are not implemented yet.
+    Typed constructors are bound to the compiled profile and semantic Writer
+    map. A raw ABI probe is never a production validation receipt.
     """
     c = candidate.model_dump(mode="json") if hasattr(candidate, "model_dump") else candidate
     r = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
@@ -454,9 +651,36 @@ def admit_native_valid(candidate, result, strategy_evidence):
         and r.get("structure_checked") is True and r.get("constructed_from_generated_metadata") is True
         and r.get("parameters_populated") is True and strategy_evidence.get("complete_typed_inputs", True))
     metadata = strategy_evidence.get("metadata")
+    if strategy == 'native_typed_constructor':
+        try:
+            transport = qualify_constructor_evidence(c.get('construction_evidence',{}),
+                build_id=context['build_id'],sdk_fingerprint=context['sdk_fingerprint'],
+                command=c.get('command_name'),class_name=c.get('class_name'))
+            construction = (r.get('construction_source')=='native_typed_constructor'
+                and r.get('allocation_strategy')=='native_operator_new' and r.get('factory_invoked') is False
+                and r.get('constructor_rva')==transport.constructor_rva
+                and r.get('constructor_profile_sha256')==transport.profile_sha256
+                and r.get('parameter_map_sha256')==transport.parameter_map_sha256
+                and r.get('constructed') is True and r.get('fixture_unchanged') is True
+                and r.get('structure_checked') is True and r.get('parameters_populated') is True)
+            bound = (bound and r.get('candidate_source')=='native_typed_constructor'
+                and r.get('candidate_identity')==c.get('candidate_id') and c.get('actor_field')==transport.actor_field)
+        except (KeyError,TypeError,ValueError):
+            construction = False
+    elif strategy == 'captured_reader':
+        try:
+            from .native_reader import reader_admission_evidence
+            reader_bound, construction, _ = reader_admission_evidence(c, r)
+            bound = (r.get('command_name') == c.get('command_name')
+                and r.get('class_name') == c.get('class_name')
+                and r.get('country_id') == c.get('actor_country_id') and reader_bound)
+        except (KeyError, TypeError, ValueError):
+            bound, construction = False, False
     if metadata:
-        construction = construction and all(r.get(a) == metadata.get(b) for a,b in (
-            ("factory_rva","factory"),("vtable_rva","vtable"),("object_size","size")))
+        checks = (("vtable_rva","vtable"),("object_size","size"))
+        if strategy not in {'native_typed_constructor', 'captured_reader'}:
+            checks += (("factory_rva","factory"),)
+        construction = construction and all(r.get(a) == metadata.get(b) for a,b in checks)
     return NativeAdmissionDecision({
         "exact_context":context_match, "candidate_bound":bool(bound),
         "native_predicate":r.get("native_is_valid") is True and r.get("validator_kind") == "native_predicate",
@@ -477,6 +701,8 @@ class NativeCapabilityStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.context = context
+        self._relation_schema_cache = {}
+        self.relation_schema_cache_metrics = {'hits':0,'misses':0}
         with self._connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS native_capability_candidates (
@@ -519,6 +745,7 @@ class NativeCapabilityStore:
             """)
             self._migrate_contracts(db)
             self._migrate_construction_sources(db)
+            self._migrate_unevidenced_independence(db)
 
     @contextmanager
     def _connect(self):
@@ -654,9 +881,7 @@ class NativeCapabilityStore:
         shape = sorted(
             (b.field, b.storage_kind, b.reference_type) for b in candidate.bindings
         )
-        return hashlib.sha256(
-            canonical(
-                [
+        identity = [
                     candidate.context.build_id,
                     candidate.context.sdk_fingerprint,
                     candidate.command_name,
@@ -666,8 +891,13 @@ class NativeCapabilityStore:
                     candidate.parameter_fields,
                     shape,
                 ]
-            ).encode()
-        ).hexdigest()
+        if candidate.construction_source == 'native_typed_constructor':
+            identity.append(constructor_options(candidate)['constructor'].model_dump(mode='json'))
+        elif candidate.construction_source == 'captured_reader':
+            # The body and source actor are invocation inputs, not capabilities
+            # specific to a country or captured process.
+            identity.append('captured_reader:v1')
+        return hashlib.sha256(canonical(identity).encode()).hexdigest()
 
     @staticmethod
     def variant_order(candidate):
@@ -807,7 +1037,22 @@ class NativeCapabilityStore:
             else:
                 row = db.execute('SELECT body FROM native_relation_schemas WHERE sha256=? AND build_id=? AND sdk=?',
                                  (digest,self.context.build_id,self.context.sdk_fingerprint)).fetchone()
-        return RelationSchema.from_evidence(json.loads(row[0])) if row else None
+        if row is None:
+            return None
+        # Cache compiled static evidence only. Compare the exact stored body on
+        # every read, so a changed or corrupt row cannot reuse a trusted schema.
+        body = row[0]
+        key = hashlib.sha256(body.encode()).hexdigest()
+        cached = self._relation_schema_cache.get(key)
+        if cached is not None and cached[0] == body:
+            self.relation_schema_cache_metrics['hits'] += 1
+            return cached[1]
+        schema = RelationSchema.from_evidence(json.loads(body))
+        self.relation_schema_cache_metrics['misses'] += 1
+        self._relation_schema_cache[key] = (body,schema)
+        while len(self._relation_schema_cache) > 4:
+            self._relation_schema_cache.pop(next(iter(self._relation_schema_cache)))
+        return schema
 
     def put_recipe(self, recipe):
         """Append recovered knowledge without rewriting admission or historical evidence."""
@@ -831,6 +1076,31 @@ class NativeCapabilityStore:
                 (recipe.contract_id, recipe.version, recipe.build, recipe.sdk, recipe.command,
                  time.time_ns(), recipe.sha256, body))
 
+    def _migrate_unevidenced_independence(self, db):
+        """Retain old recipes verbatim; append a gap instead of inventing evidence."""
+        from .native_candidates import CommandRecipe
+        rows = db.execute('SELECT r.contract_id,r.version,r.sha256,r.body FROM native_command_recipes r '
+            'WHERE r.build_id=? AND r.sdk=? AND r.version=(SELECT MAX(q.version) '
+            'FROM native_command_recipes q WHERE q.contract_id=r.contract_id)',
+            (self.context.build_id, self.context.sdk_fingerprint)).fetchall()
+        for key, version, digest, raw in rows:
+            body = json.loads(raw)
+            legacy = [pair for pair in body.get('mutually_unconstrained', ())
+                      if isinstance(pair, list) and len(pair) == 2 and all(isinstance(v, str) for v in pair)]
+            if not legacy:
+                continue
+            gaps = tuple(body.get('unresolved', ())) + tuple(
+                'independence_evidence_missing:' + ':'.join(pair) for pair in legacy)
+            recipe = CommandRecipe(command=body['command'], build=body['build'], sdk=body['sdk'],
+                relation_schema_sha256=body['relation_schema_sha256'], version=version+1, fields=(),
+                unresolved=(*gaps, 'supersedes_unevidenced_recipe_sha256:' + digest))
+            if recipe.contract_id != key or (recipe.build, recipe.sdk) != (
+                    self.context.build_id, self.context.sdk_fingerprint):
+                raise ValueError('Legacy independence recipe differs from its stored identity')
+            db.execute('INSERT INTO native_command_recipes VALUES(?,?,?,?,?,?,?,?)',
+                (key, recipe.version, recipe.build, recipe.sdk, recipe.command,
+                 time.time_ns(), recipe.sha256, recipe.model_dump_json()))
+
     def recipe(self, command, *, version=None):
         from .native_candidates import CommandRecipe
         with self._connect() as db:
@@ -841,6 +1111,46 @@ class NativeCapabilityStore:
                 args += (version,)
             row = db.execute(sql + ' ORDER BY version DESC LIMIT 1', args).fetchone()
         return CommandRecipe.model_validate_json(row[0]) if row else None
+
+    def qualify_fleet_recipes(self, sdk=None):
+        """Append role/schema refinements without rewriting admission or examples."""
+        from .native_candidates import CommandRecipe, compile_fleet_subject_recipe, fleet_role_recipe
+        from .native_relation_graph import RelationSchema
+        from .native_sdk import catalog_fingerprint, recovered_command_metadata
+        if sdk is not None and (sdk.get('build_id'),catalog_fingerprint(sdk)) != (
+                self.context.build_id,self.context.sdk_fingerprint):
+            raise ValueError('Fleet recipe recovery requires the exact current SDK')
+        changed = []
+        with self._connect() as db:
+            schemas = {sha:RelationSchema.from_evidence(json.loads(raw)) for sha,raw in db.execute(
+                'SELECT sha256,body FROM native_relation_schemas WHERE build_id=? AND sdk=? ORDER BY utc_ns,sha256',
+                (self.context.build_id,self.context.sdk_fingerprint)).fetchall()}
+            latest = next(reversed(schemas.values()),None)
+            if latest is None:
+                return ()
+            from .native_fleet_roles import FLEETS
+            fleet_ready = any(d.owner_class=='CCountry' and d.token_path==FLEETS and d.record_absent_is_empty
+                              for d in latest.definitions)
+            rows = db.execute('SELECT r.body FROM native_command_recipes r WHERE r.build_id=? AND r.sdk=? '
+                'AND r.version=(SELECT MAX(q.version) FROM native_command_recipes q WHERE q.contract_id=r.contract_id)',
+                (self.context.build_id,self.context.sdk_fingerprint)).fetchall()
+            for (body,) in rows:
+                previous = CommandRecipe.model_validate_json(body)
+                old_schema = schemas.get(previous.relation_schema_sha256)
+                schema = latest if old_schema and latest.refines(old_schema) else old_schema
+                recipe = fleet_role_recipe(previous) if fleet_ready and schema is latest else previous
+                if fleet_ready and schema is latest and sdk is not None and recipe.unresolved:
+                    recipe=compile_fleet_subject_recipe(recovered_command_metadata(sdk,recipe.command),schema,recipe)
+                if schema is not None and schema.sha256!=previous.relation_schema_sha256:
+                    recipe = CommandRecipe(**(recipe.model_dump() | {
+                        'relation_schema_sha256':schema.sha256,'version':previous.version+1}))
+                if recipe.sha256 == previous.sha256:
+                    continue
+                db.execute('INSERT INTO native_command_recipes VALUES(?,?,?,?,?,?,?,?)',
+                    (recipe.contract_id,recipe.version,recipe.build,recipe.sdk,recipe.command,
+                     time.time_ns(),recipe.sha256,recipe.model_dump_json()))
+                changed.append((recipe.command,previous.sha256,recipe.sha256))
+        return tuple(changed)
 
     def record_recipe_observation(self, observation, command, schema):
         """Atomically append knowledge and re-infer across all positive observations.
@@ -866,12 +1176,27 @@ class NativeCapabilityStore:
             if observation.sha256 in observations and previous is not None:
                 return previous
             observations[observation.sha256] = observation
+            if (previous and previous.relation_schema_sha256 == schema.sha256
+                    and any(field.record_query is not None for field in previous.fields)):
+                # Path-only samples cannot express a record's correlated tag and
+                # actor predicate. Keep that static query and retain the sample;
+                # do not replace it with membership inferred from flattened edges.
+                db.execute('INSERT INTO native_recipe_observations VALUES(?,?,?,?,?,?,?)',
+                    (observation.sha256,observation.build,observation.sdk,observation.schema_sha256,
+                     observation.command,time.time_ns(),observation.model_dump_json()))
+                return previous
             covered = {sample.evidence for sample in observations.values()}
             relations = {}
+            role_domains = {}
+            selectors = {}
             if previous and previous.relation_schema_sha256 == schema.sha256:
                 for field in previous.fields:
-                    if field.source != 'relation':
+                    if field.selector is not None:
+                        selectors[field.name] = field.selector
+                    if field.source not in {'relation','role'}:
                         continue
+                    if field.source=='role':
+                        role_domains[field.name] = (field.role,field.evidence)
                     # Static constraints remain binding. Older positive-only recipes
                     # lacking path projections cannot silently lose their evidence.
                     required = tuple(c for c in field.constraints if any(e.source!='positive_examples'
@@ -880,6 +1205,8 @@ class NativeCapabilityStore:
                         relations[field.name] = (field.role,required)
             recipe = infer_observed_recipe(command,schema,observations.values(),actor_field=observation.actor_field,
                 version=previous.version+1 if previous else 1,recovered_relations=relations,
+                recovered_role_domains=role_domains,
+                recovered_selectors=selectors,
                 mutually_unconstrained=previous.mutually_unconstrained
                     if previous and previous.relation_schema_sha256 == schema.sha256 else ())
             db.execute('INSERT INTO native_recipe_observations VALUES(?,?,?,?,?,?,?)',
@@ -952,6 +1279,14 @@ class NativeCapabilityStore:
     ):
         self.generated(candidate)
         evidence = {"context": self.context.model_dump(mode="json")}
+        reader_source_id = None
+        if candidate.construction_source == 'captured_reader':
+            from .native_reader import qualify_reader_candidate
+            try:
+                reader_source_id = qualify_reader_candidate(candidate)[0].candidate_id
+            except (KeyError, TypeError, ValueError):
+                # The shared rule records a construction rejection below.
+                pass
         if candidate.construction_source == "native_domain":
             try:
                 evidence["native_identity"] = native_domain_identity(candidate)
@@ -979,6 +1314,11 @@ class NativeCapabilityStore:
                 } or db.execute("SELECT 1 FROM native_capability_requests WHERE candidate_id=? "
                     "AND phase IN ('execution_pending','accepted_unverified','indeterminate') LIMIT 1",
                     (candidate.candidate_id,)).fetchone() is not None
+            if reader_source_id:
+                unresolved = unresolved or db.execute(
+                    "SELECT 1 FROM native_capability_requests WHERE candidate_id=? "
+                    "AND phase IN ('execution_pending','accepted_unverified','indeterminate') LIMIT 1",
+                    (reader_source_id,)).fetchone() is not None
             decision = admit_native_valid(candidate, result, {**evidence, "unresolved_request":unresolved})
             reasons = decision.as_dict()["reasons"]
             # A reserved operation must fresh-validate before its original Post.
@@ -1057,7 +1397,8 @@ class NativeCapabilityStore:
             tools[name] = first.model_copy(
                 update={
                     "candidate_ids": tuple(examples.get(name, ())),
-                    "execution_available": any(self.variant_identity(c) not in quarantines for _,c in contracts),
+                    "execution_available": any(c.tool.execution_available and self.variant_identity(c) not in quarantines
+                                               for _,c in contracts),
                     "candidate_validation_required": True,
                     "verification_state": "live_verified"
                     if any(grade == "live_verified" for grade, _ in contracts)

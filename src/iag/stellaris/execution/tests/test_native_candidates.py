@@ -505,8 +505,11 @@ def test_sdk_and_field_bound_producer_domains_are_consumed_without_claiming_exha
         RecipeField(name='enabled',storage_kind='bool',role='unconstrained',source='sdk_value',evidence=(EVIDENCE,)),
         RecipeField(name='date',storage_kind='game_date32',role='unconstrained',source='sdk_value',evidence=(EVIDENCE,))))
     mode = {'name':'mode','kind':'i32','callsite_parameter_evidence':[
-        {'literal':{'value':7}},{'literal':{'value':-2}},{'literal':{'value':True}},
-        {'literal':{'value':1<<40}}], 'scalar_candidates':[{'value':7},{'value':9}]}
+        {'literal':{'value':7},'dereferenced':False},
+        {'literal':{'value':-2},'dereferenced':False},
+        {'literal':{'value':True},'dereferenced':False},
+        {'literal':{'value':4096},'dereferenced':True},
+        {'literal':{'value':1<<40},'dereferenced':False}], 'scalar_candidates':[{'value':7},{'value':9}]}
     command = {'token_name':recipe.command,'fields':[mode,{'name':'enabled','kind':'bool'},
         {'name':'date','kind':'game_date32'}]}
     domains = sdk_value_domains(recipe,command,g.identity)
@@ -573,7 +576,7 @@ def test_compiler_retains_scalar_producer_sources_in_the_shared_recipe():
     recovered = RelationSchema.from_evidence(schema())
     command = {'token_name':'literal_command','fields':[
         {'name':'country','kind':'ref','ref':'CCountry'},
-        {'name':'mode','kind':'i32','callsite_parameter_evidence':[{'literal':{'value':3}}]},
+        {'name':'mode','kind':'i32','callsite_parameter_evidence':[{'literal':{'value':3},'dereferenced':False}]},
         {'name':'enabled','kind':'bool'}]}
     recipe = compile_reference_recipe(command,recovered,actor_field='country',relations={})
     assert not recipe.unresolved and len(recipe.fields) == 3

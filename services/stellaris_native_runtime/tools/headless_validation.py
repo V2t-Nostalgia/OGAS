@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, redirect_stdout
+from dataclasses import dataclass
+import copy
 import hashlib
 import io
 import json
@@ -41,7 +43,7 @@ from phase2_research import check_process
 from phase2_operations import CaptureWindow
 from iag.stellaris.execution.action_registry import ActionRisk
 from iag.stellaris.execution.broker import CandidateIdentity, ExecutionAuthority, PreparedAction, SourceSnapshot
-from iag.stellaris.execution.native_capabilities import NativeCapabilityContext, NativeCapabilityStore, canonical
+from iag.stellaris.execution.native_capabilities import NativeCapabilityContext, NativeCapabilityStore, canonical, constructor_options
 from iag.stellaris.execution.native_runtime import NativeRuntimeClient, NativeValidationNotStarted
 from iag.stellaris.state.extract_game_state import construction_item_profile, load_gamestate, load_save_metadata
 from iag.stellaris.state.state_index import WorldStateIndex
@@ -55,6 +57,19 @@ BUILD = "add_buildable_to_queue_command"
 
 class UncertainHeadlessStep(RuntimeError):
     """A step may have executed; an older save cannot authorize its repetition."""
+
+
+def watch_graph_recipe_groups(recipes):
+    """Keep global record closures out of the actor's ordinary relation closure."""
+    local, global_groups = [], {}
+    for recipe in recipes:
+        queries = [field.record_query for field in recipe.fields if field.record_query is not None]
+        if not queries:
+            local.append(recipe)
+            continue
+        key = canonical(sorted(canonical(query.model_dump(mode='json')) for query in queries))
+        global_groups.setdefault(key, []).append(recipe)
+    return ((False, tuple(local)), *((True, tuple(rows)) for rows in global_groups.values()))
 
 
 def provider_candidate_window(probe, start, limit):
@@ -95,6 +110,7 @@ class Measurements:
     @contextmanager
     def stage(self, name, **labels):
         start = time.perf_counter()
+        cpu = time.process_time()
         row = {"stage": name, **labels}
         try:
             yield row
@@ -103,15 +119,102 @@ class Measurements:
             raise
         finally:
             row["seconds"] = time.perf_counter() - start
+            row["process_cpu_seconds"] = time.process_time() - cpu
             self.rows.append(row)
             with (self.output / "timings.jsonl").open("a") as stream:
                 stream.write(json.dumps(row) + "\n")
+
+
+class WatchStageTimings:
+    """CPU and observed lane waits, without treating missing telemetry as zero."""
+    def __init__(self, client):
+        self.client, self.seconds, self.details = client, {}, {}
+
+    def start(self):
+        diagnostics = getattr(self.client, 'request_diagnostics', ())
+        diagnostics = diagnostics if isinstance(diagnostics, (list, tuple)) else ()
+        return (time.perf_counter(), time.process_time(),
+                {id(row) for row in diagnostics if isinstance(row, dict)})
+
+    def finish(self, name, start):
+        wall, cpu = time.perf_counter()-start[0], time.process_time()-start[1]
+        lifecycles = {}
+        diagnostics = getattr(self.client, 'request_diagnostics', ())
+        for row in diagnostics if isinstance(diagnostics, (list, tuple)) else ():
+            if id(row) in start[2] or not isinstance(row, dict):
+                continue
+            lifecycle = row.get('lifecycle') or {}
+            enqueued, dequeued = lifecycle.get('enqueued_ns'), lifecycle.get('dequeued_ns')
+            if (lifecycle.get('known') and type(enqueued) is int and type(dequeued) is int
+                    and 0 < enqueued <= dequeued):
+                lifecycles[lifecycle['request_id']] = (enqueued, dequeued)
+        intervals, union_ns = sorted(lifecycles.values()), 0
+        end = 0
+        for begin, stop in intervals:
+            union_ns += max(0, stop-max(begin, end))
+            end = max(end, stop)
+        self.seconds[name] = wall
+        self.details[name] = dict(wall_seconds=wall, process_cpu_seconds=cpu,
+            non_cpu_wall_seconds=max(0, wall-cpu), lifecycle_request_ids=sorted(lifecycles),
+            queue_wait_sum_seconds=sum(b-a for a,b in intervals)/1e9 if intervals else None,
+            queue_wait_union_seconds=union_ns/1e9 if intervals else None,
+            queue_wait_scope='observed_requests_only' if intervals else 'unavailable')
+        return wall
+
+
+@dataclass
+class PlannedWatch:
+    command: str
+    continuation: object | None
+    requests: tuple = ()
+    completed: dict | None = None
+
+
+@dataclass(frozen=True)
+class WatchValidationAttempts:
+    # Only explicitly cancelled, never-started validations may precede the last result.
+    attempts: tuple
+
+    @property
+    def result(self):
+        return self.attempts[-1][1]
 
 
 class MeasuredClient(NativeRuntimeClient):
     def __init__(self, endpoint, measurements):
         super().__init__(endpoint, timeout_seconds=30)
         self.measurements = measurements
+        self.collect_lifecycle_timings = False
+
+    def _measure_lifecycles(self, response, request):
+        """Optional socket-thread telemetry; never enqueue, reconcile or replay work."""
+        if not self.collect_lifecycle_timings or request['action'].startswith('inspect_request_'):
+            return
+        members = [(request['request_id'], request['action'])]
+        if request['action'] == 'validate_constraint_candidates':
+            payload = json.loads(response.target_echo) if response.target_echo.startswith('{') else {}
+            members = [(item['request_id'], 'validate_recovered_command') for item in payload.get('results', ())]
+        for original, action in members:
+            diagnostic = dict(request_id=original, action=action, replayed=False,
+                              classification='timing_observation')
+            start = time.perf_counter()
+            try:
+                query_id = 'timing-' + uuid.uuid4().hex
+                wire = f'IAG1\t{query_id}\tinspect_request_lifecycle\t0\t{original}\n'.encode('ascii')
+                reply = self._parse_response(self._exchange(wire), request_id=query_id,
+                                            action='inspect_request_lifecycle', country_id=0)
+                lifecycle = json.loads(reply.target_echo)
+                if lifecycle.get('known') and (lifecycle.get('request_id') != original
+                                               or lifecycle.get('action') != action):
+                    raise ValueError('Timing lifecycle identity mismatch')
+                diagnostic['lifecycle'] = lifecycle
+            except (ValueError, KeyError, OSError, RuntimeError) as error:
+                diagnostic['inspection_error'] = str(error)
+            diagnostic['inspection_seconds'] = time.perf_counter()-start
+            write_new(self.measurements.output/'lifecycles'/(original+'.json'), diagnostic)
+            with self._diagnostic_lock:
+                self.request_diagnostics.append(diagnostic)
+                del self.request_diagnostics[:-128]
 
     def _request(self, **kwargs):
         action = kwargs["action"]
@@ -132,6 +235,7 @@ class MeasuredClient(NativeRuntimeClient):
                             command_name=payload.get('command_name'),classification='native_call_exception',
                             replayed=False,unix_time=time.time(),response=value))
             write_new(self.measurements.output / "responses" / (kwargs["request_id"] + ".json"), value)
+            self._measure_lifecycles(response, kwargs)
             return response
 
     def validate_constraint_candidates(self, *, catalog, requests, **kwargs):
@@ -391,6 +495,32 @@ class HeadlessDayOperator(PhaseTwoOperator):
     def __init__(self, validator, output):
         super().__init__(validator.client, validator.context, validator.sdk, output)
         self.validator = validator
+        self._frozen_read_scope = None
+
+    @staticmethod
+    def _read_scope(state):
+        return tuple(state.get(key) for key in ('world_identity','instance_id','game_date',
+            'post_invocations','paused','single_player','authorized'))
+
+    @contextmanager
+    def frozen_read_window(self, state):
+        """Reuse clock ownership only inside R1-R4; R5 rechecks both clocks.
+
+        This is not a cached grant for submission. No Post or Step is allowed
+        in this window, and no decision escapes before the final frame check.
+        """
+        if getattr(self,'_frozen_read_scope',None) is not None:
+            raise RuntimeError('Nested Headless read window is not supported')
+        if not self.owns_frozen_fixture(state):
+            raise RuntimeError('Headless read window requires its owned frozen clock')
+        scope = self._read_scope(state)
+        if None in scope:
+            raise RuntimeError('Headless read window frame is incomplete')
+        self._frozen_read_scope = scope
+        try:
+            yield
+        finally:
+            self._frozen_read_scope = None
 
     def owns_frozen_fixture(self, state):
         validator = self.validator
@@ -404,6 +534,9 @@ class HeadlessDayOperator(PhaseTwoOperator):
                 or state.get("instance_id") != self.context["instance_id"]
                 or state.get("single_player") is not True or state.get("paused") is not True):
             return False
+        cached = getattr(self,'_frozen_read_scope',None)
+        if cached is not None:
+            return self._read_scope(state) == cached
         clock = validator.engine.control("state")
         return clock.get("screen") == "game" and clock["clock"]["paused"] is True
 
@@ -991,6 +1124,7 @@ class Validator:
                 self.frontier.record_gap(name, {'status': 'resolver_gap', 'reason': reason,
                     'blockers': [gap if isinstance(gap, dict) else {'kind': str(gap)} for gap in gaps]}, scenario)
         events = []
+        actor_registration_cache = {}
         def started(item):
             write_new(directory/(item["request_id"]+"-started.json"),
                       {"selection":item, "context":invocation, "fixture_sha256":fixture.sha256})
@@ -1008,10 +1142,15 @@ class Validator:
                 else:
                     row = {"command":result.command_name, "class":result.class_name,
                            "bindings":[b.model_dump(mode="json") for b in result.bindings]}
-                    registration = {"world":self.provider.world, "actor_binding":self.provider.actor_binding(),
-                                    "actor_types":self.provider.actor_types()}
+                    if item.get('construction_evidence') is not None:
+                        row.update(construction_source='native_typed_constructor',
+                                   construction_evidence=item['construction_evidence'])
+                    registration = self.registration_context(operator,row,actor=actor,
+                        cache=actor_registration_cache)
                     candidate = register_candidate(self.store, self.sdk, row, **registration)
-                    if result.candidate_source == "legacy_bounded" or result.country_id != candidate.actor_country_id:
+                    if (result.candidate_source == "legacy_bounded" or result.country_id != candidate.actor_country_id
+                            or candidate.construction_source=='native_typed_constructor'
+                            and result.candidate_identity!=candidate.candidate_id):
                         # Legacy results do not attest native pause state. Reuse
                         # the same exact typed inputs on the guarded codec lane.
                         request = "frontier-contract-"+uuid.uuid4().hex
@@ -1021,7 +1160,8 @@ class Validator:
                             command_name=candidate.command_name, catalog=operator.catalog,
                             expected_world=self.context["world_identity"], expected_date=self.context["game_date"],
                             candidate_identity=candidate.candidate_id, bindings=candidate.bindings,
-                            country_id=candidate.actor_country_id)
+                            country_id=candidate.actor_country_id,
+                            **constructor_options(candidate))
                         evidence = directory/(request+'-completed.json')
                         write_new(evidence,result.model_dump(mode="json"))
                     candidate = register_candidate(self.store, self.sdk, row, result, **registration)
@@ -1137,10 +1277,12 @@ class Validator:
         self.discovery_state["source_offsets"] = cursor.offsets
         selected,_ = select_validation_batch(rows,limit=8)
         outcomes = []
+        actor_registration_cache = {}
         for row in selected:
             try:
-                candidate = register_candidate(self.store,self.sdk,row,
-                    world=world,actor_binding=self.provider.actor_binding(),actor_types=self.provider.actor_types())
+                registration = self.registration_context(operator,row,actor=self.context['country_id'],
+                    cache=actor_registration_cache)
+                candidate = register_candidate(self.store,self.sdk,row,**registration)
             except (ValueError,KeyError) as error:
                 outcomes.append({"command":row["command"],"status":"construction_gap","reason":str(error)})
                 continue
@@ -1164,8 +1306,7 @@ class Validator:
                 raise RuntimeError("Native discovery raised; isolate this engine")
             if result.native_is_valid is True:
                 try:
-                    register_candidate(self.store,self.sdk,row,result,
-                        world=world,actor_binding=self.provider.actor_binding(),actor_types=self.provider.actor_types())
+                    register_candidate(self.store,self.sdk,row,result,**registration)
                 except ValueError as error:
                     outcomes.append({"command":row["command"],"status":"evidence_gap","reason":str(error)})
                 if learning:
@@ -1174,7 +1315,47 @@ class Validator:
         write_new(directory/"discovery.json",{"outcomes":outcomes,"planner_gaps":gaps,
             "excluded_native_incident_commands":sorted(excluded_commands)})
 
-    def learn_validated_recipe(self, candidate, validation, operator, evidence):
+    def registration_context(self, operator, row, *, actor, cache=None):
+        """All acquisition routes use the same qualified current actor graph.
+
+        Cache only within the caller's read-only batch and invalidate it on a
+        native Post, date, identity, schema or capture change. No actor ID is
+        inferred from the graph's traversal root.
+        """
+        options = {'world':self.provider.world,'actor_binding':self.provider.actor_binding(),
+                   'actor_types':self.provider.actor_types()}
+        if row.get('construction_source')=='native_typed_constructor':
+            return options
+        fields = row['bindings']
+        countries = [b for b in fields if b['storage_kind']=='ref' and b['reference_type']=='CCountry']
+        recipe = self.store.recipe(row['command'])
+        needed = (len(countries)>1 or any(b.get('reference_type') in {'CFleet','CShip'}
+            for b in fields if b['storage_kind'] in {'ref','reference_array'})
+            or recipe is not None and any(f.native_type=='CCountry' and f.role in {'actor','external_target'}
+                                         for f in recipe.fields))
+        if not needed or self.store.relation_schema() is None:
+            return options
+        frame = operator.status()
+        revision = self.provider._capture_revision()
+        schema = self.store.relation_schema()
+        scope = (self.provider._frozen_frame(frame),revision,schema.sha256,actor)
+        cache = {} if cache is None else cache
+        if scope not in cache:
+            snapshot = self.provider.day_candidate_snapshot(actor,operator,frame,(),
+                role_types={'CFleet','CShip'})
+            after = operator.status()
+            if (self.provider._frozen_frame(after)!=scope[0]
+                    or self.provider._capture_revision()!=revision):
+                raise ValueError('actor_unresolved:actor_graph_frame_changed')
+            cache.clear()
+            cache[scope] = snapshot
+        from iag.stellaris.execution.native_runtime import NativeProbeBinding
+        options['actor_snapshot'] = self.provider.binding_actor_snapshot(
+            tuple(NativeProbeBinding.model_validate_json(json.dumps(b)) for b in fields),cache[scope],operator,frame,
+            recipe=recipe,cache=cache.setdefault('binding_roots',{}))
+        return options
+
+    def learn_validated_recipe(self, candidate, validation, operator, evidence, *, snapshot=None, frame=None):
         """All acquisition routes retain native-positive relation observations.
 
         Learning is not admission and cannot erase native validity when the
@@ -1186,7 +1367,8 @@ class Validator:
             return {'status':'recipe_missing','reason':'relation_schema_missing'}
         try:
             cache = getattr(self,'watch_cache',None) if operator is getattr(self,'watch_operator',None) else None
-            result = self.provider.learn_candidate_recipe(candidate,validation,operator,evidence,cache=cache)
+            options = {} if snapshot is None else {'snapshot':snapshot,'frame':frame}
+            result = self.provider.learn_candidate_recipe(candidate,validation,operator,evidence,cache=cache,**options)
         except (ValueError,KeyError,OSError) as error:
             result = {'status':'recipe_unresolved','reason':str(error)}
         evidence = Path(evidence)
@@ -1214,7 +1396,7 @@ class Validator:
                     exported = {"available": True, "path": str(path), "search_only": True}
         return exported
 
-    def resolve_watch(self, watch, directory, tick):
+    def watch_static_result(self, watch):
         incident = getattr(self,'native_incidents',{}).get(watch['command_name'])
         if incident is not None:
             return {'assessment':dict(status='resolver_gap',reason='native_incident_requires_review',
@@ -1228,6 +1410,12 @@ class Validator:
             return {"assessment":{"status":"construction_gap",
                 "reason":row["routes"]["constraint_plan"]["gap"], "gaps":row["gaps"],
                 "native_is_valid_calls":0, "static_plan_reused":True}}
+        return None
+
+    def resolve_watch(self, watch, directory, tick):
+        static = self.watch_static_result(watch)
+        if static is not None:
+            return static
         before = dict(self.provider.world.query_metrics)
         start = time.perf_counter()
         from script_candidates.constraints import World
@@ -1257,6 +1445,162 @@ class Validator:
         return result
 
     def _resolve_watch(self, watch, directory, tick):
+        planned = self.plan_watch(watch,directory,tick)
+        results, measurements = self.validate_across_types(planned.requests,evidence_directory=directory) if planned.requests else ((),[])
+        return self.complete_watch(planned,results,measurements)
+
+    def plan_watch(self, watch, directory, tick, *, inputs=None):
+        """Suspend the existing resolver at its validation boundary, before any Post.
+
+        A day supplies all Runtime inputs up front. Keeping one continuation
+        retains identical per-result admission and intent semantics in both the
+        single-watch adapter and the cross-type read phase.
+        """
+        continuation = self._watch_evaluation(watch,directory,tick,inputs=inputs)
+        try:
+            requests = next(continuation)
+        except StopIteration as done:
+            return PlannedWatch(watch['command_name'],None,completed=done.value)
+        return PlannedWatch(watch['command_name'],continuation,requests=requests)
+
+    def complete_watch(self, planned, results, measurements=()):
+        if planned.continuation is None:
+            if results:
+                raise ValueError('Completed Watch cannot consume validation results')
+            return planned.completed
+        if len(results) != len(planned.requests):
+            raise ValueError('Watch completion does not cover its exact prepared requests')
+        try:
+            planned.continuation.send(results)
+        except StopIteration as done:
+            result = done.value
+        else:
+            raise RuntimeError('Watch resolver crossed more than one validation boundary')
+        finally:
+            planned.continuation.close()
+        ids = {row['request_id'] for row in planned.requests}
+        allocation = sum(row['wall_seconds']*len(ids.intersection(row.get('logical_request_ids',row['request_ids'])))/len(row['request_ids'])
+                         for row in measurements)
+        result['assessment'].setdefault('stage_seconds',{}).setdefault('native_validation_and_evidence',0)
+        result['assessment']['stage_seconds']['native_validation_and_evidence'] += allocation
+        result['assessment']['validation_batch_accounting'] = {
+            'attributed_wall_seconds':allocation,'policy':'batch_wall_proportional_to_member_count',
+            'batches':[row for row in measurements if ids.intersection(row.get('logical_request_ids',row['request_ids']))]}
+        return result
+
+    def validate_across_types(self, requests, *, evidence_directory=None):
+        """Deterministic mixed-type batches on the existing serialized Runtime lane."""
+        if not requests:
+            return (),[]
+        pipeline = getattr(self.catalog,'request_pipeline_limit',1)
+        limit = (getattr(self.catalog,'semantic_validation_batch_limit',0) or min(8,pipeline)) if pipeline > 1 else 1
+        if not 1 <= limit <= 64 or len({r['request_id'] for r in requests}) != len(requests):
+            raise ValueError('Invalid cross-type validation batch bounds or IDs')
+        answers, metrics = [],[]
+
+        def budget_cancelled(row, result):
+            if (not isinstance(result,NativeValidationNotStarted) or not result.request_sent
+                    or str(result) != 'semantic_batch_budget_not_started'):
+                return False
+            proof = result.evidence
+            return (isinstance(proof,dict) and proof.get('request_id') == row['request_id']
+                and proof.get('world_identity') == row.get('expected_world')
+                and proof.get('game_date') == row.get('expected_date')
+                and proof.get('frame_stable') is True
+                and all(type(proof.get(k)) is int and proof[k] > 0 for k in ('generation','idle_sequence'))
+                and bool(proof.get('response_hex')))
+
+        def validate(chunk, logical_ids):
+            if self.provider.native_suspended is True:
+                return tuple(NativeValidationNotStarted('not_started_after_uncertain_validation') for _ in chunk)
+            timing = WatchStageTimings(self.client)
+            start = timing.start()
+            try:
+                if getattr(self.catalog,'request_pipeline_limit',1) > 1:
+                    current = self.client.validate_constraint_candidates(catalog=self.catalog,requests=chunk)
+                else:
+                    current = (self.client.validate_constraint_candidate(catalog=self.catalog,**chunk[0]),)
+                if len(current) != len(chunk):
+                    raise RuntimeError('Native validation response count changed')
+            except Exception as error:
+                current = (error,)*len(chunk)
+            timing.finish('validation',start)
+            metrics.append(dict(timing.details['validation'],request_ids=[r['request_id'] for r in chunk],
+                logical_request_ids=list(logical_ids),
+                commands=[r['command_name'] for r in chunk]))
+            if any(not isinstance(result,NativeValidationNotStarted) and
+                   (isinstance(result,Exception) or result.status == 'call_exception') for result in current):
+                self.provider.native_suspended = True
+            histories = [[(row['request_id'],result)] for row,result in zip(chunk,current,strict=True)]
+            deferred = [i for i,(row,result) in enumerate(zip(chunk,current,strict=True)) if budget_cancelled(row,result)]
+            metrics[-1]['authenticated_budget_cancellations'] = len(deferred)
+            metrics[-1]['all_completed'] = all(not isinstance(result,Exception) and result.status!='call_exception'
+                                             for result in current)
+            # Halving bounds rescheduling to log2(batch size) attempts. The Runtime
+            # already parsed the rejection and authenticated each wire response.
+            # Unknown results, isolation and single-member exhaustion never retry.
+            if (deferred and len(chunk) > 1 and self.provider.native_suspended is not True
+                    and evidence_directory is not None):
+                smaller = max(1,len(chunk)//2)
+                for offset in range(0,len(deferred),smaller):
+                    indices = deferred[offset:offset+smaller]
+                    if self.provider.native_suspended is True:
+                        break
+                    retried = tuple(dict(chunk[i],request_id='watch-valid-'+uuid.uuid4().hex) for i in indices)
+                    for i,row in zip(indices,retried,strict=True):
+                        directory=Path(evidence_directory)/row['command_name']
+                        previous=chunk[i]['request_id']
+                        original_start=json.loads((directory/(previous+'-started.json')).read_text())
+                        result=current[i]
+                        write_new(directory/(previous+'-completed.json'),{'status':'not_started',
+                            'reason':str(result),'native_is_valid':None,'native_request_sent':result.request_sent,
+                            'native_non_execution_evidence':result.evidence})
+                        write_new(directory/(row['request_id']+'-started.json'),dict(original_start,
+                            logical_request_id=logical_ids[i],deferred_from=previous,
+                            reason='prior_semantic_budget_cancellation_proved_not_started'))
+                    results = validate(retried,tuple(logical_ids[i] for i in indices))
+                    for i,row,result in zip(indices,retried,results,strict=True):
+                        histories[i].extend(result.attempts if isinstance(result,WatchValidationAttempts)
+                                            else ((row['request_id'],result),))
+            return tuple(WatchValidationAttempts(tuple(history)) if len(history)>1 else history[0][1]
+                         for history in histories)
+
+        offset, width, clean_batches = 0, limit, 0
+        while offset < len(requests):
+            chunk = tuple(requests[offset:offset+width])
+            first = len(metrics)
+            answers.extend(validate(chunk,tuple(r['request_id'] for r in chunk)))
+            observed = metrics[first:]
+            if any(row['authenticated_budget_cancellations'] for row in observed):
+                width, clean_batches = max(1,width//2), 0
+            elif observed and all(row['all_completed'] for row in observed) and len(chunk)==width:
+                clean_batches += 1
+                if clean_batches == 2:
+                    width, clean_batches = min(limit,width+max(1,width//4)), 0
+            else:
+                clean_batches = 0
+            if observed:
+                metrics[first]['next_batch_width'] = width
+            offset += len(chunk)
+        return tuple(answers),metrics
+
+    @staticmethod
+    def verify_validation_attempts(directory, request, validation):
+        if not isinstance(validation,WatchValidationAttempts):
+            return request,validation
+        original = request
+        for index,(attempt_id,answer) in enumerate(validation.attempts):
+            if index:
+                start=json.loads((directory/(attempt_id+'-started.json')).read_text())
+                if (start.get('logical_request_id')!=original or start.get('deferred_from')!=validation.attempts[index-1][0]):
+                    raise RuntimeError('Validation deferral journal identity changed')
+            if index < len(validation.attempts)-1:
+                done=json.loads((directory/(attempt_id+'-completed.json')).read_text())
+                if done.get('status')!='not_started' or done.get('native_non_execution_evidence')!=answer.evidence:
+                    raise RuntimeError('Validation deferral cancellation evidence changed')
+        return validation.attempts[-1]
+
+    def _watch_evaluation(self, watch, directory, tick, *, inputs=None):
         """Current invocation sources; never old manifest example arguments."""
         from headless_frontier import bindings_fingerprint, plan_constraints
         from script_candidates.planner import Candidate
@@ -1268,15 +1612,17 @@ class Validator:
         directory = directory/name
         directory.mkdir(mode=0o700)
         candidate = None
+        candidate_before = None
         calls = 0
         cursor = self.watch_search.setdefault(name, {"search_offset":0,"domain_offset":0,"provider_offset":0})
-        stage_seconds = {}
+        timings = WatchStageTimings(getattr(self, 'client', None))
+        stage_seconds = timings.seconds
         if name in {START, CANCEL, BUILD} and row["routes"]["native_domain"]["available"]:
-            started = time.perf_counter()
-            page = self.domain_provider.command_candidate_page(command=name, country_id=self.args.country,
+            started = timings.start()
+            page = inputs['native_page'] if inputs is not None else self.domain_provider.command_candidate_page(command=name, country_id=self.args.country,
                 offset=cursor['provider_offset'], budget=min(4, self.args.candidates),
                 limit=min(4, self.args.candidates), output=directory/'native-domain')
-            stage_seconds['native_provider_and_candidate_service'] = time.perf_counter()-started
+            timings.finish('native_provider_and_candidate_service', started)
             write_new(directory/'current-provider-page.json', {
                 key:[c.model_dump(mode='json') for c in value] if key == 'candidates' else value
                 for key,value in page.items()})
@@ -1298,26 +1644,31 @@ class Validator:
                           "gaps":row["gaps"]}
         else:
             try:
-                started = time.perf_counter()
+                started = timings.start()
                 from iag.stellaris.execution.native_candidates import NativeCandidateService
                 recipe = self.store.recipe(name)
-                frame = self.watch_operator.status()
+                frame = inputs['frame'] if inputs is not None else self.watch_operator.status()
                 self.watch_input_frame(frame)
-                candidate_snapshot = (self.provider.candidate_snapshot(name,self.args.country,self.watch_operator,frame)
+                candidate_snapshot = (inputs['snapshot'] if inputs is not None else
+                    self.provider.candidate_snapshot(name,self.args.country,self.watch_operator,frame)
                     if recipe is not None and not recipe.unresolved else None)
+                witnesses = {}
                 plan = plan_constraints(self.watch_frontier, name,
                     {"actor_country_id":self.args.country, "facts":{"daily_watch":True}}, self.context,
                     world=self.provider.world, candidate_limit=self.args.candidates,
+                    caller_text=getattr(self.args,'research_caller_text',None),
                     domain_cache=self.watch_cache, knowledge=self.knowledge, script_world=self.watch_facts,
                     search_state=self.watch_domains.setdefault(name,{}),
                     candidate_service=NativeCandidateService(self.store.recipe),candidate_snapshot=candidate_snapshot,
-                    research_sources=lambda:self.provider.research_parameter_sources(name,self.args.country,
-                        self.watch_operator,frame,cache=self.watch_cache))
-                stage_seconds["parameter_and_rule_planning"] = time.perf_counter()-started
+                    candidate_witnesses=witnesses,
+                    research_sources=(lambda:inputs['research_sources']) if inputs is not None else
+                        lambda:self.provider.research_parameter_sources(name,self.args.country,
+                            self.watch_operator,frame,cache=self.watch_cache))
+                timings.finish('parameter_and_rule_planning', started)
                 cursor["search_offset"] = plan["next_search_offset"]
-                started = time.perf_counter()
+                started = timings.start()
                 write_new(directory/"current-plan.json", plan)
-                stage_seconds["plan_evidence_write"] = time.perf_counter()-started
+                timings.finish('plan_evidence_write', started)
                 assessment["reason"] = ";".join(plan["blockers"]) or "parameter_relationship_or_current_object_gap"
                 assessment["query_gaps"] = plan["query_gaps"]
                 # Only the complete current service domain can prove absence.
@@ -1328,48 +1679,54 @@ class Validator:
                 prepared = []
                 for index, value in enumerate(plan["candidates"]):
                     proof = plan["parameter_proofs"].get(str(index))
-                    bindings = native_bindings(Candidate.model_validate_json(json.dumps(value)))
+                    semantic = Candidate.model_validate_json(json.dumps(value))
+                    bindings = native_bindings(semantic)
+                    constructor = semantic.constructor_transport()
                     proof_matches = bool(proof and proof.get("bindings_sha256") == bindings_fingerprint(bindings)
                         and proof.get('relationships',{}).get('status')=='proven')
                     data = {"command":name, "class":row["class_name"],
                             "bindings":[b.model_dump(mode="json") for b in bindings]}
+                    if constructor is not None:
+                        data.update(construction_source='native_typed_constructor',
+                                    construction_evidence=semantic.construction_evidence)
                     registration = {"world":self.provider.world,"actor_binding":self.provider.actor_binding(),
-                                    "actor_types":self.provider.actor_types()}
+                                    "actor_types":self.provider.actor_types(),
+                                    "actor_snapshot":inputs.get('learning_snapshot') if inputs is not None else candidate_snapshot}
                     from iag.stellaris.execution.native_capabilities import candidate_identity
                     identity = candidate_identity(self.store.context, name, bindings)
+                    if constructor is not None:
+                        preview = register_candidate(self.store,self.sdk,data,persist=False,**registration)
+                        if preview.actor_country_id != self.args.country:
+                            raise ValueError('Constructor recipe resolved another invocation actor')
+                        identity = preview.candidate_id
                     request = "watch-valid-"+uuid.uuid4().hex
                     write_new(directory/(request+"-started.json"), {"candidate_id":identity,
                         "bindings":data["bindings"],"proof":proof,"parameter_relationships_understood":proof_matches,
+                        **({'construction_evidence':semantic.construction_evidence} if constructor is not None else {}),
                         "context":self.context})
-                    prepared.append((request, identity, data, bindings))
-                started = time.perf_counter()
+                    witness = witnesses.get(index)
+                    parameter_proof = (recipe,candidate_snapshot,witness) if witness is not None else None
+                    prepared.append((request, identity, data, bindings, constructor, parameter_proof))
                 requests = tuple(dict(request_id=request, command_name=name, expected_world=self.context['world_identity'],
                     expected_date=self.context['game_date'], candidate_identity=identity,
-                    bindings=bindings, country_id=self.args.country) for request, identity, data, bindings in prepared)
-                validations = []
-                if requests and getattr(self.catalog, 'request_pipeline_limit', 1) > 1:
-                    try:
-                        validations = self.client.validate_constraint_candidates(catalog=self.catalog, requests=requests)
-                    except Exception as error:
-                        validations = (error,) * len(requests)
-                else:
-                    for request in requests:
-                        try:
-                            validations.append(self.client.validate_constraint_candidate(catalog=self.catalog, **request))
-                        except Exception as error:
-                            validations.append(error)
-                            # Unsubmitted entries are explicit, never silently retried.
-                            validations.extend(NativeValidationNotStarted('not_started_after_uncertain_validation')
-                                               for _ in requests[len(validations):])
-                            break
+                    bindings=bindings, country_id=self.args.country,
+                    **({'constructor':constructor} if constructor is not None else {}))
+                    for request, identity, data, bindings, constructor, _ in prepared)
+                validations = yield requests
+                started = timings.start()
                 uncertain = []
-                for (request, identity, data, bindings), validation in zip(prepared, validations, strict=True):
+                registration_gaps, not_started, observations = [], [], []
+                resolved_positive = None
+                for (request, identity, data, bindings, constructor, parameter_proof), validation in zip(prepared, validations, strict=True):
+                    request,validation = self.verify_validation_attempts(directory,request,validation)
                     if isinstance(validation, NativeValidationNotStarted):
                         write_new(directory/(request+'-completed.json'), {'status': 'not_started',
                             'reason': str(validation), 'native_is_valid': None,
                             'native_request_sent': validation.request_sent,
                             'native_non_execution_evidence': validation.evidence})
-                        assessment = {'status': 'resolver_gap', 'reason': str(validation)}
+                        not_started.append({'request_id':request,'candidate_id':identity,'reason':str(validation)})
+                        observations.append({'request_id':request,'candidate_id':identity,
+                            'status':'not_started','native_is_valid':None})
                         continue
                     calls += 1
                     if isinstance(validation, Exception):
@@ -1379,6 +1736,8 @@ class Validator:
                         uncertain.append(validation)
                         continue
                     write_new(directory/(request+'-completed.json'), validation.model_dump(mode='json'))
+                    observations.append({'request_id':request,'candidate_id':identity,
+                        'status':validation.status,'native_is_valid':validation.native_is_valid})
                     if validation.status == 'call_exception':
                         self.provider.native_suspended = True
                         uncertain.append(RuntimeError('Native Watch validation exception'))
@@ -1389,31 +1748,56 @@ class Validator:
                             if current.actor_country_id != self.args.country:
                                 raise ValueError("Resolved actor differs from this invocation Country")
                             registered = register_candidate(self.store,self.sdk,data,validation,**registration)
-                            assessment['relation_learning'] = self.learn_validated_recipe(registered,validation,
-                                self.watch_operator,directory/(request+'-completed.json'))
-                            if self.watch_runner.intent_allowed(registered, name) and not effect_already_satisfied(registered,
-                                    ownership_and_snapshot(self.provider.world,registered)):
+                            assessment['relation_learning'] = ({'status':'recipe_unresolved','reason':'day_graph_unavailable'}
+                                if inputs is not None and inputs.get('learning_snapshot') is None else
+                                self.learn_validated_recipe(registered,validation,
+                                self.watch_operator,directory/(request+'-completed.json'),
+                                **({'snapshot':inputs['learning_snapshot'],'frame':frame}
+                                   if inputs is not None else {})))
+                            # Learning may append a recipe version, but authority
+                            # still uses this tuple's original frozen witness.
+                            before = ownership_and_snapshot(self.provider.world,registered,
+                                **({'parameter_witness':parameter_proof} if parameter_proof is not None else {}))
+                            if self.watch_runner.intent_allowed(registered, name) and not effect_already_satisfied(registered,before):
                                 if candidate is None or candidate.phase.value == 'candidate_generated':
                                     candidate = registered
+                                    candidate_before = before
                             else:
-                                assessment.update(status='parameter_resolvable',reason='exact_intent_completed_pending_or_effect_present')
+                                resolved_positive = {'status':'parameter_resolvable',
+                                    'reason':'exact_intent_completed_pending_or_effect_present','native_is_valid':True}
                         except (ValueError, KeyError, OSError) as error:
                             # Native validity is retained independently of an
                             # unresolved actor or production invocation policy.
-                            assessment = {'status':'resolver_gap','reason':str(error),'native_is_valid':True}
-                            write_new(directory/(request+'-registration-gap.json'),assessment)
+                            gap = {'status':'resolver_gap','reason':str(error),'native_is_valid':True}
+                            registration_gaps.append(dict(gap,request_id=request,candidate_id=identity))
+                            write_new(directory/(request+'-registration-gap.json'),gap)
                     elif candidate is None:
                         assessment = {'status':'rule_not_satisfied' if plan.get('domain_complete') is True
                             and not plan.get('search_truncated') else 'parameter_resolvable',
                             'reason':validation.reason,'domain_status':plan.get('domain_status'),
                             'domain_complete':plan.get('domain_complete',False)}
-                stage_seconds['native_validation_and_evidence'] = time.perf_counter()-started
+                timings.finish('native_validation_and_evidence', started)
                 if uncertain:
                     raise RuntimeError('Native Watch completion uncertain; isolate engine') from uncertain[0]
+                # A later illegal tuple cannot erase an earlier legal tuple's
+                # unresolved admission or turn an unstarted check into gameplay evidence.
+                if candidate is None:
+                    if registration_gaps:
+                        assessment.update(status='resolver_gap',reason=registration_gaps[0]['reason'],native_is_valid=True)
+                    elif not_started:
+                        assessment.update(status='resolver_gap',reason=not_started[0]['reason'])
+                    elif resolved_positive is not None:
+                        assessment.update(resolved_positive)
+                assessment['validation_observations'] = observations
+                if registration_gaps:
+                    assessment['registration_gaps'] = registration_gaps
+                if not_started:
+                    assessment['not_started_requests'] = not_started
             except (ValueError, KeyError, OSError) as error:
                 assessment = {"status":"resolver_gap", "reason":str(error)}
         assessment["native_is_valid_calls"] = calls
         assessment["stage_seconds"] = stage_seconds
+        assessment['stage_timing'] = timings.details
         if candidate is None:
             return {"assessment":assessment}
         if candidate.phase.value == "candidate_generated":
@@ -1432,12 +1816,139 @@ class Validator:
                 assessment.update(status="resolver_gap",reason=gap)
                 ready = False
             elif ready:
-                before = ownership_and_snapshot(self.provider.world,candidate)
-                if effect_already_satisfied(candidate,before):
+                if effect_already_satisfied(candidate,candidate_before):
                     ready = False
                     assessment.update(status="rule_not_satisfied",reason="requested_state_already_present")
         return {"assessment":assessment,"candidate":candidate,"execute":ready,
                 "request_id":"watch-"+uuid.uuid4().hex}
+
+    def resolve_watch_day(self, watches, directory, tick):
+        """Read/plan/validate all types, verify the frame, then release decisions.
+
+        Only the caller's subsequent mutation phase may Post. A failed frame
+        consumes no cursor or intent; its raw native observations stay intact.
+        """
+        from script_candidates.constraints import World
+        from iag.stellaris.execution.native_sdk import recovered_command_metadata
+        self.provider.prepare_relation_policy(self.watch_operator.catalog)
+        original_search, original_domains = copy.deepcopy(self.watch_search), copy.deepcopy(self.watch_domains)
+        for attempt in range(2):
+            current = directory/f'read-phase-{attempt}'
+            current.mkdir(mode=0o700)
+            timing = WatchStageTimings(self.client)
+            marker = timing.start()
+            frame = self.watch_operator.status()
+            if not self.watch_operator.owns_frozen_fixture(frame):
+                raise RuntimeError('Read phase lost the authorized frozen world')
+            self.watch_input_frame(frame)
+            revision = self.provider._capture_revision()
+            self.context['game_date'] = frame['game_date']
+            timing.finish('frame_before',marker)
+            write_new(current/'frame-before.json',{'frame':frame,'capture_revision':revision})
+            epoch = (self.context['pid'],self.context['start_ticks'],self.context['instance_id'],
+                self.context['sdk_fingerprint'],self.context['world_identity'],frame['game_date'],
+                self.watch_revision,revision)
+            if getattr(self,'watch_cache_epoch',None) != epoch:
+                self.watch_cache.clear()
+                self.watch_facts = World()
+                self.watch_cache_epoch = epoch
+            static = {w['command_name']:self.watch_static_result(w) for w in watches}
+            inputs, recipes, inference_types = {},[],set()
+            read_metrics = dict(self.provider.world.query_metrics)
+            with self.watch_operator.frozen_read_window(frame), self.provider.world.discovery_window(epoch):
+                marker = timing.start()
+                for watch in watches:
+                    name = watch['command_name']
+                    if static[name] is not None:
+                        continue
+                    metadata = recovered_command_metadata(self.sdk,name)
+                    inference_types.update(f['ref'] for f in metadata.get('population_fields',metadata['fields'])
+                        if f['kind'] in {'ref','reference_array'} and f.get('ref'))
+                    inputs[name] = {'frame':frame,'snapshot':None,'research_sources':None,'learning_snapshot':None}
+                    row = self.watch_frontier.rows[name]
+                    recipe = self.store.recipe(name)
+                    if recipe is not None and not recipe.unresolved:
+                        recipes.append(recipe)
+                    try:
+                        if name in {START,CANCEL,BUILD} and row['routes']['native_domain']['available']:
+                            cursor = self.watch_search.setdefault(name,dict(search_offset=0,domain_offset=0,provider_offset=0))
+                            inputs[name]['native_page'] = self.domain_provider.command_candidate_page(
+                                command=name,country_id=self.args.country,offset=cursor['provider_offset'],
+                                budget=min(4,self.args.candidates),limit=min(4,self.args.candidates),
+                                output=current/('native-input-'+name))
+                        elif recipe is None or recipe.unresolved:
+                            inputs[name]['research_sources'] = self.provider.research_parameter_sources(
+                                name,self.args.country,self.watch_operator,frame,cache=self.watch_cache,recheck_frame=False)
+                    except (ValueError,KeyError,OSError) as error:
+                        static[name] = {'assessment':dict(status='resolver_gap',reason=str(error),native_is_valid_calls=0)}
+                timing.finish('native_input_collection',marker)
+                marker = timing.start()
+                groups = watch_graph_recipe_groups(recipes)
+                global_names = {r.command for global_scope,rows in groups if global_scope for r in rows}
+                for index,(global_scope,scope_recipes) in enumerate(groups):
+                    names = {r.command for r in scope_recipes} if global_scope else set(inputs)-global_names
+                    try:
+                        # Separate exact snapshots, never a union of partial frames.
+                        # The common frozen-window check below still gates every decision.
+                        day_snapshot = self.provider.day_candidate_snapshot(self.args.country,self.watch_operator,
+                            frame,scope_recipes,inference_types=() if global_scope else inference_types)
+                        for name in names:
+                            if static[name] is not None:
+                                continue
+                            inputs[name]['learning_snapshot'] = day_snapshot
+                            recipe = self.store.recipe(name)
+                            if recipe is not None and not recipe.unresolved:
+                                inputs[name]['snapshot'] = self.provider.snapshot_for_recipe(day_snapshot,recipe)
+                    except (ValueError,KeyError,OSError) as error:
+                        write_new(current/f'graph-gap-{index}.json',{'reason':str(error),
+                            'commands':sorted(names),'global_scope':global_scope,'not_a_complete_empty_domain':True})
+                        for recipe in scope_recipes:
+                            if 'native_page' not in inputs[recipe.command]:
+                                static[recipe.command] = {'assessment':dict(status='resolver_gap',reason=str(error),native_is_valid_calls=0)}
+                timing.finish('day_graph',marker)
+                marker = timing.start()
+                planned = [PlannedWatch(w['command_name'],None,completed=static[w['command_name']])
+                    if static[w['command_name']] is not None else self.plan_watch(w,current,tick,inputs=inputs[w['command_name']])
+                    for w in watches]
+                timing.finish('parameter_and_rule_planning',marker)
+                requests = tuple(request for item in planned for request in item.requests)
+                marker = timing.start()
+                validations, batches = self.validate_across_types(requests,evidence_directory=current)
+                timing.finish('cross_type_native_validation',marker)
+                results, failures, offset = [],[],0
+                marker = timing.start()
+                for item in planned:
+                    count = len(item.requests)
+                    try:
+                        result = self.complete_watch(item,validations[offset:offset+count],batches)
+                        result['assessment']['decision_frame'] = {'phase':'pre_mutation','frame':frame,
+                                                                 'capture_revision':revision}
+                        results.append(result)
+                    except RuntimeError as error:
+                        failures.append(str(error))
+                    offset += count
+                timing.finish('native_evidence_and_registration',marker)
+                if failures:
+                    write_new(current/'native-isolation.json',{'failures':failures,'posts':0,'retry':False})
+                    raise RuntimeError('Native Watch completion uncertain; isolate engine')
+            marker = timing.start()
+            after = self.watch_operator.status()
+            after_revision = self.provider._capture_revision()
+            stable = (self.provider._frozen_frame(frame) == self.provider._frozen_frame(after)
+                      and revision is not None and revision == after_revision
+                      and self.watch_operator.owns_frozen_fixture(after))
+            timing.finish('frame_after',marker)
+            write_new(current/'frame-check.json',{'before':frame,'after':after,'capture_before':revision,
+                'capture_after':after_revision,'stable':stable,'posts':0,'attempt':attempt,
+                'stage_seconds':timing.seconds,'stage_timing':timing.details,'validation_batches':batches,
+                'logical_evaluations':len(results),'prepared_requests':len(requests),
+                'read_only_queries':{k:v-read_metrics[k] for k,v in self.provider.world.query_metrics.items()}})
+            if stable:
+                return results
+            self.watch_search, self.watch_domains = copy.deepcopy(original_search),copy.deepcopy(original_domains)
+            self.watch_cache.clear()
+            self.watch_facts = World()
+        raise RuntimeError('Watch read phase changed twice; no Post or Step authorized')
 
     def watch_input_frame(self, frame):
         """An observed Post expires inputs even before asynchronous Probe output arrives."""
@@ -1450,6 +1961,8 @@ class Validator:
         self.watch_native_input_scope = scope
 
     def dispatch_watch(self, candidate, request_id):
+        if getattr(self.watch_operator,'_frozen_read_scope',None) is not None:
+            raise RuntimeError('Watch cannot submit inside its read phase')
         result = dispatch_via_broker(self.broker,self.provider,self.watch_operator,candidate,request_id=request_id)
         history = next((r for r in self.store.request_history() if r["request_id"] == request_id), None)
         receipt = ((history or {}).get("result") or {}).get("evidence",{}).get("execution_receipt",{})
@@ -1667,6 +2180,7 @@ class Validator:
             intent_history=getattr(self.args,"watch_intent_history",None),
             checkpoint=checkpoint,
             begin_day=begin_day, metrics=metrics, search_cursors=lambda:self.watch_search,
+            resolve_day=self.resolve_watch_day,
             stopped=lambda:(self.args.stop_root/"STOP").exists())
         self.watch_runner = runner
         try:
@@ -1791,6 +2305,7 @@ def main():
     parser.add_argument("--step-days",type=int,nargs="*",default=[30,180,180])
     parser.add_argument("--scenario-save",type=Path,action="append",default=[])
     parser.add_argument("--restore-save",type=Path,help="Restore a snapshot before discovery, including an interrupted load transition")
+    parser.add_argument("--research-caller-text",help="Explicit caller text for bounded Watch research; not a recovered gameplay value domain")
     parser.add_argument("--launch-game",type=Path,help="Use the existing launcher in this parent process (Yama-safe native reads)")
     parser.add_argument("--headless-library",type=Path)
     parser.add_argument("--runtime-library",type=Path)

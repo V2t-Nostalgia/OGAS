@@ -20,12 +20,73 @@ struct AccessorProfile {
   std::string_view accessor;
   std::uintptr_t rva;
   std::string_view prefix;
+  bool boolean_value = false;
+  std::string_view pointer_result_type{};
+  bool research_only = false;
+  bool explicit_only = false;
 };
+struct WorldRootProfile {
+  object_profiles::WriterProfile writer;
+  std::size_t game_state_offset;
+  std::uint16_t game_state_token;
+  std::uintptr_t writer_load_rva;
+  std::string_view writer_load_prefix;
+  std::uintptr_t consumer_rva;
+  std::string_view consumer_prefix;
+  std::uintptr_t getter_rva;
+};
+// Exact GameState Writer + independent native consumer evidence:
+// manager-224-static-01.json / manager-225-consumers-01.json. These are
+// world-owned CPersistent roots, not fabricated TPdxRefs or Country owners.
+constexpr WorldRootProfile kWorldRoots[] = {
+    {{"CMarket", 85968856U, 30707168U,
+      "554889e54157415641554154534883ec684989f54989fc8b4f2c85c97412498b", 524288U},
+     0xad8U, 0x33b8U, 28345873U, "488b90d80a00004c89efbeb8330000e86b907e02",
+     28570656U, "488b87d80a0000c3", 28570656U},
+    {{"CSlaveMarketManager", 86028528U, 33122496U,
+      "4157415641554154534883ec20837f1c00747d4989f74989fe4889f7be3a3c00", 524288U},
+     0x740U, 0x3c39U, 28345897U, "488b90400700004c89efbe393c0000e853907e02",
+     62909408U,
+     "415653504989fe488d057a49b301488b00488b98400700004889f7e8c0d396fe4885c0"
+     "74058b7010eb05beffffffff4889dfe8e98739fe4180be10020000000f94c130c84883c4085b415ec3", 0U},
+};
+const WorldRootProfile* WorldRoot(std::string_view type) {
+  for (const auto& profile : kWorldRoots) if (profile.writer.type == type) return &profile;
+  return nullptr;
+}
 // Getter evidence remains independent of Writer field names or inferred roles.
 constexpr AccessorProfile kAccessors[] = {
     {"CFleet", "controller_ref", 43083104U, "8b8748040000c3"},
     {"CFleet", "owner_ref", 43088192U, "8b874c040000c3"},
     {"CPlanet", "controller_ref", 27584560U, "8b87a8040000c3"},
+    // Complete const predicate bodies, independently checked against the ELF.
+    // native-predicates-200-01.json, SHA e96585fb67e471cd24aeb6757c37180c46f09d2e0d8c5402aac8db0efc87e4d5.
+    {"CFleet", "is_mobile", 43099120U, "8a87611200002402d0e8c3", true},
+    {"CFleet", "is_space_station", 43193696U,
+     "448b972c0300004585d27e6f4c8b050d14e002488b05e6badf024d85c074534c8b8f20030000"
+     "458b582031c90f1f4000418b3c8989fe81e6ffffff004889c24439de731a498b501848c1e604"
+     "488b5432084885d27405397a1874034889c280bae808000007751b4883c1014939ca75c0eb09"
+     "80b8e80800000775074d85d20f95c0c331c0c3", true},
+    // Complete bodies from native-branch-getters-209-01.json (exact 4.5.2 ELF).
+    {"CColony", "has_branch_office", 42356960U,
+     "4863477c4885c0742e488b4f70488d0480488d14c5d8ffffff31f60f1f440000"
+     "837c3104010f94c0740c488d7e284839f24889fe75eac331c0c3", true},
+    {"CColony", "branch_office_owner_ref", 42461904U,
+     "48634f7c4885c9745b488b477048c1e103488d148931c9660f1f840000000000"
+     "837c080401740b4883c1284839ca75f0eb32488b157f3aeb024885d274268b0c0889c8"
+     "25ffffff003b42207317488b521848c1e004488b4402084885c074053948207407488b05dde6ea02c3",
+     false, "CCountry"},
+    // AI Producer 0x27ba580 calls this selector before constructing the upgrade
+    // Command. It allocates local search data and joins its native jobs before
+    // returning a borrowed queue. S1/S2 qualification: selector268/281, including
+    // repeated calls and byte-identical saves. Only explicit frozen batches use
+    // the production path; ordinary D2 serialization never runs this search.
+    {"CFleet", "nearest_shipyard_queue_ref", 44059440U,
+     "534883ec304889fbe8231af1ff890424488d0d51ff7e0248894c24084889e148894c2420c644242801"
+     "48894c241048b9010000000100000048894c2418488b0d14dad2024885c9742689c281e2ffffff00"
+     "3b51207319488b491889d248c1e204488b7c11084885ff74053947207407488b3d7286d202"
+     "488d5424084889dee83dbd00004889c3488d7c2408e820c119ff4889d84883c4305bc3"
+     "4889c3488d7c2408e80ac119ff4889dfe8a20ce2fe", false, "CConstructionQueue", false, true},
 };
 const object_profiles::WriterProfile* Profile(std::string_view type) {
   for (const auto& profile : object_profiles::kWriters) if (profile.type == type) return &profile;
@@ -36,6 +97,28 @@ const AccessorProfile* Accessor(std::string_view type, std::string_view accessor
     if (profile.type == type && profile.accessor == accessor) return &profile;
   return nullptr;
 }
+std::string AccessorType(const AccessorProfile& profile) {
+  return profile.boolean_value ? "bool" : profile.pointer_result_type.empty() ? "CCountry_ref"
+      : std::string(profile.pointer_result_type) + "_ref";
+}
+std::optional<std::uint32_t> AccessorValue(
+    const GameApi& game, const RecoveredSdk& sdk, const AccessorProfile& profile, const void* object) {
+  if (!profile.pointer_result_type.empty()) {
+    const RecoveredObjectDatabase* database = nullptr;
+    for (const auto& db : sdk.object_databases) if (db.class_name == profile.pointer_result_type) {
+      if (database) return std::nullopt;
+      database = &db;
+    }
+    if (!database || !database->database_rva || !database->null_rva) return std::nullopt;
+    const auto* value = game.FunctionAt<const void* (*)(const void*)>(profile.rva)(object);
+    const ObjectDatabaseProfile db{database->database_rva, database->null_rva, database->id_offset};
+    return game.ReferenceForPdxObject(db, value);
+  }
+  // A bool result is defined in AL; reading the complete EAX would retain
+  // unspecified upper bits from these actual native predicates.
+  return profile.boolean_value ? (game.FunctionAt<bool (*)(const void*)>(profile.rva)(object) ? 1U : 0U)
+      : game.FunctionAt<std::uint32_t (*)(const void*)>(profile.rva)(object);
+}
 bool Signature(const GameApi& game, std::uintptr_t rva, std::string_view hex) {
   if (!rva || hex.empty() || hex.size() % 2U) return false;
   const auto* bytes = reinterpret_cast<const unsigned char*>(game.Address(rva));
@@ -44,6 +127,16 @@ bool Signature(const GameApi& game, std::uintptr_t rva, std::string_view hex) {
   for (std::size_t i = 0; i < hex.size() / 2U; ++i)
     if (bytes[i] != ((nibble(hex[i*2U]) << 4U) | nibble(hex[i*2U+1U]))) return false;
   return true;
+}
+const void* ResolveWorldRoot(const GameApi& game, const WorldRootProfile& profile, const void* world) {
+  if (!world || game.CurrentGameState() != world ||
+      !Signature(game, profile.writer_load_rva, profile.writer_load_prefix) ||
+      !Signature(game, profile.consumer_rva, profile.consumer_prefix)) return nullptr;
+  const void* member = nullptr;
+  std::memcpy(&member, static_cast<const unsigned char*>(world) + profile.game_state_offset, sizeof(member));
+  if (profile.getter_rva && game.FunctionAt<const void* (*)(const void*)>(profile.getter_rva)(world) != member)
+    return nullptr;
+  return member;
 }
 std::string Hex(std::span<const unsigned char> bytes) {
   constexpr char digits[] = "0123456789abcdef";
@@ -107,8 +200,31 @@ std::string PathJson(const CBinPath& path) {
 std::map<std::string_view, std::size_t> g_observed_sizes;
 }  // namespace
 
+bool NativeObjectQueryRequiresResearch(const NativeObjectQuery& query) noexcept {
+  const auto* accessor = query.operation == "accessor" ? Accessor(query.native_type, query.accessor) : nullptr;
+  if (accessor && (accessor->research_only || accessor->explicit_only)) return true;
+  for (const auto& name : query.parameter_selectors) {
+    const auto* selected = Accessor(query.native_type, name);
+    if (selected && selected->research_only) return true;
+  }
+  return false;
+}
+
 bool ValidNativeObjectQuery(const NativeObjectQuery& query) noexcept {
-  const auto* profile = Profile(query.native_type);
+  if (NativeObjectQueryRequiresResearch(query) && !query.require_frozen_date) return false;
+  if (!query.parameter_selectors.empty()) {
+    if (query.operation != "serialize" || !query.require_frozen_date || query.parameter_selectors.size() > 8U)
+      return false;
+    for (std::size_t i = 0; i < query.parameter_selectors.size(); ++i) {
+      const auto& name = query.parameter_selectors[i];
+      const auto* selected = Accessor(query.native_type, name);
+      if (!selected || !selected->explicit_only || selected->pointer_result_type.empty() ||
+          std::find(query.parameter_selectors.begin(), query.parameter_selectors.begin()+i, name) !=
+              query.parameter_selectors.begin()+i) return false;
+    }
+  }
+  const auto* root = query.operation == "serialize_root" ? WorldRoot(query.native_type) : nullptr;
+  const auto* profile = root ? &root->writer : Profile(query.native_type);
   if (query.reference == UINT32_MAX || query.response_budget<4096U ||
       query.response_budget>kNativeObjectResponseBudget) return false;
   if (query.operation == "scoped_ids") {
@@ -135,7 +251,8 @@ bool ValidNativeObjectQuery(const NativeObjectQuery& query) noexcept {
             kNativeObjectFrozenTimeBudgetUs : kNativeObjectTimeBudgetUs);
   }
   if (!profile) return false;
-  if (query.operation == "serialize") {
+  if (query.operation == "serialize" || query.operation == "serialize_root") {
+    if (query.operation == "serialize_root" && (!root || query.reference != 0U)) return false;
     if (query.accessor != "-" || !query.max_bytes || query.max_bytes > kNativeObjectDataBudget ||
         (query.mode != "hash" && query.mode != "full" && query.mode != "paths") ||
         (query.mode == "paths") != !query.paths.empty() || query.paths.size()>128U) return false;
@@ -157,6 +274,26 @@ std::vector<std::string_view> NativeObjectQueryTypes() {
   std::vector<std::string_view> result;
   for (const auto& profile : object_profiles::kWriters) result.push_back(profile.type);
   return result;
+}
+std::vector<std::string_view> NativeObjectRootQueryTypes() {
+  std::vector<std::string_view> result;
+  for (const auto& profile : kWorldRoots) result.push_back(profile.writer.type);
+  return result;
+}
+
+std::string NativeParameterSelectorProfilesJson() {
+  std::ostringstream out;
+  out << '[';
+  bool first = true;
+  for (const auto& profile : kAccessors) {
+    if (!profile.explicit_only) continue;
+    if (!first) out << ',';
+    first = false;
+    out << "{\"receiver_type\":\"" << profile.type << "\",\"accessor\":\"" << profile.accessor
+        << "\",\"result_type\":\"" << profile.pointer_result_type << "\",\"function_rva\":" << profile.rva
+        << ",\"research_only\":" << (profile.research_only ? "true" : "false") << '}';
+  }
+  return out.str() + ']';
 }
 
 bool NativeObjectQueriesAvailable(const GameApi& game, const RecoveredSdk& sdk) noexcept {
@@ -198,7 +335,8 @@ std::optional<std::vector<CBinPath>> ParseNativeObjectPaths(std::string_view pat
 
 std::optional<std::vector<NativeObjectQuery>> ParseNativeObjectBatch(
     std::string_view selectors, std::uint32_t max_bytes_per_object, std::string_view mode) {
-  const bool grouped = selectors.starts_with("v2;");
+  const bool with_selectors = selectors.starts_with("v3;");
+  const bool grouped = with_selectors || selectors.starts_with("v2;");
   if (selectors.empty() || selectors.size() > (grouped ? 60000U : 32768U) ||
       !max_bytes_per_object || max_bytes_per_object > kNativeObjectDataBudget)
     return std::nullopt;
@@ -216,14 +354,40 @@ std::optional<std::vector<NativeObjectQuery>> ParseNativeObjectBatch(
       if (colon == std::string_view::npos || colon + 1U >= group.size()) return std::nullopt;
       const auto descriptor = group.substr(0, colon);
       const auto path_at = descriptor.find('~');
-      NativeObjectQuery query{std::string(descriptor.substr(0, path_at)), 0U, "serialize", "-", max_bytes_per_object};
+      auto receiver = descriptor.substr(0, path_at);
+      const auto selector_at = with_selectors ? receiver.find('!') : std::string_view::npos;
+      NativeObjectQuery query{std::string(receiver.substr(0, selector_at)), 0U, "serialize", "-", max_bytes_per_object};
       query.mode = mode;
+      if (selector_at != std::string_view::npos) {
+        auto names = receiver.substr(selector_at+1U);
+        if (names.empty()) return std::nullopt;
+        while (!names.empty()) {
+          const auto plus = names.find('+');
+          query.parameter_selectors.emplace_back(names.substr(0, plus));
+          if (query.parameter_selectors.size() > 8U) return std::nullopt;
+          if (plus == std::string_view::npos) break;
+          names.remove_prefix(plus+1U);
+          if (names.empty()) return std::nullopt;
+        }
+      }
       if (path_at != std::string_view::npos) {
         auto paths = ParseNativeObjectPaths(descriptor.substr(path_at + 1U));
         if (!paths) return std::nullopt;
         query.paths = std::move(*paths);
       }
       auto references = group.substr(colon + 1U);
+      // World managers are not reference zero. The explicit marker is only
+      // accepted for the separately qualified GameState persistent profiles.
+      if (references == "@") {
+        query.operation = "serialize_root";
+        if (!ValidNativeObjectQuery(query) || !seen.emplace(query.native_type, 0U).second ||
+            result.size() >= 16384U) return std::nullopt;
+        result.push_back(query);
+        if (delimiter == std::string_view::npos) break;
+        selectors.remove_prefix(delimiter + 1U);
+        if (selectors.empty()) return std::nullopt;
+        continue;
+      }
       while (!references.empty()) {
         const auto plus = references.find('+');
         const auto number = references.substr(0, plus);
@@ -294,35 +458,82 @@ StateQueryResult InspectNativeObject(const GameApi& game, const RecoveredSdk& sd
   if (!ValidNativeObjectQuery(query)) return Rejected("native_object_query_not_qualified");
   if (query.operation == "scoped_ids") return InspectRecoveredScopedIds(game, sdk, query.native_type,
       query.accessor, query.reference, query.response_budget, query.time_budget_us);
-  const auto* profile = Profile(query.native_type);
+  const auto* root = query.operation == "serialize_root" ? WorldRoot(query.native_type) : nullptr;
+  const auto* profile = root ? &root->writer : Profile(query.native_type);
   const RecoveredObjectDatabase* database = nullptr;
-  for (const auto& db : sdk.object_databases) if (db.class_name == query.native_type) {
+  for (const auto& db : sdk.object_databases) if (!root && db.class_name == query.native_type) {
     if (database) return Rejected("native_object_database_ambiguous");
     database = &db;
   }
-  if (!database) return Rejected("native_object_database_missing");
-  const ObjectDatabaseProfile db{database->database_rva, database->null_rva, database->id_offset};
+  if (!root && !database) return Rejected("native_object_database_missing");
+  const ObjectDatabaseProfile db = database ? ObjectDatabaseProfile{
+      database->database_rva, database->null_rva, database->id_offset} : ObjectDatabaseProfile{};
   if (query.operation == "enumerate") return ReferenceDomain(game, sdk, query, db);
   const auto start = std::chrono::steady_clock::now();
-  const auto* object = game.ResolvePdxObject(db, query.reference);
-  if (!object) return Rejected("native_object_reference_stale");
+  const auto* world = root ? game.CurrentGameState() : nullptr;
+  const auto* object = root ? ResolveWorldRoot(game, *root, world) : game.ResolvePdxObject(db, query.reference);
+  if (!object) return Rejected(root ? "native_world_root_unavailable_or_unqualified" : "native_object_reference_stale");
   std::uintptr_t vtable = 0;
   std::memcpy(&vtable, object, sizeof(vtable));
   if (vtable != game.Address(profile->vtable)) return Rejected("native_object_vtable_mismatch");
   std::ostringstream out;
   out << "{\"schema\":\"ogas.native_object.v2\",\"native_type\":\"" << query.native_type
-      << "\",\"reference\":" << query.reference << ",\"operation\":\"" << query.operation
+      << "\",\"reference\":" << (root ? "null" : std::to_string(query.reference)) << ",\"operation\":\"" << query.operation
       << "\",\"accessor\":\"" << query.accessor << "\",\"sdk_fingerprint\":\""
       << sdk.metadata_fingerprint << "\",\"resolved\":true,\"submitted\":false";
+  if (root) out << ",\"world_root\":{\"kind\":\"game_state_persistent_member\",\"token\":"
+      << root->game_state_token << ",\"writer_load_rva\":" << root->writer_load_rva
+      << ",\"consumer_rva\":" << root->consumer_rva << ",\"vtable_rva\":" << root->writer.vtable << '}';
   if (query.operation == "accessor") {
     const auto* accessor = Accessor(profile->type, query.accessor);
     if (!accessor || !Signature(game, accessor->rva, accessor->prefix))
       return Rejected("native_object_accessor_signature_mismatch");
-    const auto value = game.FunctionAt<std::uint32_t (*)(const void*)>(accessor->rva)(object);
-    out << ",\"value\":" << value << ",\"value_type\":\"CCountry_ref\",\"function_rva\":" << accessor->rva;
-  } else if (query.operation == "serialize") {
+    const auto value = AccessorValue(game, sdk, *accessor, object);
+    if (!value) return Rejected("native_object_accessor_reference_unresolved");
+    out << ",\"value\":" << *value << ",\"value_type\":\""
+        << AccessorType(*accessor) << "\",\"function_rva\":" << accessor->rva;
+  } else if (query.operation == "serialize" || root) {
     if (!Signature(game, profile->writer, profile->writer_prefix))
       return Rejected("native_object_writer_signature_mismatch");
+    // Corroborate serialized relations in this same Idle, using only the
+    // already-qualified D2 getters. No inferred field offset or new accessor.
+    out << ",\"qualified_accessors\":[";
+    bool first_accessor = true;
+    for (const auto& accessor : kAccessors) {
+      if (accessor.type != profile->type || accessor.research_only || accessor.explicit_only) continue;
+      if (!Signature(game, accessor.rva, accessor.prefix))
+        return Rejected("native_object_accessor_signature_mismatch");
+      const auto value = AccessorValue(game, sdk, accessor, object);
+      if (!value) return Rejected("native_object_accessor_reference_unresolved");
+      if (!first_accessor) out << ',';
+      first_accessor = false;
+      out << "{\"accessor\":\"" << accessor.accessor << "\",\"value\":" << *value
+          << ",\"value_type\":\"" << AccessorType(accessor)
+          << "\",\"function_rva\":" << accessor.rva << '}';
+    }
+    out << ']';
+    if (!query.parameter_selectors.empty()) {
+      // Explicit selectors are parameter provenance, not ownership getters or
+      // fabricated Writer edges. Their return and the Writer share this Idle.
+      out << ",\"parameter_selectors\":[";
+      bool first = true;
+      for (const auto& name : query.parameter_selectors) {
+        const auto* selected = Accessor(profile->type, name);
+        if (!selected || !Signature(game, selected->rva, selected->prefix))
+          return Rejected("native_parameter_selector_signature_mismatch");
+        const auto selection_start = std::chrono::steady_clock::now();
+        const auto value = AccessorValue(game, sdk, *selected, object);
+        if (!value) return Rejected("native_parameter_selector_reference_unresolved");
+        if (!first) out << ',';
+        first = false;
+        out << "{\"accessor\":\"" << selected->accessor << "\",\"value\":" << *value
+            << ",\"value_type\":\"" << AccessorType(*selected) << "\",\"function_rva\":" << selected->rva
+            << ",\"research_only\":" << (selected->research_only ? "true" : "false")
+            << ",\"elapsed_ns\":" << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now()-selection_start).count() << '}';
+      }
+      out << ']';
+    }
     const auto previous = g_observed_sizes[profile->type];
     if (previous > profile->expected_size_ceiling) return Rejected("native_object_last_observed_size_exceeds_profile");
     NativeObjectBytes bytes;
@@ -364,7 +575,8 @@ StateQueryResult InspectNativeObject(const GameApi& game, const RecoveredSdk& sd
         << ",\"digest_ns\":" << bytes.digest_elapsed_ns << ",\"projection_ns\":" << bytes.projection_elapsed_ns
         << ",\"encoding_ns\":" << encoding_ns << '}';
   }
-  if (game.ResolvePdxObject(db, query.reference) != object) return Rejected("native_object_reference_changed");
+  if ((root ? ResolveWorldRoot(game, *root, world) : game.ResolvePdxObject(db, query.reference)) != object)
+    return Rejected(root ? "native_world_root_changed" : "native_object_reference_changed");
   std::uintptr_t after_vtable = 0;
   std::memcpy(&after_vtable, object, sizeof(after_vtable));
   if (after_vtable != vtable) return Rejected("native_object_vtable_changed");

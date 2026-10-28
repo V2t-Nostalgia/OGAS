@@ -165,6 +165,7 @@ def test_provider_persists_inferred_recipe_without_native_submission(tmp_path, m
     bindings=tuple(NativeProbeBinding(field=name,storage_kind='ref',reference_type=node.native_type,value=node.reference)
                    for name,node in values.items())
     candidate=SimpleNamespace(context=store.context,command_name='fixture_command',actor_country_id=0,
+        construction_source='layout_population',
         actor_field='country',bindings=bindings,candidate_id='c'*64)
     validation=SimpleNamespace(native_is_valid=True,world_identity=9,instance_id=10,
         sdk_fingerprint=g.identity.sdk,command_name='fixture_command',country_id=0,bindings=bindings,
@@ -183,6 +184,19 @@ def test_provider_persists_inferred_recipe_without_native_submission(tmp_path, m
     provider.learn_candidate_recipe(candidate,validation,operator,'validation/positive-2.json',cache=cache)
     assert capture.call_count==1 and store.record_recipe_observation.call_count==2
     assert len(list(tmp_path.glob('recipe-observation-*/graph-reused.json')))==1
+    # A day graph is reused without status, grant or closure RPCs. The final
+    # read-phase frame comparison belongs to the Watch controller.
+    day_snapshot = CandidateSnapshot(g,frozen_frame=provider._frozen_frame(frame),
+        capture_revision=provider._capture_revision(),evidence_reference='day/graph.json')
+    saved_status = operator.status
+    operator.status = Mock(side_effect=AssertionError('Day observation must not issue another status RPC'))
+    provider.learn_candidate_recipe(candidate,validation,operator,'validation/shared-day.json',
+        snapshot=day_snapshot,frame=frame)
+    assert capture.call_count==1 and store.record_recipe_observation.call_count==3
+    operator.status = saved_status
+    with pytest.raises(ValueError,match='stale snapshot'):
+        provider.learn_candidate_recipe(candidate,validation,operator,'validation/stale-day.json',
+            snapshot=day_snapshot,frame=dict(frame,post_invocations=1))
     frame['post_invocations']=1
     provider.learn_candidate_recipe(candidate,validation,operator,'validation/after-post.json',cache=cache)
     assert capture.call_count==2
@@ -196,7 +210,7 @@ def test_provider_persists_inferred_recipe_without_native_submission(tmp_path, m
     validation.world_identity=99
     with pytest.raises(ValueError,match='exact current positive tuple'):
         provider.learn_candidate_recipe(candidate,validation,operator,'old-world/positive.json')
-    assert store.record_recipe_observation.call_count==6
+    assert store.record_recipe_observation.call_count==7
 
 
 def observation_store(tmp_path,g):

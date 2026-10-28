@@ -45,13 +45,62 @@ class NativeObjectTiming(FrozenContract):
     encoding_ns: int = Field(ge=0)
 
 
+class NativeQualifiedAccessor(FrozenContract):
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    accessor: Literal['owner_ref', 'controller_ref', 'is_mobile', 'is_space_station',
+                      'has_branch_office', 'branch_office_owner_ref', 'nearest_shipyard_queue_ref']
+    value: int = Field(ge=0, le=0xffffffff)
+    value_type: Literal['CCountry_ref', 'CConstructionQueue_ref', 'bool']
+    function_rva: int = Field(gt=0)
+
+    @model_validator(mode='after')
+    def verify_type(self):
+        predicate = self.accessor in {'is_mobile','is_space_station','has_branch_office'}
+        expected = ('bool' if predicate else 'CConstructionQueue_ref'
+                    if self.accessor == 'nearest_shipyard_queue_ref' else 'CCountry_ref')
+        if (self.value_type != expected
+                or predicate and self.value not in (0,1)):
+            raise ValueError('Qualified getter result differs from its native return type')
+        return self
+
+
+class NativeParameterSelectorProfile(FrozenContract):
+    """An explicitly requested native parameter source, not an ownership rule."""
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    receiver_type: str = Field(pattern=r'^C[A-Za-z0-9_]+$')
+    accessor: str = Field(pattern=r'^[a-z][a-z0-9_]*$', max_length=96)
+    result_type: str = Field(pattern=r'^C[A-Za-z0-9_]+$')
+    function_rva: int = Field(gt=0)
+    research_only: bool
+
+
+class NativeParameterSelection(FrozenContract):
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    accessor: str = Field(pattern=r'^[a-z][a-z0-9_]*$', max_length=96)
+    value: int = Field(ge=0, le=0xffffffff)
+    value_type: str = Field(pattern=r'^C[A-Za-z0-9_]+_ref$')
+    function_rva: int = Field(gt=0)
+    research_only: bool
+    elapsed_ns: int = Field(ge=0)
+
+
+class NativeWorldRootProof(FrozenContract):
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    kind: Literal['game_state_persistent_member']
+    token: int = Field(gt=4, le=65535)
+    writer_load_rva: int = Field(gt=0)
+    consumer_rva: int = Field(gt=0)
+    vtable_rva: int = Field(gt=0)
+
+
 class NativeObjectState(FrozenContract):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     schema_version: Literal["ogas.native_object.v1", "ogas.native_object.v2"] = Field(alias="schema")
     native_type: str
-    reference: int = Field(ge=0, lt=0xFFFFFFFF)
-    operation: Literal["resolve", "accessor", "serialize"]
+    reference: int | None = Field(ge=0, lt=0xFFFFFFFF)
+    operation: Literal["resolve", "accessor", "serialize", "serialize_root"]
+    world_root: NativeWorldRootProof | None = None
     accessor: str
     sdk_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     world_identity: int = Field(gt=0)
@@ -66,10 +115,10 @@ class NativeObjectState(FrozenContract):
     submitted: Literal[False]
     elapsed_ns: int = Field(ge=0)
     value: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
-    value_type: Literal["CCountry_ref"] | None = None
+    value_type: Literal["CCountry_ref", "CConstructionQueue_ref", "bool"] | None = None
     function_rva: int | None = Field(default=None, gt=0)
     encoding: Literal["cbinwriter_members"] | None = None
-    total_bytes: int | None = Field(default=None, gt=0, le=16 * 1024 * 1024)
+    total_bytes: int | None = Field(default=None, ge=0, le=16 * 1024 * 1024)
     returned_bytes: int | None = Field(default=None, ge=0, le=524288)
     max_bytes: int | None = Field(default=None, gt=0, le=524288)
     effective_max_bytes: int | None = Field(default=None, gt=0, le=524288)
@@ -85,10 +134,33 @@ class NativeObjectState(FrozenContract):
     selections: tuple[NativePathSelection, ...] = ()
     missing_paths: tuple[tuple[int, ...], ...] = ()
     timing: NativeObjectTiming | None = None
+    qualified_accessors: tuple[NativeQualifiedAccessor, ...] = ()
+    parameter_selectors: tuple[NativeParameterSelection, ...] = Field(default=(), max_length=8)
 
     @model_validator(mode="after")
     def verify_content(self):
-        if self.timing is not None and (self.operation != 'serialize' or
+        root = self.operation == 'serialize_root'
+        serialized_operation = self.operation in {'serialize', 'serialize_root'}
+        if (root and (self.reference is not None or self.world_root is None
+                      or self.schema_version != 'ogas.native_object.v2')
+                or not root and (self.reference is None or self.world_root is not None)):
+            raise ValueError('World roots are context-bound managers, never typed references')
+        if (self.qualified_accessors and self.operation != 'serialize'
+                or len({a.accessor for a in self.qualified_accessors}) != len(self.qualified_accessors)):
+            raise ValueError('Qualified getters must be distinct and tied to a serialization snapshot')
+        if self.parameter_selectors and (
+                self.operation != 'serialize' or self.schema_version != 'ogas.native_object.v2'
+                or self.frozen_date_required is not True
+                or len({s.accessor for s in self.parameter_selectors}) != len(self.parameter_selectors)
+                or any(s.research_only and self.authorization != 'research' for s in self.parameter_selectors)
+                or sum(s.elapsed_ns for s in self.parameter_selectors) > self.elapsed_ns):
+            raise ValueError('Parameter selector needs an explicit authorized frozen snapshot')
+        if (any(a.accessor == 'nearest_shipyard_queue_ref' for a in self.qualified_accessors)
+                or self.accessor == 'nearest_shipyard_queue_ref' and (
+                    self.native_type != 'CFleet' or self.authorization != 'research'
+                    or self.frozen_date_required is not True or self.function_rva != 44059440)):
+            raise ValueError('Native selector requires an explicit frozen research query')
+        if self.timing is not None and (not serialized_operation or
                 sum(self.timing.model_dump().values()) > self.elapsed_ns):
             raise ValueError('Native query timing exceeds its enclosing interval')
         if self.game_date_before != self.game_date_after:
@@ -98,7 +170,7 @@ class NativeObjectState(FrozenContract):
             raise ValueError('Missing native query decision identity')
         serialized = (self.encoding, self.total_bytes, self.returned_bytes, self.max_bytes,
                       self.truncated, self.sha256, self.prefix_sha256, self.data_hex)
-        if self.operation == "serialize":
+        if serialized_operation:
             if (any(value is None for value in serialized) or self.function_rva is None
                     or self.accessor != "-" or self.value is not None or self.value_type is not None):
                 raise ValueError("Incomplete serialization result")
@@ -136,8 +208,12 @@ class NativeObjectState(FrozenContract):
             raise ValueError("Unexpected serialization fields")
         elif self.operation == "accessor":
             if (self.value is None or self.value_type is None or self.function_rva is None
-                    or self.accessor not in {"owner_ref", "controller_ref"}):
+                    or self.accessor not in {"owner_ref", "controller_ref", "is_mobile", "is_space_station",
+                                             "has_branch_office", "branch_office_owner_ref",
+                                             "nearest_shipyard_queue_ref"}):
                 raise ValueError("Incomplete qualified accessor result")
+            NativeQualifiedAccessor(accessor=self.accessor,value=self.value,
+                                    value_type=self.value_type,function_rva=self.function_rva)
         elif self.accessor != "-" or any(value is not None for value in (self.value, self.value_type, self.function_rva)):
             raise ValueError("Unexpected resolve fields")
         return self
@@ -291,7 +367,8 @@ class NativeObjectBatch(FrozenContract):
                      item.tick, item.actor_country_id, item.authorization)
                     for item in self.objects}
         if (len(identities) != len(self.objects) or len(contexts) > 1
-                or any(item.operation != 'serialize' for item in self.objects)):
+                or any(item.operation not in ('serialize','serialize_root') for item in self.objects)
+                or not self.schema_version.endswith('v3') and any(item.operation=='serialize_root' for item in self.objects)):
             raise ValueError('Native object batch crossed decision identities')
         if self.schema_version.endswith('v1'):
             if (not 1 <= len(self.objects) <= 8 or sum(i.max_bytes or 0 for i in self.objects) > 24576
@@ -348,11 +425,13 @@ def decode_native_members(state: NativeObjectState, sdk: dict | NativeMemberDeco
     types belong to recovered Writer evidence, not a heuristic on field names.
     """
     decoder = sdk if isinstance(sdk, NativeMemberDecoder) else NativeMemberDecoder.from_sdk(sdk)
-    if state.operation != 'serialize' or decoder.sdk_fingerprint != state.sdk_fingerprint:
+    if state.operation not in {'serialize', 'serialize_root'} or decoder.sdk_fingerprint != state.sdk_fingerprint:
         raise ValueError('Native members require the exact serialization SDK')
     source, names = decoder.token_name_source, decoder.names
 
     def decode(data: bytes):
+        if not data:
+            return []
         rows = tokens(data, byte_budget=524288, token_budget=262144)
         index = 0
 

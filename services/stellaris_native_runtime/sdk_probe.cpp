@@ -341,6 +341,8 @@ struct Binding {
 };
 
 struct Report {
+  const TypedConstructorProfile* typed_profile = nullptr;
+  bool typed_fixture_unchanged = false;
   std::string serialization_comparison = "null";
   bool transferred = false;
   std::uintptr_t command_identity = 0U;
@@ -788,7 +790,7 @@ StateQueryResult Serialize(
       << ",\"candidate_index\":" << options.candidate_index
       << ",\"candidate_count\":" << r.candidate_count
       << ",\"candidate_scan_truncated\":" << (r.scan_truncated ? "true" : "false")
-      << ",\"candidate_source\":" << Quote(options.constraint_candidate ? "constraint_plan" : options.native_domain ? "native_domain" : "legacy_bounded")
+      << ",\"candidate_source\":" << Quote(r.typed_profile ? "native_typed_constructor" : options.constraint_candidate ? "constraint_plan" : options.native_domain ? "native_domain" : "legacy_bounded")
       << ",\"parameter_source\":" << Quote(options.constraint_candidate ? "external_constraint_plan" : r.producer ? r.producer->source : "legacy_independent_pools")
       << ",\"candidate_identity\":" << Quote(options.constraint_candidate ? options.constraint_candidate->identity : r.producer ? r.producer->identity : "")
       << ",\"domain_query_calls\":" << (r.producer ? r.producer->query_calls : 0U)
@@ -811,6 +813,15 @@ StateQueryResult Serialize(
       << ",\"command_identity\":" << r.command_identity;
   if(options.submission_writer && !options.submission_writer->empty())
     out << ",\"submission_writer\":" << *options.submission_writer;
+  if (r.typed_profile) {
+    out << ",\"construction_source\":\"native_typed_constructor\",\"allocation_strategy\":\"native_operator_new\""
+        << ",\"validated_object\":\"typed_constructor_object\""
+        << ",\"factory_invoked\":false,\"constructed\":" << (r.constructed ? "true" : "false")
+        << ",\"constructor_rva\":" << r.typed_profile->constructor_rva
+        << ",\"constructor_profile_sha256\":" << Quote(r.typed_profile->profile_sha256)
+        << ",\"parameter_map_sha256\":" << Quote(r.typed_profile->parameter_map_sha256)
+        << ",\"fixture_unchanged\":" << (r.typed_fixture_unchanged ? "true" : "false");
+  }
   out << ",\"bindings\":[";
   bool first = true;
   for (const auto& b : r.bindings) {
@@ -830,12 +841,44 @@ StateQueryResult Serialize(
     }
     out << "]}";
   }
+  if (r.typed_profile && options.constraint_candidate) {
+    for (const auto& b : options.constraint_candidate->bindings) {
+      const auto parameter=std::find_if(r.typed_profile->parameters.begin(),r.typed_profile->parameters.end(),
+          [&](const auto& p){return p.field==b.field;});
+      if (parameter==r.typed_profile->parameters.end()) continue;
+      if (!first) out << ',';
+      first=false;
+      const auto text=b.storage_kind=="string" ? ConstraintText(b.value) : std::optional<std::string>{};
+      const auto number=b.storage_kind=="i32" ?
+          static_cast<std::uint32_t>(Number<std::int32_t>(b.value).value_or(0)) : Number<std::uint32_t>(b.value).value_or(0U);
+      out << "{\"field\":" << Quote(b.field) << ",\"storage_kind\":" << Quote(b.storage_kind)
+          << ",\"reference_type\":" << Quote(parameter->native_type) << ",\"value\":" << number
+          << ",\"text_value\":" << Quote(text.value_or("")) << ",\"reference_ids\":[]}";
+    }
+  }
   out << "]}";
   return {r.transferred ? "pending" : "confirmed", out.str(),
           r.transferred ? "research_post_returned_await_capture_and_postcondition" : "native_validation_only_no_submission"};
 }
 
 }  // namespace
+
+std::optional<RecoveredConstructorSelection> ParseRecoveredConstructorSelection(std::string_view selector) {
+  constexpr std::string_view prefix="native_typed_constructor:";
+  if (!selector.starts_with(prefix)) return std::nullopt;
+  selector.remove_prefix(prefix.size());
+  const auto split=selector.find(':');
+  if (split==std::string_view::npos) return std::nullopt;
+  const auto rva=Number<std::uint32_t>(selector.substr(0U,split));
+  selector.remove_prefix(split+1U);
+  if (!rva || !*rva || selector.size()!=129U || selector[64U]!=':') return std::nullopt;
+  for (std::size_t i=0; i<selector.size(); ++i) {
+    if (i==64U) continue;
+    const char c=selector[i];
+    if (!((c>='0' && c<='9') || (c>='a' && c<='f'))) return std::nullopt;
+  }
+  return RecoveredConstructorSelection{*rva,std::string(selector.substr(0U,64U)),std::string(selector.substr(65U))};
+}
 
 StateQueryResult InspectRecoveredScopedIds(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view command_name,
@@ -949,10 +992,10 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":35";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":45";
 #if defined(__linux__)
   out << ",\"request_lane_capacity\":64,\"request_pipeline_limit\":8,\"request_drain_budget_us\":8000,\"semantic_validation_batch_limit\":16";
-  out << ",\"semantic_validation_sources\":[\"constraint_plan\",\"native_domain\"]";
+  out << ",\"semantic_validation_sources\":[\"constraint_plan\",\"native_domain\",\"native_typed_constructor\"]";
 #else
   out << ",\"request_lane_capacity\":1,\"request_pipeline_limit\":1,\"request_drain_budget_us\":0,\"semantic_validation_batch_limit\":0";
 #endif
@@ -964,7 +1007,15 @@ std::string DescribeRecoveredCommands(
       first_profile = false;
       out << Quote(type);
     }
-    out << "],\"native_reference_query_types\":[";
+    out << "],\"native_world_root_query_types\":[";
+    bool first_root = true;
+    for (const auto type : NativeObjectRootQueryTypes()) {
+      if (!first_root) out << ',';
+      first_root = false;
+      out << Quote(type);
+    }
+    out << "],\"native_parameter_selectors\":" << NativeParameterSelectorProfilesJson()
+        << ",\"native_reference_query_types\":[";
     bool first_database = true;
     for (const auto& db : sdk.object_databases) {
       NativeObjectQuery query{std::string(db.class_name), 0U, "enumerate", "-", 0U};
@@ -1000,6 +1051,29 @@ std::string DescribeRecoveredCommands(
       out << Quote(std::to_string(profile.constructor_rva)) << ':' << Quote(profile.command);
     }
     out << '}';
+    out << ",\"qualified_typed_constructors\":[";
+    first_constructor=true;
+    if (SerializedBodyResearchEnabled()) for (const auto& profile : ExperimentalTypedConstructors()) {
+      if (profile.profile_sha256.empty() || profile.parameter_map_sha256.empty() ||
+          profile.actor_field.empty() || profile.actor_proof_sha256.empty()) continue;
+      if (!first_constructor) out << ',';
+      first_constructor=false;
+      out << "{\"command\":" << Quote(profile.command) << ",\"class_name\":" << Quote(profile.class_name)
+          << ",\"constructor_rva\":" << profile.constructor_rva
+          << ",\"profile_sha256\":" << Quote(profile.profile_sha256)
+          << ",\"parameter_map_sha256\":" << Quote(profile.parameter_map_sha256)
+          << ",\"actor_field\":" << Quote(profile.actor_field)
+          << ",\"actor_proof_sha256\":" << Quote(profile.actor_proof_sha256) << ",\"parameters\":[";
+      bool first_parameter=true;
+      for (const auto& parameter : profile.parameters) {
+        if (!first_parameter) out << ',';
+        first_parameter=false;
+        out << "{\"field\":" << Quote(parameter.field) << ",\"kind\":" << Quote(parameter.kind)
+            << ",\"native_type\":" << Quote(parameter.native_type) << '}';
+      }
+      out << "]}";
+    }
+    out << ']';
   }
   out << ",\"constraint_codec_version\":" << kRecoveredConstraintCodecVersion
       << ",\"constraint_storage_kinds\":[";
@@ -1038,6 +1112,8 @@ StateQueryResult ProbeRecoveredCommand(
   const auto start = Clock::now();
   const auto* command = FindRecoveredCommand(sdk, command_name);
   Report report;
+  const bool typed = options.constraint_candidate && options.constraint_candidate->constructor.has_value();
+  if (typed) report.typed_profile=QualifiedTypedConstructor(sdk,command_name,*options.constraint_candidate);
   if (options.constraint_candidate) report.country = options.country_id;
   const void* initial_world = game.CurrentGameState();
   const auto date_offset = game.profile().claim_war_commands.current_game_date_offset;
@@ -1058,19 +1134,25 @@ StateQueryResult ProbeRecoveredCommand(
     report.reason = "research_submission_requires_reviewed_native_provider";
   } else if (options.serialization_roundtrip && options.transfer_validated) {
     report.reason = "serialization_probe_cannot_transfer_or_post";
-  } else if (options.serialization_roundtrip && command != nullptr && !command->lifecycle_probe_safe) {
+  } else if (!typed && options.serialization_roundtrip && command != nullptr && !command->lifecycle_probe_safe) {
     report.reason = "serialization_probe_factory_lifecycle_unresolved";
   } else if ((options.native_domain || options.constraint_candidate || options.serialization_roundtrip) && report.fixture_paused != true) {
     report.reason = report.fixture_paused ? "native_domain_requires_paused_fixture"
                                           : "native_domain_pause_state_unavailable";
-  } else if (!NativeCommandBuilder::Preflight(game, sdk, command_name, error)) {
+  } else if (typed && (!command || !report.typed_profile)) {
+    report.status = "structure_failed";
+    report.reason = "typed_constructor_qualified_semantic_map_required";
+  } else if (typed && !TypedConstructorActorMatches(game,sdk,command_name,*options.constraint_candidate,
+      report.typed_profile->actor_field,options.country_id.value_or(UINT32_MAX))) {
+    report.reason = "typed_constructor_current_actor_binding_mismatch";
+  } else if (!typed && !NativeCommandBuilder::Preflight(game, sdk, command_name, error)) {
     report.status = "structure_failed";
     report.reason = error;
   } else {
     report.structure_checked = true;
     bool population_ready = false;
     try {
-      population_ready = options.constraint_candidate ? PlanConstraintCandidate(game, sdk, *command, *options.constraint_candidate, report)
+      population_ready = typed ? true : options.constraint_candidate ? PlanConstraintCandidate(game, sdk, *command, *options.constraint_candidate, report)
                           : options.native_domain ? PlanNativeProducer(game, sdk, *command, options, report)
                                                : PlanBindings(game, sdk, *command, options, report);
     } catch (...) {
@@ -1088,7 +1170,8 @@ StateQueryResult ProbeRecoveredCommand(
       std::unique_ptr<NativeCommandBuilder> builder;
       try {
         auto stage = Clock::now();
-        builder = NativeCommandBuilder::Create(game, sdk, command_name, error);
+        builder = typed ? ConstructTypedCommand(game,sdk,command_name,*options.constraint_candidate,
+            report.typed_profile->constructor_rva,true,error) : NativeCommandBuilder::Create(game, sdk, command_name, error);
         report.create_us = Elapsed(stage);
         if (builder == nullptr) {
           report.status = "structure_failed";
@@ -1100,7 +1183,7 @@ StateQueryResult ProbeRecoveredCommand(
           if (options.native_domain && report.producer) {
             populated = PopulateNativeProducerCandidate(game, sdk, *report.producer, *builder, error);
           }
-          if (populated) populated = PopulateBindings(*builder, report.bindings, error);
+          if (populated && !typed) populated = PopulateBindings(*builder, report.bindings, error);
           report.populate_us = Elapsed(stage);
           report.populated = populated;
           if (options.serialization_roundtrip && !populated) {
@@ -1176,6 +1259,7 @@ StateQueryResult ProbeRecoveredCommand(
     report.status = "not_tested";
     report.reason = "native_domain_fixture_changed_during_validation";
   }
+  if (typed) report.typed_fixture_unchanged=ConstraintFixtureUnchanged(game,*options.constraint_candidate);
   return Serialize(sdk, command, command_name, options, report, start);
 }
 

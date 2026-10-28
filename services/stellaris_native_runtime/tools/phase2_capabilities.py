@@ -34,6 +34,7 @@ from iag.stellaris.execution.native_capabilities import (
     canonical,
     candidate_identity,
     generated_capability,
+    typed_constructor_transport,
 )
 from iag.stellaris.execution.native_runtime import (
     LEGACY_OBJECT_COUNTRY_TYPES,
@@ -134,7 +135,7 @@ def prepare_parameterless_contract(provider, operator, *, attempted, cooldown=60
 
 
 def register_candidate(store, sdk, row, result=None, *, world=None, actor_binding="command_parameter",
-                       actor_types=LEGACY_OBJECT_COUNTRY_TYPES, persist=True):
+                       actor_types=LEGACY_OBJECT_COUNTRY_TYPES, persist=True, actor_snapshot=None):
     bindings = tuple(
         NativeProbeBinding.model_validate_json(canonical(b)) for b in row["bindings"]
     )
@@ -146,18 +147,41 @@ def register_candidate(store, sdk, row, result=None, *, world=None, actor_bindin
     if len(metadata) != 1 or metadata[0]["class"] != row["class"]:
         raise ValueError("Candidate has no unique SDK metadata")
     meta = metadata[0]
-    if not meta.get("lifecycle_probe_safe") or not population_layout_complete(
+    if row.get('construction_source') == 'captured_reader':
+        from iag.stellaris.execution.native_reader import reader_origin, captured_reader_capability
+        source, writer, _ = reader_origin(row.get('construction_evidence'))
+        candidate = captured_reader_capability(source, writer)
+        if (candidate.context != store.context or candidate.bindings != bindings
+                or candidate.command_name != row['command'] or candidate.class_name != row['class']
+                or writer.vtable_rva != meta['vtable'] or writer.object_size != meta['size']):
+            raise ValueError('Reader origin differs from this SDK, context or tuple')
+        if not persist:
+            if result is not None:
+                raise ValueError('Native evidence must be persisted, not used as a discovery preview')
+            return candidate
+        store.generated(candidate)
+        if result is not None:
+            if result.body_token != meta['token'] or result.deleting_destructor_rva != meta['deleting_destructor']:
+                raise ValueError('Reader identity differs from exact SDK metadata')
+            store.validated(candidate, result)
+        return store.get(candidate.candidate_id)
+    construction = row.get('construction_evidence') if row.get('construction_source')=='native_typed_constructor' else None
+    if row.get('construction_source')=='native_typed_constructor' and not construction:
+        raise ValueError('Typed constructor candidate lacks original semantic evidence')
+    transport = typed_constructor_transport(construction,store.context,row['command'],row['class']) if construction else None
+    if transport is None and (not meta.get("lifecycle_probe_safe") or not population_layout_complete(
         meta, sdk["platform"]
-    ):
+    )):
         raise ValueError("Incomplete SDK construction/lifecycle evidence")
-    fields = meta.get("population_fields", meta["fields"])
+    fields = ([dict(name=p.field,kind=p.storage_kind,ref=p.native_type) for p in transport.parameters]
+              if transport else meta.get("population_fields", meta["fields"]))
     if {b.field for b in bindings} != {f["name"] for f in fields} or len(
         bindings
     ) != len(fields):
         raise ValueError("Candidate is not the complete generated SDK layout")
     for binding in bindings:
         field = next(f for f in fields if f["name"] == binding.field)
-        kind, _, _, writable = field_layout(field, sdk["platform"])
+        kind, _, _, writable = ((field['kind'],0,0,True) if transport else field_layout(field, sdk["platform"]))
         if (
             not writable
             or kind != binding.storage_kind
@@ -166,13 +190,38 @@ def register_candidate(store, sdk, row, result=None, *, world=None, actor_bindin
                 and field.get("definition_type") != binding.reference_type)
         ):
             raise ValueError("Candidate field differs from generated SDK type")
+    if transport is not None and not transport.matches_bindings(bindings):
+        raise ValueError('Candidate fields differ from qualified native constructor map')
     actors = [
         b.field
         for b in bindings
         if b.storage_kind == "ref" and b.reference_type == "CCountry"
     ]
     actor_country_id = None
-    if not actors and actor_binding in {"command_parameter_or_fleet_controller", "command_parameter_or_object_country"} and world is not None:
+    recipe = store.recipe(row['command']) if actor_snapshot is not None else None
+    role_subject = any(b.reference_type in {'CFleet','CShip'} for b in bindings
+                       if b.storage_kind in {'ref','reference_array'})
+    recipe_actor = recipe is not None and any(f.role in {'actor','external_target'} for f in recipe.fields
+                                            if f.native_type=='CCountry')
+    if transport is not None:
+        actors = [transport.actor_field]
+        if transport.actor_field.startswith('fleet_controller.'):
+            if world is None or actor_binding not in {'command_parameter_or_fleet_controller','command_parameter_or_object_country'}:
+                raise ValueError('Typed constructor actor requires the current native controller query')
+            subject = next(b for b in bindings if b.field==transport.actor_field.split('.',1)[1])
+            actor_country_id = world.fleet_controller(subject.value)
+    elif actor_snapshot is not None and (role_subject or len(actors)>1 or recipe_actor):
+        from iag.stellaris.execution.native_candidates import derive_binding_actor
+        frame = actor_snapshot.graph.identity
+        if ((frame.build,frame.sdk,frame.world,frame.instance)!=(store.context.build_id,
+                store.context.sdk_fingerprint,store.context.world_identity,store.context.instance_id)
+                or result is not None and (result.game_date_before!=frame.date or result.game_date_after!=frame.date)):
+            raise ValueError('actor_unresolved:current_graph_context_mismatch')
+        derived = derive_binding_actor(bindings,actor_snapshot,recipe=recipe)
+        if derived.country is None:
+            raise ValueError(derived.reason)
+        actors,actor_country_id = [derived.field],derived.country
+    elif not actors and actor_binding in {"command_parameter_or_fleet_controller", "command_parameter_or_object_country"} and world is not None:
         references = [b for b in bindings if b.storage_kind in {"ref", "reference_array"}]
         if len(references) == 1:
             binding = references[0]
@@ -189,10 +238,11 @@ def register_candidate(store, sdk, row, result=None, *, world=None, actor_bindin
                 actor_country_id = countries.pop()
                 actors = ["object_country." + binding.field]
     if len(actors) != 1:
-        raise ValueError("Loaded generic Post needs one explicit actor field")
+        raise ValueError("actor_unresolved:qualified_actor_evidence_required")
     candidate = generated_capability(
         store.context, row["command"], row["class"], bindings, actors[0],
         actor_country_id=actor_country_id,
+        construction_evidence=construction,
     )
     # Relationship knowledge labels a candidate; it cannot override the native
     # predicate at admission. Invocation authority is checked by the Provider.
@@ -203,7 +253,7 @@ def register_candidate(store, sdk, row, result=None, *, world=None, actor_bindin
     store.generated(candidate)
     if result is not None:
         if (
-            result.factory_rva != meta["factory"]
+            transport is None and result.factory_rva != meta["factory"]
             or result.vtable_rva != meta["vtable"]
             or result.object_size != meta["size"]
         ):

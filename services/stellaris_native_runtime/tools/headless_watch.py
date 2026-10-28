@@ -103,7 +103,7 @@ def compile_watch_plan(frontier, knowledge, contracts, *, actor_country_id):
 class DailyCommandWatches:
     def __init__(self, output, context, *, compile_plan, state, resolve, dispatch,
                  advance, request_history, stopped=lambda:False, intent_history=None, checkpoint=None,
-                 begin_day=None, search_cursors=None, metrics=None):
+                 begin_day=None, search_cursors=None, metrics=None, resolve_day=None):
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=False, mode=0o700)
         self.context = dict(context)
@@ -115,6 +115,7 @@ class DailyCommandWatches:
         self.intent_history = intent_history
         self.checkpoint = checkpoint
         self.begin_day, self.search_cursors, self.metrics = begin_day, search_cursors, metrics
+        self.resolve_day = resolve_day
         self.completed_intents, self.pending_intents = set(), set()
         self.legacy_completed, self.legacy_pending = set(), set()
 
@@ -240,6 +241,14 @@ class DailyCommandWatches:
             if self.begin_day is not None:
                 self.begin_day(before, tick)
             assessments, timings, latencies = [], [], []
+            eligible = [watch for watch in plan['watches'] if watch['command_name'] not in self.legacy_pending]
+            decisions = None
+            if self.resolve_day is not None:
+                resolved = self.resolve_day(eligible,directory,tick)
+                if len(resolved) != len(eligible):
+                    raise RuntimeError('Read phase did not evaluate every eligible Watch; no Post or Step')
+                decisions = {watch['command_name']:result for watch,result in zip(eligible,resolved,strict=True)}
+            earlier_posts = ready_after_post = rejected_after_post = 0
             for watch in plan["watches"]:
                 start = time.perf_counter()
                 name = watch["command_name"]
@@ -248,7 +257,7 @@ class DailyCommandWatches:
                 if name in self.legacy_pending:
                     record.update(status="effect_unverified", reason="durable_request_pending_no_replay")
                 else:
-                    result = self.resolve(watch, directory, tick)
+                    result = decisions[name] if decisions is not None else self.resolve(watch, directory, tick)
                     record.update(result["assessment"])
                     if name in current_observed | inherited_completed:
                         # A completed acceptance intent prevents oscillation,
@@ -265,6 +274,9 @@ class DailyCommandWatches:
                         record["intent_key"] = key
                         record["validation_intent_complete"] = not self.intent_allowed(candidate, name)
                         if result.get("execute") is True and self.intent_allowed(candidate, name):
+                            if earlier_posts:
+                                ready_after_post += 1
+                            record['earlier_posts_in_mutation_phase'] = earlier_posts
                             self.ready_tick.setdefault(key, tick)
                             # An intent file is written before dispatch, even if the
                             # Broker connection dies before returning a receipt.
@@ -279,6 +291,7 @@ class DailyCommandWatches:
                             latencies.append(record["ready_to_post_ticks"])
                             if outcome.get("submitted") is True:
                                 self.posted.add(name)
+                                earlier_posts += 1
                             if outcome.get("status") in {"playable_verified", "submission_verified"}:
                                 self.execution_observed.add(name)
                                 if outcome["status"] == "playable_verified":
@@ -287,11 +300,15 @@ class DailyCommandWatches:
                                 self.completed_intents.add(key)
                             elif outcome.get("status") == "rule_not_satisfied" and not outcome.get("submitted"):
                                 self.pending_intents.discard(key)
+                                if earlier_posts:
+                                    rejected_after_post += 1
                 record["previous_status"] = self.last_status.get(name)
                 record["became_ready"] = (record.get("candidate_id") is not None
                                           and self.last_status.get(name) not in {"native_valid", "playable_verified", "submission_verified"})
                 self.last_status[name] = record["status"]
                 elapsed = time.perf_counter()-start
+                if decisions is not None:
+                    elapsed += sum(record.get('stage_seconds',{}).values())
                 record["check_seconds"] = elapsed
                 timings.append(elapsed)
                 assessments.append(record)
@@ -305,6 +322,9 @@ class DailyCommandWatches:
                 "mean_check_seconds":statistics.fmean(timings) if timings else 0,
                 "p95_check_seconds":sorted(timings)[max(0, int(len(timings)*.95+.999)-1)] if timings else 0,
                 "ready_to_post_tick_delays":latencies, "assessments":assessments}
+            row['decision_policy'] = 'pre_mutation_read_phase' if decisions is not None else 'per_watch_before_dispatch'
+            row['ready_intents_revalidated_after_earlier_post'] = ready_after_post
+            row['ready_intents_rejected_after_earlier_post'] = rejected_after_post
             row["evaluation_seconds"] = time.perf_counter()-day_start
             if self.metrics is not None:
                 row["work_metrics"] = self.metrics()

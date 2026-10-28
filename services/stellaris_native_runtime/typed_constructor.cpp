@@ -12,6 +12,7 @@
 #include "iag_native_runtime/command_builder.h"
 #include "iag_native_runtime/command_producers.h"
 #include "iag_native_runtime/native_reason.h"
+#include "iag_native_runtime/native_object_query.h"
 #include "iag_native_runtime/serialization_probe.h"
 
 #if defined(IAG_NATIVE_RUNTIME_TYPED_CONSTRUCTOR_HEADER)
@@ -71,6 +72,11 @@ bool Fixture(const GameApi& game, const RecoveredConstraintCandidate& candidate)
       && Read<std::uint32_t>(world,offset)==candidate.expected_date
       && NativeProducerFixturePaused(game)==true && SinglePlayer(game);
 }
+bool Digest(std::string_view value) {
+  return value.size()==64U && std::all_of(value.begin(),value.end(),[](char c) {
+    return (c>='0' && c<='9') || (c>='a' && c<='f');
+  });
+}
 }
 
 std::span<const TypedConstructorProfile> ExperimentalTypedConstructors() {
@@ -87,6 +93,128 @@ std::string_view ExperimentalTypedConstructorSdk() {
 #else
   return {};
 #endif
+}
+
+const TypedConstructorProfile* QualifiedTypedConstructor(
+    const RecoveredSdk& sdk, std::string_view command,
+    const RecoveredConstraintCandidate& candidate) {
+  if (!candidate.constructor || candidate.sdk_fingerprint!=sdk.metadata_fingerprint ||
+      sdk.metadata_fingerprint!=ExperimentalTypedConstructorSdk()) return nullptr;
+  const auto& selection=*candidate.constructor;
+  if (!Digest(selection.profile_sha256) || !Digest(selection.parameter_map_sha256)) return nullptr;
+  const TypedConstructorProfile* selected=nullptr;
+  for (const auto& profile : ExperimentalTypedConstructors()) {
+    if (profile.command!=command || profile.constructor_rva!=selection.rva) continue;
+    if (selected || profile.profile_sha256!=selection.profile_sha256 ||
+        profile.parameter_map_sha256!=selection.parameter_map_sha256 ||
+        profile.actor_field.empty() || !Digest(profile.actor_proof_sha256) ||
+        profile.parameters.empty() || profile.parameters.size()!=candidate.bindings.size()) return nullptr;
+    std::vector<std::string_view> names;
+    for (const auto& parameter : profile.parameters) {
+      if (parameter.field.empty() || parameter.field.starts_with("arg_") ||
+          std::find(names.begin(),names.end(),parameter.field)!=names.end()) return nullptr;
+      names.push_back(parameter.field);
+      if (std::count_if(candidate.bindings.begin(),candidate.bindings.end(),[&](const auto& binding) {
+            return binding.field==parameter.field;
+          })!=1) return nullptr;
+    }
+    selected=&profile;
+  }
+  return selected;
+}
+
+std::unique_ptr<NativeCommandBuilder> ConstructTypedCommand(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view command,
+    const RecoveredConstraintCandidate& candidate, std::uintptr_t constructor_rva,
+    bool semantic_fields, std::string& error) {
+  const auto gap=[&](std::string_view reason)->std::unique_ptr<NativeCommandBuilder> {
+    error=reason;
+    return nullptr;
+  };
+  if (!SerializedBodyResearchEnabled() || sdk.platform!="linux-x86_64" ||
+      sdk.build_id!="121ecb516cbc5f1d39917fbcc36620534384e2c2" ||
+      sdk.metadata_fingerprint!=ExperimentalTypedConstructorSdk() ||
+      sdk.metadata_fingerprint!=candidate.sdk_fingerprint || !Fixture(game,candidate))
+    return gap("typed_constructor_exact_armed_singleplayer_fixture_required");
+  const TypedConstructorProfile* profile=nullptr;
+  if (semantic_fields) {
+    profile=QualifiedTypedConstructor(sdk,command,candidate);
+  } else {
+    for (const auto& row : ExperimentalTypedConstructors()) {
+      if (row.command!=command || row.constructor_rva!=constructor_rva) continue;
+      if (profile) return gap("typed_constructor_overload_selection_unresolved");
+      profile=&row;
+    }
+  }
+  const auto* metadata=FindRecoveredCommand(sdk,command);
+  if (!profile || !metadata || profile->constructor_rva!=constructor_rva ||
+      profile->class_name!=metadata->class_name || !profile->invoke ||
+      profile->parameters.empty() || profile->parameters.size()>5U ||
+      candidate.bindings.size()!=profile->parameters.size() || !Exact(game,*profile))
+    return gap("typed_constructor_profile_arguments_or_signature_unavailable");
+  std::vector<TypedConstructorValue> arguments(profile->parameters.size());
+  std::vector<std::unique_ptr<NativeReason>> strings;
+  for (std::size_t i=0; i<arguments.size(); ++i) {
+    const auto& parameter=profile->parameters[i];
+    const std::string name=semantic_fields ? std::string(parameter.field) : "arg_"+std::to_string(i);
+    const auto binding=std::find_if(candidate.bindings.begin(),candidate.bindings.end(),
+        [&](const auto& row){return row.field==name;});
+    if (binding==candidate.bindings.end()) return gap("typed_constructor_argument_missing");
+    auto& value=arguments[i];
+    if (parameter.kind=="reference_value" || parameter.kind=="reference_const" || parameter.kind=="object_const") {
+      const auto id=Number<std::uint32_t>(binding->value);
+      const RecoveredObjectDatabase* db=nullptr;
+      for (const auto& row : sdk.object_databases) if (row.class_name==parameter.native_type) {
+        if (db) return gap("typed_constructor_reference_database_ambiguous");
+        db=&row;
+      }
+      if (binding->storage_kind!="ref" || !id || *id==UINT32_MAX || !db)
+        return gap("typed_constructor_current_full_reference_required");
+      value.object=game.ResolvePdxObject({db->database_rva,db->null_rva,db->id_offset},*id);
+      if (!value.object) return gap("typed_constructor_current_full_reference_required");
+      value.reference.id=*id;
+    } else if (parameter.kind=="text_const") {
+      const auto text=DecodeRecoveredConstraintText(binding->value);
+      if (binding->storage_kind!="string" || !text) return gap("typed_constructor_text_argument_invalid");
+      strings.push_back(std::make_unique<NativeReason>(game,true,text->c_str()));
+      value.text=strings.back()->get();
+      if (!value.text) return gap("typed_constructor_native_cstring_unavailable");
+    } else if (parameter.kind=="bool") {
+      if (binding->storage_kind!="bool" || (binding->value!="0" && binding->value!="1"))
+        return gap("typed_constructor_bool_argument_invalid");
+      value.boolean=binding->value=="1";
+    } else if (parameter.kind=="int32") {
+      const auto number=Number<std::int32_t>(binding->value);
+      if (binding->storage_kind!="i32" || !number) return gap("typed_constructor_int32_argument_invalid");
+      value.integer=*number;
+    } else return gap("typed_constructor_argument_binder_not_implemented");
+  }
+  if (!Fixture(game,candidate)) return gap("typed_constructor_fixture_changed_before_allocation");
+  return NativeCommandBuilder::CreateFromConstructor(game,sdk,command,
+      [&](void* destination){profile->invoke(game,profile->constructor_rva,destination,arguments);},error);
+}
+
+bool TypedConstructorActorMatches(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view command,
+    const RecoveredConstraintCandidate& candidate, std::string_view actor_field,
+    std::uint32_t country) {
+  const auto* profile=QualifiedTypedConstructor(sdk,command,candidate);
+  if (!profile || profile->actor_field!=actor_field || !Digest(profile->actor_proof_sha256)) return false;
+  constexpr std::string_view prefix="fleet_controller.";
+  const bool controlled=actor_field.starts_with(prefix);
+  const auto name=controlled ? actor_field.substr(prefix.size()) : actor_field;
+  for (const auto& parameter : profile->parameters) {
+    if (parameter.field!=name) continue;
+    for (const auto& binding : candidate.bindings) {
+      if (binding.field!=name || binding.storage_kind!="ref") continue;
+      const auto ref=Number<std::uint32_t>(binding.value);
+      if (!ref || *ref==UINT32_MAX) return false;
+      if (!controlled) return parameter.native_type=="CCountry" && *ref==country;
+      return parameter.native_type=="CFleet" &&
+          NativeObjectCountryRef(game,sdk,parameter.native_type,*ref)==std::optional<std::uint32_t>{country};
+    }
+  }
+  return false;
 }
 
 StateQueryResult ProbeTypedConstructor(
@@ -109,51 +237,12 @@ StateQueryResult ProbeTypedConstructor(
       profile->parameters.empty() || profile->parameters.size()>5U ||
       candidate.bindings.size()!=profile->parameters.size() || !Exact(game,*profile))
     return Gap("typed_constructor_profile_arguments_or_signature_unavailable");
-  std::vector<TypedConstructorValue> arguments(profile->parameters.size());
-  std::vector<std::unique_ptr<NativeReason>> strings;
   std::string error, native_reason, comparison;
   std::unique_ptr<NativeCommandBuilder> builder;
   bool constructed=false, valid=false, destroyed=false;
   const auto begin=std::chrono::steady_clock::now();
   try {
-    for (std::size_t i=0; i<arguments.size(); ++i) {
-      const auto& parameter=profile->parameters[i];
-      const auto name="arg_"+std::to_string(i);
-      const auto binding=std::find_if(candidate.bindings.begin(),candidate.bindings.end(),
-          [&](const auto& row){return row.field==name;});
-      if (binding==candidate.bindings.end()) return Gap("typed_constructor_argument_missing");
-      auto& value=arguments[i];
-      if (parameter.kind=="reference_value" || parameter.kind=="reference_const" || parameter.kind=="object_const") {
-        const auto id=Number<std::uint32_t>(binding->value);
-        const RecoveredObjectDatabase* db=nullptr;
-        for (const auto& row : sdk.object_databases) if (row.class_name==parameter.native_type) {
-          if (db) return Gap("typed_constructor_reference_database_ambiguous");
-          db=&row;
-        }
-        if (binding->storage_kind!="ref" || !id || *id==UINT32_MAX || !db)
-          return Gap("typed_constructor_current_full_reference_required");
-        value.object=game.ResolvePdxObject({db->database_rva,db->null_rva,db->id_offset},*id);
-        if (!value.object) return Gap("typed_constructor_current_full_reference_required");
-        value.reference.id=*id;
-      } else if (parameter.kind=="text_const") {
-        const auto text=DecodeRecoveredConstraintText(binding->value);
-        if (binding->storage_kind!="string" || !text) return Gap("typed_constructor_text_argument_invalid");
-        strings.push_back(std::make_unique<NativeReason>(game,true,text->c_str()));
-        value.text=strings.back()->get();
-        if (!value.text) return Gap("typed_constructor_native_cstring_unavailable");
-      } else if (parameter.kind=="bool") {
-        if (binding->storage_kind!="bool" || (binding->value!="0" && binding->value!="1"))
-          return Gap("typed_constructor_bool_argument_invalid");
-        value.boolean=binding->value=="1";
-      } else if (parameter.kind=="int32") {
-        const auto number=Number<std::int32_t>(binding->value);
-        if (binding->storage_kind!="i32" || !number) return Gap("typed_constructor_int32_argument_invalid");
-        value.integer=*number;
-      } else return Gap("typed_constructor_argument_binder_not_implemented");
-    }
-    if (!Fixture(game,candidate)) return Gap("typed_constructor_fixture_changed_before_allocation");
-    builder=NativeCommandBuilder::CreateFromConstructor(game,sdk,command,
-        [&](void* destination){profile->invoke(game,profile->constructor_rva,destination,arguments);},error);
+    builder=ConstructTypedCommand(game,sdk,command,candidate,constructor_rva,false,error);
     if (!builder)
       return Gap(error);
     constructed=true;

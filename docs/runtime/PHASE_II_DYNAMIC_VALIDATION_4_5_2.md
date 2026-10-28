@@ -1705,3 +1705,120 @@ averaged 1.183 s versus 2.738 s for separate requests on the same exact save.
 No registered, dispatched or effect-verified Command count is added by this
 read-only qualification. Source114 continues on its unchanged frozen code and
 mapped libraries; the new temporary engines have been released.
+
+## OGAS-019 Amendment 2 Qualification, 2026-10-25
+
+The preceding deployment statements are historical. The continuing acquisition
+instance is source124/Runtime123, not the new qualification source184. It was
+not stopped, hot-patched or given a replacement library. The shared signed
+checkpoint remains `7ab42827120de395fd764a2f46356d2ab4b121c4`; source184 is an
+uncommitted experimental snapshot. These runbook updates follow that snapshot.
+
+The Watch now separates a frozen read phase from serial Broker mutation. It
+shares the frame, native inputs and union-path relation graph, plans all types,
+validates mixed-type batches through the existing Runtime lane, and learns
+recipes on the same graph. A frame change discards decisions and retries the
+read phase once without retaining cursor progress. No Post is permitted inside
+that phase. The Broker still re-prepares each mutation against current state.
+
+On the same S2 save (`fb88fa61...`) with matching cursors and four candidates,
+serial control183 took 1303.874 s and final optimized185 took 153.117 s. The
+conservative planning total is 65.460 s; validation plus evidence/registration
+is 87.340 s. All 351 Watches were evaluated. Under the Architect's unchanged
+gameplay census, 136 types were checked and 57 were positive, with no lost
+gameplay-positive type from run169. Raw counts of 160 checked/80 positive include
+non-gameplay types and are not gameplay coverage. All actual native outcomes and
+per-type status/domain results match control183. There are 564 IsValid results
+and one candidate-index-exhausted result, not 565 IsValid calls. Five versus 35
+explicit budget-not-started responses remain in the respective raw journals;
+only authenticated non-execution is rescheduled with a new, pre-journaled ID.
+
+Fleet-to-Ship typed Reader recovery and Ship-to-Fleet typed getter recovery were
+tested on S1/S2 for country 0 and the two largest-colony AI countries. Every
+decoded ship resolved and matched its Fleet backlink. The strict Fleet role
+criterion remains open: 51 S2 controlled fleets are absent from their controller's
+owned entries. A fresh follow-up located all 51 in their actual owner's kind-2
+entries, corroborated by both native getters. Kind 1 and token 0x3157 are not
+qualified. No Fleet membership edge was promoted to authority on this evidence.
+
+The English ruling request and complete copied raw evidence are in shared
+`requests/REQUEST-20261025-fleet-controlled-completeness.md` and its
+`-followup-01.md` supplement. This is a reproducible acceptance conflict, not a
+partial completion submission. OGAS-019/020 remain open. All temporary engines
+have stopped; neither the no-Post qualification nor its tests add production
+dispatch or effect counts. The full source184 local regression passed 1305
+tests and 1065 subtests, with 6 external-fixture skips; both enabled Python/C++
+wire tests passed. Original failures and corrected runs are retained.
+
+## Independent Continuation, 2026-10-26
+
+The 2026-10-25 Fleet ruling supersedes the unresolved-role boundary above.
+Source187 subsequently proved the complete owned and controlled domains on
+both prescribed saves for all three actors, including leased fleets. The
+executor now also owns evidence-backed technical review; no further decision
+is waiting for Claude. Original OGAS-019/020 acceptance conditions remain
+unchanged. See `OGAS_019_020_DECISIONS_20261026.md` for the evidence and limits.
+
+Subsequent typed-constructor qualification registered three construction-gap
+types and observed two production Broker dispatches. Lifecycle, Reader,
+admission-route, migration and Watch evidence remain separate from final
+candidate-matrix acceptance. The all-351 Watch224 observation was 148 gameplay
+types checked and 61 positive; planning was 74.507 s, validation 81.871 s and
+total 157.955 s. That is a historical measured result, not proof that every
+later source version has already repeated the final Watch criterion.
+
+The ongoing matrix has completed the six sector actor/save checks and a real
+market-listing setup followed by native-valid production buy instances. It is
+still completing the building, resettlement, Fleet/Queue and old-generator
+comparisons. The positive market setup has a real Post/Reader/Clone/Execute
+chain but is not labelled an independently effect-verified receipt. Copied
+raw253 archives retain 2,119 original files, including failed harness records.
+
+Current-population reconciliation found a lifecycle distinction: five S1
+PopGroup database entries omitted from the current Colony list are killed and
+zero-sized according to both the native Writer and the newly saved world.
+Native IsValid alone does not establish current collection membership. The
+candidate service retains the Producer's current list; the database inverse
+remains a diagnostic, with the S2/same-world comparison still to finish.
+
+Source260 adds only an opt-in research query for the native nearest-shipyard
+selector. It has not yet been qualified in-game or enabled in production at
+this checkpoint. Linux/Windows each passed four CTests. The full Python suite
+passed 1,375 tests and 1,112 subtests, with two explicitly enabled wire tests
+and six other external fixtures skipped. This is not OGAS-019/020 completion.
+
+Acquisition124 stopped itself at its disk reserve on 2026-10-26; do not report
+it as continuously running. Its final Step, save and intents must be reconciled
+before a normal isolated continuation. Existing matrix games are not stopped
+or hot-patched for source changes. All original checkpoints and evidence remain.
+
+## Current Evidence Boundary, 2026-10-28
+
+The source260 and matrix-in-progress statements above are historical. Building
+comparisons, original resettle279/287 lifecycle reconciliation, six-actor graph
+oracles, admission-route comparisons and two canonical S1 Play offers now have
+copied raw evidence and independent joins. See
+`OGAS_019_020_DECISIONS_20261026.md` for identities, scope limits and the narrow
+operator-approved Watch345 timing exception.
+
+A real support audit repaired actor-owned path inference incorrectly narrowing
+four qualified Fleet controller domains. Corrected domains match all six S1/S2
+actor oracles, restoring actual leased-in references. Static and inter-field
+restrictions remain binding. Watch383 retained all 62 positive gameplay types,
+but its later bookkeeping assertion failed after the full evaluation was saved.
+That failure is preserved, not renamed a native failure or successful harness.
+
+Final Python Source399 is a two-file delta from Source344, using unchanged
+Runtime289 revision45 / Probe88. Local regression passes 1,418 tests and 1,112
+subtests; six external fixtures remain skipped. Watch402 is the bounded
+final-source S2 qualification; its actual records determine completion. No new
+Post/effect count is attributed to these read-only audits. Acquisition124
+remains stopped at its disk guard: temporary qualification is not continuous
+gameplay, and OGAS-019/020 completion still requires the full acceptance package.
+
+Watch402 has now completed: 351 logical / 145 gameplay checked / 62 positive,
+595 native predicates, no lost positive type versus Watch345. Planning,
+validation and total are 86.136996 / 76.344885 / 165.432391 seconds; all numerical
+bounds pass without an exception. Its 671 request pairs close, date and Post
+count are unchanged, and the temporary processes are released. Raw406 and the
+independent raw comparison404 preserve the final Source399 qualification.

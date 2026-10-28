@@ -32,6 +32,8 @@ class GameApi {
   [[nodiscard]] const void* ResolvePdxObject(
       const ObjectDatabaseProfile& database,
       std::uint32_t object_id) const noexcept;
+  [[nodiscard]] std::optional<std::uint32_t> ReferenceForPdxObject(
+      const ObjectDatabaseProfile& database, const void* object) const noexcept;
   [[nodiscard]] const void* ResolveStaticDefinition(
       const StaticDefinitionDatabaseProfile& database,
       std::string_view key) const noexcept;

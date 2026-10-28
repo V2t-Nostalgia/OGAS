@@ -376,6 +376,48 @@ def test_grouped_selectors_keep_caller_order_and_reject_oversize_before_io():
         assert call.call_count == 1
 
 
+def test_per_object_paths_keep_foreign_country_projection_narrow_in_one_batch():
+    response, _, args = modern()
+    args.pop('reference')
+    args.pop('native_type')
+    args['catalog'] = args['catalog'].model_copy(update={'probe_revision':36,
+        'native_object_query_types':('CCountry',)})
+    objects = (('CCountry',9),('CCountry',0x1000001),('CCountry',0x2000002))
+    payload = dict(schema='ogas.native_objects.v3',submitted=False,objects=[],requested_count=3,
+        completed_count=0,unresolved_count=0,next_index=0,stop_reason='time_budget',response_budget=2097152,
+        time_budget_us=8000,elapsed_ns=8000000,world_identity=7,instance_id=6,game_date=8,tick=12,
+        actor_country_id=9,sdk_fingerprint='a'*64)
+    client = NativeRuntimeClient(Path('unused.sock'))
+    paths = {'CCountry':((12634,),(16797,12630))}
+    overrides = {item:((16797,12630),) for item in objects[1:]}
+    with patch.object(client,'_request',return_value=response.model_copy(update={
+            'action':'inspect_native_objects','target_echo':json.dumps(payload)})) as call:
+        client.inspect_native_objects(**args,objects=objects,output_mode='paths',
+            paths_by_type=paths,paths_by_object=overrides)
+        assert call.call_args.kwargs['target_fields'][6] == (
+            'v2;CCountry~12634+16797/12630:9;CCountry~16797/12630:16777217+33554434')
+        for invalid in ({('CCountry',99):((12634,),)}, {objects[0]:()}, []):
+            with pytest.raises(NativeRuntimeError):
+                client.inspect_native_objects(**args,objects=objects,output_mode='paths',
+                    paths_by_type=paths,paths_by_object=invalid)
+        with pytest.raises(NativeRuntimeError):
+            client.inspect_native_objects(**(args|{'catalog':args['catalog'].model_copy(update={'probe_revision':32})}),
+                objects=objects,output_mode='paths',paths_by_type=paths,paths_by_object=overrides)
+        assert call.call_count == 1
+
+
+def test_same_serialization_response_preserves_qualified_native_getters():
+    response,payload,args = modern()
+    getters = [dict(accessor='owner_ref',value=0x1000001,value_type='CCountry_ref',function_rva=0x2917940),
+               dict(accessor='controller_ref',value=9,value_type='CCountry_ref',function_rva=0x2916560)]
+    result,_ = call_object(payload|{'qualified_accessors':getters},args,response)
+    assert [(v.accessor,v.value) for v in result.qualified_accessors] == [('owner_ref',0x1000001),('controller_ref',9)]
+    for invalid in (getters+getters[:1], [getters[0]|{'value':0x100000000}],
+                    [getters[0]|{'accessor':'offset_10'}], [getters[0]|{'function_rva':0}]):
+        with pytest.raises(NativeRuntimeError):
+            call_object(payload|{'qualified_accessors':invalid},args,response)
+
+
 def test_decoder_preserves_unknown_labels_dynamic_keys_repetition_and_generation_bits():
     sdk = {'token_name_source':'current_matching_windows_token_registry',
            'commands':[{'token':100, 'token_name':'fleet', 'fields':[{'token':101,'name':'ships'}],

@@ -320,7 +320,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
                              {'name':'target','kind':'ref','ref':kind,'linux_off':28,'confidence':'direct_dataflow'}]}
                 row={'command':'fixture','class':'CFixture','bindings':[
                     B(field='target',storage_kind='ref',reference_type=kind,value=0x02000003).model_dump(mode='json')]}
-                with self.assertRaisesRegex(ValueError,'explicit actor'):
+                with self.assertRaisesRegex(ValueError,'actor_unresolved'):
                     register_candidate(self.store,{**self.sdk,'commands':[command]},row,
                         world=world,actor_binding='command_parameter_or_object_country')
 
@@ -337,7 +337,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
             B(field='leaders',storage_kind='reference_array',reference_type='CLeader',value=0,
               reference_ids=(0x01000001,0x02000002)).model_dump(mode='json')]}
         world=Mock();world.object_country.return_value=0x03000004
-        with self.assertRaisesRegex(ValueError,'explicit actor'):
+        with self.assertRaisesRegex(ValueError,'actor_unresolved'):
             register_candidate(store,sdk,row,world=world,actor_binding='command_parameter_or_fleet_controller')
         candidate=register_candidate(store,sdk,row,world=world,actor_binding='command_parameter_or_object_country')
         self.assertEqual(candidate.actor_field,'object_country.leaders')
@@ -365,7 +365,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
                 row = {"command": "fixture", "class": "CFixture", "bindings": [B(field="target", storage_kind="ref",
                     reference_type=kind, value=0x02000003).model_dump(mode="json")]}
                 world = Mock(); world.object_country.return_value = 0x03000004
-                with self.assertRaisesRegex(ValueError,"explicit actor"):
+                with self.assertRaisesRegex(ValueError,"actor_unresolved"):
                     register_candidate(store,sdk,row,world=world,actor_binding="command_parameter_or_object_country")
                 world.object_country.assert_not_called()
                 cap = register_candidate(store,sdk,row,world=world,actor_binding="command_parameter_or_object_country",
@@ -494,7 +494,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
         row={"command":"fixture","class":"CFixture","bindings":[
             B(field="fleet",storage_kind="ref",reference_type="CFleet",value=0x02000003).model_dump(mode="json")]}
         world=Mock();world.fleet_controller.return_value=0x03000004
-        with self.assertRaisesRegex(ValueError,"explicit actor"):
+        with self.assertRaisesRegex(ValueError,"actor_unresolved"):
             register_candidate(store,sdk,row,world=world)
         candidate=register_candidate(store,sdk,row,world=world,
                                      actor_binding="command_parameter_or_fleet_controller")
@@ -505,7 +505,7 @@ class PhaseTwoCapabilityTests(unittest.TestCase):
             ownership_and_snapshot(world,candidate)
         field["ref"]="CColony"
         row["bindings"][0]["reference_type"]="CColony"
-        with self.assertRaisesRegex(ValueError,"explicit actor"):
+        with self.assertRaisesRegex(ValueError,"actor_unresolved"):
             register_candidate(store,sdk,row,world=world,
                                actor_binding="command_parameter_or_fleet_controller")
 

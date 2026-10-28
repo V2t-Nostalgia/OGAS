@@ -943,3 +943,114 @@ At the independent 15:57 UTC acquisition114 snapshot, 30 all-351 daily checks an
 request. Its two accepted-unverified intents remain suppressed. Daily evaluation
 was still 272.423 s; no query-plane speedup is attributed to that old process.
 Follow later health evidence rather than treating this as a fixed current count.
+
+## Current Qualification Boundary, 2026-10-25
+
+Do not interpret the older source114 sections as the current deployment. The
+ongoing acquisition124 parent/game retain their original source124/Runtime123
+mapping. Re-read their actual session, PID start times, daily journals and
+continuation before acting; process existence alone is not progress. The
+21:58 UTC read-only audit observed all 351 Watches evaluated at logical day378
+and a confirmed step from 2390.05.19 to 2390.05.20, with day379 underway. That is
+a dated observation, not a fixed current date or a new-code deployment.
+
+The source184 Watch/Fleet qualification uses unchanged Runtime168 revision35
+and Probe88 in new isolated processes. Run185 and its foreign-owner follow-up
+completed with no Post or Step and released the temporary game and Xvfb. Never
+reuse their read grants, world identities or references. Their raw experiments
+are under `evidence/watch-183-s2-01-qualification/` and
+`evidence/watch-185-s2-01-qualification/` in the existing experiment root.
+
+Before adopting the two-phase Watch at a normal safe continuation boundary:
+- Preserve the exact save, intent suppression, full old checkpoint and search
+  projection; do not transfer executable references or unknown requests.
+- Use the frozen source manifest and existing Runtime binary identities, not
+  the moving workspace or the historical directory number alone.
+- Preserve R0/R5 world, instance, date, Post counter, pause and capture checks.
+  Retry a changed read phase once; a second mismatch authorizes no Post or Step.
+- Only an authenticated `semantic_batch_budget_not_started` response may receive
+  a new validation ID. Journal the non-execution and successor before sending.
+  Never retry unknown native results; isolate the affected native work.
+- Interpret semantic-batch raw attempts separately from actual IsValid calls.
+  Run185 has 564 actual IsValid results and one exhausted provider index; its
+  35 explicit budget cancellations are retained, not counted as native false.
+- Keep Fleet roles `member_of` pending the controlled-completeness ruling.
+  The new kind-2 owner-manager evidence does not itself approve authority.
+
+The two-phase S2 evaluation met the scoped Watch thresholds: planning 65.460 s,
+validation including evidence 87.340 s, total 153.117 s; gameplay census coverage
+136 checked/57 positive. This does not complete the remaining OGAS-019/020 hard
+criteria or authorize a hot replacement of acquisition124. See the English
+Fleet completeness question and follow-up in the shared coordination requests;
+the companion archives copy raw evidence and frozen source, rather than merely
+citing paths unavailable to the Architect.
+
+## Continuation Authority and Qualification State, 2026-10-26
+
+The Human Operator has transferred architectural review to the executor. Do
+not wait for Claude or create new requests addressed to her. Original task
+criteria and the final Fleet Owner/Controller ruling remain binding. Technical
+decisions and their evidence are maintained in
+`OGAS_019_020_DECISIONS_20261026.md`; this is not an acceptance-standard change.
+
+The acquisition124 deployment described above ended itself at 18:56:22 UTC
+after reaching its evidence-volume reserve. Its children were released. Do not
+call it a running acquisition engine or restart it from a save without
+reconciling the final Step and intent journals. No historical evidence was
+deleted, and the disk reserve was not lowered.
+
+The current bounded matrix experiments use the data-disk experiment root
+`/media/nostalgia/data_disk1/experiments/ogas-p2h-20261021`. Source251 and
+Runtime233 revision43/Probe88 are frozen inputs to resettle255 and building257.
+Re-read their own `bound.json`, paired requests, failure/completion records and
+PID-checked finalizers. Prepared batch entries are not all in-flight native
+requests. A slow historical Python oracle is not a native timeout.
+
+Source260/Runtime260 revision44 adds an explicit research-only native shipyard
+selector. It has built on both platforms but, at this documented checkpoint,
+has not been loaded. Use only a new isolated process for qualification, not a
+replacement library in either matrix process. Ordinary D2 serialization does
+not invoke it. It is not yet a production parameter source.
+
+Resource decisions use current MemAvailable, process RSS, disk and swap-in/out,
+not old PID snapshots or historical swap occupancy alone. At 21:39 UTC two games
+were active and roughly 8 GiB was available; a third game was deliberately not
+started. Wait for a normal experiment finalizer to release its slot. Preserve
+all three user fixtures and all native saves made by the current experiments.
+
+Sector246, market250 and their unsuccessful harness predecessors have copied,
+hash-verified raw archives. Resettle255 and building257 results are not final
+seven-type acceptance. In particular, do not turn the PopGroup database inverse
+into a membership source: same-world Writer/save evidence identifies the S1
+omissions as killed, zero-sized objects. Further S2 evidence remains required.
+
+## Current Continuation Boundary, 2026-10-28
+
+Later original-world Resettle closure and six-actor oracle evidence supersede
+the preceding in-progress observations. Use `OGAS_019_020_DECISIONS_20261026.md`
+for exact files and limits. Do not repeat native operations to repair an
+evidence-reader assumption or experiment bookkeeping assertion.
+
+The latest frozen Python is `controller-399-role-inference` under the existing
+`/tmp/ogas-phase2-20261021-01` base, with `sources-399-role-inference.json`
+(732 inputs). It preserves qualified Fleet control domains during learning and
+refines only erroneous positive-only actor-root restrictions. Runtime289
+revision45 and Probe88 are unchanged; never replace or reinject a live library.
+
+Watch383 is stopped and paired, with a full evaluation followed by a preserved
+count-assertion failure. Watch402 is the new final-source S2 qualification.
+Follow its actual PID/start/session, evaluated/completed or failed records,
+and stopped record. Neither run authorizes Post/Step. Its owned-process
+finalizer must release the temporary engine; a loading PID is not a result.
+
+The shared source contains separately authorized frontend work. Native sync
+must preserve those tracked/untracked files and their hashes. Interrupted and
+completed SFTP copies are distinct artifacts; a partial transfer is never
+accepted raw evidence. Do not resume disk-stopped Acquisition124 without its
+original Step/save/intent reconciliation or import another world's refs/grants.
+
+Watch402 has since completed and released parent/game/Xvfb. Its 671 request
+pairs close, with no Post or Step. All numerical Watch bounds pass (planning
+86.136996 s, validation 76.344885 s, total 165.432391 s), retaining 145 checked
+and 62 positive gameplay types. Use raw406 and comparison404, not the earlier
+loading snapshot. This completed qualification does not restart Acquisition124.

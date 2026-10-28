@@ -888,6 +888,7 @@ class ScenarioTests(unittest.TestCase):
             validator.log.write_text(json.dumps(event)+'\n')
             validator.provider=SimpleNamespace(world=Mock(),actor_binding=lambda:"command_parameter",actor_types=lambda:())
             validator.store=Mock();validator.store.contracts.return_value=[]
+            validator.store.recipe.return_value=None
             validator.context={'world_identity':99,'country_id':0,'game_date':123}
             validator.catalog=SimpleNamespace(sdk_fingerprint='a'*64)
             validator.discovery_state={'sdk_position':0,'source_offsets':{},'attempts':{}}

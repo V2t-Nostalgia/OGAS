@@ -13,9 +13,12 @@ namespace iag::native_runtime {
 
 class GameApi;
 class NativeCommandBuilder;
+struct RecoveredConstraintCandidate;
 
 inline constexpr std::array<std::string_view, 8> kNativeObjectCountryTypes = {
     "CFleet", "CShip", "CLeader", "CArmy", "CPopFaction", "CPlanet", "CColony", "CStarbase"};
+inline constexpr std::array<std::string_view, 4> kNativeObjectRoleTypes = {
+    "CFleet.controlled", "CFleet.owned", "CShip.controlled", "CShip.owned"};
 
 // Game-thread-local correlated inputs. Native pointers never leave this scope
 // or become model-facing targets. These providers do not score AI decisions.
@@ -45,6 +48,12 @@ struct NativeProducerCandidate {
 [[nodiscard]] std::optional<std::uint32_t> NativeObjectCountryRef(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view type,
     std::uint32_t identity);
+[[nodiscard]] std::optional<std::uint32_t> NativeObjectRoleCountryRef(
+    const GameApi& game, const RecoveredSdk& sdk, std::string_view type,
+    std::uint32_t identity, std::string_view role);
+[[nodiscard]] bool NativeRoleActorMatches(
+    const GameApi& game, const RecoveredSdk& sdk, const RecoveredCommand& command,
+    const RecoveredConstraintCandidate& candidate, std::string_view selector, std::uint32_t country);
 [[nodiscard]] NativeProducerCandidate ResolveNativeProducerCandidate(
     const GameApi& game, const RecoveredSdk& sdk, const RecoveredCommand& command,
     std::uint32_t country_id, std::uint32_t candidate_index);

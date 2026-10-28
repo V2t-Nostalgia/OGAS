@@ -8,11 +8,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import struct
 from collections import defaultdict, deque
+from pathlib import Path
 
+from capstone import CS_AC_WRITE
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from .linux_elf import ElfImage, extract_serializer, register
@@ -238,18 +239,45 @@ def _dominates_normal_returns(instructions, call_rva):
     return True
 
 
-def list_omission_evidence(image, caller, instructions, call):
+def _caller_zero_guard(instructions, call):
+    """A dominating zero-count test skips only the argument setup and this call."""
+    index = next(i for i, ins in enumerate(instructions) if ins.address == call.address)
+    for at in range(max(1, index-12), index):
+        branch = instructions[at]
+        if (branch.mnemonic not in ('je', 'jz') or not branch.operands
+                or branch.operands[0].type != X86_OP_IMM
+                or branch.operands[0].imm != call.address+call.size):
+            continue
+        test = instructions[at-1]
+        if (test.mnemonic != 'test' or len(test.operands) != 2
+                or any(op.type != X86_OP_REG or test.reg_name(op.reg) != 'ecx' for op in test.operands)
+                or not _dominates_normal_returns(instructions, test.address)):
+            continue
+        setup = instructions[at+1:index]
+        if any(ins.mnemonic not in ('mov', 'lea', 'nop') or
+               any(_scope_register_name(ins.reg_name(r)) == 'rcx' for r in ins.regs_access()[1]) for ins in setup):
+            continue
+        return dict(test_rva=test.address, test_bytes=test.bytes.hex(), branch_rva=branch.address,
+                    branch_bytes=branch.bytes.hex(), skip_target=branch.operands[0].imm,
+                    count_argument='ecx', dominates_returns=True)
+    return None
+
+
+def list_omission_evidence(image, caller, instructions, call, *, persistent_array=False):
     """Recover omission only for an unconditional, labelled typed-array write.
 
     A missing field is otherwise unknown. This narrow proof recognizes the
     native count guard before WriteLabel and a side-effect-free return branch;
     neither field names nor object offsets are used as emptiness evidence.
     """
-    if caller['size'] > 65536 or not _dominates_normal_returns(instructions,call.address):
+    direct = _dominates_normal_returns(instructions,call.address)
+    caller_guard = None if direct else _caller_zero_guard(instructions, call)
+    if caller['size'] > 65536 or not (direct or caller_guard):
         return None
     target = call.operands[0].imm
     name = image.target_name(target)
-    if not name.startswith('void CWriter::WriteUniformWithSpace<TPdxRef<'):
+    if not (name.startswith('void CWriter::WriteUniformWithSpace<TPdxRef<') or
+            persistent_array and name.startswith('void CWriter::WriteUniformWithSpace<')):
         return None
     callee = image.by_address.get(target)
     if not callee or callee['size'] > 65536:
@@ -292,12 +320,69 @@ def list_omission_evidence(image, caller, instructions, call):
         return None
     if not returned:
         return None
-    return {'policy':'unconditional_native_list_omits_nonpositive_count',
+    return {'policy':('unconditional_native_list_omits_nonpositive_count' if direct else
+                      'native_list_omits_nonpositive_count_with_caller_zero_guard'),
+        **({'caller_guard':caller_guard} if caller_guard else {}),
         'call_rva':call.address,'caller_rva':caller['rva'],
         'caller_sha256':hashlib.sha256(image.read(caller['rva'],caller['size'])).hexdigest(),
         'callee_rva':target,'callee_sha256':hashlib.sha256(image.read(target,callee['size'])).hexdigest(),
         'guard_rva':test.address,'guard_bytes':(test.bytes+guard.bytes).hex(),
         'label_call_rva':label.address,'return_rva':ins.address}
+
+
+def persistent_record_context(image, caller, instructions, call, fields, path, child, installation):
+    """Qualify anonymous native persistent records inside an explicit Writer list."""
+    if (not installation or installation.get('policy') != 'all_reaching_cfg_paths_same_explicit_local_vptr'
+            or not path or caller['size'] > 65536 or child['size'] > 65536
+            or image.target_name(call.operands[0].imm) != 'CWriter::Write(CPersistent&)'):
+        return None
+    index = next(i for i, ins in enumerate(instructions) if ins.address == call.address)
+    labels = [i for i in range(max(0,index-80),index) if instructions[i].mnemonic == 'call'
+              and instructions[i].operands[0].type == X86_OP_IMM
+              and image.target_name(instructions[i].operands[0].imm) == 'CWriter::WriteLabel(int)']
+    if not labels:
+        return None
+    at = labels[-1]
+    label = instructions[at]
+    if fields.get(label.address,{}).get('token') != path[-1]:
+        return None
+    opening = next((ins for ins in instructions[at+1:index] if ins.mnemonic == 'call'),None)
+    if (opening is None or opening.operands[0].type != X86_OP_IMM
+            or image.target_name(opening.operands[0].imm) != 'CWriter::WriteStartList()'):
+        return None
+    result = dict(policy='anonymous_persistent_values_in_explicit_native_list',
+        caller_rva=caller['rva'], caller_sha256=hashlib.sha256(image.read(caller['rva'],caller['size'])).hexdigest(),
+        call_rva=call.address, call_bytes=call.bytes.hex(), token_path=list(path),
+        label_rva=label.address, label_bytes=label.bytes.hex(), open_rva=opening.address,
+        open_bytes=opening.bytes.hex(), installation=installation, serializer_rva=child['rva'],
+        serializer_sha256=hashlib.sha256(image.read(child['rva'],child['size'])).hexdigest())
+    # A zero-count guard can omit the outer list. Other guards stay unknown.
+    for n in range(max(1,at-10),at):
+        branch = instructions[n]
+        if (branch.mnemonic not in ('je','jz') or branch.operands[0].type != X86_OP_IMM
+                or branch.operands[0].imm <= call.address):
+            continue
+        guards = [test for test in instructions[max(0,n-3):n]
+                  if test.mnemonic == 'cmp' and len(test.operands)==2
+                  and test.operands[0].type==X86_OP_MEM and test.operands[0].size==4
+                  and test.operands[1].type==X86_OP_IMM and test.operands[1].imm==0]
+        if len(guards)!=1:
+            continue
+        test=guards[0]
+        between=[ins for ins in instructions if test.address < ins.address < label.address and ins.address!=branch.address]
+        if (not _dominates_normal_returns(instructions,test.address)
+                or any(ins.mnemonic not in ('mov','lea','nop') for ins in between)):
+            continue
+        endings=[ins for ins in instructions[index+1:] if ins.address<branch.operands[0].imm
+                 and ins.mnemonic=='call' and ins.operands[0].type==X86_OP_IMM
+                 and image.target_name(ins.operands[0].imm)=='CWriter::WriteEndList()']
+        if len(endings)!=1:
+            continue
+        result['omission']=dict(policy='native_record_list_omits_zero_count',test_rva=test.address,
+            test_bytes=test.bytes.hex(),branch_rva=branch.address,branch_bytes=branch.bytes.hex(),
+            skip_target=branch.operands[0].imm,end_rva=endings[0].address,
+            end_bytes=endings[0].bytes.hex(),dominates_returns=True)
+    return result
 
 
 def _stack_wrappers(image, instructions):
@@ -352,6 +437,284 @@ def _stack_wrappers(image, instructions):
             else:
                 regs[dest] = value
     return result
+
+
+def _persistent_argument_register(name):
+    for qualified in ('CPersistent&', 'CPersistent const&', 'CPersistent*', 'CPersistent const*'):
+        if name == f'CWriter::Write({qualified})':
+            return 'rsi'
+        if name == f'CWriter::Write(int, {qualified})':
+            return 'rdx'
+    return None
+
+
+def _local_constructor_vptr(image, address):
+    """Qualify a small straight-line serializer constructor, without executing it.
+
+    Only explicit stores through the original `this` are accepted. Calls, loads,
+    branches, partial vptr writes and unknown aliases cannot establish dispatch.
+    """
+    symbol = getattr(image, 'by_address', {}).get(address)
+    if not symbol or not 0 < symbol['size'] <= 128:
+        return None
+    name = image.name(symbol)
+    constructor = re.match(r'(.+)::\{(?:base )?ctor\}\(', name)
+    if constructor is None:
+        return None
+    owner = constructor.group(1)
+    instructions = image.instructions(symbol)
+    raw = image.read(address, symbol['size'])
+    if (not instructions or sum(ins.size for ins in instructions) != len(raw)
+            or len(raw) != symbol['size'] or instructions[-1].mnemonic != 'ret'
+            or instructions[-1].operands):
+        return None
+    regs, proof = {'rdi': ('self', 0)}, None
+    for ins in instructions[:-1]:
+        ops = ins.operands
+        if ins.mnemonic in ('nop', 'endbr64'):
+            continue
+        if ins.mnemonic not in ('mov', 'lea') or len(ops) != 2:
+            return None
+        dest, src = ops
+        value = None
+        if src.type == X86_OP_REG:
+            value = regs.get(_scope_register(ins, src))
+        if ins.mnemonic == 'lea' and src.type == X86_OP_MEM and not src.mem.index:
+            base = _scope_register_name(ins.reg_name(src.mem.base))
+            if base == 'rip':
+                value = ('rva', ins.address + ins.size + src.mem.disp,
+                         ins.address, ins.bytes.hex())
+            elif regs.get(base, (None,))[0] == 'self':
+                value = ('self', regs[base][1] + src.mem.disp)
+        elif src.type == X86_OP_MEM:
+            return None
+        if dest.type == X86_OP_REG and dest.size == 8:
+            regs.pop(_scope_register(ins, dest), None)
+            if value is not None:
+                regs[_scope_register(ins, dest)] = value
+            continue
+        if ins.mnemonic != 'mov' or dest.type != X86_OP_MEM or dest.mem.index:
+            return None
+        base = regs.get(_scope_register_name(ins.reg_name(dest.mem.base)))
+        if not base or base[0] != 'self':
+            return None
+        offset = base[1] + dest.mem.disp
+        if offset < 0 or offset + dest.size > 128:
+            return None
+        if offset < 8:
+            if (proof is not None or offset != 0 or dest.size != 8 or not value
+                    or value[0] != 'rva'
+                    or image.target_name(value[1] - 16) != 'vtable for ' + owner):
+                return None
+            proof = {'vptr_rva': value[1], 'lea_rva': value[2], 'lea_bytes': value[3],
+                     'store_rva': ins.address, 'store_bytes': ins.bytes.hex()}
+    if proof is None:
+        return None
+    return dict(proof, constructor_rva=address, constructor_name=name,
+                constructor_sha256=hashlib.sha256(raw).hexdigest(), constructor_bytes=raw.hex(),
+                policy='straight_line_native_constructor_primary_vptr')
+
+
+def _wrapper_installations(image, instructions, *, state_budget=16384):
+    """Local wrapper vptrs proven at the call on every reaching CFG path.
+
+    Unlike a linear scan, joins discard a conditional installation. A call
+    invalidates escaped stack contents. A qualified constructor is a fresh
+    installation, not permission to preserve contents across arbitrary calls.
+    """
+    if not instructions or len(instructions) > state_budget:
+        return {}
+    addresses = {ins.address:index for index,ins in enumerate(instructions)}
+    states, pending = {0:({'rsp':('stack',0)}, {})}, deque([0])
+    iterations, constructors = 0, {}
+    while pending:
+        iterations += 1
+        if iterations > state_budget*16:
+            return {}
+        index = pending.popleft()
+        ins, (regs, stack) = instructions[index], states[index]
+        regs, stack = dict(regs), dict(stack)
+        ops, value = ins.operands, None
+        constructed = None
+        if ins.mnemonic == 'call' and ops and ops[0].type == X86_OP_IMM:
+            receiver = regs.get('rdi')
+            if receiver and receiver[0] == 'stack':
+                target = ops[0].imm
+                if target not in constructors:
+                    constructors[target] = _local_constructor_vptr(image, target)
+                if constructors[target]:
+                    constructed = (receiver[1], constructors[target])
+        if ins.mnemonic == 'push':
+            old = regs.get('rsp')
+            regs['rsp'] = ('stack',old[1]-8) if old and old[0]=='stack' else None
+            if regs['rsp']:
+                stack.pop(regs['rsp'][1],None)
+        elif ins.mnemonic == 'pop':
+            old = regs.get('rsp')
+            regs['rsp'] = ('stack',old[1]+8) if old and old[0]=='stack' else None
+            if ops and ops[0].type == X86_OP_REG:
+                regs.pop(_scope_register(ins,ops[0]),None)
+        else:
+            if len(ops) == 2:
+                src = ops[1]
+                if ins.mnemonic == 'mov' and src.type == X86_OP_REG:
+                    value = regs.get(_scope_register(ins,src))
+                elif ins.mnemonic == 'lea' and src.type == X86_OP_MEM and not src.mem.index:
+                    base = _scope_register_name(ins.reg_name(src.mem.base))
+                    if base == 'rip':
+                        value = ('rva',ins.address+ins.size+src.mem.disp,ins.address,ins.bytes.hex())
+                    elif regs.get(base) and regs[base][0]=='stack':
+                        value = ('stack',regs[base][1]+src.mem.disp)
+                elif (ins.mnemonic in ('add','sub') and src.type == X86_OP_IMM
+                      and ops[0].type == X86_OP_REG):
+                    old = regs.get(_scope_register(ins,ops[0]))
+                    if old and old[0]=='stack':
+                        value = ('stack',old[1]+src.imm*(1 if ins.mnemonic=='add' else -1))
+                if ins.mnemonic == 'mov' and ops[0].type == X86_OP_MEM:
+                    dest = ops[0].mem
+                    base = regs.get(_scope_register_name(ins.reg_name(dest.base)))
+                    if base and base[0]=='stack' and not dest.index:
+                        offset = base[1]+dest.disp
+                        stack = {key:v for key,v in stack.items()
+                                 if key+8<=offset or key>=offset+ops[0].size}
+                        if ops[0].size==8 and value and value[0]=='rva':
+                            stack[offset] = (*value,ins.address,ins.bytes.hex())
+                    else:
+                        # An unclassified store may alias the local wrapper.
+                        stack.clear()
+            for written in ins.regs_access()[1]:
+                # Capstone reports CALL's pushed return address. At its normal
+                # fallthrough the SysV call/return pair has restored rsp; local
+                # addresses survive, while escaped stack contents still do not.
+                if ins.mnemonic == 'call' and _scope_register_name(ins.reg_name(written)) == 'rsp':
+                    continue
+                regs.pop(_scope_register_name(ins.reg_name(written)),None)
+            if value is not None and ops[0].type==X86_OP_REG and ops[0].size==8:
+                regs[_scope_register(ins,ops[0])] = value
+        if (ops and ops[0].type == X86_OP_MEM and ins.mnemonic not in ('mov', 'cmp', 'test', 'lea')
+                and ops[0].access & CS_AC_WRITE):
+            stack.clear()
+        if ins.mnemonic == 'call':
+            for name in ('rax','rcx','rdx','rsi','rdi','r8','r9','r10','r11'):
+                regs.pop(name,None)
+            stack.clear()
+            if constructed:
+                offset, proof = constructed
+                stack[offset] = ('rva', proof['vptr_rva'], proof['lea_rva'], proof['lea_bytes'],
+                    proof['store_rva'], proof['store_bytes'], dict(proof,
+                        call_rva=ins.address, call_bytes=ins.bytes.hex(), stack_offset=offset))
+        if ins.mnemonic.startswith('ret') or ins.mnemonic in ('ud2','hlt'):
+            continue
+        targets = []
+        if ins.mnemonic.startswith(('j','loop')):
+            if ops and ops[0].type==X86_OP_IMM and ops[0].imm in addresses:
+                targets.append(addresses[ops[0].imm])
+            if ins.mnemonic != 'jmp' and index+1 < len(instructions):
+                targets.append(index+1)
+        elif index+1 < len(instructions):
+            targets.append(index+1)
+        for target in targets:
+            merged = (regs,stack) if target not in states else tuple(
+                {key:v for key,v in prior.items() if current.get(key)==v}
+                for prior,current in zip(states[target],(regs,stack),strict=True))
+            if states.get(target) != merged:
+                states[target] = tuple(dict(part) for part in merged)
+                pending.append(target)
+    result = {}
+    for index,(regs,stack) in states.items():
+        ins = instructions[index]
+        ops = ins.operands
+        if ins.mnemonic not in ('call','jmp') or not ops or ops[0].type!=X86_OP_IMM:
+            continue
+        callee = image.target_name(ops[0].imm)
+        argument_register = _persistent_argument_register(callee)
+        if argument_register is None:
+            continue
+        arg = regs.get(argument_register)
+        value = stack.get(arg[1]) if arg and arg[0]=='stack' else None
+        if value and image.target_name(value[1]-16).startswith('vtable for '):
+            result[ins.address] = dict(vptr_rva=value[1],lea_rva=value[2],lea_bytes=value[3],
+                store_rva=value[4],store_bytes=value[5],policy='all_reaching_cfg_paths_same_explicit_local_vptr')
+            if len(value) > 6:
+                result[ins.address].update(policy='all_reaching_cfg_paths_same_constructed_local_vptr',
+                                          constructor=value[6])
+    return result
+
+
+def typed_wrapper_reference(image, vptr):
+    """Prove Write(uint32) and typed Read<T> on the very same wrapper vtable.
+
+    The bounded forwarding functions must preserve the Writer/Reader argument.
+    Template names alone do not assign a reference type to an integer stream.
+    """
+    tables = [s for s in image.symbols if s['raw'].startswith('_ZTV') and s['rva']+16==vptr]
+    if not tables or len({s['size'] for s in tables}) != 1:
+        return None
+    size = tables[0]['size']-16
+    if not 32 <= size <= 256 or size % 8:
+        return None
+    data = image.read(vptr,size)
+    if len(data)!=size:
+        return None
+    slots = struct.unpack('<'+'Q'*(size//8),data)
+    writers = {a for a in slots if image.target_name(a).endswith('::Write(CWriter&)')}
+    readers = {a for a in slots if image.target_name(a).endswith('::Read(CReader&)')}
+    if len(writers)!=1 or len(readers)!=1:
+        return None
+    writer, reader = next(iter(writers)), next(iter(readers))
+    if image.target_name(writer).rsplit('::Write(',1)[0] != image.target_name(reader).rsplit('::Read(',1)[0]:
+        return None
+
+    def forward(address, mode):
+        symbol = image.by_address.get(address)
+        if not symbol or not 0 < symbol['size'] <= 128:
+            return None
+        instructions = image.instructions(symbol)
+        regs = {'rdi':('self',), 'rsi':('io',)}
+        for index,ins in enumerate(instructions):
+            ops = ins.operands
+            if ins.mnemonic in ('nop','endbr64'):
+                continue
+            if ins.mnemonic == 'jmp' and index == len(instructions)-1 and ops[0].type==X86_OP_IMM:
+                callee = image.target_name(ops[0].imm)
+                argument = regs.get('rsi')
+                if regs.get('rdi') != ('io',) or not argument:
+                    return None
+                if mode=='write':
+                    if callee!='CWriter::Write(unsigned int)' or argument[0]!='full_u32':
+                        return None
+                    typ = None
+                else:
+                    match = re.fullmatch(r'void CReader::Read<(C[A-Za-z0-9_]+)>\(TPdxRef<\1>&\)',callee)
+                    if not match or argument[0]!='data_pointer':
+                        return None
+                    typ = match.group(1)
+                return dict(function_rva=address,sha256=hashlib.sha256(image.read(address,symbol['size'])).hexdigest(),
+                    call_rva=ins.address,call_bytes=ins.bytes.hex(),callee_rva=ops[0].imm,callee=callee,
+                    data_pointer_offset=argument[1],element_class=typ)
+            if ins.mnemonic!='mov' or len(ops)!=2 or ops[0].type!=X86_OP_REG:
+                return None
+            src, value = ops[1], None
+            if src.type==X86_OP_REG and ops[0].size==src.size==8:
+                value = regs.get(_scope_register(ins,src))
+            elif src.type==X86_OP_MEM and not src.mem.index:
+                base = regs.get(_scope_register_name(ins.reg_name(src.mem.base)))
+                if base==('self',) and ops[0].size==src.size==8 and 0 < src.mem.disp <= 128:
+                    value = ('data_pointer',src.mem.disp)
+                elif base and base[0]=='data_pointer' and src.mem.disp==0 and ops[0].size==src.size==4:
+                    value = ('full_u32',base[1])
+            if value is None:
+                return None
+            regs[_scope_register(ins,ops[0])] = value
+        return None
+
+    written, read = forward(writer,'write'), forward(reader,'read')
+    if not written or not read:
+        return None
+    return dict(source='typed_serializer_wrapper',vptr_rva=vptr,
+        vtable_sha256=hashlib.sha256(data).hexdigest(),vtable_bytes=data.hex(),
+        write=written,read=read,element_class=read['element_class'],
+        runtime_requirement='every_non_null_reference_resolves_in_same_typed_snapshot')
 
 
 def _object_argument_states(instructions, *, state_budget=16384, initial=None):
@@ -523,6 +886,88 @@ def _embedded_wrappers(image, owner, instructions, *, memo=None):
     return result
 
 
+def fleet_ship_witnesses(image):
+    """Qualify the erased uint wire types using the audited Reader/getter chain.
+
+    Offsets here are static data-flow evidence only. Runtime membership is
+    decoded from native Writer output, with same-snapshot typed resolution and
+    a mandatory reverse-edge check. This is not an object-memory accessor.
+    """
+    if image.build_id != '121ecb516cbc5f1d39917fbcc36620534384e2c2':
+        return (),()
+    functions = {}
+
+    def function(address, raw):
+        symbol = image.by_address.get(address)
+        if not symbol or symbol['raw'] != raw or not 0 < symbol['size'] <= 65536:
+            raise ValueError('native_relation_function_identity_changed')
+        functions[address] = symbol
+        return dict(rva=address,name=image.name(symbol),raw=raw,
+            sha256=hashlib.sha256(image.read(address,symbol['size'])).hexdigest())
+
+    def block(address, expected):
+        code = bytes.fromhex(expected)
+        if image.read(address,len(code)) != code:
+            raise ValueError('native_relation_instruction_witness_changed')
+        return dict(rva=address,bytes=code.hex())
+
+    writer = function(0x291bc70,'_ZN6CFleet12WriteMembersER7CWriter')
+    reader = function(0x291c620,'_ZN6CFleet10ReadMemberER7CReaderi')
+    mutation = function(0x292d430,'_ZN6CFleet7AddShipEP5CShip14CSimpleBitMaskI22EAddShipParameterFlagsS3_ENS_11EQuestionerE')
+    getter = function(0x2a9e050,'_ZNK5CShip8GetFleetEv')
+    ship_writers = {s['rva']:s for s in image.symbols if s['raw']=='_ZN5CShip12WriteMembersER7CWriter'}
+    if len(ship_writers) != 1:
+        raise ValueError('native_relation_ship_writer_ambiguous')
+    ship_writer = function(next(iter(ship_writers)),'_ZN5CShip12WriteMembersER7CWriter')
+    uint_writer = image.target_name(0x1bf5480)
+    typed_insert = image.target_name(0x1bfd6d0)
+    if (uint_writer != 'void CWriter::WriteUniformWithSpace<unsigned int>(int, unsigned int const*, int)'
+            or 'CPdxArray<TPdxRef<CShip>, int>::InsertAtEmplace<TPdxRef<CShip>>' not in typed_insert.replace(' >','>')
+            or image.target_name(0x572d078) != 'TPdxRef<CFleet>::_pDatabase'):
+        raise ValueError('native_relation_typed_destination_changed')
+    # Exact branch token, full-width copy, same destination member, and a
+    # separate game mutation path. No integer-name heuristic grants a type.
+    forward = dict(source='typed_reader_destination',element_class='CShip',token=0x2c15,
+        member_offset=0x318,data_offset=0x320,count_offset=0x32c,writer=writer,reader=reader,
+        writer_count=block(0x291bdd7,'418bae2c030000'),
+        writer_copy=block(0x291beb0,'498b8620030000428b04a88944240c4c89ff89ce4889dae814cf4aff'),
+        writer_token=block(0x291bef0,'488b5424184c89e7be152c0000e87e952dff'),
+        reader_dispatch=block(0x291c994,'81fb152c00000f84cf030000'),
+        reader_array=block(0x291cd8e,'488d7424184c89f7e8951d28ff'),
+        reader_copy=block(0x291cda3,'498d9f180300004531e44989e6488b442420428b04a0890424418bb72c0300004889df4c89f2e802092eff'),
+        typed_insert=dict(rva=0x1bfd6d0,name=typed_insert),
+        mutation=dict(function=mutation,member=block(0x292d691,'498dbf18030000'),
+            insert=block(0x292d6b7,'e814002dff')),
+        runtime_requirement='same_snapshot_typed_resolution_and_reciprocal_reference',backlink_path=[0x2c56])
+    backward = dict(source='typed_native_getter',element_class='CFleet',token=0x2c56,
+        member_offset=0x9c0,writer=ship_writer,getter=getter,
+        writer_value=block(0x2a9c5d3,'418b95c00900004c89f7be562c0000'),
+        getter_body=block(0x2a9e050,'488b0521f0c8024885c0742a8b8fc009000089ca81e2ffffff003b50207317488b401848c1e204488b4410084885c074053948307407488b05f3efc802c3'),
+        database=dict(rva=0x572d078,name=image.target_name(0x572d078)),
+        generation_comparison=block(0x2a9e081,'3948307407'),
+        runtime_requirement='every_non_null_reference_resolves_in_same_typed_snapshot')
+    fields = extract_serializer(image,ship_writers[ship_writer['rva']],{})['fields']
+    field = next((f for f in fields if f['evidence_rva']==0x2a9c5e2),None)
+    if not field or (field['token'],field['linux_off'],field['kind']) != (0x2c56,0x9c0,'u32'):
+        raise ValueError('native_relation_writer_getter_member_mismatch')
+    entries = []
+    for owner,proof,call,callee,cardinality in (
+        ('CFleet',forward,0x291befd,0x1bf5480,'list'),
+        ('CShip',backward,0x2a9c5e2,None,'single')):
+        symbol = functions[proof['writer']['rva']]
+        instruction = next(i for i in image.instructions(symbol) if i.address==call)
+        if instruction.mnemonic!='call' or instruction.operands[0].type!=X86_OP_IMM:
+            raise ValueError('native_relation_writer_call_changed')
+        target = instruction.operands[0].imm
+        if callee is not None and target!=callee:
+            raise ValueError('native_relation_writer_target_changed')
+        entries.append(dict(owner_class=owner,token_path=[proof['token']],token_names=[None],
+            element_class=proof['element_class'],cardinality=cardinality,source=proof['source'],
+            typed_witness=proof,writer_rva=symbol['rva'],call_rva=call,call_bytes=instruction.bytes.hex(),
+            callee=image.target_name(target),callee_rva=target,parent_calls=[],omission=None))
+    return tuple(entries),tuple(functions.values())
+
+
 def recover_relation_schema(image, sdk, *, max_depth=4, max_functions=256):
     if not 0 <= max_depth <= 8 or not 1 <= max_functions <= 1024:
         raise ValueError('Invalid bounded schema search')
@@ -541,7 +986,8 @@ def recover_relation_schema(image, sdk, *, max_depth=4, max_functions=256):
     report = {'schema_version':'iag.native_relation_schema.v1','build_id':image.build_id,
         'sdk_fingerprint':catalog_fingerprint(sdk),'elf_sha256':hashlib.sha256(image.data).hexdigest(),
         'bounds':{'persistent_depth':max_depth,'functions_per_root':max_functions,'bytes_per_function':65536,
-                  'constructor_depth':3,'constructor_function_states':512},
+                  'constructor_depth':3,'constructor_function_states':512,
+                  'local_constructor_bytes':128,'local_constructor_control_flow':'straight_line_only'},
         'runtime_graph_complete':False,
         'path_validation':'bounded_normal_CFG; ambiguous paths and unresolved scope effects retained; D2 oracles required',
         'classes':{},'entries':[],'functions':{},'unresolved':[]}
@@ -597,6 +1043,7 @@ def recover_relation_schema(image, sdk, *, max_depth=4, max_functions=256):
                     'token_path':list(prefix),'reason':'function_byte_budget_truncated'})
             fields = {f['evidence_rva']:f for f in extract_serializer(image,symbol,tokens)['fields']}
             wrappers = _stack_wrappers(image,instructions)
+            installations = _wrapper_installations(image,instructions)
             embedded = _embedded_wrappers(image,image.name(symbol).split('::Write',1)[0],instructions,
                                           memo=constructor_memo)
             contexts, gaps = _writer_call_contexts(image, instructions, fields, prefix)
@@ -620,8 +1067,13 @@ def recover_relation_schema(image, sdk, *, max_depth=4, max_functions=256):
                     'callee':name,'callee_rva':ops[0].imm,'parent_calls':list(chain)}
                 edge_path = [*path,token] if token is not None else path
                 if edge and edge_path and all(type(t) is int and 4<t<=65535 for t in edge_path):
+                    nested_local = bool(chain) and tuple(path) == tuple(chain[-1].get('token_path', ())) and all(
+                        parent.get('dispatch') == 'native_constructor_local_vtable'
+                        and not parent.get('list_context')
+                        and (parent.get('unconditional_call') or {}).get('dominates_returns') is True
+                        for parent in chain)
                     omission = (list_omission_evidence(image,symbol,instructions,ins)
-                                if edge[1]=='list' and not chain and not path else None)
+                                if edge[1]=='list' and (not chain and not path or nested_local) else None)
                     report['entries'].append({'owner_class':owner,'token_path':edge_path,
                         'token_names':[tokens.get(t) for t in edge_path],'element_class':edge[0],
                         'cardinality':'list' if list_depth or any(c.get('list_context') for c in chain) else edge[1],
@@ -629,13 +1081,39 @@ def recover_relation_schema(image, sdk, *, max_depth=4, max_functions=256):
                 elif 'CPersistent' in name and 'CWriter::Write(' in name:
                     nested_path = path+[token] if token is not None else list(path)
                     member = embedded.get(ins.address)
-                    vptr = (wrappers.get(ins.address) or (field.get('wrapper') or {}).get('vtable_rva')
+                    installation = installations.get(ins.address)
+                    constructed = (installation if installation and installation['policy'] ==
+                                   'all_reaching_cfg_paths_same_constructed_local_vptr' else None)
+                    vptr = ((installation or {}).get('vptr_rva') or wrappers.get(ins.address)
+                            or (field.get('wrapper') or {}).get('vtable_rva')
                             or (member or {}).get('vptr_rva'))
+                    typed = (typed_wrapper_reference(image,installation['vptr_rva'])
+                             if installation and not constructed else None)
                     child = wrapper_writer(vptr) if vptr else None
-                    if child and all(type(t) is int and 4<t<=65535 for t in nested_path):
+                    if typed and nested_path and all(type(t) is int and 4<t<=65535 for t in nested_path):
+                        for method in ('read','write'):
+                            function = image.by_address[typed[method]['function_rva']]
+                            function_evidence(function,image.instructions(function))
+                        report['entries'].append(dict(owner_class=owner,token_path=nested_path,
+                            token_names=[tokens.get(t) for t in nested_path],element_class=typed['element_class'],
+                            cardinality='list' if list_depth or any(c.get('list_context') for c in chain) else 'single',
+                            source='typed_serializer_wrapper',wrapper_evidence=dict(typed,installation=installation),
+                            omission=None,**evidence))
+                    elif child and all(type(t) is int and 4<t<=65535 for t in nested_path):
+                        if constructed:
+                            constructor = image.by_address[constructed['constructor']['constructor_rva']]
+                            function_evidence(constructor,image.instructions(constructor))
+                        record_context = persistent_record_context(image,symbol,instructions,ins,
+                            fields,nested_path,child,installation) if list_depth else None
                         visit(child,tuple(nested_path),(*chain,{'call_rva':ins.address,'vptr_rva':vptr,
                             'token_path':nested_path,'list_context':bool(list_depth),
-                            **({'dispatch':'explicit_local_wrapper_vtable'} if member is None else member)}),depth+1)
+                            **({'record_context':record_context} if record_context else {}),
+                            'unconditional_call':dict(caller_rva=symbol['rva'],call_rva=ins.address,
+                                caller_sha256=hashlib.sha256(image.read(symbol['rva'],symbol['size'])).hexdigest(),
+                                dominates_returns=_dominates_normal_returns(instructions,ins.address)),
+                            **(dict(dispatch='native_constructor_local_vtable',installation=constructed)
+                               if constructed else {'dispatch':'explicit_local_wrapper_vtable'}
+                               if member is None else member)}),depth+1)
                     else:
                         report['unresolved'].append({'owner_class':owner,'token_path':nested_path,
                             'reason':'persistent_dispatch_or_label_unresolved',**evidence})
@@ -649,7 +1127,8 @@ def recover_relation_schema(image, sdk, *, max_depth=4, max_functions=256):
                     if child and edge_path and all(type(t) is int and 4<t<=65535 for t in edge_path):
                         function_evidence(target,image.instructions(target))
                         visit(child,tuple(edge_path),(*chain,dict(value_array,
-                            call_rva=ins.address,token_path=edge_path)),depth+1)
+                            call_rva=ins.address,token_path=edge_path,
+                            omission=list_omission_evidence(image,symbol,instructions,ins,persistent_array=True))),depth+1)
                     else:
                         report['unresolved'].append({'owner_class':owner,'token_path':[*path,token],
                             'reason':'element_type_is_not_a_typed_reference',**evidence})
@@ -662,6 +1141,13 @@ def recover_relation_schema(image, sdk, *, max_depth=4, max_functions=256):
             active.remove(symbol['rva'])
         if len(symbols)==1:
             visit(next(iter(symbols.values())))
+    try:
+        additions, witnesses = fleet_ship_witnesses(image)
+        report['entries'].extend(additions)
+        for symbol in witnesses:
+            function_evidence(symbol,image.instructions(symbol))
+    except ValueError as error:
+        report['unresolved'].append({'source':'typed_reader_destination','reason':str(error)})
     report['required_edges'] = [{
         'owner_class':owner,'element_class':element,
         'status':'found' if any(e['owner_class']==owner and e['element_class']==element for e in report['entries']) else 'not_found',

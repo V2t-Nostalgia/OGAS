@@ -135,6 +135,18 @@ const void* GameApi::ResolvePdxObject(
   return resolved_id == object_id ? object : nullptr;
 }
 
+std::optional<std::uint32_t> GameApi::ReferenceForPdxObject(
+    const ObjectDatabaseProfile& database, const void* object) const noexcept {
+  if (!database.database_instance || !database.null_object_instance ||
+      !*reinterpret_cast<const void* const*>(Address(database.database_instance))) return std::nullopt;
+  const auto* sentinel = *reinterpret_cast<const void* const*>(Address(database.null_object_instance));
+  if (!object || object == sentinel) return UINT32_MAX;
+  std::uint32_t reference = UINT32_MAX;
+  std::memcpy(&reference, static_cast<const unsigned char*>(object) + database.object_id_offset, sizeof(reference));
+  if (reference == UINT32_MAX || ResolvePdxObject(database, reference) != object) return std::nullopt;
+  return reference;
+}
+
 const void* GameApi::ResolveStaticDefinition(
     const StaticDefinitionDatabaseProfile& database_profile,
     std::string_view key) const noexcept {

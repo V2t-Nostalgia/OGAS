@@ -11,6 +11,32 @@ from test_headless_frontier import command, sdk, catalog
 
 
 class DailyWatchTests(unittest.TestCase):
+    def test_read_phase_finishes_all_checks_before_first_post_each_day(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner,events,_,_,_=self.fixture(Path(folder))
+            def resolve_day(watches,directory,tick):
+                results = [runner.resolve(watch,directory,tick) for watch in watches]
+                events.append(('read-frame-confirmed',tick))
+                return results
+            runner.resolve_day = resolve_day
+            result = runner.run(3)
+            assert len([e for e in events if e[0]=='check'])==6
+            assert events.index(('check',1,'b')) < events.index(('read-frame-confirmed',1))
+            assert events.index(('read-frame-confirmed',1)) < events.index(next(e for e in events if e[:3]==('post',1,'a')))
+            assert len([e for e in events if e[0]=='post'])==2
+            assert all(r['evaluated']==2 for r in result['daily_summaries'])
+            assert result['daily_summaries'][1]['ready_intents_revalidated_after_earlier_post']==1
+
+    def test_unconfirmed_or_incomplete_read_phase_never_posts_or_steps(self):
+        for result in (RuntimeError('read frame changed twice'),[]):
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as folder:
+                runner,events,_,_,day=self.fixture(Path(folder))
+                day[0]=1
+                runner.resolve_day=Mock(side_effect=result) if isinstance(result,Exception) else Mock(return_value=result)
+                with self.assertRaises(RuntimeError):
+                    runner.run(1)
+                assert not [e for e in events if e[0] in {'post','step'}]
+
     def fixture(self, root, names=("a", "b")):
         events, requests = [], []
         day = [0]

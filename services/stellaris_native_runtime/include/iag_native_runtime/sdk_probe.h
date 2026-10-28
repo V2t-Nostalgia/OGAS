@@ -31,6 +31,14 @@ struct RecoveredConstraintBinding {
   std::string value;
 };
 
+struct RecoveredConstructorSelection {
+  std::uintptr_t rva = 0U;
+  std::string profile_sha256;
+  std::string parameter_map_sha256;
+};
+[[nodiscard]] std::optional<RecoveredConstructorSelection> ParseRecoveredConstructorSelection(
+    std::string_view selector);
+
 // Research inputs are semantic field names and typed values, never offsets or
 // pointers. All fields are rechecked against the active generated SDK on Idle.
 // game_date32 is limited to the same paused date as expected_date. Native
@@ -42,6 +50,7 @@ struct RecoveredConstraintCandidate {
   std::string sdk_fingerprint;
   std::vector<RecoveredConstraintBinding> bindings;
   std::uint64_t expected_instance = 0U;
+  std::optional<RecoveredConstructorSelection> constructor{};
 };
 
 [[nodiscard]] std::optional<RecoveredConstraintCandidate> ParseRecoveredConstraintCandidate(

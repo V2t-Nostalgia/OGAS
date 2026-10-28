@@ -514,13 +514,15 @@ class PhaseTwoOperator:
 
     def submit_typed(self, command: str, identity: str, bindings, actor_field: str,
                      proof: Path, class_name: str, effect_query, *, request_id=None, before_state=None,
-                     execution_country_id=None) -> dict:
+                     execution_country_id=None, constructor=None) -> dict:
         before = self.status()
         if before_state is not None:before["effect_state"]=before_state
         if not before["paused"]:
             raise ValueError("Typed experiment requires a frozen world")
         kwargs = {"catalog":self.catalog,"command_name":command,"candidate_identity":identity,
                   "bindings":bindings,"actor_field":actor_field,"proof":proof,"execution_country_id":execution_country_id}
+        if constructor is not None:
+            kwargs['constructor'] = constructor
         approved = constraint_request(self.client,self.context,self.output,**kwargs,
             request_id=(request_id+"-approve") if request_id else None)
         if (approved["payload"] or {}).get("status") != "candidate_approved":

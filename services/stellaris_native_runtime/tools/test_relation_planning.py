@@ -100,3 +100,39 @@ def test_research_adapter_preserves_nonplayer_actor_and_full_reference():
     assert {b.field:b.value for b in bindings}=={'country':actor,'colony':0x2000321}
     assert result['invocation']['country_id']==0 and result['invocation']['actor_country_id']==actor
     assert result['parameter_proofs']['0']['relationships']['status']=='relation_unknown'
+
+
+def test_research_adapter_transports_scoped_member_source_and_unmasked_id():
+    from iag.stellaris.execution.tests.test_native_candidates import research_domain, scoped_domain
+
+    document=sdk(command('scoped_command',fields=[field('member','u32',36),field('scope','ref',32,'CCountry')]))
+    document['build_id']='a'*40
+    frontier=CatalogFrontier(document,catalog(document))
+    identity=replace(fixture_graph().identity,build=document['build_id'],sdk=frontier.fingerprint)
+    actor=0x0100002b
+    domains={'CCountry':research_domain(identity,'CCountry',(actor,)).model_copy(update={'actor_country_id':actor})}
+    scoped=scoped_domain(identity).model_copy(update={
+        'command_class':document['commands'][0]['class'],'reference':actor,'actor_country_id':actor})
+    context=dict(pid=17,country_id=0,world_identity=identity.world,instance_id=identity.instance,game_date=identity.date)
+    result=plan_constraints(frontier,'scoped_command',{'actor_country_id':actor,'fixture_sha256':'e'*64},context,
+        candidate_service=NativeCandidateService(lambda _:None),
+        research_sources=lambda:(identity,domains,{}, {'member':scoped}))
+    assert len(result['candidates'])==2
+    recovered=[]
+    for index,raw in enumerate(result['candidates']):
+        candidate=Candidate.model_validate_json(json.dumps(raw))
+        bindings=native_bindings(candidate)
+        values={b.field:b.value for b in bindings}
+        recovered.append(values['member'])
+        assert values['scope']==actor
+        assert next(b for b in candidate.bindings if b.field=='member').source=='current_native_scoped_lookup'
+        proof=result['parameter_proofs'][str(index)]
+        assert proof['bindings_sha256']==bindings_fingerprint(bindings)
+        assert proof['fields']['member']['tick']==scoped.tick
+        assert proof['native_revalidation_required'] and proof['relationships']['status']=='relation_unknown'
+    assert recovered==[0xfe000123,60000]
+    assert not result['domain_complete']
+    with pytest.raises(ValueError,match='SDK Country/field'):
+        plan_constraints(frontier,'scoped_command',{'actor_country_id':actor+1},context,
+            candidate_service=NativeCandidateService(lambda _:None),
+            research_sources=lambda:(identity,domains,{}, {'member':scoped}))

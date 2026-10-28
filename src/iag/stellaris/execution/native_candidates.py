@@ -10,7 +10,7 @@ import hashlib
 import heapq
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -21,6 +21,7 @@ from iag.core.contracts import FrozenContract
 from .native_relation_graph import (
     GraphIdentity,
     NativeNode,
+    NativeWorldRoot,
     NativeRelationGraph,
     RelationEdge,
 )
@@ -28,6 +29,14 @@ from .native_relation_graph import (
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _world_anchor(anchor):
+    return NativeWorldRoot(anchor.removeprefix('$world.')) if anchor.startswith('$world.') else None
+
+
+def _relation_anchor(anchor, actor, values):
+    return actor if anchor == '$actor' else (_world_anchor(anchor) or values[anchor])
 
 
 def relation_unknown_fallback(domains, *, templated_exhausted, assess, candidate_limit,
@@ -97,11 +106,121 @@ class RecipeHop(FrozenContract):
         return self
 
 
-class RecipeConstraint(FrozenContract):
+class RecipePath(FrozenContract):
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
     anchor: str
     hops: tuple[RecipeHop, ...] = Field(min_length=1, max_length=16)
+
+
+class RecipeConstraint(RecipePath):
+    """One required relation, with explicitly disjunctive witnessed paths."""
     evidence: tuple[RecipeEvidence, ...] = Field(min_length=1)
+    alternatives: tuple[RecipePath, ...] = ()
+    inference_support: Literal['low_support', 'supported'] | None = None
+    comparison: Literal['member', 'not_equal'] = 'member'
+
+    def paths(self):
+        return (RecipePath(anchor=self.anchor, hops=self.hops), *self.alternatives)
+
+    @property
+    def observed_support(self):
+        return len({r for e in self.evidence if e.source == 'positive_examples' for r in e.references})
+
+    @property
+    def support_annotation(self):
+        label = ('not_inferred' if any(e.source != 'positive_examples' for e in self.evidence)
+                 else 'low_support' if self.observed_support < 3 else 'supported')
+        return self.observed_support, label
+
+    @model_validator(mode='after')
+    def coherent_alternatives(self):
+        if len(set(self.paths())) != len(self.paths()):
+            raise ValueError('Duplicate alternative relation path')
+        if self.comparison == 'not_equal' and (
+                self.alternatives or self.inference_support is not None
+                or not any(e.source in {'isvalid_static', 'producer_attestation'} for e in self.evidence)):
+            raise ValueError('Reference inequality needs a single statically evidenced path')
+        if self.inference_support is not None:
+            if not self.observed_support or self.inference_support != (
+                    'low_support' if self.observed_support < 3 else 'supported'):
+                raise ValueError('Inference support label differs from unique positive evidence')
+        return self
+
+    @model_serializer(mode='wrap')
+    def preserve_existing_constraint_identity(self, handler):
+        body = handler(self)
+        if not self.alternatives:
+            body.pop('alternatives', None)
+        if self.inference_support is None:
+            body.pop('inference_support', None)
+        if self.comparison == 'member':
+            body.pop('comparison', None)
+        return body
+
+
+class RecipePredicate(FrozenContract):
+    """A qualified native const predicate, evaluated in the object's D2 frame."""
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    accessor: str = Field(pattern=r'^[a-z][a-z0-9_]*$')
+    function_rva: int = Field(gt=0)
+    expected: bool
+    evidence: tuple[RecipeEvidence, ...] = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def qualified_source(self):
+        if not any(e.source in {'isvalid_static','producer_attestation'} for e in self.evidence):
+            raise ValueError('Native parameter predicate needs recovered rule evidence')
+        return self
+
+
+class RecipeSelector(FrozenContract):
+    """A dependent native Producer selection; no invented token or owner edge."""
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    anchor: str
+    receiver_type: str = Field(pattern=r'^C[A-Za-z0-9_]+$')
+    accessor: str = Field(pattern=r'^[a-z][a-z0-9_]*$', max_length=96)
+    function_rva: int = Field(gt=0)
+    evidence: tuple[RecipeEvidence, ...] = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def qualified_source(self):
+        if not any(e.source == 'producer_attestation' for e in self.evidence):
+            raise ValueError('Native parameter selector needs its actual Producer evidence')
+        return self
+
+
+class RecipeRecordQuery(FrozenContract):
+    """A typed all-country traversal filtered within each intact native record."""
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    hops: tuple[RecipeHop, ...] = Field(min_length=1, max_length=16)
+    record_path: tuple[int, ...] = Field(min_length=1, max_length=64)
+    actor_path: tuple[int, ...] = Field(min_length=1, max_length=64)
+    tag_path: tuple[int, ...] = Field(min_length=1, max_length=64)
+    tag_value: int = Field(gt=4, le=65535)
+    evidence: tuple[RecipeEvidence, ...] = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def recovered_record(self):
+        kind = 'CCountry'
+        for hop in self.hops:
+            if hop.owner_class != kind:
+                raise ValueError('Disconnected record query domain')
+            kind = hop.element_class
+        if (kind == 'CCountry' or any(type(token) is not int or not 4 < token <= 65535
+                for path in (self.record_path, self.actor_path, self.tag_path) for token in path)
+                or any(path[:len(self.record_path)] != self.record_path or len(path) <= len(self.record_path)
+                       for path in (self.actor_path, self.tag_path))
+                or self.actor_path == self.tag_path
+                or not any(e.source in {'isvalid_static', 'producer_attestation', 'oracle_table'} for e in self.evidence)):
+            raise ValueError('Record query needs recovered, distinct attributes in one persistent record')
+        return self
+
+    def projection_paths(self):
+        result = {}
+        for hop in self.hops:
+            result.setdefault(hop.owner_class, set()).add(hop.token_path)
+        result.setdefault(self.hops[-1].element_class, set()).add(self.actor_path)
+        return result
 
 
 class RecipeField(FrozenContract):
@@ -111,11 +230,25 @@ class RecipeField(FrozenContract):
     storage_kind: Literal['ref', 'reference_array', 'bool', 'u32', 'i32', 'i64',
                           'game_date32', 'string', 'native_text_value', 'definition_pointer']
     role: Literal['actor', 'owned', 'controlled', 'member_of', 'located_at', 'listed_in',
-                  'external_target', 'unconstrained']
-    source: Literal['actor', 'relation', 'native_enumerator', 'sdk_value', 'caller']
+                  'external_target', 'unconstrained', 'selected_by']
+    source: Literal['actor', 'relation', 'role', 'native_enumerator', 'sdk_value', 'caller', 'native_selector']
     constraints: tuple[RecipeConstraint, ...] = ()
     evidence: tuple[RecipeEvidence, ...] = ()
     array_policy: Literal['none', 'singleton', 'enumerated'] = 'none'
+    predicates: tuple[RecipePredicate, ...] = ()
+    record_query: RecipeRecordQuery | None = None
+    selector: RecipeSelector | None = None
+
+    @model_serializer(mode='wrap')
+    def preserve_existing_field_identity(self, handler):
+        body = handler(self)
+        if not self.predicates:
+            body.pop('predicates',None)
+        if self.record_query is None:
+            body.pop('record_query', None)
+        if self.selector is None:
+            body.pop('selector', None)
+        return body
 
 
 class CommandRecipe(FrozenContract):
@@ -128,21 +261,41 @@ class CommandRecipe(FrozenContract):
     version: int = Field(gt=0)
     fields: tuple[RecipeField, ...]
     unresolved: tuple[str, ...] = ()
-    mutually_unconstrained: tuple[tuple[str, str], ...] = ()
+    mutually_unconstrained: tuple[tuple[str, str, RecipeEvidence], ...] = ()
     native_tuple_source: str | None = None
+    construction_evidence: dict[str, Any] | None = None
 
     @model_serializer(mode='wrap')
     def preserve_existing_recipe_identity(self, handler):
         body = handler(self)
         if self.native_tuple_source is None:
             body.pop('native_tuple_source', None)
+        if self.construction_evidence is None:
+            body.pop('construction_evidence', None)
         return body
 
     @model_validator(mode='after')
     def coherent_fields(self):
         fields = {f.name: f for f in self.fields}
-        if len(fields) != len(self.fields) or '$actor' in fields:
+        if len(fields) != len(self.fields) or any(name.startswith('$') for name in fields):
             raise ValueError('Duplicate or reserved recipe field')
+        if self.construction_evidence is not None:
+            transport = self.constructor_transport()
+            # An unresolved recipe may retain a qualified construction strategy
+            # without pretending to know its parameter relationships.
+            if not fields and self.unresolved:
+                if self.mutually_unconstrained or self.native_tuple_source is not None:
+                    raise ValueError('Unresolved constructor recipe cannot attest parameter relationships')
+                return self
+            expected = {p.field:(p.storage_kind,p.native_type or None) for p in transport.parameters}
+            if {f.name:(f.storage_kind,f.native_type) for f in self.fields} != expected:
+                raise ValueError('Recipe parameters differ from the qualified constructor')
+            actor_name = transport.actor_field.split('.',1)[-1]
+            actor = fields[actor_name]
+            if (transport.actor_field.startswith('fleet_controller.') and
+                    (actor.source,actor.role,actor.native_type) != ('role','controlled','CFleet')
+                    or not transport.actor_field.startswith('fleet_controller.') and actor.source != 'actor'):
+                raise ValueError('Recipe actor differs from the qualified constructor authority')
         if self.native_tuple_source is not None:
             if (not self.native_tuple_source or self.mutually_unconstrained or self.unresolved
                     or not fields or any(f.source not in {'actor', 'native_enumerator'} for f in self.fields)
@@ -150,64 +303,113 @@ class CommandRecipe(FrozenContract):
                            for f in self.fields if f.source == 'native_enumerator')):
                 raise ValueError('Correlated native tuple requires one attested whole-tuple enumerator')
         for f in self.fields:
+            if f.source == 'native_selector':
+                selected = f.selector
+                anchor = fields.get(selected.anchor) if selected is not None else None
+                receiver = 'CCountry' if selected is not None and selected.anchor == '$actor' else (
+                    anchor.native_type if anchor is not None and anchor.storage_kind == 'ref' else None)
+                if (selected is None or receiver != selected.receiver_type or f.role != 'selected_by'
+                        or f.storage_kind != 'ref' or f.native_type is None or f.constraints or f.record_query
+                        or selected.anchor == f.name):
+                    raise ValueError('Native selector needs one typed, dependent reference source')
+            elif f.selector is not None or f.role == 'selected_by':
+                raise ValueError('Selector metadata cannot alter another parameter source')
+            if f.record_query is not None and (f.source != 'native_enumerator'
+                    or f.role != 'external_target' or f.storage_kind != 'ref'
+                    or f.native_type != f.record_query.hops[-1].element_class
+                    or self.native_tuple_source is not None):
+                raise ValueError('Native record query requires a typed external-target enumerator')
+            if f.predicates and (f.storage_kind not in {'ref','reference_array'}
+                    or len({p.accessor for p in f.predicates})!=len(f.predicates)):
+                raise ValueError('Object predicates need distinct typed reference accessors')
             if f.source == 'actor':
                 if f.role != 'actor' or f.native_type != 'CCountry' or f.storage_kind != 'ref':
                     raise ValueError('Invalid actor recipe field')
             elif f.source == 'relation':
-                if not f.constraints or f.storage_kind not in ('ref', 'reference_array'):
+                if not any(c.comparison == 'member' for c in f.constraints) or f.storage_kind not in ('ref', 'reference_array'):
                     raise ValueError('Relation field needs a typed path')
                 if f.storage_kind == 'reference_array' and f.array_policy != 'singleton':
                     raise ValueError('Multi-member arrays require a recovered native enumerator')
-            elif not f.evidence:
+            elif f.source == 'role':
+                if (f.native_type not in {'CFleet','CShip'} or f.role not in {'owned','controlled'}
+                        or f.storage_kind not in {'ref','reference_array'} or not f.evidence
+                        or f.storage_kind=='reference_array' and f.array_policy!='singleton'):
+                    raise ValueError('Role domain needs a qualified typed source and evidence')
+            elif f.source != 'native_selector' and not f.evidence:
                 raise ValueError('Value domain needs recovered source evidence')
-            if f.source != 'relation' and f.constraints:
+            if f.source not in {'relation','role'} and f.constraints:
                 raise ValueError('Nonrelation source cannot ignore relation constraints')
             if f.storage_kind == 'reference_array' and f.array_policy == 'none':
                 raise ValueError('Reference array needs an explicit recovered generation policy')
             if f.storage_kind != 'reference_array' and f.array_policy != 'none':
                 raise ValueError('Array policy on scalar field')
             for constraint in f.constraints:
-                anchor = constraint.anchor
-                if anchor != '$actor' and anchor not in fields:
-                    raise ValueError('Missing relation anchor field')
-                kind = 'CCountry' if anchor == '$actor' else fields[anchor].native_type
-                for hop in constraint.hops:
-                    if hop.owner_class != kind:
-                        raise ValueError('Disconnected relation recipe path')
-                    kind = hop.element_class
-                if kind != f.native_type:
-                    raise ValueError('Relation recipe target type differs')
+                for path in constraint.paths():
+                    anchor = path.anchor
+                    root = _world_anchor(anchor)
+                    if root is not None and (f.source != 'relation' or f.role != 'listed_in'
+                            or not any(e.source in {'isvalid_static','producer_attestation'} for e in constraint.evidence)):
+                        raise ValueError('World collection needs an attested listed_in role, never ownership')
+                    if anchor != '$actor' and root is None and anchor not in fields:
+                        raise ValueError('Missing relation anchor field')
+                    kind = 'CCountry' if anchor == '$actor' else root.native_type if root else fields[anchor].native_type
+                    for hop in path.hops:
+                        if hop.owner_class != kind:
+                            raise ValueError('Disconnected relation recipe path')
+                        kind = hop.element_class
+                    if kind != f.native_type:
+                        raise ValueError('Relation recipe target type differs')
         ordered = self.ordered_fields()
-        ancestors = {'$actor':set()}
-        independent = {frozenset(pair) for pair in self.mutually_unconstrained}
-        if any(len(pair) != 2 or not pair <= fields.keys() for pair in independent):
+        ancestors = {anchor:set() for anchor in self.root_anchors()}
+        independent = {frozenset((a, b)) for a, b, _ in self.mutually_unconstrained}
+        if (len(independent) != len(self.mutually_unconstrained)
+                or any(len(pair) != 2 or not pair <= fields.keys() for pair in independent)
+                or any(e.source not in {'isvalid_static', 'producer_attestation'}
+                       for _, _, e in self.mutually_unconstrained)):
             raise ValueError('Invalid mutually unconstrained field declaration')
         references = []
         for f in ordered:
-            anchors = {c.anchor for c in f.constraints}
-            ancestors[f.name] = anchors | set().union(*(ancestors[name] for name in anchors))
+            # A disjunction establishes only dependencies shared by every path;
+            # an actor-only alternative must not imply a field-to-field join.
+            ancestors[f.name] = set().union(*(set.intersection(*(
+                {path.anchor} | ancestors[path.anchor] for path in c.paths())) for c in f.constraints))
+            if f.selector is not None:
+                ancestors[f.name].update({f.selector.anchor} | ancestors[f.selector.anchor])
             if f.storage_kind not in ('ref', 'reference_array') or f.role == 'actor':
                 continue
             for previous in references:
                 if (previous.name not in ancestors[f.name]
                         and frozenset((previous.name, f.name)) not in independent
-                        and self.native_tuple_source is None
-                        and not (previous.role == f.role == 'unconstrained')):
+                        and self.native_tuple_source is None):
                     raise ValueError('Unrelated object fields need a relation or explicit independence')
             references.append(f)
         return self
 
+    def constructor_transport(self):
+        if self.construction_evidence is None:
+            return None
+        from .native_capabilities import qualify_constructor_evidence
+        return qualify_constructor_evidence(self.construction_evidence,build_id=self.build,
+            sdk_fingerprint=self.sdk,command=self.command,
+            class_name=self.construction_evidence['profile']['class'])
+
     def ordered_fields(self):
         remaining, ordered = list(self.fields), []
-        ready = {'$actor'}
+        ready = self.root_anchors()
         while remaining:
-            selected = next((f for f in remaining if all(c.anchor in ready for c in f.constraints)), None)
+            selected = next((f for f in remaining if all(path.anchor in ready
+                for c in f.constraints for path in c.paths()) and
+                (f.selector is None or f.selector.anchor in ready)), None)
             if selected is None:
                 raise ValueError('Cyclic relation recipe')
             ordered.append(selected)
             ready.add(selected.name)
             remaining.remove(selected)
         return tuple(ordered)
+
+    def root_anchors(self):
+        return {'$actor', *(path.anchor for f in self.fields for c in f.constraints
+                           for path in c.paths() if _world_anchor(path.anchor) is not None)}
 
     @property
     def contract_id(self):
@@ -280,6 +482,77 @@ class NativeTupleDomain:
                                                       self.source, self.evidence_sha256).sha256])
 
 
+def record_query_domain(query: RecipeRecordQuery, graph: NativeRelationGraph):
+    """Evaluate joins inside one record, retaining the complete foreign domain.
+
+    A missing country or malformed attribute is a query gap, not proof that no
+    external target exists. Country references never become capability IDs.
+    """
+    from .native_relation_graph import _matching_members
+    gaps = set(graph.country_domain_gaps)
+    if graph.country_domain is None or len(graph.country_domain_sha256) != 64:
+        gaps.add('country_domain_not_qualified')
+    current = {NativeNode('CCountry', ref) for ref in graph.country_domain or ()}
+    proof = {'query': query.model_dump(mode='json'), 'snapshot': asdict(graph.identity),
+             'actor': graph.actor.reference, 'country_domain_sha256': graph.country_domain_sha256,
+             'collections': [], 'records': [], 'gaps': []}
+    for hop in query.hops:
+        following = set()
+        for node in sorted(current):
+            collection = graph.neighbors(node, hop.token_path)
+            proof['collections'].append(asdict(collection))
+            if (node not in graph.objects or not collection.complete
+                    or collection.element_class != hop.element_class
+                    or any(edge.object_sha256 != graph.objects[node] for edge in collection.edges)):
+                gaps.add('record_domain_collection_incomplete:' + node.native_type + ':' + str(node.reference))
+                continue
+            following.update(edge.target for edge in collection.edges)
+        current = following
+    selected = []
+    for node in sorted(current):
+        collection = graph.neighbors(node, query.actor_path)
+        records = graph.records.get((node, query.record_path))
+        if (node not in graph.objects or not collection.complete or collection.element_class != 'CCountry'
+                or records is None or any(edge.object_sha256 != graph.objects[node] for edge in collection.edges)):
+            gaps.add('record_target_collection_incomplete:' + str(node.reference))
+            continue
+        proof['collections'].append(asdict(collection))
+        matching = []
+        for record in records:
+            proof['records'].append(asdict(record))
+            if record.object_sha256 != graph.objects[node] or record.source != node:
+                gaps.add('record_snapshot_mismatch:' + str(node.reference))
+                continue
+            tags = list(_matching_members(record.members(), query.tag_path, query.record_path))
+            if len(tags) != 1 or tags[0]['value']['kind'] != 'token':
+                gaps.add('record_tag_missing_or_ambiguous:' + str(node.reference))
+                continue
+            if tags[0]['value']['token'] != query.tag_value:
+                continue
+            actors = list(_matching_members(record.members(), query.actor_path, query.record_path))
+            if (len(actors) != 1 or actors[0]['value']['kind'] != 'integer_bits'
+                    or actors[0]['value']['width'] != 32):
+                gaps.add('record_actor_missing_or_ambiguous:' + str(node.reference))
+                continue
+            reference = actors[0]['value']['value_uint']
+            edges = [edge for edge in collection.edges if edge.record_ordinal == record.ordinal]
+            if (len(edges) != 1 or edges[0].target.reference != reference
+                    or edges[0].target not in graph.objects):
+                gaps.add('record_actor_reference_unresolved:' + str(node.reference))
+                continue
+            if reference == graph.actor.reference:
+                matching.append(record.ordinal)
+        if len(matching) > 1:
+            gaps.add('record_target_ambiguous:' + str(node.reference))
+        elif matching:
+            selected.append(node)
+    proof['gaps'] = sorted(gaps)
+    proof['selected'] = [asdict(node) for node in selected]
+    domain = NativeValueDomain(graph.identity, () if gaps else tuple(selected), not gaps,
+                              'native_record_query', _digest(proof))
+    return domain, proof
+
+
 @dataclass(frozen=True)
 class CandidateSnapshot:
     graph: NativeRelationGraph
@@ -288,13 +561,58 @@ class CandidateSnapshot:
     frozen_frame: tuple | None = None
     capture_revision: tuple | None = None
     evidence_reference: str | None = None
+    reference_domains: Mapping[str, NativeValueDomain] = field(default_factory=dict)
 
     def __post_init__(self):
         object.__setattr__(self, 'domains', MappingProxyType(dict(self.domains)))
-        if any(domain.snapshot != self.graph.identity for domain in self.domains.values()):
+        object.__setattr__(self, 'reference_domains', MappingProxyType(dict(self.reference_domains)))
+        if any(domain.snapshot != self.graph.identity for domain in (*self.domains.values(),*self.reference_domains.values())):
             raise ValueError('Native enumerator domain crossed the graph snapshot')
+        if any(not kind or any(not isinstance(node,NativeNode) or node.native_type!=kind
+                              for node in domain.values) for kind,domain in self.reference_domains.items()):
+            raise ValueError('Native reference domain contains a different typed object')
         if self.native_tuples is not None and self.native_tuples.snapshot != self.graph.identity:
             raise ValueError('Native tuple domain crossed the graph snapshot')
+
+
+def recipe_parameter_metadata(sdk, recipe):
+    """Describe parameters, never pretend a constructor argument is a byte offset."""
+    from .native_sdk import recovered_command_metadata
+    command = recovered_command_metadata(sdk,recipe.command)
+    transport = recipe.constructor_transport()
+    if transport is None:
+        return command
+    if command['class']!=transport.class_name or sdk['build_id']!=recipe.build:
+        raise ValueError('Constructor recipe differs from the current SDK class/build')
+    fields = []
+    for parameter,mapping in zip(transport.parameters,recipe.construction_evidence['parameter_map']['fields'],strict=True):
+        current = dict(name=parameter.field,kind=parameter.storage_kind,
+            ref=parameter.native_type or None,writer_paths=mapping['writer_paths'])
+        # Only exact non-composite Writer-field identity can transport scalar
+        # restrictions. Nested/owning parameters do not inherit guessed offsets.
+        exact = [f for f in command.get('population_fields',command['fields'])
+            if mapping['writer_paths']==[[65,f.get('token')]] and f['kind']==parameter.storage_kind
+            and (f.get('ref') or '')==(parameter.native_type if parameter.storage_kind=='ref' else '')]
+        if len(exact)==1:
+            current.update({key:exact[0][key] for key in ('scalar_candidates','callsite_parameter_evidence')
+                            if key in exact[0]})
+            current['sdk_field'] = exact[0]['name']
+        fields.append(current)
+    return dict(command,fields=fields,population_fields=fields,
+                construction_source='native_typed_constructor')
+
+
+def recipe_parameter_controls(recipe, metadata, controls):
+    """Retain every recovered bypass restriction or reject an unmapped control."""
+    if recipe.construction_evidence is None:
+        return controls
+    result = {}
+    for name,control in controls.items():
+        fields = [f for f in metadata['fields'] if f.get('sdk_field')==name]
+        if len(fields)!=1 or fields[0]['kind']!=control['kind']:
+            raise ValueError('Constructor parameter has an unresolved native validation control')
+        result[fields[0]['name']] = control
+    return result
 
 
 def sdk_value_domains(recipe: CommandRecipe, command, snapshot: GraphIdentity, *, controls=None):
@@ -311,6 +629,7 @@ def sdk_value_domains(recipe: CommandRecipe, command, snapshot: GraphIdentity, *
 
 def sdk_scalar_domains(fields, command, snapshot: GraphIdentity, *, controls=None):
     """The same recovered scalar domains for witnessed and proofless research tuples."""
+    from .native_sdk import direct_producer_literals
     metadata = {f['name']:f for f in command.get('population_fields',command['fields'])}
     controls = controls or {}
     if set(controls)-metadata.keys():
@@ -332,9 +651,9 @@ def sdk_scalar_domains(fields, command, snapshot: GraphIdentity, *, controls=Non
             values, complete, label = (snapshot.date,), True, 'current_native_game_date'
         elif f.storage_kind in {'u32','i32','i64'}:
             values = []
-            for evidence in source.get('callsite_parameter_evidence', ()):
-                literal = evidence.get('literal')
-                if isinstance(literal, dict) and _typed_value(f,literal.get('value')):
+            for evidence in direct_producer_literals(source):
+                literal = evidence['literal']
+                if _typed_value(f,literal['value']):
                     if literal['value'] not in values:
                         values.append(literal['value'])
             for evidence in source.get('scalar_candidates', ()):
@@ -367,6 +686,25 @@ class FieldWitness:
     source: str = ''
     domain_sha256: str = ''
     tuple_sha256: str = ''
+    constraint_support: tuple[tuple[int, str], ...] = ()
+
+
+def _parameter_selection(field, graph, values):
+    selector = field.selector
+    anchor = _relation_anchor(selector.anchor, graph.actor, values)
+    if not isinstance(anchor, NativeNode) or anchor.native_type != selector.receiver_type:
+        return None
+    results = [s for s in graph.parameter_selectors.get(anchor, ()) if s.accessor == selector.accessor]
+    if len(results) != 1 or graph.source_hash(anchor) is None:
+        return None
+    result = results[0]
+    if (result.research_only or result.function_rva != selector.function_rva
+            or result.value_type != field.native_type + '_ref'):
+        return None
+    witness = FieldWitness(source='native_parameter_selector', domain_sha256=_digest([
+        asdict(graph.identity), anchor.native_type, anchor.reference, graph.source_hash(anchor),
+        result.accessor, result.function_rva, result.value_type, result.value]))
+    return (None if result.value == 0xffffffff else NativeNode(field.native_type, result.value)), witness
 
 
 @dataclass(frozen=True)
@@ -414,12 +752,21 @@ def candidate_domain_fingerprint(recipe, actor, snapshot, *, caller_values=None)
     actor = NativeNode('CCountry', actor) if type(actor) is int else actor
     if actor != graph.actor or recipe.unresolved:
         return None
+    roles = []
+    for f in recipe.fields:
+        if f.source=='role':
+            domain = graph.role_domain(f.native_type,f.role)
+            if not domain.complete:
+                return None
+            roles.append((f.name,domain.role,domain.references))
     paths = {}
     for f in recipe.fields:
         for constraint in f.constraints:
-            for hop in constraint.hops:
-                paths.setdefault(hop.owner_class, set()).add(hop.token_path)
-    pending, seen, collections = [actor], set(), []
+            for path in constraint.paths():
+                for hop in path.hops:
+                    paths.setdefault(hop.owner_class, set()).add(hop.token_path)
+    pending = [actor, *(_world_anchor(anchor) for anchor in recipe.root_anchors() if anchor != '$actor')]
+    seen, collections = set(), []
     while pending:
         node = pending.pop()
         if node in seen:
@@ -439,18 +786,68 @@ def candidate_domain_fingerprint(recipe, actor, snapshot, *, caller_values=None)
     if recipe.native_tuple_source and (tuples is None or not tuples.complete
                                        or tuples.source != recipe.native_tuple_source):
         return None
+    selectors = []
+    for f in recipe.fields:
+        if f.selector is None:
+            continue
+        anchor = next((a for a in recipe.fields if a.name == f.selector.anchor), None)
+        if f.selector.anchor == '$actor' or anchor is not None and anchor.source == 'actor':
+            receivers = (actor,)
+        elif anchor is not None and anchor.source == 'role':
+            domain = graph.role_domain(anchor.native_type,anchor.role)
+            if not domain.complete:
+                return None
+            receivers = tuple(NativeNode(anchor.native_type,ref) for ref in domain.references)
+        else:
+            receivers = graph.objects
+        for node in sorted(receivers):
+            if node.native_type != f.selector.receiver_type:
+                continue
+            selected = _parameter_selection(f, graph, {f.selector.anchor: node})
+            if selected is None:
+                return None
+            value, _ = selected
+            selectors.append((f.name,node.native_type,node.reference,
+                              value.reference if value is not None else None))
     identity = graph.identity
-    return _digest([identity.world, identity.instance, identity.build, identity.sdk,
+    content = [identity.world, identity.instance, identity.build, identity.sdk,
         identity.schema_sha256, actor.reference, recipe.sha256, caller_values or {},
-        sorted(collections), {name:domain.sha256 for name,domain in snapshot.domains.items()},
-        tuples.sha256 if tuples is not None else None])
+        sorted(collections), roles, {name:domain.sha256 for name,domain in snapshot.domains.items()},
+        tuples.sha256 if tuples is not None else None,
+        _predicate_domain_identity(recipe,graph)]
+    return _digest(content + [selectors] if any(f.selector is not None for f in recipe.fields) else content)
+
+
+def _predicate_domain_identity(recipe, graph):
+    wanted = {(f.native_type,p.accessor) for f in recipe.fields for p in f.predicates}
+    return [(node.native_type,node.reference,value.accessor,value.function_rva,value.value_type,value.value)
+        for node,values in sorted(graph.qualified_accessors.items()) for value in values
+        if (node.native_type,value.accessor) in wanted]
+
+
+def _predicates_match(field, value, graph):
+    """None means missing/mismatched evidence, never a negative gameplay fact."""
+    if not field.predicates:
+        return True
+    nodes = value if isinstance(value,tuple) else (value,)
+    matched = True
+    for node in nodes:
+        accessors = {v.accessor:v for v in graph.qualified_accessors.get(node,())}
+        for predicate in field.predicates:
+            observed = accessors.get(predicate.accessor)
+            if (observed is None or observed.function_rva!=predicate.function_rva
+                    or observed.value_type!='bool' or observed.value not in (0,1)):
+                return None
+            matched &= bool(observed.value)==predicate.expected
+    return matched
 
 
 def _query_digest(recipe, snapshot, caller, preferred_nodes=()):
     return _digest([recipe.sha256, caller,
                     {name:domain.sha256 for name,domain in snapshot.domains.items()},
                     snapshot.native_tuples.sha256 if snapshot.native_tuples is not None else None,
-                    [(node.native_type,node.reference) for node in sorted(set(preferred_nodes))]])
+                    [(node.native_type,node.reference) for node in sorted(set(preferred_nodes))],
+                    _predicate_domain_identity(recipe,snapshot.graph)])
 
 
 def candidate_search_position(recipe, actor, snapshot, state, *, caller_values=None):
@@ -458,7 +855,8 @@ def candidate_search_position(recipe, actor, snapshot, state, *, caller_values=N
     digest = candidate_domain_fingerprint(recipe,actor,snapshot,caller_values=caller_values)
     identity = snapshot.graph.identity
     scope = (identity.world,identity.instance,identity.build,identity.sdk,identity.schema_sha256,actor,recipe.sha256)
-    paths = {(hop.owner_class,hop.token_path) for f in recipe.fields for c in f.constraints for hop in c.hops}
+    paths = {(hop.owner_class,hop.token_path) for f in recipe.fields for c in f.constraints
+             for path in c.paths() for hop in path.hops}
     members = {(edge.target.native_type,edge.target.reference)
                for (node,path),collection in snapshot.graph.members.items()
                if (node.native_type,path) in paths and collection.complete for edge in collection.edges}
@@ -502,6 +900,14 @@ class NativeCandidateService:
             raise ValueError('Research requires complete, distinct SDK fields')
         caller = dict(caller_values or {})
         caller_fields = {f['name']:f for f in metadata if caller_text_evidence(f,command)}
+        if recipe is not None and recipe.construction_evidence is not None:
+            transport = recipe.constructor_transport()
+            expected = {p.field:(p.storage_kind,p.native_type or None) for p in transport.parameters}
+            if {f['name']:(f['kind'],f.get('ref')) for f in metadata} != expected:
+                raise ValueError('Research fields differ from qualified constructor parameters')
+            # This supplies an explicitly requested research input, not a
+            # gameplay value domain such as existing flag names or variables.
+            caller_fields.update({f['name']:f for f in metadata if f['kind']=='string'})
         if set(caller)-caller_fields.keys():
             raise ValueError('Caller value lacks recovered native text provenance')
         scalar_fields = tuple(RecipeField(name=f['name'],storage_kind=f['kind'],role='unconstrained',
@@ -567,7 +973,8 @@ class NativeCandidateService:
                     raise ValueError('Caller text exceeds the recovered native codec')
                 values = (value,)
                 sources[name] = {'source':'explicit_caller_value','complete':True,
-                    'source_sha256':_digest([caller_text_evidence(f,command),value])}
+                    'source_sha256':_digest([caller_text_evidence(f,command),value,
+                        recipe.construction_evidence if recipe is not None else None])}
             else:
                 gaps.append('field_source_unrecovered:'+name+':'+kind)
                 continue
@@ -674,7 +1081,8 @@ class NativeCandidateService:
         # Prioritize ancestors too: a new district under an existing colony
         # must not wait behind every unchanged colony's parameter combinations.
         incoming = {}
-        allowed_paths = {(hop.owner_class,hop.token_path) for f in recipe.fields for c in f.constraints for hop in c.hops}
+        allowed_paths = {(hop.owner_class,hop.token_path) for f in recipe.fields for c in f.constraints
+                         for path in c.paths() for hop in path.hops}
         for (node,path),collection in graph.members.items():
             if collection.complete and (node.native_type,path) in allowed_paths:
                 for edge in collection.edges:
@@ -692,19 +1100,20 @@ class NativeCandidateService:
         ordered, gaps = recipe.ordered_fields(), set()
         visited = 0
 
-        def relation_values(constraint, values):
+        def relation_values(pattern, values, *, single=False):
             nonlocal visited
-            anchor = actor if constraint.anchor == '$actor' else values[constraint.anchor]
-            if not isinstance(anchor, NativeNode):
-                gaps.add('relation_anchor_not_single_reference:' + constraint.anchor)
+            anchor = _relation_anchor(pattern.anchor,actor,values)
+            if not isinstance(anchor, (NativeNode,NativeWorldRoot)):
+                gaps.add('relation_anchor_not_single_reference:' + pattern.anchor)
                 return {}
             current = {anchor: ()}
-            for hop in constraint.hops:
+            for hop in pattern.hops:
                 following = {}
                 for node, path in current.items():
                     collection = graph.neighbors(node, hop.token_path)
                     visited += 1
-                    if (not collection.complete or collection.element_class != hop.element_class):
+                    if (not collection.complete or collection.element_class != hop.element_class
+                            or single and (collection.cardinality != 'single' or len(collection.edges) != 1)):
                         gaps.add('domain_incomplete:' + node.native_type + ':' + str(node.reference)
                                  + ':' + '.'.join(map(str, hop.token_path)))
                         continue
@@ -716,11 +1125,47 @@ class NativeCandidateService:
         def options(f, values):
             if f.source == 'actor':
                 return [(actor, FieldWitness(source='actor'))]
-            if f.source == 'relation':
-                paths = [relation_values(c, values) for c in f.constraints]
-                common = set(paths[0]).intersection(*paths[1:])
+            if f.source == 'native_selector':
+                selected = _parameter_selection(f, graph, values)
+                if selected is None:
+                    gaps.add('domain_incomplete:native_selector:' + f.name)
+                    return []
+                value, witness = selected
+                return [] if value is None else [(value, witness)]
+            if f.source in {'relation','role'}:
+                paths = []
+                for constraint in f.constraints:
+                    alternatives = {}
+                    for pattern in constraint.paths():
+                        for node, path in relation_values(pattern, values,
+                                single=constraint.comparison == 'not_equal').items():
+                            alternatives.setdefault(node, path)
+                    if constraint.comparison == 'not_equal' and len(alternatives) != 1:
+                        return []
+                    paths.append(alternatives)
+                positive = [p for c, p in zip(f.constraints, paths) if c.comparison == 'member']
+                excluded = {node for c, p in zip(f.constraints, paths) if c.comparison == 'not_equal' for node in p}
+
+                def witnessed_paths(node):
+                    return tuple(p[node] if c.comparison == 'member' else next(iter(p.values()))
+                                 for c, p in zip(f.constraints, paths))
+
+                if f.source=='role':
+                    domain = graph.role_domain(f.native_type,f.role)
+                    if not domain.complete or any(not member.qualified for member in domain.members):
+                        gaps.add('domain_incomplete:role:' + f.name + ':' + ';'.join(domain.gaps))
+                        return []
+                    members = {member.node:member for member in domain.members}
+                    common = set(members).intersection(*(set(path) for path in positive)) - excluded
+                    return [((node,) if f.storage_kind=='reference_array' else node,
+                        FieldWitness(paths=witnessed_paths(node),source='native_role_domain',
+                            domain_sha256=domain.evidence_sha256,
+                            constraint_support=tuple(c.support_annotation for c in f.constraints)))
+                        for node in sorted(common,key=lambda node:(node not in preferred,node))]
+                common = set(positive[0]).intersection(*positive[1:]) - excluded
                 return [((node,) if f.storage_kind == 'reference_array' else node,
-                         FieldWitness(paths=tuple(p[node] for p in paths), source='native_relation_graph'))
+                         FieldWitness(paths=witnessed_paths(node), source='native_relation_graph',
+                             constraint_support=tuple(c.support_annotation for c in f.constraints)))
                         for node in sorted(common,key=lambda node:(node not in preferred,node))]
             if f.source == 'caller':
                 if f.name not in caller:
@@ -729,19 +1174,28 @@ class NativeCandidateService:
                 return [(caller[f.name], FieldWitness(source='explicit_caller_value',
                          domain_sha256=_digest(caller[f.name])))]
             domain = snapshot.domains.get(f.name)
+            if f.record_query is not None:
+                expected, proof = record_query_domain(f.record_query, graph)
+                if domain != expected:
+                    gaps.add('record_domain_evidence_mismatch:' + f.name)
+                    return []
+                gaps.update(proof['gaps'])
             if domain is None:
                 gaps.add('domain_missing:' + f.name)
                 return []
             if not domain.complete:
                 gaps.add('domain_incomplete:' + f.name)
-            return [(value, FieldWitness(source=domain.source, domain_sha256=domain.sha256))
-                    for value in domain.values]
+            # The immutable domain has one proof, not one full-domain hash per
+            # object. Large native databases otherwise make this quadratic.
+            witness = FieldWitness(source=domain.source, domain_sha256=domain.sha256)
+            return [(value, witness) for value in domain.values]
 
         def generate(index, values, witnesses):
             if index == len(ordered):
                 yield NativeCandidate(command, actor, graph.identity, recipe.template_id, recipe.version,
                     recipe.sha256, values, witnesses,
-                    {f.name:tuple(e for c in f.constraints for e in c.evidence) + f.evidence for f in ordered})
+                    {f.name:tuple(e for c in f.constraints for e in c.evidence) + f.evidence
+                        + (f.selector.evidence if f.selector is not None else ()) for f in ordered})
                 return
             f = ordered[index]
             for value, witness in options(f, values):
@@ -749,6 +1203,11 @@ class NativeCandidateService:
                     continue
                 if not _typed_value(f, value):
                     gaps.add('value_type_mismatch:' + f.name)
+                    continue
+                allowed = _predicates_match(f,value,graph)
+                if allowed is None:
+                    gaps.add('domain_incomplete:native_predicate:' + f.name)
+                if allowed is not True:
                     continue
                 yield from generate(index+1, values | {f.name:value}, witnesses | {f.name:witness})
 
@@ -767,6 +1226,11 @@ class NativeCandidateService:
                 if (any(not _typed_value(f, values[f.name]) for f in ordered)
                         or any(values[f.name] != actor for f in ordered if f.source == 'actor')):
                     gaps.add('native_tuple_type_or_actor_mismatch')
+                    continue
+                predicates = [_predicates_match(f,values[f.name],graph) for f in ordered]
+                if any(value is None for value in predicates):
+                    gaps.add('domain_incomplete:native_tuple_predicate')
+                if any(value is not True for value in predicates):
                     continue
                 witness = FieldWitness(source=domain.source, domain_sha256=domain.sha256,
                                        tuple_sha256=domain.row_sha256(row))
@@ -828,6 +1292,7 @@ def verify_candidate_witness(candidate: NativeCandidate, recipe: CommandRecipe, 
         if row not in domain.rows:
             return False
         return (all(_typed_value(f, candidate.values[f.name])
+                    and _predicates_match(f,candidate.values[f.name],graph) is True
                     and (f.source != 'actor' or candidate.values[f.name] == graph.actor)
                     for f in recipe.fields)
                 and all(w == FieldWitness(source=domain.source, domain_sha256=domain.sha256,
@@ -835,36 +1300,226 @@ def verify_candidate_witness(candidate: NativeCandidate, recipe: CommandRecipe, 
                         for w in candidate.witnesses.values()))
     for f in recipe.fields:
         value, witness = candidate.values[f.name], candidate.witnesses[f.name]
-        if not _typed_value(f, value):
+        if not _typed_value(f, value) or _predicates_match(f,value,graph) is not True:
             return False
         if f.source == 'actor':
             if value != graph.actor or witness.source != 'actor':
                 return False
-        elif f.source == 'relation':
-            if len(witness.paths) != len(f.constraints) or witness.source != 'native_relation_graph':
+        elif f.source == 'native_selector':
+            selected = _parameter_selection(f, graph, candidate.values)
+            if selected is None or selected != (value, witness):
                 return False
-            for constraint, path in zip(f.constraints, witness.paths):
-                node = graph.actor if constraint.anchor == '$actor' else candidate.values[constraint.anchor]
-                if len(path) != len(constraint.hops):
+        elif f.source in {'relation','role'}:
+            if (len(witness.paths) != len(f.constraints) or witness.source != (
+                    'native_role_domain' if f.source=='role' else 'native_relation_graph')
+                    or witness.constraint_support != tuple(c.support_annotation for c in f.constraints)):
+                return False
+            if f.source=='role':
+                domain = graph.role_domain(f.native_type,f.role)
+                nodes = value if isinstance(value,tuple) else (value,)
+                if (not domain.complete or domain.actor!=candidate.actor
+                        or witness.domain_sha256!=domain.evidence_sha256
+                        or any(not any(m.node==node and m.qualified for m in domain.members) for node in nodes)):
                     return False
-                for hop, edge in zip(constraint.hops, path):
+            for constraint, path in zip(f.constraints, witness.paths):
+                patterns = [pattern for pattern in constraint.paths() if len(path) == len(pattern.hops)
+                    and all(edge.source.native_type == hop.owner_class and edge.token_path == hop.token_path
+                            and edge.target.native_type == hop.element_class
+                            for hop, edge in zip(pattern.hops, path))
+                    and path[0].source == _relation_anchor(pattern.anchor,graph.actor,candidate.values)]
+                if not patterns:
+                    return False
+                pattern = patterns[0]
+                node = _relation_anchor(pattern.anchor,graph.actor,candidate.values)
+                for hop, edge in zip(pattern.hops, path):
                     collection = graph.members.get((node, hop.token_path))
                     if (not collection or not collection.complete or edge not in collection.edges
                             or edge.source != node or edge.target.native_type != hop.element_class
-                            or graph.objects.get(node) != edge.object_sha256):
+                            or constraint.comparison == 'not_equal' and (
+                                collection.cardinality != 'single' or len(collection.edges) != 1)
+                            or graph.source_hash(node) != edge.object_sha256):
                         return False
                     node = edge.target
-                if ((node,) if f.storage_kind == 'reference_array' else node) != value:
+                matches = ((node,) if f.storage_kind == 'reference_array' else node) == value
+                if matches != (constraint.comparison == 'member'):
                     return False
         elif f.source == 'caller':
             if f.name not in caller or value != caller[f.name] or witness.domain_sha256 != _digest(value):
                 return False
         else:
             domain = snapshot.domains.get(f.name)
+            if f.record_query is not None and domain != record_query_domain(f.record_query,graph)[0]:
+                return False
             if (domain is None or value not in domain.values or witness.source != domain.source
                     or witness.domain_sha256 != domain.sha256):
                 return False
     return True
+
+
+def fleet_role_recipe(recipe):
+    """Appendable policy upgrade; retain original relation evidence, never old IDs.
+
+    Country-owned Writer paths are not the Fleet command domain. Non-actor
+    constraints (such as a ship belonging to a supplied fleet) remain binding.
+    """
+    from .native_fleet_roles import BUILD, RULING_SHA
+    if recipe.build!=BUILD or recipe.unresolved or recipe.native_tuple_source:
+        return recipe
+    fields = []
+    actor_anchors = {'$actor',*(f.name for f in recipe.fields if f.source=='actor')}
+    ruling = 'RULING-20261025-fleet-control-domain.md#sha256='+RULING_SHA
+    for f in recipe.fields:
+        if (f.native_type in {'CFleet','CShip'} and f.source=='role'
+                and f.role in {'owned','controlled'}
+                and any(ruling in e.references or e.source in {'isvalid_static','producer_attestation'}
+                        for e in f.evidence)):
+            # Learning from ordinary owned fleets must not narrow a qualified
+            # controller domain back to the actor's Writer membership list.
+            removed = tuple(c for c in f.constraints if c.comparison=='member'
+                and all(p.anchor in actor_anchors for p in c.paths())
+                and all(e.source=='positive_examples' for e in c.evidence))
+            if removed:
+                f = f.model_copy(update=dict(constraints=tuple(c for c in f.constraints if c not in removed),
+                    evidence=tuple(dict.fromkeys((*f.evidence,*(e for c in removed for e in c.evidence))))))
+            fields.append(f)
+            continue
+        if (f.native_type not in {'CFleet','CShip'} or f.source!='relation'
+                or f.role in {'external_target','listed_in','unconstrained'}):
+            fields.append(f)
+            continue
+        kept = tuple(c for c in f.constraints if c.comparison != 'member'
+                     or any(path.anchor!='$actor' for path in c.paths()))
+        # Do not weaken a mixed actor/inter-field disjunction by dropping it.
+        if any(any(p.anchor=='$actor' for p in c.paths()) for c in kept):
+            fields.append(f)
+            continue
+        evidence = (*f.evidence,*(e for c in f.constraints for e in c.evidence),RecipeEvidence(
+            source='oracle_table',references=('RULING-20261025-fleet-control-domain.md#sha256='+RULING_SHA,
+                'fleet-186-foreign-owner-audit-01.json#sha256=a24d7ed75b0d545c599e5f154ac24b59e7c3f099cdab00111f550b6773b43219')))
+        role = 'owned' if f.role=='owned' and any(e.source in {'isvalid_static','producer_attestation'}
+            for e in (*f.evidence,*(e for c in f.constraints for e in c.evidence))) else 'controlled'
+        fields.append(f.model_copy(update=dict(source='role',role=role,constraints=kept,evidence=evidence)))
+    if tuple(fields)==recipe.fields:
+        return recipe
+    return CommandRecipe(**(recipe.model_dump() | {'fields':tuple(fields),'version':recipe.version+1}))
+
+
+def compile_fleet_subject_recipe(command, schema, previous):
+    """Recover a sole Fleet/Ship subject; never infer multi-object independence."""
+    from .native_fleet_roles import BUILD, RULING_SHA
+    if (not previous.unresolved or previous.native_tuple_source or schema.build!=BUILD
+            or (previous.build,previous.sdk)!=(schema.build,schema.sdk)
+            or command['token_name']!=previous.command):
+        return previous
+    metadata=command.get('population_fields',command.get('fields',()))
+    objects=[f for f in metadata if f['kind'] in {'ref','reference_array','definition_pointer'}]
+    if (len(objects)!=1 or objects[0]['kind']!='ref'
+            or objects[0].get('ref') not in {'CFleet','CShip'}):
+        return previous
+    evidence=(RecipeEvidence(source='oracle_table',references=(
+        'RULING-20261025-fleet-control-domain.md#sha256='+RULING_SHA,
+        'fleet-187-ruling-raw-01.tar.gz#sha256=8e31aa5f8c4de082de2e0f647eec3f2d79970810c22068983d2c9a4c848d38cc',
+        'sdk:'+schema.sdk+':'+command['token_name']+':'+_digest(metadata))),)
+    result=compile_reference_recipe(command,schema,actor_field=None,relations={},version=previous.version+1,
+        role_domains={objects[0]['name']:('controlled',evidence)})
+    return previous if result.unresolved else result
+
+
+@dataclass(frozen=True)
+class ActorDerivation:
+    country: int | None
+    field: str | None
+    subjects: tuple[tuple[str, str], ...] = ()
+    reason: str = 'actor_unresolved'
+
+
+def derive_binding_actor(bindings, snapshot, *, recipe=None):
+    """Resolve invocation authority separately from parameter relationship knowledge.
+
+    A recipe selects roles, not saved Country IDs. Without a recipe, only
+    complete, qualified current role domains can supply an object actor.
+    """
+    graph = snapshot.graph
+    fields = {f.name:f for f in recipe.fields} if recipe is not None and not recipe.unresolved else {}
+    by_name = {b.field:b for b in bindings}
+    if len(by_name)!=len(bindings):
+        return ActorDerivation(None,None,reason='actor_unresolved:duplicate_binding')
+    if recipe is not None and (recipe.build,recipe.sdk,recipe.relation_schema_sha256) != (
+            graph.identity.build,graph.identity.sdk,graph.identity.schema_sha256):
+        return ActorDerivation(None,None,reason='actor_unresolved:recipe_snapshot_mismatch')
+    if fields and (set(fields)!=set(by_name) or any(
+            f.storage_kind!=by_name[name].storage_kind or f.native_type!=by_name[name].reference_type
+            for name,f in fields.items() if f.storage_kind in {'ref','reference_array'})):
+        return ActorDerivation(None,None,reason='actor_unresolved:recipe_bindings_mismatch')
+
+    def qualified(field):
+        return any(e.source in {'isvalid_static','producer_attestation','oracle_table'}
+                   for e in (*field.evidence,*(e for c in field.constraints for e in c.evidence)))
+
+    external = {name for name,f in fields.items() if f.role in {'external_target','listed_in'} and qualified(f)}
+    countries = [b for b in bindings if b.storage_kind=='ref' and b.reference_type=='CCountry'
+                 and b.field not in external]
+    if len(countries)>1:
+        countries = [b for b in countries if b.field in fields and fields[b.field].role=='actor'
+                     and fields[b.field].source=='actor']
+        if len(countries)!=1:
+            return ActorDerivation(None,None,reason='actor_unresolved:multiple_country_fields')
+    if len(countries)==1:
+        actor = countries[0]
+        if not 0<=actor.value<0xffffffff or NativeNode('CCountry',actor.value) not in graph.objects:
+            return ActorDerivation(None,None,reason='actor_unresolved:country_not_in_current_graph')
+        return ActorDerivation(actor.value,actor.field,reason='explicit_country')
+
+    subjects = []
+    for binding in bindings:
+        if binding.storage_kind not in {'ref','reference_array'}:
+            continue
+        field = fields.get(binding.field)
+        if field is not None:
+            if field.role in {'external_target','listed_in','unconstrained'} and qualified(field):
+                continue
+            if field.role not in {'owned','controlled'} or field.source!='role' or not qualified(field):
+                return ActorDerivation(None,None,reason='actor_unresolved:object_role_unqualified:'+binding.field)
+            role = field.role
+        else:
+            available = [role for role in ('controlled','owned') if (binding.reference_type,role) in graph.role_domains]
+            if not available:
+                continue  # No native ownership/control edge is known for this type.
+            role = available[0]
+        subjects.append((binding,role))
+    if not subjects:
+        return ActorDerivation(None,None,reason='actor_unresolved:no_qualified_object_subject')
+    actors = set()
+    for binding,role in subjects:
+        domain = graph.role_domain(binding.reference_type,role)
+        if not domain.complete:
+            return ActorDerivation(None,None,reason='actor_unresolved:incomplete_role_domain:'+binding.field)
+        refs = binding.reference_ids if binding.storage_kind=='reference_array' else (binding.value,)
+        if not refs or len(set(refs))!=len(refs) or any(not 0<=ref<0xffffffff for ref in refs):
+            return ActorDerivation(None,None,reason='actor_unresolved:invalid_subject_references:'+binding.field)
+        for ref in refs:
+            node = NativeNode(binding.reference_type,ref)
+            members = [m for m in domain.members if m.node==node and m.qualified]
+            if len(members)!=1:
+                return ActorDerivation(None,None,reason='actor_unresolved:subject_not_qualified:'+binding.field)
+            actor = members[0].owner if role=='owned' else members[0].controller
+            if actor is None or actor not in graph.objects:
+                return ActorDerivation(None,None,reason='actor_unresolved:subject_country_missing:'+binding.field)
+            actors.add(actor.reference)
+    if len(actors)!=1:
+        return ActorDerivation(None,None,reason='actor_unresolved:conflicting_subject_countries')
+    roles = tuple(sorted((binding.field,role) for binding,role in subjects))
+    selector = 'object_roles.'+':'.join(role+'.'+name for name,role in roles)
+    return ActorDerivation(next(iter(actors)),selector,roles,'qualified_object_roles')
+
+
+def derive_witness_actor(recipe, witness, snapshot):
+    """Current graph roles, not member_of or historical Country identity."""
+    caller = {f.name:witness.values[f.name] for f in recipe.fields if f.source=='caller'}
+    if not verify_candidate_witness(witness,recipe,snapshot,caller_values=caller):
+        return None
+    return derive_binding_actor(native_candidate_bindings(witness,recipe,snapshot,caller_values=caller),
+                                snapshot,recipe=recipe).country
 
 
 def native_candidate_bindings(candidate, recipe, snapshot, *, caller_values=None):
@@ -894,7 +1549,7 @@ def native_candidate_bindings(candidate, recipe, snapshot, *, caller_values=None
 
 
 def compile_reference_recipe(command, schema, *, actor_field, relations, version=1,
-                             mutually_unconstrained=()):
+                             mutually_unconstrained=(), role_domains=None, parameter_selectors=None):
     """Bind recovered path rules to SDK fields, without a per-Command resolver.
 
     ``relations`` is recovered knowledge: field -> (role, constraints). Missing
@@ -906,7 +1561,11 @@ def compile_reference_recipe(command, schema, *, actor_field, relations, version
     definitions = {(d.owner_class,d.token_path,d.element_class) for d in schema.definitions}
     metadata = command.get('population_fields', command.get('fields', ()))
     names = {f['name'] for f in metadata}
-    if actor_field is not None and actor_field not in names or set(relations)-names:
+    role_domains = dict(role_domains or {})
+    parameter_selectors = dict(parameter_selectors or {})
+    if (actor_field is not None and actor_field not in names
+            or (set(relations) | set(role_domains) | set(parameter_selectors))-names
+            or set(parameter_selectors) & (set(relations) | set(role_domains))):
         raise ValueError('Recipe fields differ from exact SDK command')
     for index, f in enumerate(metadata):
         name, kind, native_type = f['name'], f['kind'], f.get('ref')
@@ -921,7 +1580,16 @@ def compile_reference_recipe(command, schema, *, actor_field, relations, version
                 raise ValueError('Explicit actor field is not an SDK Country reference')
             fields.append(RecipeField(name=name,native_type=native_type,storage_kind=kind,role='actor',source='actor'))
             continue
+        if name in parameter_selectors:
+            fields.append(RecipeField(name=name,native_type=native_type,storage_kind=kind,
+                role='selected_by',source='native_selector',selector=parameter_selectors[name]))
+            continue
         relation = relations.get(name)
+        if kind=='ref' and name in role_domains:
+            role, evidence = role_domains[name]
+            fields.append(RecipeField(name=name,native_type=native_type,storage_kind=kind,
+                role=role,source='role',constraints=relation[1] if relation else (),evidence=evidence))
+            continue
         text = caller_text_evidence(f,command)
         if text:
             evidence = RecipeEvidence(source='producer_attestation',
@@ -943,7 +1611,7 @@ def compile_reference_recipe(command, schema, *, actor_field, relations, version
             continue
         role, constraints = relation
         if any((hop.owner_class,hop.token_path,hop.element_class) not in definitions
-               for c in constraints for hop in c.hops):
+               for c in constraints for path in c.paths() for hop in path.hops):
             unresolved.append('relation_path_not_recovered:'+name)
             continue
         fields.append(RecipeField(name=name,native_type=native_type,storage_kind=kind,
@@ -986,6 +1654,17 @@ class ObservedRelationPaths(FrozenContract):
     search_complete: bool
 
 
+class ObservedRoleDomain(FrozenContract):
+    """Non-executable evidence of membership in a complete, qualified role domain."""
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    field: str
+    native_type: Literal['CFleet', 'CShip']
+    role: Literal['owned', 'controlled']
+    ruling_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    domain_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    member_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
 class RecipeObservation(FrozenContract):
     """Append-only, non-executable projection of one positive native observation."""
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
@@ -1001,18 +1680,23 @@ class RecipeObservation(FrozenContract):
     evidence_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     values_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     paths: tuple[ObservedRelationPaths, ...]
+    roles: tuple[ObservedRoleDomain, ...] | None = None
 
     @model_validator(mode='after')
     def exact_identity(self):
         if ((self.build,self.sdk,self.schema_sha256) !=
                 (self.snapshot.build,self.snapshot.sdk,self.snapshot.schema_sha256)
-                or len({(row.field,row.anchor) for row in self.paths}) != len(self.paths)):
+                or len({(row.field,row.anchor) for row in self.paths}) != len(self.paths)
+                or len({(row.field,row.role) for row in self.roles or ()}) != len(self.roles or ())):
             raise ValueError('Recipe observation identity or path keys differ')
         return self
 
     @property
     def sha256(self):
-        return _digest(self.model_dump(mode='json'))
+        document = self.model_dump(mode='json')
+        if self.roles is None:
+            document.pop('roles')  # Historical observations keep their original identity.
+        return _digest(document)
 
     @property
     def evidence(self):
@@ -1129,20 +1813,36 @@ def project_relation_example(command, schema, sample, *, actor_field, max_depth=
         if isinstance(value,tuple):
             return [value_document(item) for item in value]
         return value
+    from .native_fleet_roles import BUILD, RULING_SHA
+    roles = []
+    if identity.build==BUILD:
+        for name in reference_fields:
+            node = sample.values[name]
+            if node.native_type not in {'CFleet','CShip'}:
+                continue
+            for role in ('owned','controlled'):
+                domain = sample.graph.role_domain(node.native_type,role)
+                members = [m for m in domain.members if m.node==node and m.qualified]
+                if domain.complete and domain.actor==sample.graph.actor and len(members)==1:
+                    roles.append(ObservedRoleDomain(field=name,native_type=node.native_type,role=role,
+                        ruling_sha256=RULING_SHA,domain_sha256=domain.evidence_sha256,
+                        member_sha256=_digest(asdict(members[0]))))
     return RecipeObservation(command=sample.command,build=schema.build,sdk=schema.sdk,
         schema_sha256=schema.sha256,command_fields_sha256=_digest(metadata),actor_field=actor_field,
         snapshot=identity,source=sample.source,evidence_reference=sample.evidence_reference,
         evidence_sha256=sample.evidence_sha256,values_sha256=_digest({k:value_document(v) for k,v in sample.values.items()}),
-        paths=tuple(rows))
+        paths=tuple(rows),roles=tuple(roles))
 
 
 def infer_observed_recipe(command, schema, observations, *, actor_field, version=1,
-                          recovered_relations=None, mutually_unconstrained=()):
+                          recovered_relations=None, mutually_unconstrained=(), recovered_role_domains=None,
+                          recovered_selectors=None):
     """Intersect all persisted observations, including those from unresolved versions."""
     observations = tuple({row.sha256:row for row in observations}.values())
     metadata = command.get('population_fields',command.get('fields',()))
     fields = {f['name']:f for f in metadata}
     relations = dict(recovered_relations or {})
+    selectors = dict(recovered_selectors or {})
     if actor_field is not None and (actor_field not in fields or fields[actor_field].get('kind')!='ref'
                                   or fields[actor_field].get('ref')!='CCountry'):
         raise ValueError('Recipe actor field differs from the SDK')
@@ -1151,6 +1851,7 @@ def infer_observed_recipe(command, schema, observations, *, actor_field, version
                      if name!=anchor}
     definitions = {(d.owner_class,d.token_path,d.element_class) for d in schema.definitions}
     indexes = []
+    role_indexes = []
     for observation in observations:
         if (observation.command!=command['token_name'] or observation.actor_field!=actor_field
                 or (observation.build,observation.sdk,observation.schema_sha256)!=(schema.build,schema.sdk,schema.sha256)
@@ -1171,6 +1872,15 @@ def infer_observed_recipe(command, schema, observations, *, actor_field, version
                     raise ValueError('Observation path target differs from the SDK field')
             index[row.field,row.anchor] = row
         indexes.append(index)
+        from .native_fleet_roles import BUILD, RULING_SHA
+        roles = {}
+        for row in observation.roles or ():
+            field = fields.get(row.field,{})
+            if (observation.build!=BUILD or row.ruling_sha256!=RULING_SHA or field.get('kind')!='ref'
+                    or field.get('ref')!=row.native_type or row.field==actor_field):
+                raise ValueError('Observation role differs from the qualified ruling or SDK field')
+            roles[row.field,row.role] = row
+        role_indexes.append(roles)
     evidence = (RecipeEvidence(source='positive_examples',support=len(observations),
         references=tuple(sorted({sample.evidence for sample in observations}))),) if observations else ()
     ready = {'$actor'}
@@ -1178,16 +1888,37 @@ def infer_observed_recipe(command, schema, observations, *, actor_field, version
         ready.add(actor_field)
     waiting = [f['name'] for f in metadata if f['kind'] == 'ref' and f['name'] != actor_field]
     unresolved = []
+    inferred_roles = dict(recovered_role_domains or {})
+    for name,(role,_) in inferred_roles.items():
+        if (fields.get(name,{}).get('kind')!='ref' or fields[name].get('ref') not in {'CFleet','CShip'}
+                or role not in {'owned','controlled'}):
+            raise ValueError('Recovered role differs from the qualified SDK shape')
+        if not observations or not all((name,role) in index for index in role_indexes):
+            unresolved.append('positive_example_does_not_witness_role:'+name)
     while waiting:
         choices = []
         for name in waiting:
+            if name in selectors:
+                if selectors[name].anchor in ready:
+                    choices.append((0,0,name,'static',()))
+                continue
             if name in relations:
-                if all(c.anchor in ready for c in relations[name][1]):
+                if all(path.anchor in ready for c in relations[name][1] for path in c.paths()):
                     choices.append((0,0,name,'static',()))
                 continue
             if not observations:
                 continue
+            role = inferred_roles.get(name,('controlled',()))[0]
+            qualified_role = all((name,role) in index for index in role_indexes)
+            if qualified_role:
+                # Prefer an actual inter-field path over the role-only root.
+                choices.append((17,0,name,'qualified_role',()))
             for anchor in sorted(ready - ({actor_field} if actor_field else set())):
+                if anchor=='$actor' and qualified_role:
+                    # A positive sample can belong to both the owned Writer list
+                    # and the controlled domain. That coincidence is not a new
+                    # ownership requirement. Static and inter-field rules remain.
+                    continue
                 common, complete = None, True
                 for index in indexes:
                     row = index[name,anchor]
@@ -1197,34 +1928,57 @@ def infer_observed_recipe(command, schema, observations, *, actor_field, version
                     if not common:
                         break
                 if common:
-                    pattern = min(common,key=lambda p:(len(p),p))
-                    choices.append((len(pattern),int(anchor=='$actor'),name,anchor,pattern))
+                    depth = min(map(len, common))
+                    patterns = tuple(sorted(p for p in common if len(p) == depth))
+                    choices.append((depth,int(anchor=='$actor'),name,anchor,patterns))
                 elif not complete:
                     unresolved.append('positive_path_search_budget:'+name+':'+anchor)
         if not choices:
             break
-        _,_,name,anchor,pattern = min(choices)
-        if anchor != 'static':
-            hops = tuple(RecipeHop(owner_class=owner,token_path=path,element_class=target)
-                         for owner,path,target in pattern)
-            relations[name] = ('member_of',(RecipeConstraint(anchor=anchor,hops=hops,evidence=evidence),))
+        depth,_,name,anchor,_ = min(choices)
+        if anchor == 'qualified_role':
+            unresolved = [gap for gap in unresolved if not gap.startswith('positive_path_search_budget:'+name+':')]
+            role, prior_evidence = inferred_roles.get(name,('controlled',()))
+            references = tuple(sorted({reference for index in role_indexes
+                for reference in (index[name,role].domain_sha256,index[name,role].member_sha256)}))
+            inferred_roles[name] = (role,(*prior_evidence,*evidence,RecipeEvidence(source='oracle_table',
+                references=('RULING-20261025-fleet-control-domain.md#sha256='+RULING_SHA,
+                            *('qualified-role:sha256='+ref for ref in references)))))
+        elif anchor != 'static':
+            # Sorting is only canonical representation, never path selection.
+            # All equally short common paths remain a witnessed union.
+            paths = tuple(RecipePath(anchor=source, hops=tuple(RecipeHop(
+                owner_class=owner,token_path=path,element_class=target) for owner,path,target in pattern))
+                for source, pattern in sorted((choice[3], pattern) for choice in choices
+                    if choice[2] == name and choice[0] == depth for pattern in choice[4]))
+            primary, *alternatives = paths
+            relations[name] = ('member_of',(RecipeConstraint(anchor=primary.anchor,hops=primary.hops,
+                alternatives=tuple(alternatives),evidence=evidence,
+                inference_support='low_support' if len(evidence[0].references) < 3 else 'supported'),))
         ready.add(name)
         waiting.remove(name)
     unresolved.extend('positive_common_path_unresolved:'+name for name in waiting)
     for name, (_, constraints) in relations.items():
         for index in indexes:
             for constraint in constraints:
-                anchor = '$actor' if constraint.anchor==actor_field else constraint.anchor
-                row = index.get((name,anchor))
-                if row is None or constraint.hops not in row.patterns:
+                if not any((row := index.get((name,'$actor' if path.anchor == actor_field else path.anchor)))
+                           is not None and path.hops in row.patterns for path in constraint.paths()):
                     unresolved.append('positive_example_does_not_witness_constraint:'+name)
         if evidence and not any(reason.endswith(':'+name) for reason in unresolved):
             role = relations[name][0]
-            relations[name] = (role,tuple(c.model_copy(update={'evidence':tuple(dict.fromkeys(
-                (*c.evidence,*evidence)))}) for c in constraints))
+            augmented = []
+            for constraint in constraints:
+                sources = tuple(dict.fromkeys((*constraint.evidence,*evidence)))
+                changes = {'evidence':sources}
+                if constraint.inference_support is not None:
+                    support = len({r for e in sources if e.source == 'positive_examples' for r in e.references})
+                    changes['inference_support'] = 'low_support' if support < 3 else 'supported'
+                augmented.append(constraint.model_copy(update=changes))
+            relations[name] = (role,tuple(augmented))
     try:
         recipe = compile_reference_recipe(command,schema,actor_field=actor_field,relations=relations,
-            version=version,mutually_unconstrained=mutually_unconstrained)
+            version=version,mutually_unconstrained=mutually_unconstrained,role_domains=inferred_roles,
+            parameter_selectors=selectors)
     except ValueError as error:
         # Independent roles require explicit static evidence. A common actor in
         # positive samples alone does not prove that their Cartesian product is valid.

@@ -93,7 +93,7 @@ def journaled_request(client, context, output, request_id, action, fields, opera
 
 def constraint_request(client, context, output, *, catalog, command_name,
                        candidate_identity, bindings, actor_field, proof: Path, post=False, request_id=None,
-                       execution_country_id=None):
+                       execution_country_id=None, constructor=None):
     """Candidate-bound construction contract, then a distinct single-use Post.
 
     A pipeline may produce this artifact from SDK, native validation and state
@@ -113,9 +113,17 @@ def constraint_request(client, context, output, *, catalog, command_name,
     contract = review.get("postcondition_contract")
     if contract not in {"research_state", "fleet_order", "state_delta", "object_lifecycle"}:
         raise ValueError("Missing observable postcondition contract")
+    options = {}
+    if constructor is not None:
+        if (constructor.actor_field != actor_field
+                or review.get('constructor_transport') != constructor.model_dump(mode='json')):
+            raise ValueError('Construction review differs from the compiled semantic transport')
+        options['constructor'] = constructor
+    elif review.get('constructor_transport') is not None:
+        raise ValueError('Typed constructor review cannot use layout population')
     fields = client._constraint_target_fields(command_name=command_name, catalog=catalog,
         expected_world=context["world_identity"], expected_date=context["game_date"],
-        candidate_identity=candidate_identity, bindings=bindings, country_id=actor)
+        candidate_identity=candidate_identity, bindings=bindings, country_id=actor, **options)
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", actor_field):
         raise ValueError("Invalid reviewed actor field")
     sha = hashlib.sha256(proof.read_bytes()).hexdigest()

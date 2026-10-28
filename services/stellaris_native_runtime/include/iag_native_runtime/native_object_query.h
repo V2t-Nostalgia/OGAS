@@ -24,6 +24,7 @@ struct NativeObjectQuery {
   bool require_frozen_date = true;
   std::uint32_t response_budget = 2U*1024U*1024U;
   std::uint32_t time_budget_us = 8000U;
+  std::vector<std::string> parameter_selectors{};
 };
 inline constexpr std::uint32_t kNativeObjectResponseBudget = 2U*1024U*1024U;
 inline constexpr std::uint32_t kNativeObjectDataBudget = 524288U;
@@ -33,7 +34,10 @@ inline constexpr std::uint32_t kNativeObjectTimeBudgetUs = 8000U;
 inline constexpr std::uint32_t kNativeObjectFrozenTimeBudgetUs = 2'000'000U;
 
 [[nodiscard]] bool ValidNativeObjectQuery(const NativeObjectQuery& query) noexcept;
+[[nodiscard]] bool NativeObjectQueryRequiresResearch(const NativeObjectQuery& query) noexcept;
 [[nodiscard]] std::vector<std::string_view> NativeObjectQueryTypes();
+[[nodiscard]] std::vector<std::string_view> NativeObjectRootQueryTypes();
+[[nodiscard]] std::string NativeParameterSelectorProfilesJson();
 [[nodiscard]] std::optional<std::vector<CBinPath>> ParseNativeObjectPaths(std::string_view paths);
 [[nodiscard]] std::optional<std::vector<NativeObjectQuery>> ParseNativeObjectBatch(
     std::string_view selectors, std::uint32_t max_bytes_per_object, std::string_view mode = "hash");

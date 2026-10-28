@@ -285,6 +285,13 @@ std::string BuildToolManifestJson(const BuildProfile& profile, const RecoveredSd
         output << '"' << JsonEscape(kNativeObjectCountryTypes[i]) << '"';
       }
     }
+    output << "],\"object_role_types\":[";
+    if (object_actor) {
+      for (std::size_t i = 0U; i < kNativeObjectRoleTypes.size(); ++i) {
+        if (i) output << ',';
+        output << '"' << JsonEscape(kNativeObjectRoleTypes[i]) << '"';
+      }
+    }
     output << "]}";
   }
   output << '}';

@@ -125,7 +125,7 @@ class NativeWriter final {
       const std::function<void(std::size_t)>& observe_size, std::size_t response_budget) {
     const auto start = std::chrono::steady_clock::now();
     game_.FunctionAt<void (*)(void*, void*)>(rva)(object, writer_.data());
-    const auto bytes = Finish(16U * 1024U * 1024U, observe_size);
+    const auto bytes = Finish(16U * 1024U * 1024U, observe_size, true);
     const auto written = std::chrono::steady_clock::now();
     auto result = BoundNativeObjectBytes(bytes, budget, mode, paths, response_budget);
     result.writer_elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(written-start).count();
@@ -133,7 +133,7 @@ class NativeWriter final {
   }
  private:
   std::span<const unsigned char> Finish(std::size_t limit,
-      const std::function<void(std::size_t)>& observe_size = {}) {
+      const std::function<void(std::size_t)>& observe_size = {}, bool allow_empty_members = false) {
     // The caller owns CBlob; both native wrappers explicitly do not own it.
     game_.FunctionAt<void (*)(void*)>(0x42f0e70)(writer_.data());
     writer_ready_ = false;
@@ -141,7 +141,10 @@ class NativeWriter final {
     file_ready_ = false;
     const auto* bytes = Read<const unsigned char*>(blob_.data(), 8U);
     const auto size = Read<std::int32_t>(blob_.data(), 0x14U);
-    if (size > 0 && observe_size) observe_size(static_cast<std::size_t>(size));
+    if (size >= 0 && observe_size) observe_size(static_cast<std::size_t>(size));
+    // An object Writer may omit every member (e.g. an empty global market).
+    // A serialized Command body still requires its complete nonempty framing.
+    if (size == 0 && allow_empty_members) return {};
     if (!bytes || size <= 0 || static_cast<std::size_t>(size) > limit)
       throw std::runtime_error("serialization_body_outside_budget");
     return {bytes, static_cast<std::size_t>(size)};
@@ -204,7 +207,7 @@ std::string SerializedBodySha256(std::span<const unsigned char> bytes) {
 
 NativeObjectBytes BoundNativeObjectBytes(std::span<const unsigned char> bytes, std::size_t wire_budget,
     std::string_view mode, std::span<const CBinPath> paths, std::size_t response_budget) {
-  if (!wire_budget || wire_budget > 524288U || bytes.empty() || bytes.size() > 16U * 1024U * 1024U ||
+  if (!wire_budget || wire_budget > 524288U || bytes.size() > 16U * 1024U * 1024U ||
       (mode != "hash" && mode != "full" && mode != "paths") || (mode == "paths") != !paths.empty() ||
       response_budget < 4096U || response_budget > 2U*1024U*1024U)
     throw std::invalid_argument("native_object_serialization_budget_invalid");
@@ -226,7 +229,8 @@ NativeObjectBytes BoundNativeObjectBytes(std::span<const unsigned char> bytes, s
         std::chrono::steady_clock::now()-projected_start).count();
     return result;
   }
-  const auto ranges = SelectCBinPaths(bytes, paths);
+  const auto ranges = bytes.empty() ? std::optional<std::vector<CBinPathRange>>{std::vector<CBinPathRange>{}}
+                                    : SelectCBinPaths(bytes, paths);
   if (!ranges) throw std::invalid_argument("native_object_path_framing_unresolved");
   result.matched_paths = ranges->size();
   std::size_t used = 0;
@@ -371,6 +375,15 @@ std::string ProbeNativeSerializedBody(
   const auto& repeated=result.rewritten;
   const std::string valid=result.valid.has_value()?(*result.valid?"true":"false"):"null";
   return "{\"status\":\"reader_probe_complete\",\"validated_object\":\"native_reader\","
+      "\"construction_source\":\"captured_reader\",\"construction_attestation_revision\":1,"
+      "\"command_name\":\""+std::string(metadata->name)+"\",\"class_name\":\""+std::string(metadata->class_name)+
+      "\",\"build_id\":\""+std::string(sdk.build_id)+"\",\"sdk_fingerprint\":\""+std::string(sdk.metadata_fingerprint)+
+      "\",\"country_id\":"+std::to_string(country)+
+      ",\"vtable_rva\":"+std::to_string(metadata->vtable_rva)+
+      ",\"object_size\":"+std::to_string(metadata->size)+
+      ",\"deleting_destructor_rva\":"+std::to_string(metadata->deleting_destructor_rva)+
+      ",\"structure_checked\":true,\"constructed\":true,\"is_valid_first\":"+(check_validity?"true":"false")+
+      ",\"validator_kind\":\""+(metadata->context_free_validator?std::string("context_free_constant"):std::string("native_predicate"))+"\","
       "\"input_body_hex\":\"" + Hex(*body) + "\",\"reserialized_body_hex\":\"" + Hex(repeated) +
       "\",\"bytes_equal\":" + (result.writer_invoked?(*body == repeated ? "true" : "false"):"null") +
       ",\"body_provenance\":\""+std::string(provenance)+"\",\"provenance_sha256\":\""+digest+"\""+

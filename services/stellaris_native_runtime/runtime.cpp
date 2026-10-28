@@ -722,13 +722,15 @@ std::string HandleValidationBatch(std::string_view line, const std::vector<std::
     const auto country = ParseUint32(row[1]);
     const bool native_domain = row[5] == "native_domain";
     const auto index = ParseUint32(row[4]);
-    const auto candidate = native_domain ? std::optional<RecoveredConstraintCandidate>{} :
+    auto candidate = native_domain ? std::optional<RecoveredConstraintCandidate>{} :
         ParseRecoveredConstraintCandidate(row.subspan(6U));
+    const auto constructor=ParseRecoveredConstructorSelection(row[5]);
+    if (candidate) candidate->constructor=constructor;
     const std::array<std::string, 4> frame_fields{row[6], row[7], row[9], row[11]};
     const auto expected = ParseRecoveredProbeFrame(frame_fields);
     if (!IsSemanticToken(row[0], 96U) || row[0] == fields[1] || !country ||
         !IsSemanticToken(row[2], 96U) || row[3] != "auto" || !index || *index >= 16U ||
-        (!native_domain && (row[5] != "constraint_plan" || *index != 0U || !candidate)) ||
+        (!native_domain && ((row[5] != "constraint_plan" && !constructor) || *index != 0U || !candidate)) ||
         (native_domain && (row[8] != "-" || row[10] != "-" || *country == UINT32_MAX)) || !expected ||
         expected->expected_instance != reinterpret_cast<std::uintptr_t>(&g_request_lane))
       return ImmediateResponse(fields[1], fields[2], "rejected", "invalid_validation_batch_member");
@@ -892,8 +894,10 @@ std::string HandleRequest(std::string_view line, std::vector<std::string>& writt
   parsed_request.action_type = action_type;
   parsed_request.country_id = *country_id;
   if (research_constraint) {
-    const auto candidate = ParseRecoveredConstraintCandidate(std::span<const std::string>(fields).subspan(8U, 6U));
-    if (!candidate || fields[5] != "auto" || fields[6] != "0" || fields[7] != "constraint_plan" ||
+    auto candidate = ParseRecoveredConstraintCandidate(std::span<const std::string>(fields).subspan(8U, 6U));
+    const auto constructor=ParseRecoveredConstructorSelection(fields[7]);
+    if (candidate) candidate->constructor=constructor;
+    if (!candidate || fields[5] != "auto" || fields[6] != "0" || (fields[7] != "constraint_plan" && !constructor) ||
         !IsSemanticToken(fields[4],96U) || fields[14].size() != 64U || !IsSemanticToken(fields[15],96U) ||
         !IsSemanticToken(fields[16],96U) || fields[17].size() != 64U ||
         candidate->expected_instance != reinterpret_cast<std::uintptr_t>(&g_request_lane))
@@ -1018,11 +1022,14 @@ std::string HandleRequest(std::string_view line, std::vector<std::string>& writt
         return ImmediateResponse(request_id,action_type,"rejected","invalid_probe_selector");
       constructor_rva=*parsed;
     }
+    const auto constructor=fields.size()==14U ? ParseRecoveredConstructorSelection(fields[7]) :
+        std::optional<RecoveredConstructorSelection>{};
     const bool constraint_plan = fields.size() == 14U &&
-        (fields[7] == "constraint_plan" || fields[7] == "constraint_roundtrip" || constructor_probe);
-    const auto constraint = constraint_plan
+        (fields[7] == "constraint_plan" || fields[7] == "constraint_roundtrip" || constructor_probe || constructor);
+    auto constraint = constraint_plan
         ? ParseRecoveredConstraintCandidate(std::span<const std::string>(fields).subspan(8U))
         : std::optional<RecoveredConstraintCandidate>{};
+    if (constraint) constraint->constructor=constructor;
     if ((fields[5] != "auto" && !leader_id) ||
         !candidate_index || *candidate_index >= 16U || !IsSemanticToken(fields[4], 96U) ||
         (fields.size() == 8U && fields[7] != "native_domain" && fields[7] != "native_roundtrip" &&

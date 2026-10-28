@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from iag.stellaris.execution.native_candidates import relation_unknown_fallback
 
 from sdk_recovery.emit_ogas import catalog_fingerprint, field_layout, population_layout_complete, recovered_command_name
@@ -20,13 +20,14 @@ from .native_guards import evaluate_guard
 class Binding(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
     field: str
-    offset: int = Field(ge=28)
+    offset: int | None = Field(ge=28)
     storage_kind: Literal["ref", "i32", "u32", "u8", "bool", "i64", "u64", "definition_pointer", "string", "native_text_value", "reference_array", "game_date32"]
     reference_type: str | None = None
     value: int | bool | str | tuple[int, ...]
     source: Literal["frozen_save_reference", "sdk_enum", "producer_literal", "external_definition",
                     "frozen_save_coordinate", "native_value_ctor", "current_native_reference", "current_native_definition",
-                    "caller_input", "current_native_game_date", "current_native_reference_array"]
+                    "caller_input", "current_native_game_date", "current_native_reference_array",
+                    "current_native_scoped_lookup"]
 
     @model_validator(mode="after")
     def check_typed_value(self):
@@ -72,18 +73,43 @@ class Candidate(BaseModel):
     advisory_score: int
     native_validation: Literal["not_called"] = "not_called"
     submitted: Literal[False] = False
+    construction_evidence: dict | None = None
 
     @model_validator(mode="after")
     def unique_fields(self):
         if len({binding.field for binding in self.bindings}) != len(self.bindings):
             raise ValueError("Duplicate candidate fields")
+        if self.construction_evidence is None:
+            if any(b.offset is None for b in self.bindings):
+                raise ValueError('Layout candidate requires every exact SDK offset')
+        else:
+            from .pipeline import native_bindings
+            transport = self.constructor_transport()
+            if any(b.offset is not None for b in self.bindings) or not transport.matches_bindings(native_bindings(self)):
+                raise ValueError('Constructor candidate differs from its qualified semantic parameters')
         return self
+
+    def constructor_transport(self):
+        if self.construction_evidence is None:
+            return None
+        from iag.stellaris.execution.native_capabilities import qualify_constructor_evidence
+        return qualify_constructor_evidence(self.construction_evidence,build_id=self.build_id,
+            sdk_fingerprint=self.sdk_metadata_fingerprint,command=self.command_name,class_name=self.class_name)
+
+    @model_serializer(mode='wrap')
+    def preserve_layout_document(self, handler):
+        body = handler(self)
+        if self.construction_evidence is None:
+            body.pop('construction_evidence',None)
+        return body
 
     @property
     def identity(self) -> str:
         context = [self.command_name, self.build_id, self.sdk_sha256, self.sdk_metadata_fingerprint, self.save_sha256, self.content_fingerprint,
                    [(b.field, b.storage_kind, b.reference_type, b.value) for b in self.bindings]]
         if self.state_fingerprint:context.append(self.state_fingerprint)
+        if self.construction_evidence is not None:
+            context.append(self.constructor_transport().model_dump(mode='json'))
         return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
 
 
@@ -195,7 +221,7 @@ def _unary_score(field, ref, hints, evaluator, content, predicates=()):
 
 
 def evaluate_bound_candidates(command, index, sdk, world, content, snapshot, discovery, native,
-                              tuples, *, sdk_fingerprint=None):
+                              tuples, *, sdk_fingerprint=None, construction_evidence=None):
     """Prune/rank complete service tuples without regenerating their domains.
 
     Script scope hints remain advisory. Only a proven native rejection guard
@@ -208,13 +234,21 @@ def evaluate_bound_candidates(command, index, sdk, world, content, snapshot, dis
     evaluator = Evaluator(world, content.family('scripted_triggers'), advisory=True)
     selected, unknown, pruned = [], set(), 0
     fingerprint = sdk_fingerprint or catalog_fingerprint(sdk)
+    transport = None
+    if construction_evidence is not None:
+        from iag.stellaris.execution.native_capabilities import qualify_constructor_evidence
+        transport = qualify_constructor_evidence(construction_evidence,build_id=sdk['build_id'],
+            sdk_fingerprint=fingerprint,command=name,class_name=command['class'])
+        if {f['name']:(f['kind'],f.get('ref') or '') for f in metadata.values()} != {
+                p.field:(p.storage_kind,p.native_type) for p in transport.parameters}:
+            raise ValueError('Planner metadata differs from the qualified constructor')
     for position, bindings in enumerate(tuples):
         if len(bindings) != len(metadata) or {b.field for b in bindings} != set(metadata):
             raise ValueError('Candidate Service tuple does not cover the SDK fields')
         score = 0
         for binding in bindings:
             field = metadata[binding.field]
-            kind, offset, _, writable = field_layout(field, sdk['platform'])
+            kind, offset, _, writable = ((field['kind'],None,None,True) if transport else field_layout(field, sdk['platform']))
             if (not writable or binding.offset != offset or binding.storage_kind != kind
                     or binding.reference_type != (field.get('ref') or field.get('definition_type'))):
                 raise ValueError('Candidate Service tuple differs from the exact SDK field')
@@ -231,7 +265,8 @@ def evaluate_bound_candidates(command, index, sdk, world, content, snapshot, dis
         candidate = Candidate(command_name=name, class_name=command['class'], build_id=sdk['build_id'],
             sdk_sha256=sdk['sha256'], sdk_metadata_fingerprint=fingerprint, save_sha256=snapshot['sha256'],
             content_fingerprint=content.fingerprint, state_fingerprint=snapshot.get('state_fingerprint', ''),
-            bindings=tuple(bindings), script_result='unknown', advisory_score=score)
+            bindings=tuple(bindings), script_result='unknown', advisory_score=score,
+            construction_evidence=construction_evidence)
         selected.append((position, candidate))
     selected.sort(key=lambda item: (-item[1].advisory_score, item[0]))
     return {'candidates':[c.model_dump(mode='json') for _,c in selected],
@@ -318,11 +353,10 @@ def plan_command(command: dict, index: int, sdk: dict, world: World, content: Co
                                           reference_type=field.get("definition_type"), value=key,
                                           source="external_definition")))
         elif kind in {"i32", "u32", "u8", "bool", "i64", "u64"}:
+            from iag.stellaris.execution.native_sdk import direct_producer_literals
             literals = []
-            for evidence in field.get("callsite_parameter_evidence", []):
-                literal = evidence.get("literal")
-                if isinstance(literal, dict) and type(literal.get("value")) is int:
-                    literals.append((literal["value"], "producer_literal", 1))
+            for evidence in direct_producer_literals(field):
+                literals.append((evidence["literal"]["value"], "producer_literal", 1))
             for evidence in field.get("scalar_candidates", []):
                 literals.append((evidence["value"], "sdk_enum", 0))
             # Boolean values have an intrinsic two-element domain. No other

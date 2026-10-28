@@ -551,10 +551,14 @@ int main(int argument_count, char** arguments) {
   const auto actor_manifest = BuildToolManifestJson(actor_profile, &actor_sdk);
   ok &= Expect(actor_manifest.find("\"object_country_types\":[\"CFleet\",\"CShip\",\"CLeader\",\"CArmy\",\"CPopFaction\",\"CPlanet\",\"CColony\",\"CStarbase\"]") != std::string::npos,
                "compiled object actor types not explicitly advertised");
+  ok &= Expect(actor_manifest.find("\"object_role_types\":[\"CFleet.controlled\",\"CFleet.owned\",\"CShip.controlled\",\"CShip.owned\"]") != std::string::npos,
+               "qualified native role selectors not explicitly advertised");
   actor_profile.build_id = "unreviewed";
   actor_sdk.build_id = actor_profile.build_id;
   ok &= Expect(BuildToolManifestJson(actor_profile, &actor_sdk).find("\"object_country_types\":[]") != std::string::npos,
                "unreviewed build advertised object actor support");
+  ok &= Expect(BuildToolManifestJson(actor_profile, &actor_sdk).find("\"object_role_types\":[]") != std::string::npos,
+               "unreviewed build advertised native role support");
   ok &= Expect(manifest.find("\"recovered_capabilities\"") == std::string::npos,
                "missing SDK must not advertise generic submission");
   ok &= Expect(

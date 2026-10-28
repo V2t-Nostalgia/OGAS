@@ -26,7 +26,10 @@ jobs:
       - name: Install project and validation tools
         run: python -m pip install --disable-pip-version-check -e ".[overlay]" "ruff>=0.12,<1"
       - name: Install SDK recovery test dependencies
-        run: python -m pip install --disable-pip-version-check -r services/stellaris_native_runtime/tools/sdk_recovery/requirements.txt
+        run: >-
+          python -m pip install --disable-pip-version-check
+          -r services/stellaris_native_runtime/tools/sdk_recovery/requirements.txt
+          "pytest>=8,<10" "pytest-subtests>=0.14,<1"
       - name: Compile Python
         run: >-
           python -m compileall -q src apps scripts
@@ -55,6 +58,8 @@ jobs:
           -OutputRoot ./build/stellaris_native_runtime/ci-dist
       - name: Run repository tests
         run: python scripts/validation/run_tests.py --quiet
+      - name: Run native contract and candidate-service architecture tests
+        run: python scripts/validation/run_native_contract_tests.py --quiet
       - name: Check fatal Python diagnostics
         run: >-
           ruff check --select E9,F src apps scripts

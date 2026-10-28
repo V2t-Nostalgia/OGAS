@@ -5,12 +5,90 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from capstone.x86 import X86_OP_IMM
 
 from .relation_schema import (
-    HUB_CLASSES, REQUIRED_EDGES, _embedded_wrappers, _persistent_value_array, _stack_wrappers, _writer_call_contexts,
-    list_omission_evidence, reference_writer,
+    HUB_CLASSES, REQUIRED_EDGES, _embedded_wrappers, _persistent_value_array, _stack_wrappers,
+    _wrapper_installations, _writer_call_contexts, list_omission_evidence, reference_writer,
+    typed_wrapper_reference, persistent_record_context,
 )
 
 
 class RelationSchemaTests(unittest.TestCase):
+    def test_wrapper_reference_requires_same_vtable_full_width_and_typed_reader(self):
+        md=Cs(CS_ARCH_X86,CS_MODE_64);md.detail=True
+        def jump(at,target):return b'\xe9'+struct.pack('<i',target-at-5)
+        write=bytes.fromhex('4889f0488b4f108b314889c7')+jump(0x100c,0x3000)
+        read=bytes.fromhex('4889f0488b77084889c7')+jump(0x200a,0x4000)
+        data={0x1000:write,0x2000:read,0x5010:struct.pack('<QQQQ',0,0,0x1000,0x2000)}
+        symbols=[dict(rva=at,size=len(data[at]),raw=str(at)) for at in (0x1000,0x2000)]
+        table=dict(rva=0x5000,size=48,raw='_ZTVWrapper')
+        names={0x1000:'Wrapper::Write(CWriter&)',0x2000:'Wrapper::Read(CReader&)',
+               0x3000:'CWriter::Write(unsigned int)',0x4000:'void CReader::Read<CPopGroup>(TPdxRef<CPopGroup>&)'}
+        image=SimpleNamespace(symbols=[*symbols,table],by_address={s['rva']:s for s in symbols},
+            target_name=lambda rva:names.get(rva,''),read=lambda rva,size:data[rva][:size],
+            instructions=lambda s:list(md.disasm(data[s['rva']],s['rva'])))
+        proof=typed_wrapper_reference(image,0x5010)
+        self.assertEqual(proof['element_class'],'CPopGroup')
+        self.assertEqual(proof['write']['data_pointer_offset'],16)
+        self.assertEqual(proof['read']['data_pointer_offset'],8)
+        # Never infer a type from a class name or relabel a partial-width write.
+        for replacement in ('void CReader::Read<int>(int&)',
+                            'void CReader::Read<CPopGroup>(TPdxRef<CPlanet>&)'):
+            names[0x4000]=replacement
+            self.assertIsNone(typed_wrapper_reference(image,0x5010))
+        names[0x4000]='void CReader::Read<CPopGroup>(TPdxRef<CPopGroup>&)'
+        names[0x2000]='OtherWrapper::Read(CReader&)'
+        self.assertIsNone(typed_wrapper_reference(image,0x5010))
+        names[0x2000]='Wrapper::Read(CReader&)'
+        data[0x1000]=write.replace(bytes.fromhex('8b31'),bytes.fromhex('668b31'))
+        self.assertIsNone(typed_wrapper_reference(image,0x5010))
+        data[0x1000]=write.replace(bytes.fromhex('488b4f10'),bytes.fromhex('488d4f10'))
+        self.assertIsNone(typed_wrapper_reference(image,0x5010))
+
+    def test_wrapper_installation_must_dominate_the_actual_persistent_call(self):
+        md=Cs(CS_ARCH_X86,CS_MODE_64);md.detail=True
+        # vptr installed on the stack, passed as the CPersistent argument.
+        def program(branch):
+            code=bytearray(bytes.fromhex(branch))
+            code+=bytes.fromhex('488d05')+struct.pack('<i',0x5010-(0x1000+len(code)+7))
+            code+=bytes.fromhex('488904244889e2')
+            call_at=0x1000+len(code)
+            code+=b'\xe8'+struct.pack('<i',0x3000-call_at-5)+b'\xc3'
+            return bytes(code),call_at
+        image=SimpleNamespace(target_name=lambda rva:{0x5000:'vtable for Wrapper',
+            0x3000:'CWriter::Write(int, CPersistent&)'}.get(rva,''))
+        code,call_at=program('')
+        proof=_wrapper_installations(image,list(md.disasm(code,0x1000)))
+        self.assertEqual(proof[call_at]['vptr_rva'],0x5010)
+        # A branch bypasses only the vptr store, but still sets the argument.
+        code,call_at=program('85c0740b')
+        self.assertFalse(_wrapper_installations(image,list(md.disasm(code,0x1000))))
+        # A different call can mutate an escaped wrapper; no unproved reuse.
+        code,call_at=program('')
+        extra=b'\xe8'+struct.pack('<i',0x3000-call_at-5)
+        code=code[:14]+extra+bytes.fromhex('4889e2')+b'\xe8'+struct.pack('<i',0x3000-(call_at+8)-5)+b'\xc3'
+        proof=_wrapper_installations(image,list(md.disasm(code,0x1000)))
+        self.assertIn(call_at,proof)
+        self.assertNotIn(call_at+8,proof)
+
+    def test_rsp_address_survives_returning_calls_but_wrapper_contents_do_not(self):
+        md=Cs(CS_ARCH_X86,CS_MODE_64);md.detail=True
+        code=bytearray(bytes.fromhex('4883ec20'))
+        def call(target):
+            at=0x1000+len(code)
+            code.extend(b'\xe8'+struct.pack('<i',target-at-5))
+            return at
+        call(0x3010)  # WriteLabel before the local serializer is installed.
+        code.extend(bytes.fromhex('488d05')+struct.pack('<i',0x5010-(0x1000+len(code)+7)))
+        code.extend(bytes.fromhex('4889442408488d742408'))
+        first=call(0x3000)
+        code.extend(bytes.fromhex('488d742408'))
+        reused=call(0x3000)
+        code.extend(bytes.fromhex('4883c420c3'))
+        image=SimpleNamespace(target_name=lambda rva:{0x5000:'vtable for Wrapper',
+            0x3000:'CWriter::Write(CPersistent&)',0x3010:'CWriter::WriteLabel(int)'}.get(rva,''))
+        proof=_wrapper_installations(image,list(md.disasm(code,0x1000)))
+        self.assertEqual(proof[first]['vptr_rva'],0x5010)
+        self.assertNotIn(reused,proof)
+
     def test_persistent_value_array_requires_exact_element_and_argument_origin(self):
         md=Cs(CS_ARCH_X86,CS_MODE_64)
         md.detail=True
@@ -80,7 +158,8 @@ class RelationSchemaTests(unittest.TestCase):
         md.detail = True
         def call(at,target):
             return b'\xe8'+struct.pack('<i',target-at-5)
-        def recover(*, conditional=False, scalar=False, modified_count=False, writing_exit=False):
+        def recover(*, conditional=False, scalar=False, modified_count=False, writing_exit=False,
+                    persistent_array=False):
             caller_code = (bytes.fromhex('85c97405') if conditional else b'')
             caller_code += call(0x1000+len(caller_code),0x2000)+b'\xc3'
             prologue = bytes.fromhex('31c9') if modified_count else b''
@@ -93,7 +172,8 @@ class RelationSchemaTests(unittest.TestCase):
             caller = {'rva':0x1000,'size':len(caller_code)}
             callee = {'rva':0x2000,'size':len(code)}
             data = {0x1000:caller_code,0x2000:code}
-            names = {0x2000:('void CWriter::WriteUniformWithSpace<unsigned int>(int)' if scalar else
+            names = {0x2000:('void CWriter::WriteUniformWithSpace<CCountryFleetsManager::SOwnedFleetEntry>(int)' if persistent_array else
+                'void CWriter::WriteUniformWithSpace<unsigned int>(int)' if scalar else
                 'void CWriter::WriteUniformWithSpace<TPdxRef<CBuilding>>(int, TPdxRef<CBuilding> const*, int)'),
                 0x3000:'CWriter::WriteLabel(int)'}
             image = SimpleNamespace(by_address={0x2000:callee},
@@ -101,13 +181,51 @@ class RelationSchemaTests(unittest.TestCase):
                 instructions=lambda symbol:list(md.disasm(data[symbol['rva']],symbol['rva'])))
             instructions = image.instructions(caller)
             return list_omission_evidence(image,caller,instructions,
-                next(i for i in instructions if i.mnemonic=='call'))
+                next(i for i in instructions if i.mnemonic=='call'),persistent_array=persistent_array)
         proof = recover()
         self.assertEqual(proof['policy'],'unconditional_native_list_omits_nonpositive_count')
         self.assertEqual(proof['guard_bytes'],'85c97e05')
-        for option in ('conditional','scalar','modified_count','writing_exit'):
+        self.assertEqual(recover(conditional=True)['policy'],
+                         'native_list_omits_nonpositive_count_with_caller_zero_guard')
+        for option in ('scalar','modified_count','writing_exit'):
             with self.subTest(option=option):
                 self.assertIsNone(recover(**{option:True}))
+        self.assertEqual(recover(persistent_array=True)['policy'],proof['policy'])
+        self.assertEqual(recover(persistent_array=True,conditional=True)['caller_guard']['count_argument'],'ecx')
+        for option in ('modified_count','writing_exit'):
+            with self.subTest(persistent_array=True,option=option):
+                self.assertIsNone(recover(persistent_array=True,**{option:True}))
+
+    def test_explicit_record_list_requires_cfg_wrapper_and_zero_guard_for_omission(self):
+        md=Cs(CS_ARCH_X86,CS_MODE_64);md.detail=True
+        def call(at,target):return b'\xe8'+struct.pack('<i',target-at-5)
+        code=bytearray(bytes.fromhex('837f04007400be64000000'))
+        label=0x1000+len(code);code+=call(label,0x2000)
+        code+=call(0x1000+len(code),0x2010)
+        persistent=0x1000+len(code);code+=call(persistent,0x2020)
+        code+=call(0x1000+len(code),0x2030)
+        code[5]=len(code)-6
+        code+=b'\xc3'
+        symbol=dict(rva=0x1000,size=len(code))
+        child=dict(rva=0x3000,size=1)
+        names={0x2000:'CWriter::WriteLabel(int)',0x2010:'CWriter::WriteStartList()',
+               0x2020:'CWriter::Write(CPersistent&)',0x2030:'CWriter::WriteEndList()'}
+        image=SimpleNamespace(target_name=lambda at:names.get(at,''),
+            read=lambda at,size:bytes(code) if at==0x1000 else b'\xc3')
+        installation=dict(policy='all_reaching_cfg_paths_same_explicit_local_vptr',vptr_rva=0x5000)
+        def recover():
+            instructions=list(md.disasm(bytes(code),0x1000))
+            return persistent_record_context(image,symbol,instructions,
+                next(i for i in instructions if i.address==persistent),{label:{'token':100}},
+                (100,),child,installation)
+        proof=recover()
+        self.assertEqual(proof['omission']['policy'],'native_record_list_omits_zero_count')
+        self.assertEqual(proof['token_path'],[100])
+        code[3]=1  # Nonzero sentinels are not evidence of an empty collection.
+        self.assertNotIn('omission',recover())
+        code[3]=0
+        installation['policy']='linear_guess'
+        self.assertIsNone(recover())
 
     def test_type_and_cardinality_come_from_instantiated_writer(self):
         examples = {

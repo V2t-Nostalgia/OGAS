@@ -107,6 +107,27 @@ class NativeRuntimeClientTests(unittest.TestCase):
                     client.inspect_serialized_command(**(args | changes))
                 call.assert_not_called()
 
+    def test_reader_construction_attestation_is_native_and_revision_gated(self):
+        response, payload, args = self.body_probe_fixture()
+        args['catalog'] = args['catalog'].model_copy(update={'probe_revision':43})
+        attested = payload | dict(construction_attestation_revision=1, construction_source='captured_reader',
+            command_name='example', class_name='CExample', build_id=args['catalog'].build_id,
+            sdk_fingerprint='a'*64, country_id=9, vtable_rva=100, object_size=40,
+            deleting_destructor_rva=200, structure_checked=True, constructed=True,
+            is_valid_first=True, validator_kind='native_predicate')
+        client = NativeRuntimeClient(Path('unused.sock'))
+        with patch.object(client, '_request', return_value=response.model_copy(update={'target_echo':json.dumps(attested)})):
+            result = client.inspect_serialized_command(**args)
+        self.assertEqual(result.construction_attestation_revision, 1)
+        self.assertFalse(result.submitted)
+        for change in ({'construction_attestation_revision':None}, {'command_name':'other'},
+                       {'sdk_fingerprint':'b'*64}, {'country_id':8}, {'structure_checked':False},
+                       {'is_valid_first':False}, {'deleting_destructor_rva':0}):
+            with self.subTest(change=change), patch.object(client, '_request', return_value=response.model_copy(
+                    update={'target_echo':json.dumps(attested | change)})):
+                with self.assertRaisesRegex(NativeRuntimeError, 'construction attestation'):
+                    client.inspect_serialized_command(**args)
+
     def test_body_probe_cannot_claim_effects_or_change_world_date_or_body(self):
         response, payload, args = self.body_probe_fixture()
         client = NativeRuntimeClient(Path("unused.sock"))

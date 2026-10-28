@@ -31,6 +31,7 @@ from iag.stellaris.execution.native_capabilities import (
     actor_transport_supports,
     derived_actor_field,
     canonical,
+    constructor_options,
     generated_capability,
 )
 from iag.stellaris.execution.native_runtime import (
@@ -110,15 +111,23 @@ def reference_query_gaps(candidate):
 
 
 def verify_invocation_witness(candidate, recipe, snapshot, witness):
-    from .native_candidates import native_candidate_bindings
+    from .native_candidates import derive_binding_actor, derive_witness_actor, native_candidate_bindings
 
     context, identity = candidate.context, snapshot.graph.identity
     if (candidate.command_name != witness.command or candidate.actor_country_id != witness.actor.reference
             or (context.build_id,context.sdk_fingerprint,context.world_identity,context.instance_id) !=
                (identity.build,identity.sdk,identity.world,identity.instance)):
         raise ValueError('Invocation witness belongs to another actor or native context')
+    if recipe.constructor_transport() != constructor_options(candidate).get('constructor'):
+        raise ValueError('Invocation witness belongs to another construction strategy')
     caller = {f.name:witness.values[f.name] for f in recipe.fields if f.source=='caller'}
     verified = native_candidate_bindings(witness,recipe,snapshot,caller_values=caller)
+    if candidate.actor_field.startswith('object_roles.'):
+        actor = derive_binding_actor(verified,snapshot,recipe=recipe)
+        if actor.country!=candidate.actor_country_id or actor.field!=candidate.actor_field:
+            raise ValueError('actor_unresolved:qualified_subject_roles_changed')
+    if any(f.source=='role' for f in recipe.fields) and derive_witness_actor(recipe,witness,snapshot)!=candidate.actor_country_id:
+        raise ValueError('actor_unresolved:qualified_role_actor_differs_from_invocation')
 
     def signature(binding):
         return (binding.field,binding.storage_kind,binding.value,binding.text_value,tuple(binding.reference_ids),
@@ -133,6 +142,8 @@ def ownership_and_snapshot(world, candidate, *, parameter_witness=None):
     country = candidate.actor_country_id
     world.refresh()
     fields = {b.field: b for b in candidate.bindings}
+    if candidate.actor_field.startswith('object_roles.') and parameter_witness is None:
+        raise ValueError('actor_unresolved:current_qualified_role_witness_required')
     if parameter_witness is not None:
         verify_invocation_witness(candidate,*parameter_witness)
         if any(b.reference_type in REFERENCE_ROLE_QUERY_TYPES or b.storage_kind=='definition_pointer'
@@ -145,6 +156,27 @@ def ownership_and_snapshot(world, candidate, *, parameter_witness=None):
         if binding.storage_kind not in {"ref", "reference_array"}:
             continue
         refs = binding.reference_ids if binding.storage_kind == "reference_array" else (binding.value,)
+        if parameter_witness is not None:
+            recipe,snapshot,witness = parameter_witness
+            field = next(f for f in recipe.fields if f.name==binding.field)
+            if field.role in {'external_target','listed_in','unconstrained','selected_by'}:
+                evidence = (*field.evidence,*(e for c in field.constraints for e in c.evidence),
+                            *(field.selector.evidence if field.selector is not None else ()))
+                if not any(e.source in {'isvalid_static','producer_attestation','oracle_table'} for e in evidence):
+                    raise ValueError('External invocation role lacks qualified authority evidence')
+                # The exact typed source and every path were checked above.
+                # An external target is not required to belong to the actor.
+                continue
+        if parameter_witness is not None and binding.reference_type in {'CFleet','CShip'}:
+            recipe,snapshot,witness = parameter_witness
+            field = next(f for f in recipe.fields if f.name==binding.field)
+            if field.source!='role':
+                raise ValueError('actor_unresolved:qualified_fleet_role_required')
+            domain = snapshot.graph.role_domain(field.native_type,field.role)
+            if (not domain.complete or domain.actor.reference!=country
+                    or any(not any(m.node.reference==ref and m.qualified for m in domain.members) for ref in refs)):
+                raise ValueError('actor_unresolved:incomplete_fleet_control_domain')
+            continue
         for reference in refs:
             world.object(binding.reference_type, reference)
             if binding.reference_type == "CFleetTemplate":
@@ -353,6 +385,7 @@ class PhaseTwoCapabilityProvider:
         self._actor_binding = None
         self._actor_transport = None
         self._probe_revision = None
+        self._qualified_constructors = None
         self._native_read_grants = {}
 
     def attach_native_domain(self, provider):
@@ -395,17 +428,179 @@ class PhaseTwoCapabilityProvider:
         Prior graph batches supply selectors only. No historical candidate, raw
         object scan or process-offset membership query supplies this domain.
         """
-        from .native_candidates import CandidateSnapshot, sdk_value_domains
-        from .native_instances import InstanceSourceGap, witness_document
-        from .native_object_state import NativeMemberDecoder
-        from .native_relation_graph import capture_native_relation_graph
-
+        from .native_instances import InstanceSourceGap
+        self.prepare_relation_policy(operator.catalog)
         recipe = self.store.recipe(command)
         if recipe is None:
             raise InstanceSourceGap('instantiation_gap:recipe_missing')
         if recipe.unresolved:
             raise InstanceSourceGap('instantiation_gap:recipe_unresolved:' + ';'.join(recipe.unresolved))
-        schema = self.store.relation_schema(recipe.relation_schema_sha256)
+        snapshot = self.day_candidate_snapshot(actor,operator,frame,(recipe,))
+        after = operator.status()
+        if self._frozen_frame(frame) != self._frozen_frame(after) or self._capture_revision() != snapshot.capture_revision:
+            raise ValueError('Candidate snapshot crossed a frozen state or capture boundary')
+        return self.snapshot_for_recipe(snapshot,recipe)
+
+    def prepare_relation_policy(self, catalog):
+        if getattr(catalog,'probe_revision',0) >= 36:
+            changed = self.store.qualify_fleet_recipes(self.sdk)
+            if changed:
+                write_new(self.output/('fleet-role-recipes-'+uuid.uuid4().hex+'.json'),{
+                    'changes':changed,'admission_reused':False,'historical_recipes_retained':True})
+
+    def snapshot_for_recipe(self, snapshot, recipe):
+        """Project only this recipe's scalar domains; the shared graph stays immutable."""
+        from dataclasses import replace
+        from .native_candidates import (NativeValueDomain, recipe_parameter_controls,
+                                        recipe_parameter_metadata, record_query_domain, sdk_value_domains)
+        from .native_sdk import recovered_command_metadata
+        original = recovered_command_metadata(self.sdk,recipe.command)
+        metadata = recipe_parameter_metadata(self.sdk,recipe)
+        controls = recipe_parameter_controls(recipe,metadata,self.world.reference_parameter_controls(original))
+        domains = sdk_value_domains(recipe,metadata,snapshot.graph.identity,controls=controls)
+        for field in recipe.fields:
+            if field.source!='native_enumerator' or recipe.native_tuple_source is not None:
+                continue
+            if field.record_query is not None:
+                domains[field.name], _ = record_query_domain(field.record_query, snapshot.graph)
+                continue
+            domain = snapshot.reference_domains.get(field.native_type)
+            if domain is None:
+                continue
+            if field.storage_kind=='reference_array':
+                if field.array_policy!='singleton':
+                    raise ValueError('Native reference enumeration cannot invent a grouped array')
+                domain = NativeValueDomain(domain.snapshot,tuple((node,) for node in domain.values),
+                    domain.complete,domain.source,domain.evidence_sha256)
+            elif field.storage_kind!='ref':
+                continue
+            domains[field.name] = domain
+        return replace(snapshot,domains=domains)
+
+    def binding_actor_snapshot(self, bindings, snapshot, operator, frame, *, recipe=None, cache=None):
+        """Re-root acquisition from native selectors, then prove the complete role.
+
+        A database tuple need not belong to the initial traversal actor. Getter
+        values select possible roots only; admission still requires the complete
+        bidirectional role domain and the unchanged invocation frame.
+        """
+        from .native_candidates import derive_binding_actor
+        from .native_fleet_roles import FLEETS, GETTERS, SHIPS, SHIP_FLEET
+        from .native_object_state import NativeMemberDecoder
+        from .native_relation_graph import NativeNode, NativeRelationGraph
+
+        identity = snapshot.graph.identity
+        if (identity.world,identity.instance,identity.date,identity.build,identity.sdk)!=(
+                frame['world_identity'],frame['instance_id'],frame['game_date'],
+                operator.catalog.build_id,operator.catalog.sdk_fingerprint):
+            raise ValueError('actor_unresolved:actor_selector_snapshot_changed')
+        initial = derive_binding_actor(bindings,snapshot,recipe=recipe)
+        if not initial.reason.startswith('actor_unresolved:subject_not_qualified:'):
+            return snapshot
+        if not owns_frozen_fixture(operator,frame):
+            raise ValueError('Actor selectors require the authorized frozen window')
+        schema = self.store.relation_schema(snapshot.graph.identity.schema_sha256)
+        selectors = tuple(sorted({(b.reference_type,ref) for b in bindings
+            if b.storage_kind in {'ref','reference_array'} and b.reference_type in {'CFleet','CShip'}
+            for ref in (b.reference_ids if b.storage_kind=='reference_array' else (b.value,))}))
+        if not selectors or len(selectors)>64:
+            return snapshot
+        revision = self._capture_revision()
+        scope = (self._frozen_frame(frame),revision,schema.sha256)
+        cache = {} if cache is None else cache
+        if cache.get('scope')!=scope:
+            cache.clear()
+            cache['scope']=scope
+        key = ('selectors',selectors)
+        directory = self.output/('actor-selectors-'+uuid.uuid4().hex)
+        directory.mkdir(exist_ok=False)
+
+        def stable():
+            if (self._frozen_frame(operator.status())!=scope[0] or self._capture_revision()!=revision):
+                cache.clear()
+                raise ValueError('actor_unresolved:actor_selector_frame_changed')
+
+        def query(objects,paths):
+            request = 'actor-selectors-'+uuid.uuid4().hex
+            write_new(directory/(request+'-started.json'),dict(request_id=request,objects=objects,
+                frame=frame,authority_evidence=False))
+            result = self.client.inspect_native_objects(request_id=request,country_id=snapshot.graph.actor.reference,
+                catalog=operator.catalog,expected_world=frame['world_identity'],expected_date=frame['game_date'],
+                token=token,objects=objects,max_bytes_per_object=operator.catalog.native_object_query_max_bytes,
+                output_mode='paths',paths_by_type=paths,frozen=True,authorization='read_only',
+                time_budget_us=operator.catalog.native_object_frozen_time_budget_us)
+            write_new(directory/(request+'-completed.json'),result.model_dump(mode='json',by_alias=True))
+            if result.stop_reason!='complete' or result.unresolved_count:
+                raise ValueError('actor_unresolved:actor_selector_query_incomplete')
+            return result
+
+        if key not in cache:
+            token = self._read_grant(snapshot.graph.actor.reference,operator,frame,directory)
+            paths = {'CCountry':(FLEETS,), 'CFleet':(SHIPS,), 'CShip':(SHIP_FLEET,)}
+            objects = (('CCountry',snapshot.graph.actor.reference),*selectors)
+            batch = query(objects,{kind:paths[kind] for kind,_ in objects})
+            graph = NativeRelationGraph.from_batches((batch,),schema,NativeMemberDecoder.from_sdk(self.sdk))
+            # Missing backlink targets are selectors, never a complete domain.
+            fleets = {NativeNode(kind,ref) for kind,ref in selectors if kind=='CFleet'}
+            for kind,ref in selectors:
+                if kind!='CShip':
+                    continue
+                node = NativeNode(kind,ref)
+                state = next(s for s in batch.objects if (s.native_type,s.reference)==(kind,ref))
+                links = graph.neighbors(node,SHIP_FLEET)
+                if state.truncated or len(links.edges)!=1:
+                    raise ValueError('actor_unresolved:ship_fleet_selector_incomplete')
+                fleets.add(links.edges[0].target)
+            queried = {(s.native_type,s.reference) for s in batch.objects}
+            missing = tuple((n.native_type,n.reference) for n in sorted(fleets)
+                            if (n.native_type,n.reference) not in queried)
+            extra = query(missing,{'CFleet':(SHIPS,)}) if missing else None
+            states = {NativeNode(s.native_type,s.reference):s for s in
+                      (*batch.objects,*(extra.objects if extra is not None else ()))}
+            roots = set()
+            for fleet in fleets:
+                state = states[fleet]
+                getters = {g.accessor:g for g in state.qualified_accessors}
+                if any(name not in getters or getters[name].function_rva!=rva for name,rva in GETTERS.items()):
+                    raise ValueError('actor_unresolved:fleet_selector_getter_unqualified')
+                roots.update(g.value for g in getters.values() if g.accessor in GETTERS and g.value<0xffffffff)
+            stable()
+            cache[key]=tuple(sorted(roots))
+        roots = cache[key]
+        if len(roots)>16:
+            return snapshot
+        matches = {}
+        for actor in roots:
+            graph_key = ('actor',actor)
+            if graph_key not in cache:
+                current = self.day_candidate_snapshot(actor,operator,frame,(),
+                    role_types={'CFleet','CShip'})
+                stable()
+                cache[graph_key]=current
+            current = cache[graph_key]
+            derived = derive_binding_actor(bindings,current,recipe=recipe)
+            if derived.country is not None:
+                matches[derived.country]=current
+        stable()
+        write_new(directory/'root-selection.json',dict(roots=roots,qualified_actors=sorted(matches),
+            selected=next(iter(matches)) if len(matches)==1 else None,initial_reason=initial.reason,
+            initial_actor=snapshot.graph.actor.reference,selector_is_authority=False))
+        return next(iter(matches.values())) if len(matches)==1 else snapshot
+
+    def day_candidate_snapshot(self, actor, operator, frame, recipes, *, inference_types=(), role_types=()):
+        """One union closure for a frozen read phase; caller must recheck before Post.
+
+        Every recipe still traverses only its own paths. The larger snapshot
+        cannot confer a new field relationship or reuse an IsValid result.
+        """
+        from .native_candidates import CandidateSnapshot, NativeValueDomain, recipe_inference_paths
+        from .native_instances import InstanceSourceGap, witness_document
+        from .native_object_state import NativeMemberDecoder
+        from .native_relation_graph import NativeNode, capture_native_relation_graph
+        schemas = {recipe.relation_schema_sha256 for recipe in recipes}
+        if len(schemas) > 1:
+            raise InstanceSourceGap('instantiation_gap:day_recipe_schema_mismatch')
+        schema = self.store.relation_schema(next(iter(schemas),None))
         if schema is None:
             raise InstanceSourceGap('instantiation_gap:relation_schema_missing')
         if not owns_frozen_fixture(operator,frame):
@@ -413,11 +608,52 @@ class PhaseTwoCapabilityProvider:
         directory = self.output / ('candidate-snapshot-' + uuid.uuid4().hex)
         directory.mkdir(exist_ok=False)
         token = self._read_grant(actor,operator,frame,directory)
-        paths = {}
-        for field in recipe.fields:
-            for constraint in field.constraints:
-                for hop in constraint.hops:
-                    paths.setdefault(hop.owner_class,set()).add(hop.token_path)
+        paths, all_country_paths, parameter_selectors = {}, set(), {}
+        selector_profiles = {(p.receiver_type,p.accessor):p
+            for p in getattr(operator.catalog,'native_parameter_selectors',())}
+        if role_types:
+            from .native_fleet_roles import FLEETS, SHIPS, SHIP_FLEET
+            if not set(role_types) <= {'CFleet','CShip'}:
+                raise ValueError('Candidate graph role type is not qualified')
+            # Actor qualification requires this complete closure, not all
+            # shortest inference paths through unrelated foreign objects.
+            for kind,path in (('CCountry',FLEETS),('CFleet',SHIPS),('CShip',SHIP_FLEET)):
+                paths.setdefault(kind,set()).add(path)
+        for recipe in recipes:
+            if (recipe.build,recipe.sdk) != (schema.build,schema.sdk):
+                raise ValueError('Day recipe differs from the current build/SDK')
+            for field in recipe.fields:
+                if field.selector is not None:
+                    selected = field.selector
+                    profile = selector_profiles.get((selected.receiver_type,selected.accessor))
+                    # An older/unqualified Runtime leaves this recipe incomplete,
+                    # without blocking the other Watch recipes in the read phase.
+                    if (getattr(operator.catalog,'probe_revision',0) >= 45 and profile is not None
+                            and not profile.research_only and profile.function_rva == selected.function_rva
+                            and profile.result_type == field.native_type):
+                        receiver_paths = [d.token_path for d in schema.definitions
+                                          if d.owner_class == selected.receiver_type]
+                        if receiver_paths and selected.receiver_type in operator.catalog.native_object_query_types:
+                            parameter_selectors.setdefault(selected.receiver_type,set()).add(selected.accessor)
+                            paths.setdefault(selected.receiver_type,set()).add(
+                                min(receiver_paths,key=lambda p:(len(p),p)))
+                if field.record_query is not None:
+                    for kind, values in field.record_query.projection_paths().items():
+                        paths.setdefault(kind,set()).update(values)
+                    all_country_paths.add(field.record_query.hops[0].token_path)
+                if field.source=='role':
+                    from .native_fleet_roles import FLEETS, SHIPS, SHIP_FLEET
+                    for kind,path in (('CCountry',FLEETS),('CFleet',SHIPS),('CShip',SHIP_FLEET)):
+                        paths.setdefault(kind,set()).add(path)
+                for constraint in field.constraints:
+                    for path in constraint.paths():
+                        for hop in path.hops:
+                            paths.setdefault(hop.owner_class,set()).add(hop.token_path)
+        required_paths = {kind:set(values) for kind,values in paths.items()}
+        if inference_types:
+            for kind, values in recipe_inference_paths(schema,inference_types).items():
+                if kind in operator.catalog.native_object_query_types:
+                    paths.setdefault(kind,set()).update(values)
         if 'CCountry' not in paths:
             paths['CCountry'] = {d.token_path for d in schema.definitions if d.owner_class == 'CCountry'}
         if not paths['CCountry']:
@@ -432,21 +668,61 @@ class PhaseTwoCapabilityProvider:
             write_new(directory/(request+'-completed.json'),batch.model_dump(mode='json',by_alias=True))
 
         capture_revision = self._capture_revision()
-        captured = capture_native_relation_graph(self.client,operator.catalog,schema,
-            NativeMemberDecoder.from_sdk(self.sdk),actor=actor,world=frame['world_identity'],
-            date=frame['game_date'],token=token,request_id=request_id,observe=observed,
-            paths_by_type={kind:tuple(sorted(values)) for kind,values in paths.items()})
+        decoder = NativeMemberDecoder.from_sdk(self.sdk)
+
+        def acquire(projection):
+            return capture_native_relation_graph(self.client,operator.catalog,schema,
+                decoder,actor=actor,world=frame['world_identity'],date=frame['game_date'],
+                token=token,request_id=request_id,observe=observed,
+                paths_by_type={kind:tuple(sorted(values)) for kind,values in projection.items()},
+                all_country_paths=tuple(sorted(all_country_paths)),
+                **({'parameter_selectors':{kind:tuple(sorted(names)) for kind,names in parameter_selectors.items()}}
+                   if parameter_selectors else {}))
+
+        captured = acquire(paths)
+        attempts = [dict(status=captured.status,requests=captured.requests,
+                         purpose='recipes_and_inference')]
+        # Optional inference may reach unrelated objects and exhaust the single-
+        # Idle response. Retry only the smaller required closure, never merge
+        # partial graphs or reuse their edges as current completeness evidence.
+        if (captured.status in {'snapshot_response_budget','snapshot_time_budget','node_budget'}
+                and required_paths.get('CCountry') and required_paths != paths):
+            write_new(directory/'inference-budget.json',{
+                'snapshot':witness_document(captured.graph.identity),'status':captured.status,
+                'requests':captured.requests,'unresolved_nodes':witness_document(captured.unresolved_nodes),
+                'edges_reused':False,'not_a_complete_empty_domain':True})
+            captured = acquire(required_paths)
+            attempts.append(dict(status=captured.status,requests=captured.requests,purpose='required_recipes'))
         write_new(directory/'snapshot.json',{'snapshot':witness_document(captured.graph.identity),
-            'status':captured.status,'requests':captured.requests,'recipe_sha256':recipe.sha256,
+            'status':captured.status,'requests':captured.requests,'recipe_sha256s':[r.sha256 for r in recipes],
+            'required_role_types':sorted(role_types),
+            'acquisition_attempts':attempts,'partial_graphs_merged':False,
+            'frame':frame,'capture_revision':capture_revision,'final_frame_recheck_required':True,
             'unresolved_nodes':witness_document(captured.unresolved_nodes)})
-        from .native_sdk import recovered_command_metadata
-        metadata = recovered_command_metadata(self.sdk,command)
-        after = operator.status()
-        if self._frozen_frame(frame) != self._frozen_frame(after) or self._capture_revision() != capture_revision:
-            raise ValueError('Candidate snapshot crossed a frozen state or capture boundary')
-        return CandidateSnapshot(captured.graph,sdk_value_domains(recipe,metadata,captured.graph.identity,
-            controls=self.world.reference_parameter_controls(metadata)),frozen_frame=self._frozen_frame(after),
-            capture_revision=capture_revision,evidence_reference=str(directory/'snapshot.json'))
+        references = {}
+        kinds = {f.native_type for recipe in recipes if recipe.native_tuple_source is None
+            for f in recipe.fields if f.source=='native_enumerator' and f.record_query is None
+            and f.storage_kind in {'ref','reference_array'}}
+        for kind in sorted(kinds):
+            if kind not in operator.catalog.native_reference_query_types:
+                continue
+            request = 'candidate-domain-'+uuid.uuid4().hex
+            write_new(directory/(request+'-started.json'),{'request_id':request,'actor':actor,
+                'native_type':kind,'frame':frame})
+            response = self.client.enumerate_native_references(request_id=request,country_id=actor,
+                catalog=operator.catalog,expected_world=frame['world_identity'],expected_date=frame['game_date'],
+                token=token,native_type=kind,frozen=True,authorization='read_only',time_budget_us=2_000_000)
+            document = response.model_dump(mode='json',by_alias=True)
+            write_new(directory/(request+'-completed.json'),document)
+            identity = captured.graph.identity
+            if (response.world_identity,response.instance_id,response.game_date_before,response.game_date_after,
+                response.sdk_fingerprint,response.actor_country_id,response.native_type) != (
+                    identity.world,identity.instance,identity.date,identity.date,identity.sdk,actor,kind):
+                raise ValueError('Candidate reference enumeration crossed the frozen graph frame')
+            references[kind] = NativeValueDomain(identity,tuple(NativeNode(kind,ref) for ref in response.references),
+                response.complete,'current_native_reference_database',hashlib.sha256(canonical(document).encode()).hexdigest())
+        return CandidateSnapshot(captured.graph,frozen_frame=self._frozen_frame(frame),
+            capture_revision=capture_revision,evidence_reference=str(directory/'snapshot.json'),reference_domains=references)
 
     @staticmethod
     def _frozen_frame(frame):
@@ -492,7 +768,7 @@ class PhaseTwoCapabilityProvider:
             candidate.command_name,candidate.actor_country_id,snapshot,candidate.bindings)
         return self._check_parameter_witness(candidate,(witness,snapshot),operator,operator.status(),directory)
 
-    def research_parameter_sources(self, command, actor, operator, frame, *, cache=None):
+    def research_parameter_sources(self, command, actor, operator, frame, *, cache=None, recheck_frame=True):
         """Current native DB inputs for the service's explicit research fallback.
 
         This does not grant a recipe, relation, actor authority, or a legal
@@ -505,7 +781,16 @@ class PhaseTwoCapabilityProvider:
         if schema is None:
             raise ValueError('instantiation_gap:relation_schema_missing')
         from .native_sdk import recovered_command_metadata
-        metadata = recovered_command_metadata(self.sdk,command)
+        original = recovered_command_metadata(self.sdk,command)
+        recipe = self.store.recipe(command)
+        constructor = recipe.constructor_transport() if recipe is not None else None
+        if constructor is not None:
+            from .native_candidates import recipe_parameter_controls, recipe_parameter_metadata
+            if constructor not in operator.catalog.qualified_typed_constructors:
+                raise ValueError('Research constructor is not advertised by the current Runtime')
+            metadata = recipe_parameter_metadata(self.sdk,recipe)
+        else:
+            metadata = original
         kinds = {'CCountry'} | {f['ref'] for f in metadata.get('population_fields',metadata['fields'])
                                if f['kind'] in {'ref','reference_array'} and f.get('ref')}
         directory = self.output/('research-domains-'+uuid.uuid4().hex)
@@ -534,7 +819,7 @@ class PhaseTwoCapabilityProvider:
             results[kind] = value
         scoped = {}
         from .native_sdk import field_layout
-        for field in metadata.get('population_fields',metadata['fields']):
+        for field in (() if constructor is not None else metadata.get('population_fields',metadata['fields'])):
             bindings = [b for b in self.sdk.get('scoped_id_bindings',())
                 if b['command_class']==metadata['class']
                 and b['field_offset']==field_layout(field,self.sdk['platform'])[1]]
@@ -559,7 +844,7 @@ class PhaseTwoCapabilityProvider:
                 write_new(Path(evidence),value.model_dump(mode='json',by_alias=True))
                 cache[key] = value,evidence
             scoped[name] = value
-        after = operator.status()
+        after = operator.status() if recheck_frame else frame
         if scope != tuple(after.get(k) for k in ('world_identity','instance_id','game_date','post_invocations','paused')):
             raise ValueError('Research parameter reads crossed a frozen world/date/Post boundary')
         countries = results.get('CCountry')
@@ -568,16 +853,21 @@ class PhaseTwoCapabilityProvider:
         identity = GraphIdentity(frame['world_identity'],frame['instance_id'],frame['game_date'],countries.tick,
             self.sdk['build_id'],self.context['sdk_fingerprint'],schema.sha256)
         write_new(directory/'sources.json',{'command':command,'actor':actor,'frame':frame,'after':after,
+            'final_frame_recheck_required':not recheck_frame,
             'source_files':[str(path) for path in sorted(directory.glob('*-completed.json'))],
             'semantics':'independent current DB inputs; relation_unknown; not an NRG or execution permit'})
-        return identity,results,self.world.reference_parameter_controls(metadata),scoped
+        controls = self.world.reference_parameter_controls(original)
+        if constructor is not None:
+            controls = recipe_parameter_controls(recipe,metadata,controls)
+        return identity,results,controls,scoped
 
-    def learn_candidate_recipe(self, candidate, validation, operator, evidence_reference, *, cache=None):
+    def learn_candidate_recipe(self, candidate, validation, operator, evidence_reference, *, cache=None,
+                               snapshot=None, frame=None):
         """Consume native-positive tuples as generic relation evidence, never replay them."""
-        from .native_candidates import RelationExample, project_relation_example, recipe_inference_paths
+        from .native_candidates import recipe_inference_paths
         from .native_instances import witness_document
         from .native_object_state import NativeMemberDecoder
-        from .native_relation_graph import NativeNode, capture_native_relation_graph
+        from .native_relation_graph import capture_native_relation_graph
 
         schema = self.store.relation_schema()
         if schema is None:
@@ -590,10 +880,29 @@ class PhaseTwoCapabilityProvider:
                 or validation.country_id != candidate.actor_country_id
                 or validation.bindings != candidate.bindings or validation.fixture_paused is not True):
             raise ValueError('Recipe learning requires the exact current positive tuple')
-        frame = operator.status()
+        frame = frame if snapshot is not None else operator.status()
+        if frame is None:
+            raise ValueError('Shared recipe observation requires its original decision frame')
         if (not owns_frozen_fixture(operator,frame) or frame['game_date'] != validation.game_date_before
                 or frame['game_date'] != validation.game_date_after):
             raise ValueError('Recipe learning observation crossed the validation window')
+        if candidate.construction_source=='native_typed_constructor':
+            from .native_candidates import NativeCandidateService
+            recipe = self.store.recipe(candidate.command_name)
+            if recipe is None or recipe.unresolved or recipe.constructor_transport()!=constructor_options(candidate)['constructor']:
+                return {'status':'recipe_unresolved','reason':'qualified_constructor_recipe_not_recovered'}
+            current = (self.snapshot_for_recipe(snapshot,recipe) if snapshot is not None else
+                       self.candidate_snapshot(candidate.command_name,candidate.actor_country_id,operator,frame))
+            witness = NativeCandidateService(self.store.recipe).witness_for_bindings(
+                candidate.command_name,candidate.actor_country_id,current,candidate.bindings)
+            verify_invocation_witness(candidate,recipe,current,witness)
+            path = self.output/('constructor-recipe-observation-'+uuid.uuid4().hex+'.json')
+            write_new(path,{'candidate_id':candidate.candidate_id,'positive_evidence':str(evidence_reference),
+                'recipe_sha256':recipe.sha256,'constructor':recipe.constructor_transport().model_dump(mode='json'),
+                'witness':witness_document(witness),'snapshot_source':current.evidence_reference,
+                'historical_validity_reused':False,'recipe_changed':False})
+            return {'status':'recipe_recovered','template_id':recipe.template_id,'version':recipe.version,
+                    'sha256':recipe.sha256,'unresolved':[],'source':str(path)}
         from .native_sdk import recovered_command_metadata
         command = recovered_command_metadata(self.sdk,candidate.command_name)
         fields = command.get('population_fields',command['fields'])
@@ -605,6 +914,21 @@ class PhaseTwoCapabilityProvider:
             return {'status':'recipe_unresolved','reason':'native_actor_paths_not_recovered'}
         directory = self.output/('recipe-observation-'+uuid.uuid4().hex)
         directory.mkdir(exist_ok=False)
+        if snapshot is not None:
+            identity = snapshot.graph.identity
+            if (snapshot.graph.actor.reference != candidate.actor_country_id
+                    or (identity.world,identity.instance,identity.date,identity.build,identity.sdk,identity.schema_sha256) !=
+                    (frame['world_identity'],frame['instance_id'],frame['game_date'],self.sdk['build_id'],
+                     self.context['sdk_fingerprint'],schema.sha256)
+                    or snapshot.frozen_frame != self._frozen_frame(frame)
+                    or snapshot.capture_revision is None or self._capture_revision() != snapshot.capture_revision):
+                raise ValueError('Shared recipe observation has a stale snapshot')
+            write_new(directory/'graph-reused.json',{'source':snapshot.evidence_reference,
+                'snapshot':witness_document(identity),'frozen_frame':frame,
+                'capture_revision':snapshot.capture_revision,'final_frame_recheck_required':True,
+                'native_validity_reused':False})
+            return self._record_candidate_recipe(candidate,validation,evidence_reference,command,schema,directory,
+                snapshot.graph,(), 'day_snapshot',frame,frame,True,snapshot.evidence_reference,snapshot.capture_revision)
         token = self._read_grant(candidate.actor_country_id,operator,frame,directory)
 
         def request_id():
@@ -651,6 +975,14 @@ class PhaseTwoCapabilityProvider:
             snapshots[key] = captured,source_directory
             while len(snapshots) > 8:
                 snapshots.pop(next(iter(snapshots)))
+        return self._record_candidate_recipe(candidate,validation,evidence_reference,command,schema,directory,
+            captured.graph,captured.requests,captured.status,frame,after,reused,source_directory,before_capture)
+
+    def _record_candidate_recipe(self, candidate, validation, evidence_reference, command, schema, directory,
+                                 graph, requests, capture_status, frame, after, reused, source_directory, before_capture):
+        from .native_candidates import RelationExample, project_relation_example
+        from .native_instances import witness_document
+        from .native_relation_graph import NativeNode
         values = {}
         for binding in candidate.bindings:
             values[binding.field] = (NativeNode(binding.reference_type,binding.value) if binding.storage_kind=='ref'
@@ -659,14 +991,14 @@ class PhaseTwoCapabilityProvider:
                 {'string','native_text_value','definition_pointer'} else bool(binding.value)
                 if binding.storage_kind=='bool' else binding.value)
         observation = {'candidate_id':candidate.candidate_id,'positive_evidence':str(evidence_reference),
-            'validation':validation.model_dump(mode='json'),'snapshot':witness_document(captured.graph.identity),
-            'requests':captured.requests,'capture_status':captured.status,'before':frame,'after':after,
+            'validation':validation.model_dump(mode='json'),'snapshot':witness_document(graph.identity),
+            'requests':requests,'capture_status':capture_status,'before':frame,'after':after,
             'values':witness_document(values),'native_validity_reused_for_execution':False,
             'graph_reused':reused,'graph_source':source_directory,'capture_revision':before_capture}
         write_new(directory/'observation.json',observation)
         digest = hashlib.sha256(canonical(observation).encode()).hexdigest()
-        example = RelationExample(command=candidate.command_name,graph=captured.graph,
-            observation_snapshot=captured.graph.identity,values=values,
+        example = RelationExample(command=candidate.command_name,graph=graph,
+            observation_snapshot=graph.identity,values=values,
             evidence_reference=str(directory/'observation.json'),evidence_sha256=digest,source='native_true')
         projection = project_relation_example(command,schema,example,
             actor_field=None if derived_actor_field(candidate.actor_field) else candidate.actor_field)
@@ -712,6 +1044,21 @@ class PhaseTwoCapabilityProvider:
         return None
 
     def constraint_codec_gap(self, candidate):
+        if candidate.construction_source == 'native_typed_constructor':
+            try:
+                constructor = constructor_options(candidate)['constructor']
+            except (KeyError,TypeError,ValueError) as error:
+                return 'Invalid typed-constructor semantic evidence: '+str(error)
+            if self._qualified_constructors is None:
+                catalog = self.client.describe_recovered_commands(request_id='capability-codec-'+uuid.uuid4().hex)
+                if (catalog.process_id!=self.context['pid'] or catalog.instance_id!=self.context['instance_id']
+                        or catalog.sdk_fingerprint!=self.context['sdk_fingerprint']
+                        or catalog.build_id!=candidate.context.build_id):
+                    raise ValueError('Loaded constructor codec differs from the authorized session')
+                self._probe_revision = catalog.probe_revision
+                self._qualified_constructors = catalog.qualified_typed_constructors
+            return None if self._probe_revision>=37 and self._qualified_constructors.count(constructor)==1 else (
+                'Mapped Runtime lacks this qualified native constructor profile and parameter map')
         if candidate.construction_source not in {'layout_population', 'native_domain'}:
             return 'Mapped Runtime has no production transport for construction strategy: ' + candidate.construction_source
         if (candidate.construction_source == "native_domain" or not any(
@@ -865,6 +1212,8 @@ class PhaseTwoCapabilityProvider:
             bindings,
             template.actor_field,
             actor_country_id=country_id,
+            construction_evidence=(template.construction_evidence
+                if template.construction_source=='native_typed_constructor' else None),
         )
         # Binding an existing variant must not re-infer an alias from today's
         # parameter values. Hidden fields stay fixed; exposed fields were
@@ -931,6 +1280,7 @@ class PhaseTwoCapabilityProvider:
                     command_name=candidate.command_name, expected_world=candidate.context.world_identity,
                     expected_date=state['game_date'], candidate_identity=candidate.candidate_id,
                     bindings=candidate.bindings, country_id=country_id)
+                request.update(constructor_options(candidate))
                 write_new(directory / 'native-started.json', {
                     'request_id': request['request_id'], 'command': candidate.command_name,
                     'candidate_id': candidate.candidate_id, 'world_identity': state['world_identity'],
@@ -1019,6 +1369,7 @@ class PhaseTwoCapabilityProvider:
                 candidate_identity=candidate.candidate_id,
                 bindings=candidate.bindings,
                 country_id=country_id,
+                **constructor_options(candidate),
             )
             write_new(
                 directory / "native-validation.json", result.model_dump(mode="json")
@@ -1164,6 +1515,7 @@ class PhaseTwoCapabilityProvider:
                 candidate_identity=candidate.candidate_id,
                 bindings=candidate.bindings,
                 country_id=country_id,
+                **constructor_options(candidate),
             )
             write_new(
                 directory / "immediate-validation.json", result.model_dump(mode="json")
@@ -1209,6 +1561,9 @@ class PhaseTwoCapabilityProvider:
                 "scope": candidate.scope,
                 "generated_automatically": True,
             }
+            if candidate.construction_source=='native_typed_constructor':
+                review['constructor_transport'] = constructor_options(candidate)['constructor'].model_dump(mode='json')
+                review['construction_evidence'] = candidate.construction_evidence
             path = directory / "construction-contract.json"
             write_new(path, review)
 
@@ -1236,6 +1591,7 @@ class PhaseTwoCapabilityProvider:
                 request_id=native_id,
                 before_state=baseline,
                 execution_country_id=candidate.actor_country_id,
+                **constructor_options(candidate),
             )
             receipt["unattributed_state_delta"] = generic_state_delta(
                 generic_before, generic_state_witness(self.world, candidate))

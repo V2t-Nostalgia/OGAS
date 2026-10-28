@@ -284,6 +284,15 @@ int main(int argc, char** argv) {
     sdk.metadata_fingerprint = object_profiles::kSdk;
     sdk.object_databases = definitions;
     GameApi game(reinterpret_cast<std::uintptr_t>(image.data()), profile);
+    const ObjectDatabaseProfile object_db{8U, 24U, 16U};
+    ok &= Expect(game.ReferenceForPdxObject(object_db, objects[599].data()) == 0x04000257U,
+        "native pointer-returning getter lost the full reference generation");
+    ok &= Expect(game.ReferenceForPdxObject(object_db, nullptr) == UINT32_MAX,
+        "native null getter result became a valid country zero");
+    Put(image.data(), 24U, objects[0].data());
+    ok &= Expect(game.ReferenceForPdxObject(object_db, objects[0].data()) == UINT32_MAX,
+        "typed database sentinel became a valid reference");
+    Put(image.data(), 24U, static_cast<void*>(nullptr));
     NativeObjectQuery query{"CCountry", 0U, "enumerate", "-", 0U};
     query.time_budget_us = kNativeObjectFrozenTimeBudgetUs;
     auto result = InspectNativeObject(game, sdk, query);
@@ -309,6 +318,8 @@ int main(int argc, char** argv) {
         "bounded reference scan claimed complete emptiness");
     query.response_budget = kNativeObjectResponseBudget;
     Put(objects[599].data(), 16U, 0x04000002U);
+    ok &= Expect(!game.ReferenceForPdxObject(object_db, objects[599].data()),
+        "pointer-returning getter accepted another object's reference");
     ok &= Expect(InspectNativeObject(game, sdk, query).detail == "native_reference_database_generation_mismatch",
         "native reference scan accepted an invalid full generation reference");
     query.reference = 1U;
@@ -318,11 +329,38 @@ int main(int argc, char** argv) {
     ok &= Expect(ValidNativeObjectQuery({"CFleet", 0x04000001U, "serialize", "-", 8192U}),
                  "generation-bearing native object query rejected");
     ok &= Expect(ValidNativeObjectQuery({"CFleet", 0U, "accessor", "owner_ref", 0U}), "qualified getter rejected");
+    NativeObjectQuery selector{"CFleet", 0x02000001U, "accessor", "nearest_shipyard_queue_ref", 0U};
+    ok &= Expect(ValidNativeObjectQuery(selector) && NativeObjectQueryRequiresResearch(selector),
+                 "selector qualification lost its explicit research gate");
+    selector.require_frozen_date = false;
+    ok &= Expect(!ValidNativeObjectQuery(selector), "running selector qualification accepted");
+    ok &= Expect(!NativeObjectQueryRequiresResearch({"CFleet", 0U, "serialize", "-", 8192U}),
+                 "ordinary Writer query unexpectedly invokes a selector");
+    ok &= Expect(!ValidNativeObjectQuery({"CColony", 0U, "accessor", "nearest_shipyard_queue_ref", 0U}),
+                 "selector accepted an unqualified receiver");
+    ok &= Expect(ValidNativeObjectQuery({"CFleet", 0U, "accessor", "is_mobile", 0U}), "qualified mobile predicate rejected");
+    ok &= Expect(ValidNativeObjectQuery({"CFleet", 0U, "accessor", "is_space_station", 0U}), "qualified station predicate rejected");
+    ok &= Expect(!ValidNativeObjectQuery({"CPlanet", 0U, "accessor", "is_mobile", 0U}), "wrong predicate receiver accepted");
+    ok &= Expect(ValidNativeObjectQuery({"CColony", 0U, "accessor", "has_branch_office", 0U}),
+        "qualified branch-office predicate rejected");
+    ok &= Expect(ValidNativeObjectQuery({"CColony", 0U, "accessor", "branch_office_owner_ref", 0U}),
+        "qualified pointer-returning branch-office getter rejected");
+    ok &= Expect(!ValidNativeObjectQuery({"CCountry", 0U, "accessor", "branch_office_owner_ref", 0U}),
+        "branch-office getter accepted another receiver type");
     for (const auto type : NativeObjectQueryTypes())
       ok &= Expect(ValidNativeObjectQuery({std::string(type), 0x02000001U, "serialize", "-", 524288U}),
                    "compiled Writer profile and query parser disagree");
     ok &= Expect(!ValidNativeObjectQuery({"CSlaveMarketManager", 0U, "serialize", "-", 8192U}),
                  "global manager without a typed reference resolver was invented");
+    for (const auto type : NativeObjectRootQueryTypes()) {
+      ok &= Expect(ValidNativeObjectQuery({std::string(type), 0U, "serialize_root", "-", 8192U}),
+                   "qualified world root rejected");
+      ok &= Expect(!ValidNativeObjectQuery({std::string(type), 1U, "serialize_root", "-", 8192U}) &&
+                   !ValidNativeObjectQuery({std::string(type), 0U, "accessor", "owner_ref", 0U}),
+                   "world manager accepted a fake reference or country owner");
+    }
+    ok &= Expect(!ValidNativeObjectQuery({"CFleet", 0U, "serialize_root", "-", 8192U}),
+                 "typed object accepted as a global root");
     for (const auto& invalid : std::vector<NativeObjectQuery>{
         {"CFleet", UINT32_MAX, "resolve", "-", 0U}, {"CFleet", 1U, "serialize", "-", 524289U},
         {"CFleet", 1U, "accessor", "0x2916560", 0U}, {"CFleet", 1U, "execute", "-", 0U},
@@ -331,6 +369,13 @@ int main(int argc, char** argv) {
     const std::vector<unsigned char> bytes{1U, 2U, 3U, 4U};
     const auto whole = BoundNativeObjectBytes(bytes, 8U);
     const auto prefix = BoundNativeObjectBytes(bytes, 2U);
+    const auto empty = BoundNativeObjectBytes({}, 8U, "full");
+    const std::vector<CBinPath> empty_paths{{0x3c3aU}};
+    const auto empty_projection = BoundNativeObjectBytes({}, 8U, "paths", empty_paths);
+    ok &= Expect(empty.total_bytes == 0U && empty.prefix.empty() && !empty.truncated &&
+        empty.sha256 == SerializedBodySha256({}) && empty_projection.missing_paths == empty_paths &&
+        empty_projection.matched_paths == 0U && !empty_projection.truncated && !CanonicalCommandMembers({}),
+        "empty object members were confused with an incomplete Command body");
     ok &= Expect(whole.total_bytes == 4U && whole.prefix == bytes && prefix.total_bytes == 4U &&
         prefix.prefix.size() == 2U && prefix.sha256 == whole.sha256 &&
         SerializedBodySha256(prefix.prefix) != prefix.sha256, "prefix budget changed full-object hash");
@@ -356,6 +401,29 @@ int main(int argc, char** argv) {
     ok &= Expect(compact && compact->size()==4U && compact->at(1).reference==83886082U &&
         compact->at(1).paths==*paths && compact->at(2).native_type=="CCountry" &&
         compact->at(3).paths==std::vector<CBinPath>{{102U}}, "grouped selectors lost order, generation or per-run paths");
+    const auto selected_parameters = ParseNativeObjectBatch(
+        "v3;CCountry~100:0;CFleet!nearest_shipyard_queue_ref~100/101:4261412865+4261412866",4096U,"paths");
+    ok &= Expect(selected_parameters && selected_parameters->size()==3U && selected_parameters->at(2).reference==0xfe000002U &&
+        selected_parameters->at(1).parameter_selectors==std::vector<std::string>{"nearest_shipyard_queue_ref"} &&
+        selected_parameters->at(2).paths==std::vector<CBinPath>{{100U,101U}} &&
+        !NativeObjectQueryRequiresResearch(selected_parameters->at(0)) && !NativeObjectQueryRequiresResearch(selected_parameters->at(1)),
+        "qualified same-Idle selection lost the receiver, paths, full generation or read-only scope");
+    if (selected_parameters) {
+      auto running=selected_parameters->at(1);
+      running.require_frozen_date=false;
+      ok &= Expect(!ValidNativeObjectQuery(running),"running explicit parameter selector accepted");
+    }
+    for (const auto invalid : {
+        "v3;CFleet!:1", "v3;CFleet!nearest_shipyard_queue_ref+:1", "v3;CFleet!unknown:1",
+        "v3;CFleet!owner_ref:1", "v3;CColony!nearest_shipyard_queue_ref:1",
+        "v3;CFleet!nearest_shipyard_queue_ref+nearest_shipyard_queue_ref:1",
+        "v3;CMarket!nearest_shipyard_queue_ref:@", "v2;CFleet!nearest_shipyard_queue_ref:1"})
+      ok &= Expect(!ParseNativeObjectBatch(invalid,4096U),"unqualified explicit parameter selector accepted");
+    const auto profiles = NativeParameterSelectorProfilesJson();
+    ok &= Expect(profiles.find("\"function_rva\":44059440")!=std::string::npos &&
+        profiles.find("\"research_only\":false")!=std::string::npos &&
+        profiles.find("\"receiver_type\":\"CFleet\"")!=std::string::npos,
+        "selector manifest differs from its compiled qualification boundary");
     for (const auto invalid : {"v2;", "v2;CFleet:1;", "v2;CFleet:1+", "v2;CFleet:+1",
         "v2;CFleet:1++2", "v2;CFleet:4294967295", "v2;CFleet:4294967296", "v2;CFleet:1;CFleet:1",
         "v2;CFleet:1+1", "v2;CFleet:-1", "v2;CFleet~100:1", "v2;Unknown:1", "v2;CFleet:1junk"})
@@ -369,6 +437,13 @@ int main(int argc, char** argv) {
     ok &= Expect(large_batch && large_batch->size()==4096U && large_batch->back().reference==0xfe000fffU,
                  "complete grouped snapshot retained the legacy wire prefix limit");
     ok &= Expect(!ParseNativeObjectBatch("v2;CFleet:"+std::string(60000U,'1'),4096U), "grouped wire budget bypassed");
+    const auto roots = ParseNativeObjectBatch("v2;CCountry:0;CSlaveMarketManager:@;CMarket:@",4096U);
+    ok &= Expect(roots && roots->size()==3U && (*roots)[1].operation=="serialize_root" &&
+        (*roots)[2].operation=="serialize_root" && (*roots)[0].operation=="serialize",
+        "world roots must share the typed snapshot without fabricated references");
+    for (const auto invalid : {"v2;CCountry:@", "v2;CMarket:0", "v2;CMarket:@+0",
+        "v2;CMarket:@;CMarket:@", "CMarket:@", "v2;CMarket:@@"})
+      ok &= Expect(!ParseNativeObjectBatch(invalid,4096U), "invalid world-root batch selector accepted");
     const auto unresolved = NativeObjectUnresolvedJson(
         {"CFleet",0xfe000001U,"serialize","-",8192U}, std::string(64U,'a'),0x03000002U,9U,10U,11U,12U,true);
     ok &= Expect(unresolved.find("\"resolved\":false")!=std::string::npos &&
@@ -500,6 +575,48 @@ int main(int argc, char** argv) {
     code(27494128U,"8b87b0000000c3");
     code(27594496U,"488b0d71c1cd034885c9742a8b878009000089c281e2ffffff003b51207317488b491848c1e204488b7c11084885ff74053947307407488b3d43c1cd03e9fe69ec00");
     code(0x2917940U,"8b874c040000c3");
+    {
+      constexpr std::uint32_t owner=0x05000001U;
+      Put(other_actor.data(),0x10U,owner);
+      Put(fleet.data(),0x44cU,owner);
+      Put(object.data(),0x9c0U,ref);
+      ok &= Expect(NativeObjectRoleCountryRef(game,actor_sdk,"CFleet",ref,"owned")==
+          std::optional<std::uint32_t>{owner},"Fleet ownership confused with controller");
+      ok &= Expect(NativeObjectRoleCountryRef(game,actor_sdk,"CShip",ref,"owned")==
+          std::optional<std::uint32_t>{owner},"Ship ownership did not inherit full Fleet reference");
+      ok &= Expect(NativeObjectRoleCountryRef(game,actor_sdk,"CShip",ref,"controlled")==
+          std::optional<std::uint32_t>{country},"Ship control confused with ownership");
+      const RecoveredField subjects[]={{"first","ref","CFleet",28U,4U,true},
+          {"ships","reference_array","CShip",32U,24U,true}};
+      RecoveredCommand command{};command.fields=subjects;
+      RecoveredConstraintCandidate candidate{};
+      candidate.bindings={{"first","ref",std::to_string(ref)},{"ships","reference_array",std::to_string(ref)}};
+      const auto selector="object_roles.controlled.first:controlled.ships";
+      ok &= Expect(NativeRoleActorMatches(game,actor_sdk,command,candidate,selector,country),
+          "Qualified multi-object actor rejected");
+      ok &= Expect(!NativeRoleActorMatches(game,actor_sdk,command,candidate,
+          "object_roles.owned.first:controlled.ships",country),"Conflicting owner/controller accepted");
+      Put(fleet.data(),0x448U,owner);
+      ok &= Expect(!NativeRoleActorMatches(game,actor_sdk,command,candidate,selector,country),
+          "Changed controller was not rechecked");
+      Put(fleet.data(),0x448U,country);
+      for (const auto value:{"object_roles.","object_roles.host.first","object_roles.controlled.missing",
+           "object_roles.controlled.first:owned.first","object_roles.controlled.ships:controlled.first",
+           "object_roles.controlled.first:"})
+        ok &= Expect(!NativeRoleActorMatches(game,actor_sdk,command,candidate,value,country),
+            "Malformed actor role selector accepted");
+      for (const auto& value:{std::string{},std::to_string(ref)+","+std::to_string(ref),
+           std::to_string(ref+0x01000000U)}) {
+        candidate.bindings[1].value=value;
+        ok &= Expect(!NativeRoleActorMatches(game,actor_sdk,command,candidate,selector,country),
+            "Empty, repeated or stale subject accepted");
+      }
+      image[0x2917940U]=0U;
+      ok &= Expect(!NativeObjectRoleCountryRef(game,actor_sdk,"CFleet",ref,"owned"),
+          "Changed native owner signature accepted");
+      code(0x2917940U,"8b874c040000c3");
+      Put(fleet.data(),0x44cU,country);
+    }
     code(33697424U,"488b0de9fa70034885c9742a8b879800000089c281e2ffffff003b51207317488b491848c1e204488b7c11084885ff74053947187407488b3d93a17003488b07ffa0b0000000");
     const auto address = [&](std::uintptr_t rva) { return reinterpret_cast<std::uintptr_t>(image.data()+rva); };
     Put(image.data(),86424056U,address(42840736U));
@@ -774,6 +891,18 @@ int main(int argc, char** argv) {
       std::to_string(reinterpret_cast<std::uintptr_t>(state)), "12345", std::string(64U, 'b'), fingerprint,
       "country~ref~" + std::to_string(kCountry) + "|queue~ref~" + std::to_string(kQueue), "99"}};
   auto constraint = ParseRecoveredConstraintCandidate(constraint_fields);
+  {
+    const std::string selector="native_typed_constructor:36527584:"+std::string(64,'a')+":"+std::string(64,'b');
+    const auto parsed=ParseRecoveredConstructorSelection(selector);
+    ok &= Expect(parsed && parsed->rva==36527584U && parsed->profile_sha256==std::string(64,'a') &&
+        parsed->parameter_map_sha256==std::string(64,'b'),"qualified constructor selector lost compiled identity");
+    for (const auto& malformed : {std::string("constraint_plan"),std::string("typed_constructor_36527584"),
+        selector+":",selector.substr(0,selector.size()-1),
+        std::string("native_typed_constructor:0:")+std::string(64,'a')+":"+std::string(64,'b'),
+        std::string("native_typed_constructor:36527584:")+std::string(64,'A')+":"+std::string(64,'b')}) {
+      ok &= Expect(!ParseRecoveredConstructorSelection(malformed),"incomplete or raw ABI selector entered production");
+    }
+  }
   ok &= Expect(constraint.has_value(), "typed constraint plan did not parse");
   auto invalid_fields = constraint_fields;
   invalid_fields[4] += "|country~ref~1";

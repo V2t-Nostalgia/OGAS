@@ -1,4 +1,5 @@
 #include "iag_native_runtime/research_session.h"
+#include "iag_native_runtime/typed_constructor.h"
 #include "iag_native_runtime/native_object_query.h"
 
 #include <array>
@@ -370,6 +371,8 @@ StateQueryResult ResearchSession::InspectObject(
   if (sdk.metadata_fingerprint != sdk_fingerprint) return Rejected("native_object_sdk_mismatch");
   std::string error;
   if (!AuthorizeRead(game, country, world, instance, token, read_only, error)) return Rejected(error);
+  if (read_only && NativeObjectQueryRequiresResearch(query))
+    return Rejected("native_selector_requires_research_qualification");
   if (query.operation == "scoped_ids" && query.reference != country)
     return Rejected("scoped_query_actor_mismatch");
   const auto before=Date(game);
@@ -398,9 +401,12 @@ StateQueryResult ResearchSession::InspectObjects(
   if (queries.empty() || response_budget<4096U || response_budget>kNativeObjectResponseBudget ||
       !time_budget_us || time_budget_us>kNativeObjectFrozenTimeBudgetUs) return Rejected("native_object_batch_outside_budget");
   for (const auto& query : queries) {
-    if (!ValidNativeObjectQuery(query) || query.operation != "serialize" ||
+    if (!ValidNativeObjectQuery(query) ||
+        (query.operation != "serialize" && query.operation != "serialize_root") ||
         (time_budget_us>kNativeObjectTimeBudgetUs && !query.require_frozen_date))
       return Rejected("native_object_batch_query_not_qualified");
+    if (read_only && NativeObjectQueryRequiresResearch(query))
+      return Rejected("native_selector_requires_research_qualification");
   }
   std::string error;
   if (sdk.metadata_fingerprint!=sdk_fingerprint || !NativeObjectQueriesAvailable(game,sdk)) return Rejected("native_object_sdk_mismatch");
@@ -493,8 +499,10 @@ bool ResearchSession::ConstraintPermit(
   if (!AuthorizeContext(game, country, candidate.expected_world,
       candidate.expected_instance, candidate.expected_date, token, error)) return false;
   const auto& meta = builder.metadata();
-  if (!meta.lifecycle_probe_safe || meta.context_free_validator ||
-      (!meta.flat_layout_complete && !meta.population_layout_complete) ||
+  const bool typed=candidate.constructor.has_value();
+  if ((!typed && (!meta.lifecycle_probe_safe || (!meta.flat_layout_complete && !meta.population_layout_complete))) ||
+      meta.context_free_validator ||
+      (typed && !QualifiedTypedConstructor(ActiveRecoveredSdk(),meta.name,candidate)) ||
       !Token(candidate.sdk_fingerprint) || !Token(evidence_digest)) {
     error = "research_candidate_layout_lifecycle_or_review_proof_missing";
     return false;
@@ -504,13 +512,15 @@ bool ResearchSession::ConstraintPermit(
     error = "research_postcondition_contract_missing";
     return false;
   }
-  bool actor_bound = false;
+  bool actor_bound = typed && TypedConstructorActorMatches(game,ActiveRecoveredSdk(),meta.name,candidate,actor_field,country);
   std::string payload(meta.name);
   payload += ':' + std::to_string(candidate.expected_date) + ':' +
       std::to_string(country) + ':' + std::string(actor_field) + ':' +
       std::string(postcondition) + ':' + std::string(evidence_digest);
+  if (typed) payload += ":native_typed_constructor:"+std::to_string(candidate.constructor->rva)+':' +
+      candidate.constructor->profile_sha256+':' +candidate.constructor->parameter_map_sha256;
   for (const auto& binding : candidate.bindings) {
-    if (binding.field == actor_field && binding.storage_kind == "ref" && binding.value == std::to_string(country)) {
+    if (!typed && binding.field == actor_field && binding.storage_kind == "ref" && binding.value == std::to_string(country)) {
       for (const auto& field : meta.fields) {
         if (field.name == actor_field && field.reference_type == "CCountry") actor_bound = true;
       }
@@ -519,7 +529,9 @@ bool ResearchSession::ConstraintPermit(
   }
   const bool fleet_actor = actor_field.starts_with("fleet_controller.");
   const bool object_actor = actor_field.starts_with("object_country.");
-  if (!actor_bound && (fleet_actor || object_actor)) {
+  if (!typed && !actor_bound && actor_field.starts_with("object_roles."))
+    actor_bound = NativeRoleActorMatches(game,ActiveRecoveredSdk(),meta,candidate,actor_field,country);
+  if (!typed && !actor_bound && (fleet_actor || object_actor)) {
     const auto prefix = fleet_actor ? std::string_view{"fleet_controller."}
                                     : std::string_view{"object_country."};
     const auto name = actor_field.substr(prefix.size());
