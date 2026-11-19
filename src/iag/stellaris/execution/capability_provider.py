@@ -72,6 +72,7 @@ def has_effect_query(candidate):
         "empty_owned_fleet_template",
     } or candidate.command_name in {
         *SCALAR_EFFECTS,
+        "create_new_fleet_template_command",
         "toggle_ai_needs_stations_command",
         "set_colony_type_command",
         "country_activate_tradition_command",
@@ -220,7 +221,8 @@ def ownership_and_snapshot(world, candidate, *, parameter_witness=None):
             "kind": "system_restriction",
             "refs": list(world.restricted_systems(country)),
         }
-    if candidate.scope == "empty_owned_fleet_template":
+    if (candidate.scope == "empty_owned_fleet_template"
+            or candidate.command_name == "create_new_fleet_template_command"):
         ids = world.fleet_templates(country)
         if len(ids) > 128:
             raise ValueError("Template effect query exceeds bounded snapshot budget")
@@ -295,9 +297,16 @@ def effect_matches(candidate, before, after):
             )
         except ValueError:
             return False
+        expected_human = True
+        if candidate.command_name == "create_new_fleet_template_command":
+            request = bindings.get("is_human_request")
+            if request is None or request.storage_kind != "bool" or request.value not in (0, 1):
+                return False
+            expected_human = bool(request.value)
         return (
-            created["design_entries"] == 0
-            and created["is_edited_by_human"]
+            set(after["refs"]) - set(before["refs"]) == {created["fleet_template_id"]}
+            and created["design_entries"] == 0
+            and created["is_edited_by_human"] is expected_human
             and not created["marked_for_removal"]
         )
     if kind == "boolean_toggle":
@@ -439,13 +448,16 @@ class PhaseTwoCapabilityProvider:
         after = operator.status()
         if self._frozen_frame(frame) != self._frozen_frame(after) or self._capture_revision() != snapshot.capture_revision:
             raise ValueError('Candidate snapshot crossed a frozen state or capture boundary')
-        return self.snapshot_for_recipe(snapshot,recipe)
+        result = self.snapshot_for_recipe(snapshot,recipe)
+        if self._frozen_frame(frame) != self._frozen_frame(operator.status()):
+            raise ValueError('Parameter domains crossed a frozen invocation frame')
+        return result
 
     def prepare_relation_policy(self, catalog):
         if getattr(catalog,'probe_revision',0) >= 36:
             changed = self.store.qualify_fleet_recipes(self.sdk)
             if changed:
-                write_new(self.output/('fleet-role-recipes-'+uuid.uuid4().hex+'.json'),{
+                write_new(self.output/('parameter-source-recipes-'+uuid.uuid4().hex+'.json'),{
                     'changes':changed,'admission_reused':False,'historical_recipes_retained':True})
 
     def snapshot_for_recipe(self, snapshot, recipe):
@@ -460,6 +472,14 @@ class PhaseTwoCapabilityProvider:
         domains = sdk_value_domains(recipe,metadata,snapshot.graph.identity,controls=controls)
         for field in recipe.fields:
             if field.source!='native_enumerator' or recipe.native_tuple_source is not None:
+                continue
+            if field.storage_kind == 'definition_pointer':
+                keys = tuple(sorted(self.world.definitions(field.native_type)))
+                domains[field.name] = NativeValueDomain(snapshot.graph.identity,keys,True,
+                    'current_native_definition_database',hashlib.sha256(canonical({
+                        'field':field.model_dump(mode='json'),'keys':keys,
+                        'identity':{k:getattr(snapshot.graph.identity,k) for k in
+                            ('world','instance','build','sdk','schema_sha256')}}).encode()).hexdigest())
                 continue
             if field.record_query is not None:
                 domains[field.name], _ = record_query_domain(field.record_query, snapshot.graph)
@@ -485,7 +505,7 @@ class PhaseTwoCapabilityProvider:
         bidirectional role domain and the unchanged invocation frame.
         """
         from .native_candidates import derive_binding_actor
-        from .native_fleet_roles import FLEETS, GETTERS, SHIPS, SHIP_FLEET
+        from .native_fleet_roles import FLEETS, SHIPS, SHIP_FLEET, fleet_role_profile
         from .native_object_state import NativeMemberDecoder
         from .native_relation_graph import NativeNode, NativeRelationGraph
 
@@ -497,6 +517,10 @@ class PhaseTwoCapabilityProvider:
         initial = derive_binding_actor(bindings,snapshot,recipe=recipe)
         if not initial.reason.startswith('actor_unresolved:subject_not_qualified:'):
             return snapshot
+        profile = fleet_role_profile(identity.build)
+        if profile is None:
+            raise ValueError('actor_unresolved:fleet_role_build_unqualified')
+        getter_rvas = dict(profile.getter_rvas)
         if not owns_frozen_fixture(operator,frame):
             raise ValueError('Actor selectors require the authorized frozen window')
         schema = self.store.relation_schema(snapshot.graph.identity.schema_sha256)
@@ -561,9 +585,9 @@ class PhaseTwoCapabilityProvider:
             for fleet in fleets:
                 state = states[fleet]
                 getters = {g.accessor:g for g in state.qualified_accessors}
-                if any(name not in getters or getters[name].function_rva!=rva for name,rva in GETTERS.items()):
+                if any(name not in getters or getters[name].function_rva!=rva for name,rva in getter_rvas.items()):
                     raise ValueError('actor_unresolved:fleet_selector_getter_unqualified')
-                roots.update(g.value for g in getters.values() if g.accessor in GETTERS and g.value<0xffffffff)
+                roots.update(g.value for g in getters.values() if g.accessor in getter_rvas and g.value<0xffffffff)
             stable()
             cache[key]=tuple(sorted(roots))
         roots = cache[key]
@@ -760,10 +784,17 @@ class PhaseTwoCapabilityProvider:
 
     def _current_parameter_witness(self, candidate, operator, state, directory):
         from .native_candidates import NativeCandidateService
+        self.prepare_relation_policy(operator.catalog)
         recipe = self.store.recipe(candidate.command_name)
         if recipe is None or recipe.unresolved:
+            if candidate.scope == 'market_trade':
+                raise ValueError('Immediate market intent requires a resolved current recipe')
             return None
         snapshot = self.candidate_snapshot(candidate.command_name,candidate.actor_country_id,operator,state)
+        from .market_intent import intent_snapshot
+        snapshot = intent_snapshot(candidate, recipe, snapshot, self.world)
+        from .native_coordinate_intent import intent_snapshot as coordinate_snapshot
+        snapshot = coordinate_snapshot(candidate, recipe, snapshot, self, directory)
         witness = NativeCandidateService(self.store.recipe).witness_for_bindings(
             candidate.command_name,candidate.actor_country_id,snapshot,candidate.bindings)
         return self._check_parameter_witness(candidate,(witness,snapshot),operator,operator.status(),directory)
@@ -775,6 +806,7 @@ class PhaseTwoCapabilityProvider:
         candidate. Source responses are immutable and keep their individual ticks.
         """
         from .native_relation_graph import GraphIdentity
+        from .native_candidates import NativeValueDomain
         if not owns_frozen_fixture(operator,frame):
             raise ValueError('Research parameter reads require an authorized frozen window')
         schema = self.store.relation_schema()
@@ -844,14 +876,26 @@ class PhaseTwoCapabilityProvider:
                 write_new(Path(evidence),value.model_dump(mode='json',by_alias=True))
                 cache[key] = value,evidence
             scoped[name] = value
-        after = operator.status() if recheck_frame else frame
-        if scope != tuple(after.get(k) for k in ('world_identity','instance_id','game_date','post_invocations','paused')):
-            raise ValueError('Research parameter reads crossed a frozen world/date/Post boundary')
         countries = results.get('CCountry')
         if countries is None or actor not in countries.references:
             raise ValueError('Research actor is absent from the current typed Country database')
         identity = GraphIdentity(frame['world_identity'],frame['instance_id'],frame['game_date'],countries.tick,
             self.sdk['build_id'],self.context['sdk_fingerprint'],schema.sha256)
+        definition_types = {f.get('ref') or f.get('definition_type')
+                            for f in metadata.get('population_fields',metadata['fields'])
+                            if f['kind'] == 'definition_pointer'}
+        for kind in sorted(definition_types):
+            keys = tuple(sorted(self.world.definitions(kind)))
+            evidence = {'native_type':kind, 'keys':keys, 'frame':frame,
+                'build_id':self.sdk['build_id'], 'sdk_fingerprint':self.context['sdk_fingerprint'],
+                'databases':[db for db in self.sdk['definition_databases'] if db['class'] == kind],
+                'semantics':'current definition keys; not authority, applicability or Native legality'}
+            write_new(directory/(kind+'-definitions-completed.json'),evidence)
+            results[kind] = NativeValueDomain(identity,keys,True,'current_native_definition_database',
+                hashlib.sha256(canonical(evidence).encode()).hexdigest())
+        after = operator.status() if recheck_frame else frame
+        if scope != tuple(after.get(k) for k in ('world_identity','instance_id','game_date','post_invocations','paused')):
+            raise ValueError('Research parameter reads crossed a frozen world/date/Post boundary')
         write_new(directory/'sources.json',{'command':command,'actor':actor,'frame':frame,'after':after,
             'final_frame_recheck_required':not recheck_frame,
             'source_files':[str(path) for path in sorted(directory.glob('*-completed.json'))],
@@ -1343,7 +1387,9 @@ class PhaseTwoCapabilityProvider:
             elif not owns_frozen_fixture(op, state):
                 raise ValueError("User pause is not owned by research")
             state = op.status()
-            proof = self._check_parameter_witness(candidate,parameter_witness,op,state,directory)
+            proof = (self._current_parameter_witness(candidate, op, state, directory)
+                     if candidate.scope == 'market_trade' and parameter_witness is None else
+                     self._check_parameter_witness(candidate,parameter_witness,op,state,directory))
             ownership_and_snapshot(self.world,candidate,parameter_witness=proof)
             native_request_id = "capability-prepare-" + uuid.uuid4().hex
             write_new(

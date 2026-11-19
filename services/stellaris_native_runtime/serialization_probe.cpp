@@ -22,23 +22,6 @@
 namespace iag::native_runtime {
 namespace {
 
-constexpr char kExpectedSerializationBuildId[] = "121ecb516cbc5f1d39917fbcc36620534384e2c2";
-
-struct Anchor { std::uintptr_t rva; const char* prefix; };
-constexpr Anchor kCreatorAnchor{0x3c9fe00, "5541574156534881eca805000089f24889"};
-// Exact 4.5.2 ELF and CDummyServer::Post's stack-object call sequence.
-// Evidence: serialization-4.5.2-20261022-01/{elf-inventory-55,abi-and-samples-56}.json.
-constexpr Anchor kAnchors[] = {
-    {0x421bc20, "488d05993f06014889070f57c00f114708"},
-    {0x421bc90, "534889fb488d05253f0601488907c74714"},
-    {0x4234990, "554157415641554154534883ec384589c6"},
-    {0x4234a70, "415653504889fb488d0532571e01488907"},
-    {0x42f0e40, "488d0539d21201488907c7470800000000"},
-    {0x42f0e70, "488d0509d21201488907807f1900740f48"},
-    {0x42f16c0, "415653504989d64889fbe821000000498b"},
-    kCreatorAnchor,
-};
-
 unsigned char Nibble(char c) {
   return static_cast<unsigned char>(c <= '9' ? c - '0' : c - 'a' + 10);
 }
@@ -46,9 +29,10 @@ unsigned char Nibble(char c) {
 using CreateCommandBytesFn = void* (*)(const unsigned char*, unsigned int);
 
 CreateCommandBytesFn Creator(const GameApi& game) {
-  const auto entry = reinterpret_cast<void*>(game.Address(0x3c9fe00));
+  const auto& anchor = game.profile().serialization_io.creator;
+  if (!anchor.rva || !anchor.prefix || std::strlen(anchor.prefix) != 32U) return nullptr;
+  const auto entry = reinterpret_cast<void*>(game.Address(anchor.rva));
   const auto* bytes = static_cast<const unsigned char*>(entry);
-  const auto& anchor = kCreatorAnchor;
   bool original = game.IsTextPointer(entry) && game.IsTextPointer(bytes + 15U);
   for (std::size_t i = 0; original && i < 16U; ++i) {
     original = bytes[i] == static_cast<unsigned char>((Nibble(anchor.prefix[i*2U]) << 4U) |
@@ -58,19 +42,18 @@ CreateCommandBytesFn Creator(const GameApi& game) {
 #if !defined(_WIN32)
   using ResolveFn = void* (*)(const void*, const char*);
   const auto resolve = reinterpret_cast<ResolveFn>(::dlsym(RTLD_DEFAULT, "iag_stellaris_command_probe_original_creator"));
-  if (resolve) return reinterpret_cast<CreateCommandBytesFn>(resolve(entry, kExpectedSerializationBuildId));
+  if (resolve) return reinterpret_cast<CreateCommandBytesFn>(resolve(entry, game.profile().build_id));
 #endif
   return nullptr;
 }
 
 bool Exact(const GameApi& game) {
-  if (game.profile().platform_id != std::string_view{"linux-x86_64"} ||
-      game.profile().build_id != std::string_view{kExpectedSerializationBuildId}) return false;
-  for (const auto& anchor : kAnchors) {
-    if (anchor.rva == 0x3c9fe00) {
-      if (!Creator(game)) return false;
-      continue;
-    }
+  if (game.profile().platform_id != std::string_view{"linux-x86_64"} || !Creator(game)) return false;
+  const auto& b = game.profile().serialization_io;
+  for (const auto& anchor : {b.blob_constructor, b.blob_destructor,
+       b.file_constructor, b.file_destructor, b.writer_constructor,
+       b.writer_destructor, b.write_command}) {
+    if (!anchor.rva || !anchor.prefix || std::strlen(anchor.prefix) != 32U) return false;
     const auto* code = reinterpret_cast<const unsigned char*>(game.Address(anchor.rva));
     if (!game.IsTextPointer(code) || !game.IsTextPointer(code + 15U)) return false;
     for (std::size_t i = 0; i < 16U; ++i) {
@@ -102,12 +85,12 @@ std::string Hex(const std::vector<unsigned char>& body) {
 class NativeWriter final {
  public:
   explicit NativeWriter(const GameApi& game) : game_(game) {
-    game_.FunctionAt<void (*)(void*)>(0x421bc20)(blob_.data());
+    game_.FunctionAt<void (*)(void*)>(game_.profile().serialization_io.blob_constructor.rva)(blob_.data());
     blob_ready_ = true;
     try {
-      game_.FunctionAt<void (*)(void*, void*, int, int, bool)>(0x4234990)(file_.data(), blob_.data(), 0, 1, false);
+      game_.FunctionAt<void (*)(void*, void*, int, int, bool)>(game_.profile().serialization_io.file_constructor.rva)(file_.data(), blob_.data(), 0, 1, false);
       file_ready_ = true;
-      game_.FunctionAt<void (*)(void*, void*, bool)>(0x42f0e40)(writer_.data(), file_.data(), false);
+      game_.FunctionAt<void (*)(void*, void*, bool)>(game_.profile().serialization_io.writer_constructor.rva)(writer_.data(), file_.data(), false);
       writer_ready_ = true;
     } catch (...) {
       Close();
@@ -116,7 +99,7 @@ class NativeWriter final {
   }
   ~NativeWriter() { Close(); }
   std::vector<unsigned char> Write(void* command, int token) {
-    game_.FunctionAt<void (*)(void*, int, void*)>(0x42f16c0)(writer_.data(), token, command);
+    game_.FunctionAt<void (*)(void*, int, void*)>(game_.profile().serialization_io.write_command.rva)(writer_.data(), token, command);
     const auto bytes = Finish(8192U);
     return {bytes.begin(), bytes.end()};
   }
@@ -135,9 +118,9 @@ class NativeWriter final {
   std::span<const unsigned char> Finish(std::size_t limit,
       const std::function<void(std::size_t)>& observe_size = {}, bool allow_empty_members = false) {
     // The caller owns CBlob; both native wrappers explicitly do not own it.
-    game_.FunctionAt<void (*)(void*)>(0x42f0e70)(writer_.data());
+    game_.FunctionAt<void (*)(void*)>(game_.profile().serialization_io.writer_destructor.rva)(writer_.data());
     writer_ready_ = false;
-    game_.FunctionAt<void (*)(void*)>(0x4234a70)(file_.data());
+    game_.FunctionAt<void (*)(void*)>(game_.profile().serialization_io.file_destructor.rva)(file_.data());
     file_ready_ = false;
     const auto* bytes = Read<const unsigned char*>(blob_.data(), 8U);
     const auto size = Read<std::int32_t>(blob_.data(), 0x14U);
@@ -150,9 +133,9 @@ class NativeWriter final {
     return {bytes, static_cast<std::size_t>(size)};
   }
   void Close() {
-    if (writer_ready_) game_.FunctionAt<void (*)(void*)>(0x42f0e70)(writer_.data());
-    if (file_ready_) game_.FunctionAt<void (*)(void*)>(0x4234a70)(file_.data());
-    if (blob_ready_) game_.FunctionAt<void (*)(void*)>(0x421bc90)(blob_.data());
+    if (writer_ready_) game_.FunctionAt<void (*)(void*)>(game_.profile().serialization_io.writer_destructor.rva)(writer_.data());
+    if (file_ready_) game_.FunctionAt<void (*)(void*)>(game_.profile().serialization_io.file_destructor.rva)(file_.data());
+    if (blob_ready_) game_.FunctionAt<void (*)(void*)>(game_.profile().serialization_io.blob_destructor.rva)(blob_.data());
     writer_ready_ = file_ready_ = blob_ready_ = false;
   }
   const GameApi& game_;
@@ -298,12 +281,20 @@ ReaderProbeResult RunProductionReaderProbe(const ReaderProbeOperations& operatio
 std::string NativeSubmissionBodyEvidence(const GameApi& game, NativeCommandBuilder& source) {
   if(!Exact(game) || !source.owns_command() || !source.IsValid())
     return "{\"available\":false,\"reason\":\"submission_writer_requires_exact_valid_object\"}";
+  const auto token=source.ResolvedToken();
+  if(!token) return "{\"available\":false,\"reason\":\"submission_token_binding_unavailable\"}";
   const auto body=NativeWriter(game).Write(reinterpret_cast<void*>(source.evidence_identity()),
-      static_cast<int>(source.metadata().token));
+      static_cast<int>(*token));
   const auto members=CanonicalCommandMembers(body);
   if(!members) return "{\"available\":false,\"reason\":\"submission_member_scope_unsupported\"}";
+  if((static_cast<std::uint32_t>(body[0]) | (static_cast<std::uint32_t>(body[1]) << 8U)) != *token)
+    return "{\"available\":false,\"reason\":\"submission_writer_token_mismatch\"}";
   return "{\"available\":true,\"scope\":\""+std::string(kCommandMemberScope)+
-      "\",\"member_sha256\":\""+BodyDigestSha256(members->canonical)+
+      "\",\"command_token\":"+std::to_string(*token)+
+      ",\"token_source\":\""+(source.metadata().token_global_rva ? "module_global" : "immediate")+
+      "\",\"token_getter_rva\":"+std::to_string(source.metadata().token_getter_rva)+
+      ",\"token_global_rva\":"+std::to_string(source.metadata().token_global_rva)+
+      ",\"member_sha256\":\""+BodyDigestSha256(members->canonical)+
       "\",\"full_sha256\":\""+BodyDigestSha256(body)+"\",\"full_body_hex\":\""+Hex(body)+"\"}";
 }
 

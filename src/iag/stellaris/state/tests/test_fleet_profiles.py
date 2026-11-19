@@ -21,6 +21,28 @@ from iag.stellaris.state.fleet_profiles import (
     selected_ship_automation,
 )
 
+
+class MissingFleetSettingsTests(unittest.TestCase):
+    def test_absent_flag_is_unknown_not_immobile_or_native_rejection(self):
+        text = FIXTURE.replace("settings={ mobile=yes valid_for_combat=yes }", "")
+        result = extract_fleet_profiles(text, owner=0)
+        fleet = next(f for f in result["fleets"] if f["fleet_id"] == 3)
+        self.assertIsNone(fleet["mobile"])
+        self.assertEqual(fleet["availability"], "UNKNOWN")
+        self.assertEqual(fleet["availability_reasons"], ["mobile_not_recorded_in_save"])
+        self.assertIsNone(fleet["move_callable_now"])
+        self.assertEqual(fleet["native_availability"]["status"], "not_queried")
+        with self.assertRaises(ValueError):
+            selected_move(result, source_fleet=3, destination_system=375)
+
+    def test_explicit_no_still_rejects(self):
+        availability, reasons = fleet_availability(
+            ship_class="shipclass_military", ship_ids=[1], mobile=False,
+            valid_for_combat=True, movement={}, mia_origin=None, combat_fleet_ids=[],
+        )
+        self.assertEqual(availability, "UNAVAILABLE")
+        self.assertEqual(reasons, ["fleet_is_not_mobile"])
+
 FIXTURE = """
 date="2204.09.15"
 player=
@@ -47,6 +69,7 @@ country=
     { fleet=16777283 }
     { fleet=8 }
     { fleet=9 }
+    { fleet=1000 }
    }
   }
   owned_planets={ 3 }
@@ -84,6 +107,7 @@ country=
 }
 fleet=
 {
+ 1000={ ships={ 2829 } ship_class=shipclass_starbase }
 3=
  {
   name=
@@ -163,6 +187,11 @@ fleet=
 }
 ships=
 {
+ 2829=
+ {
+  fleet=1000
+  coordinate={ origin=375 }
+ }
  4=
  {
   ship_design_implementation={ design=100 upgrade=4294967295 growth_stage=0 }

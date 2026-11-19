@@ -138,6 +138,15 @@ class WorldStateIndex:
 
         return self._memo(("construction_queues",), build)
 
+    def starbase_identities(self) -> dict[int, dict[str, Any]]:
+        from iag.stellaris.state.fleet_profiles import starbase_identity_profiles
+
+        return self._memo(("starbase_identities",), lambda: starbase_identity_profiles(
+            starbases=self.starbases(), ships=self.optional_numeric_map("ships"),
+            fleets=self.optional_numeric_map("fleet"), countries=self.numeric_map("country"),
+            systems=self.numeric_map("galactic_object"), queues=self.construction_queues(),
+        ))
+
     def construction_items(self) -> dict[int, str | None]:
         def build() -> dict[int, str | None]:
             construction = self.optional_section("construction", allow_indent=True)

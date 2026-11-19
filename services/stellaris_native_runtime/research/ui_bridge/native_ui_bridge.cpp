@@ -95,7 +95,7 @@ struct ApplicationDescriptor {
   const char* welcome;
 };
 
-constexpr std::array<ApplicationDescriptor, 4> kApplications = {{
+constexpr std::array<ApplicationDescriptor, 3> kApplications = {{
     {
         "fleet_operations",
         "Fleet & Expansion",
@@ -111,14 +111,6 @@ constexpr std::array<ApplicationDescriptor, 4> kApplications = {{
         "active_economy",
         "unread_economy",
         "Economic governance channel is online.",
-    },
-    {
-        "research_strategy",
-        "Research Strategy",
-        "contact_research",
-        "active_research",
-        "unread_research",
-        "Research strategy channel is online.",
     },
     {
         "etc",

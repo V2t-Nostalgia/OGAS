@@ -32,13 +32,15 @@ from iag.stellaris.execution.native_object_state import (
 )
 
 LINUX_NATIVE_RUNTIME_BUILD_ID: Final = "121ecb516cbc5f1d39917fbcc36620534384e2c2"
+LINUX_454_NATIVE_RUNTIME_BUILD_ID: Final = "d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46"
 WINDOWS_NATIVE_RUNTIME_BUILD_ID: Final = (
     "sha256:400df27c82ddc845aa9dce79bd468d81f18f060d299cd263e3afa93aef4f7a83"
 )
 # Compatibility name retained for fixtures written before platform profiles.
 NATIVE_RUNTIME_BUILD_ID: Final = LINUX_NATIVE_RUNTIME_BUILD_ID
 SUPPORTED_NATIVE_RUNTIME_BUILD_IDS: Final = frozenset(
-    {LINUX_NATIVE_RUNTIME_BUILD_ID, WINDOWS_NATIVE_RUNTIME_BUILD_ID}
+    {LINUX_NATIVE_RUNTIME_BUILD_ID, LINUX_454_NATIVE_RUNTIME_BUILD_ID,
+     WINDOWS_NATIVE_RUNTIME_BUILD_ID}
 )
 DEFAULT_NATIVE_RUNTIME_SOCKET: Final = Path("/tmp/iag-stellaris-native.sock")
 DEFAULT_NATIVE_RUNTIME_PIPE: Final = r"\\.\pipe\iag-stellaris-native"
@@ -183,6 +185,9 @@ class NativeRuntimeTool(FrozenContract):
 
     @model_validator(mode="after")
     def validate_unique_parameters(self) -> NativeRuntimeTool:
+        from iag.core.research_ownership import require_current_application
+
+        require_current_application(self.application_id)
         names = tuple(item.name for item in self.parameters)
         if len(names) != len(set(names)):
             raise ValueError("Runtime tool parameter names must be unique.")
@@ -394,6 +399,14 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     constraint_storage_kinds: tuple[str, ...] = ()
     commands: tuple[str, ...]
     native_candidate_commands: tuple[str, ...] = ()
+    native_candidate_index_limits: dict[str, int] = Field(default_factory=dict)
+
+    def native_candidate_limit(self, command: str) -> int:
+        limit = self.native_candidate_index_limits.get(command, 16)
+        if (self.probe_revision < 46 or command not in self.native_candidate_commands
+                or type(limit) is not int or not 1 <= limit <= 16384 * 4096):
+            return 16
+        return limit
     sdk_fingerprint: str = ""
     serialization_probe: Literal["native_writer_reader_roundtrip_non_submitting"] | None = None
     serialized_body_inspection: bool = False
@@ -402,6 +415,9 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     typed_constructor_profiles: Mapping[str, str] = Field(default_factory=dict)
     qualified_typed_constructors: tuple[NativeConstructorTransport, ...] = ()
     native_object_query_types: tuple[str, ...] = ()
+    native_navigation_query_version: int = Field(default=0, ge=0)
+    native_movement_target_version: int = Field(default=0, ge=0)
+    native_fleet_order_target_version: int = Field(default=0, ge=0)
     native_world_root_query_types: tuple[str, ...] = ()
     native_parameter_selectors: tuple[NativeParameterSelectorProfile, ...] = ()
     native_reference_query_types: tuple[str, ...] = ()
@@ -618,8 +634,8 @@ class NativeCommandValidation(FrozenContract):
     reason: str
     country_id: int | None = Field(ge=0, le=0xFFFFFFFF)
     world_identity: int = Field(default=0, ge=0)
-    candidate_index: int = Field(ge=0, le=15)
-    candidate_count: int = Field(ge=0, le=16)
+    candidate_index: int = Field(ge=0, lt=16384 * 4096)
+    candidate_count: int = Field(ge=0, le=16384 * 4096)
     candidate_scan_truncated: bool
     scoped_lookup_calls: int = Field(default=0, ge=0, le=256)
     candidate_source: Literal["legacy_bounded", "native_domain", "constraint_plan", "native_typed_constructor"] = "legacy_bounded"
@@ -671,6 +687,8 @@ class NativeCommandValidation(FrozenContract):
 
     @model_validator(mode="after")
     def check_evidence(self) -> NativeCommandValidation:
+        if self.candidate_source != 'native_domain' and (self.candidate_index >= 16 or self.candidate_count > 16):
+            raise ValueError('Legacy candidate domain exceeded its bounded contract.')
         if (
             self.parameters_populated is True
             and not self.constructed_from_generated_metadata
@@ -1024,6 +1042,20 @@ class NativeRuntimeClient:
                 return cached
         return response
 
+    def inspect_multiplayer_guard(self):
+        """Read process-wide native admission without enqueuing game-thread work."""
+        request_id = "guard-" + uuid.uuid4().hex
+        response = self._parse_response(
+            self._exchange(f"IAG1\t{request_id}\tinspect_multiplayer_guard\t0\n".encode("ascii")),
+            request_id=request_id, action="inspect_multiplayer_guard", country_id=0,
+        )
+        if response.outcome != "confirmed":
+            raise NativeRuntimeError("Multiplayer guard status unavailable")
+        status = json.loads(response.target_echo)
+        if status.get("schema") != "ogas.multiplayer_guard.v1":
+            raise NativeRuntimeError("Multiplayer guard schema mismatch")
+        return status
+
     def reconcile_request(self, *, request_id, action, country_id, target_echo=None, command_name=None):
         """Read the original ticket only. This cannot enqueue or replay its work."""
         diagnostic = dict(request_id=request_id, action=action, command_name=command_name,
@@ -1162,6 +1194,8 @@ class NativeRuntimeClient:
         leader_id: int | None = None,
         candidate_index: int = 0,
         candidate_source: Literal["legacy_bounded", "native_domain"] = "legacy_bounded",
+        movement_target: tuple[int, int] | None = None,
+        fleet_order_target: tuple[str, int, int] | None = None,
     ) -> NativeCommandValidation:
         """One automatically selected, typed candidate on the existing game-thread lane.
 
@@ -1177,13 +1211,26 @@ class NativeRuntimeClient:
                 or not 0 <= value < 0xFFFFFFFF
             ):
                 raise NativeRuntimeError("Invalid research probe object id.")
-        if type(candidate_index) is not int or not 0 <= candidate_index < 16:
+        if type(candidate_index) is not int or not 0 <= candidate_index < (16384 * 4096 if candidate_source == 'native_domain' else 16):
             raise NativeRuntimeError("Invalid research candidate index.")
         if candidate_source not in {"legacy_bounded", "native_domain"} or (
             candidate_source == "native_domain" and leader_id is not None
         ):
             raise NativeRuntimeError("Invalid correlated candidate source or override.")
         catalog = None
+        if movement_target is not None and (
+            candidate_source != 'native_domain' or command_name != 'fleet_fly_to_coordinates'
+            or candidate_index != 0 or country_id is None or len(movement_target) != 2
+            or any(type(value) is not int or not 0 <= value < 0xFFFFFFFF for value in movement_target)
+        ):
+            raise NativeRuntimeError('Invalid exact native movement target.')
+        if fleet_order_target is not None and (
+            movement_target is not None or candidate_source != 'native_domain'
+            or command_name != 'queue_fleet_order_command' or candidate_index != 0 or country_id is None
+            or len(fleet_order_target) != 3 or fleet_order_target[0] not in {'jump', 'catapult'}
+            or any(type(value) is not int or not 0 <= value < 0xFFFFFFFF for value in fleet_order_target[1:])
+        ):
+            raise NativeRuntimeError('Invalid exact native fleet order target.')
         attestation_id = hashlib.sha256(request_id.encode("ascii")).hexdigest()
         if candidate_source == "native_domain":
             # This older protocol has no SDK/instance fields in its payload.
@@ -1191,6 +1238,12 @@ class NativeRuntimeClient:
             catalog = self.describe_recovered_commands(request_id="domain-before-" + attestation_id)
             if not re.fullmatch(r"[0-9a-f]{64}", catalog.sdk_fingerprint) or command_name not in catalog.commands:
                 raise NativeRuntimeError("Native-domain catalog identity is incomplete.")
+            if candidate_index >= catalog.native_candidate_limit(command_name):
+                raise NativeRuntimeError("Loaded native enumerator does not support this candidate index.")
+            if movement_target is not None and catalog.native_movement_target_version != 1:
+                raise NativeRuntimeError('Loaded Runtime lacks direct native movement target construction.')
+            if fleet_order_target is not None and catalog.native_fleet_order_target_version != 1:
+                raise NativeRuntimeError('Loaded Runtime lacks owned native fleet order construction.')
         response = self._request(
             request_id=request_id,
             action="validate_recovered_command",
@@ -1200,7 +1253,9 @@ class NativeRuntimeClient:
                 "auto" if leader_id is None else str(leader_id),
                 str(candidate_index),
             )
-            + (("native_domain",) if candidate_source == "native_domain" else ()),
+            + ((f'native_fleet_order.{fleet_order_target[0]}.{fleet_order_target[1]}.{fleet_order_target[2]}',)
+               if fleet_order_target is not None else (f'native_movement.{movement_target[0]}.{movement_target[1]}',)
+               if movement_target is not None else ("native_domain",) if candidate_source == "native_domain" else ()),
         )
         if response.outcome != NativeRuntimeOutcome.CONFIRMED:
             raise NativeRuntimeError(
@@ -1226,6 +1281,17 @@ class NativeRuntimeClient:
                 raise NativeRuntimeError(
                     "Generated command validation target mismatch."
                 )
+        if movement_target is not None and result.native_is_valid is True and (
+            result.parameter_source != 'controlled_fleet_semantic_target_native_point'
+            or not result.candidate_identity.startswith(f'native_movement.{movement_target[0]}.{movement_target[1]};')
+        ):
+            raise NativeRuntimeError('Native movement target correlation failed.')
+        if fleet_order_target is not None and result.native_is_valid is True and (
+            result.parameter_source != 'controlled_fleet_typed_active_order'
+            or not result.candidate_identity.startswith(
+                f'native_fleet_order.{fleet_order_target[0]}.{fleet_order_target[1]}.{fleet_order_target[2]};')
+        ):
+            raise NativeRuntimeError('Native fleet order target correlation failed.')
         if catalog is not None:
             current = self.describe_recovered_commands(request_id="domain-after-" + attestation_id)
             keys = ("build_id", "sdk_fingerprint", "instance_id", "process_id", "probe_revision")
@@ -1246,6 +1312,9 @@ class NativeRuntimeClient:
         operation: Literal[
             "bind",
             "status",
+            "actor_status",
+            "actor_claim",
+            "actor_release",
             "check_pause_constructor",
             "inspect_federation_null",
             "pause",
@@ -1264,6 +1333,9 @@ class NativeRuntimeClient:
         if operation not in {
             "bind",
             "status",
+            "actor_status",
+            "actor_claim",
+            "actor_release",
             "check_pause_constructor",
             "inspect_federation_null",
             "pause",
@@ -1313,7 +1385,7 @@ class NativeRuntimeClient:
 
         request_id = _require_token(request_id, maximum=96, label="request id")
         _require_token(command_name, maximum=96, label="command name")
-        if type(candidate_index) is not int or not 0 <= candidate_index < 16:
+        if type(candidate_index) is not int or not 0 <= candidate_index < 16384 * 4096:
             raise NativeRuntimeError("Invalid native-domain candidate index.")
         for value, maximum in (
             (country_id, 0xFFFFFFFF),
@@ -1507,7 +1579,8 @@ class NativeRuntimeClient:
         if (set(row) != required or catalog.probe_revision < 25
                 or 'native_domain' not in catalog.semantic_validation_sources
                 or row['command_name'] not in catalog.native_candidate_commands
-                or type(row['candidate_index']) is not int or not 0 <= row['candidate_index'] < 16
+                or type(row['candidate_index']) is not int
+                or not 0 <= row['candidate_index'] < catalog.native_candidate_limit(row['command_name'])
                 or type(row['country_id']) is not int or not 0 <= row['country_id'] < 0xffffffff
                 or type(row['expected_world']) is not int or not 0 < row['expected_world'] < 2**64
                 or type(row['expected_date']) is not int or not 0 <= row['expected_date'] < 2**32
@@ -1859,6 +1932,44 @@ class NativeRuntimeClient:
             raise NativeRuntimeError('Native scoped parameter identity changed')
         return result
 
+    def inspect_native_navigation(
+        self, *, request_id: str, country_id: int, catalog: NativeRecoveredCommandCatalog,
+        expected_world: int, expected_date: int, token: str, fleet_id: int,
+        destination_system_id: int,
+    ):
+        """Research-qualified native path query. Does not create an executable offer."""
+        from .native_navigation import NativeNavigation
+
+        _require_token(request_id, maximum=96, label="request id")
+        if (catalog.native_navigation_query_version != 1
+                or catalog.build_id not in {
+                    '121ecb516cbc5f1d39917fbcc36620534384e2c2',
+                    'd949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46',
+                }
+                or any(type(v) is not int or not 0 <= v < 0xFFFFFFFF
+                       for v in (country_id, fleet_id, destination_system_id, expected_date))
+                or type(expected_world) is not int or expected_world <= 0
+                or not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{64}', token)):
+            raise NativeRuntimeError('Unqualified native navigation context')
+        options = self._object_query_options(catalog, output_mode='hash', paths=(), frozen=True,
+            authorization='research', response_budget=524288, time_budget_us=2_000_000)
+        response = self._request(request_id=request_id, action='inspect_native_object', country_id=country_id,
+            target_fields=('CFleet', str(expected_world), str(catalog.instance_id), str(expected_date),
+                           token, catalog.sdk_fingerprint, str(fleet_id), 'navigation',
+                           str(destination_system_id), '0', *options))
+        if (response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != catalog.build_id
+                or response.country_id != country_id):
+            raise NativeRuntimeError('Native navigation rejected: ' + response.detail)
+        if len(response.target_echo.encode('utf-8')) > 524288:
+            raise NativeRuntimeError('Native navigation response budget exceeded')
+        result = NativeNavigation.model_validate_json(response.target_echo)
+        if (result.reference != fleet_id or result.destination_system_id != destination_system_id
+                or result.world_identity != expected_world or result.instance_id != catalog.instance_id
+                or result.actor_country_id != country_id or result.game_date_before != expected_date
+                or result.sdk_fingerprint != catalog.sdk_fingerprint):
+            raise NativeRuntimeError('Native navigation identity changed')
+        return result
+
     def inspect_native_object(
         self, *, request_id: str, country_id: int, catalog: NativeRecoveredCommandCatalog,
         expected_world: int, expected_date: int, token: str, native_type: str,
@@ -1876,6 +1987,13 @@ class NativeRuntimeClient:
         if selector and (catalog.probe_revision < 44 or authorization != 'research' or not frozen
                          or native_type != 'CFleet'):
             raise NativeRuntimeError('Native selector requires a qualified frozen research Runtime')
+        selector_profile = None
+        if selector:
+            matches = [p for p in catalog.native_parameter_selectors
+                       if p.receiver_type == native_type and p.accessor == accessor]
+            if len(matches) != 1:
+                raise NativeRuntimeError('Native selector requires one current Runtime profile')
+            selector_profile = matches[0]
         serialized_operation = operation in {'serialize', 'serialize_root'}
         query_types = catalog.native_world_root_query_types if root else catalog.native_object_query_types
         options=self._object_query_options(catalog,output_mode=output_mode,paths=paths,frozen=frozen,
@@ -1921,6 +2039,10 @@ class NativeRuntimeClient:
                 or any(s.path not in paths for s in result.selections) or any(p not in paths for p in result.missing_paths)
                 or serialized_operation and result.max_bytes != max_bytes or result.parameter_selectors):
             raise NativeRuntimeError("Native object query identity changed.")
+        if selector_profile is not None and (
+                result.function_rva != selector_profile.function_rva
+                or result.value_type != selector_profile.result_type + '_ref'):
+            raise NativeRuntimeError('Native selector differs from its current Runtime profile')
         return result
 
     def inspect_native_objects(

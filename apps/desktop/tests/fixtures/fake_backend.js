@@ -16,7 +16,6 @@ let config = {
     economy: { model: { base_url: "https://models.example.invalid/economy", model: "economy-model", provider: "openai", transport: "responses", has_api_key: true }, system_prompt: "Steward the economy.", reasoning_effort: "low" },
     diplomacy: { model: { base_url: "https://models.example.invalid/diplomacy", model: "diplomacy-model", provider: "openai", transport: "responses", has_api_key: true }, system_prompt: "Conduct diplomacy.", reasoning_effort: "low" },
     military: { model: { base_url: "https://models.example.invalid/military", model: "military-model", provider: "openai", transport: "responses", has_api_key: true }, system_prompt: "Command the military.", reasoning_effort: "low" },
-    coordinator: { model: { base_url: "https://models.example.invalid/coordinator", model: "coordinator-model", provider: "openai", transport: "responses", has_api_key: true }, system_prompt: "Coordinate proposals.", reasoning_effort: "low" },
   },
   experts: [
     { expert_id: "expert-a", model: { base_url: "https://models.example.invalid/a", model: "expert-a-model", provider: "openai", transport: "responses", has_api_key: true } },

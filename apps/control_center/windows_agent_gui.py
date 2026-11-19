@@ -262,7 +262,6 @@ def run_health_check() -> int:
     from iag.core.paths import (
         economy_governance_root,
         fleet_operations_root,
-        research_strategy_root,
         vanilla_content_pack_root,
     )
     from iag.infrastructure.llm.model_templates import TEMPLATES_PATH
@@ -275,7 +274,6 @@ def run_health_check() -> int:
         TEMPLATES_PATH,
         economy_governance_root() / "prompts" / "grey_tempest_conversation_zh.md",
         fleet_operations_root() / "prompts" / "fleet_operator_zh.md",
-        research_strategy_root() / "prompts" / "research_director_zh.md",
     )
     for path in required_resources:
         if not path.is_file():

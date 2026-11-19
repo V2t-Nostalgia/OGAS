@@ -52,26 +52,42 @@ int main(int argument_count, char** arguments) {
 #endif
       "command serial offset changed");
 #if !defined(_WIN32)
+  const bool is_454 = std::string_view(profile.build_id) ==
+      "d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46";
+  const auto& io = profile.serialization_io;
+  const std::array<std::uintptr_t,8> io_expected = is_454
+      ? std::array<std::uintptr_t,8>{0x30fc0b0,0x30fc120,0x3114e20,0x3114f00,
+          0x31d12d0,0x31d1300,0x31d1b50,0x2b7ff50}
+      : std::array<std::uintptr_t,8>{0x421bc20,0x421bc90,0x4234990,0x4234a70,
+          0x42f0e40,0x42f0e70,0x42f16c0,0x3c9fe00};
+  std::size_t io_index=0;
+  for (const auto& anchor : {io.blob_constructor,io.blob_destructor,
+       io.file_constructor,io.file_destructor,io.writer_constructor,
+       io.writer_destructor,io.write_command,io.creator}) {
+    ok &= Expect(anchor.rva==io_expected[io_index++] && anchor.prefix &&
+        std::string_view(anchor.prefix).size()==32U,
+        "exact-build serialization binding changed");
+  }
   ok &= Expect(
       profile.serialized_command.command_is_valid_vtable_offset == 0x48,
       "semantic IsValid vtable slot changed");
   ok &= Expect(
-      profile.open_event.null_open_player_event_instance == 0x572d728,
+      profile.open_event.null_open_player_event_instance == (is_454 ? 0x46109a8U : 0x572d728U),
       "open-event null-object symbol offset changed");
   ok &= Expect(
       profile.open_event.null_open_player_event_instance <
           profile.core.image_size,
       "open-event null-object symbol lies outside the module image");
   ok &= Expect(
-      profile.governance_commands.country_has_ascension_perk == 0x23af390,
+      profile.governance_commands.country_has_ascension_perk == (is_454 ? 0x128f060U : 0x23af390U),
       "ascension-perk postcondition binding changed");
   ok &= Expect(
       profile.situation_espionage_commands.spy_network_get_target ==
-          0x20174f0,
+          (is_454 ? 0xef6af0U : 0x20174f0U),
       "spy-network target binding changed");
   ok &= Expect(
       profile.situation_espionage_commands
-              .scope_object_reference_set_country == 0x256bcc0,
+              .scope_object_reference_set_country == (is_454 ? 0x144bdc0U : 0x256bcc0U),
       "espionage target-scope binding changed");
   ok &= Expect(
       profile.serialized_command.create_command_from_bytes == 0U,
@@ -553,6 +569,16 @@ int main(int argument_count, char** arguments) {
                "compiled object actor types not explicitly advertised");
   ok &= Expect(actor_manifest.find("\"object_role_types\":[\"CFleet.controlled\",\"CFleet.owned\",\"CShip.controlled\",\"CShip.owned\"]") != std::string::npos,
                "qualified native role selectors not explicitly advertised");
+  actor_profile.build_id = "d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46";
+  actor_profile.move_fleet.fleet_get_controller_ref = 25123968U;
+  actor_sdk.build_id = actor_profile.build_id;
+  const auto actor_manifest454 = BuildToolManifestJson(actor_profile, &actor_sdk);
+  ok &= Expect(actor_manifest454.find("\"actor_binding\":\"command_parameter_or_object_country\"") != std::string::npos &&
+                   actor_manifest454.find("\"object_role_types\":[\"CFleet.controlled\",\"CFleet.owned\",\"CShip.controlled\",\"CShip.owned\"]") != std::string::npos,
+               "reviewed 4.5.4 native object/role actor selectors not advertised");
+  actor_sdk.build_id = "121ecb516cbc5f1d39917fbcc36620534384e2c2";
+  ok &= Expect(BuildToolManifestJson(actor_profile, &actor_sdk).find("\"recovered_capabilities\"") == std::string::npos,
+               "mismatched SDK advertised object actor support");
   actor_profile.build_id = "unreviewed";
   actor_sdk.build_id = actor_profile.build_id;
   ok &= Expect(BuildToolManifestJson(actor_profile, &actor_sdk).find("\"object_country_types\":[]") != std::string::npos,
@@ -578,7 +604,7 @@ int main(int argument_count, char** arguments) {
       manifest.find("\"type\":\"uint64\"") != std::string::npos,
       "uint64 parameter schema missing from Linux manifest");
   ok &= Expect(
-      manifest.find("\"application_id\":\"research_strategy\"") !=
+      manifest.find("\"application_id\":\"economy_governance\"") !=
           std::string::npos,
       "research Application assignment missing from manifest");
   ok &= Expect(

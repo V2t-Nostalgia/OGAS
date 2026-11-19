@@ -128,8 +128,9 @@ class PhaseTwoResearchTests(unittest.TestCase):
         monitor_module=types.SimpleNamespace(ProcessMonitor=lambda _:types.SimpleNamespace(snapshot=dict))
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)
-            sdk=root/"sdk.json"; sdk.write_text("{}")
-            context=dict(self.context, pid=1,start_ticks="2",binary_sha256="a"*64,
+            from iag.stellaris.execution.native_world_layout import LAYOUT_452
+            sdk=root/"sdk.json"; sdk.write_text(json.dumps({'build_id':LAYOUT_452.build_id}))
+            context=dict(self.context, pid=1,start_ticks="2",binary_sha256=LAYOUT_452.binary_sha256,
                 sdk_fingerprint="b"*64,save_root=str(root/"saves"),command_log=str(root/"commands"))
             with patch.dict(sys.modules,{"long_run_capture":capture_module,
                     "observe_dashboard.process_monitor":monitor_module}), patch("phase2_research.check_process"), \

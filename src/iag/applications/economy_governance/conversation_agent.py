@@ -103,7 +103,7 @@ PLAN_RUNTIME_PROTOCOL = """
 
 ECONOMY_LOCALIZED_ROLE_PROMPT = """
 你是 OGAS 的经济治理计划维护者。本轮不是完整内政巡检；你只能
-处理输入中已经定位的经济计划异常，不能代替舰队或科研 Application 决策，也不能
+处理输入中已经定位的经济与科研计划异常，不能代替舰队 Application 决策，也不能
 重建整局战略。玩家授权、最新存档、合法候选和本地执行检查仍是强制边界。
 """.strip()
 
@@ -396,7 +396,7 @@ class ConversationAgent:
             self.store,
             **toolbox_kwargs,
         )
-        plan_fact_provider = getattr(toolbox, "inspect_empire_state", None)
+        plan_fact_provider = getattr(toolbox, "inspect_plan_state", None)
         if not callable(plan_fact_provider):
             plan_fact_provider = lambda: {
                 "application_id": "economy_governance",

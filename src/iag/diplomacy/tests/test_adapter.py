@@ -16,8 +16,6 @@ from iag.diplomacy import (
     CountryIdentity,
     DiplomacyAdapter,
     SessionConfig,
-    invocation_messages,
-    run_model_triggers,
 )
 
 COUNTRIES = [
@@ -102,60 +100,48 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         invocations = await self.adapter.model_invocations("2")
         self.assertEqual(invocations[0]["kind"], "meeting_invitation")
-        self.assertIn("corridor", invocations[0]["system_prompt"])
+        self.assertIn("corridor", invocations[0]["political_policy"])
         self.assertEqual(invocations[0]["model_role"], "diplomacy")
-        self.assertEqual(invocations[0]["output_contract"]["empty_list_means"], "NO_ACTION")
+        self.assertIn("PlanBook", invocations[0]["planning_contract"])
+        self.assertNotIn("system_prompt", invocations[0])
         context = await self.adapter.political_context("2")
         self.assertEqual(context["game_session_id"], "observation-session")
         self.assertEqual(context["policy"]["revision"], 1)
 
-    async def test_trigger_to_harness_messages_and_finish_trigger(self):
-        service = self.adapter._service
-        service.set_policy(
-            "2",
-            "Use only formal diplomatic evidence.",
-            effective_from=service.current_date,
-            effective_to=None,
-            provenance=ModuleSourceRef(kind="platform_policy", reference="policy:2:1"),
-        )
-        await self.adapter.execute(
-            "1",
-            {
-                "action": "meeting_request",
-                "recipients": ["2"],
-                "content": "Trigger pipeline meeting",
-                "urgency": 2,
-                "request_id": "00000000-0000-0000-0000-000000000003",
-            },
-        )
-        observed = {}
+    async def test_business_action_catalog_uses_typed_payloads(self):
+        names = self.adapter.action_contracts()["actions"]
+        self.assertIn("joint_draft_approve", names)
+        self.assertIn("mail_send", names)
+        self.assertNotIn("game_action_result", names)
+        self.assertNotIn("settings_update", names)
+        contract = self.adapter.action_contracts("mail_send")
+        self.assertIn("oneOf", contract["payload_schema"])
+        with self.assertRaises(ValueError):
+            self.adapter.validate_action("mail_send", {"recipients": ["2"], "msg_type": "ultimatum",
+                                                      "payload": {}})
+        value = self.adapter.validate_action("mail_send", {"recipients": ["2"], "content": "Consultation"})
+        self.assertEqual(value["msg_type"], "message")
 
-        def invoke(invocation):
-            messages = invocation_messages(invocation)
-            observed["system"] = messages[0]["content"]
-            observed["trigger"] = invocation["trigger_id"]
-            return {
-                "actions": [
-                    {
-                        "action": "commitment_record",
-                        "counterparty_ids": ["1"],
-                        "text": "Attend the requested consultation",
-                        "provenance": {
-                            "kind": "diplomacy_model_decision",
-                            "reference": invocation["trigger_id"],
-                        },
-                    }
-                ]
-            }
+    async def test_meeting_triggers_share_chain_and_emergency_only_requests_leader(self):
+        request = await self.adapter.execute("1", {
+            "action": "meeting_request", "recipients": ["2"],
+            "content": "Discuss urgent political developments", "urgency": 0,
+        })
+        invitations = await self.adapter.model_invocations("2")
+        self.assertEqual(len(invitations), 1)
+        invitation = invitations[0]
+        chain = f"galaxy_meeting:{request['meeting_session_id']}"
+        self.assertEqual(invitation["context"]["event_chain_id"], chain)
+        self.assertTrue(invitation["requires_leader"])
+        self.assertNotIn("expert_authorization", invitation)
+        self.adapter._service._add_trigger("discussion-fixture", "2", "meeting_discussion", {
+            "meeting_session_id": request["meeting_session_id"], "messages": [],
+        })
+        discussion = (await self.adapter.model_invocations("2"))[-1]
+        self.assertEqual(discussion["context"]["event_chain_id"], chain)
+        self.assertTrue(discussion["requires_leader"])
+        self.assertNotIn("expert_authorization", discussion)
 
-        result = await run_model_triggers(self.adapter, "2", invoke)
-        self.assertEqual(result["completed"], 1)
-        self.assertEqual(observed["system"], "Use only formal diplomatic evidence.")
-        self.assertEqual(observed["trigger"], next(iter(result["results"])))
-        self.assertTrue(next(iter(result["results"].values()))["0"]["ok"])
-        commitments = (await self.adapter.political_context("2"))["commitments"]
-        self.assertEqual(commitments[0]["text"], "Attend the requested consultation")
-        self.assertEqual(await self.adapter.pending_triggers("2"), [])
 
     async def test_commitment_and_relation_convenience_api(self):
         commitment = await self.adapter.record_commitment(

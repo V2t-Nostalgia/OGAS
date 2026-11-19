@@ -30,8 +30,11 @@
 
 #include "iag_native_runtime/action.h"
 #include "iag_native_runtime/game_api.h"
+#include "iag_native_runtime/multiplayer_guard.h"
+#include "iag_native_runtime/command_producers.h"
 #include "iag_native_runtime/sdk_probe.h"
 #include "iag_native_runtime/research_session.h"
+#include "iag_native_runtime/actor_control.h"
 #include "iag_native_runtime/serialization_probe.h"
 #include "iag_native_runtime/affordance_probe.h"
 #include "iag_native_runtime/state_query.h"
@@ -81,6 +84,8 @@ struct RuntimeRequest {
   bool probe_auto_country = false;
   std::string probe_command_name;
   bool probe_native_domain = false;
+  std::optional<std::array<std::uint32_t,2>> probe_movement_target{};
+  std::optional<std::array<std::uint32_t,3>> probe_fleet_order_target{};
   bool probe_serialization_roundtrip = false;
   bool probe_typed_constructor = false;
   std::uint32_t probe_constructor_rva = 0U;
@@ -207,6 +212,11 @@ bool VerifyExecutable() {
         sizeof(g_runtime_status),
         "build_id_mismatch:%s",
         identity.build_id.c_str());
+    return false;
+  }
+  const auto& sdk = ActiveRecoveredSdk();
+  if (sdk.build_id != Profile().build_id || sdk.platform != Profile().platform_id) {
+    std::snprintf(g_runtime_status, sizeof(g_runtime_status), "sdk_profile_identity_mismatch");
     return false;
   }
   g_game = std::make_unique<GameApi>(identity.base, Profile());
@@ -386,6 +396,10 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
     std::string id;
     ~ReturnStamp() { g_lane_telemetry.Returned(id); }
   } stamp{request.request_id};
+  if (!MultiplayerWriteAllowed(*g_game)) {
+    FinishRequest(request.generation, "rejected", MultiplayerGuardReason());
+    return;
+  }
   if (request.kind == RequestKind::kNativeReadGrant) {
     FinishStateQuery(request.generation, g_research_session.BindReadOnly(*g_game, ActiveRecoveredSdk(),
         request.country_id, request.read_controller, request.research_world, request.research_instance,
@@ -432,6 +446,8 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
     }
     RecoveredProbeOptions options{request.country_id, std::nullopt,
         request.probe_candidate_index, run_game_update, true, nullptr};
+    options.native_movement_target=request.probe_movement_target;
+    options.native_fleet_order_target=request.probe_fleet_order_target;
     std::string writer_evidence;
     options.submission_writer=&writer_evidence;
     options.transfer_validated = [&](NativeCommandBuilder& builder, std::uint32_t country,
@@ -485,6 +501,8 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
     options.typed_constructor_probe=request.probe_typed_constructor;
     options.typed_constructor_rva=request.probe_constructor_rva;
     options.expected_frame=request.probe_expected_frame ? &*request.probe_expected_frame : nullptr;
+    options.native_movement_target=request.probe_movement_target;
+    options.native_fleet_order_target=request.probe_fleet_order_target;
     FinishStateQuery(request.generation, ProbeRecoveredCommand(
         *g_game, ActiveRecoveredSdk(), request.probe_command_name, options));
     return;
@@ -501,6 +519,13 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
     return;
   }
 
+  std::string actor_error;
+  if (!ActorControlAllowsSubmission(*g_game,request.country_id,
+      reinterpret_cast<std::uintptr_t>(g_game->CurrentGameState()),
+      reinterpret_cast<std::uintptr_t>(&g_request_lane),actor_error)) {
+    FinishRequest(request.generation,"rejected",actor_error);
+    return;
+  }
   PrepareResult prepared = request.invocation->Prepare(
       *g_game, request.country_id, local_country);
   if (prepared.status != PreparationStatus::kReady) {
@@ -515,14 +540,18 @@ void ProcessRequest(const RuntimeRequest& request, bool run_game_update) {
     return;
   }
 
+  if (!g_game->PostCommand(prepared.command)) {
+    g_game->DestroyCommand(prepared.command);
+    FinishRequest(request.generation, "rejected", MultiplayerGuardReason());
+    return;
+  }
   if (!g_request_lane.UpdateActive(request.generation, [](RuntimeRequest& active) {
       active.deadline = std::chrono::steady_clock::now() + kExecutionTimeout;
       active.phase = RequestPhase::kPosted;
     })) {
-    ::operator delete(prepared.command);
+    // Ownership already belongs to the engine. Never destroy or replay here.
     return;
   }
-  g_game->PostCommand(prepared.command);
   Log(
       "request=%s action=%s country=%u target=%s posted\n",
       request.request_id.c_str(),
@@ -651,6 +680,15 @@ void GameIdlerIdleHook(void* idler, bool run_game_update) {
   sample.enter = LaneClockNs();
   sample.sequence = g_idle_sequence = g_lane_telemetry.BeginIdle();
   sample.update = run_game_update;
+  RefreshMultiplayerGuard(*g_game);
+  if (MultiplayerLocked()) {
+    g_request_lane.CancelPending([](const RuntimeRequest&) { return true; },
+        [](RuntimeRequest& request) {
+          request.result = {"rejected", MultiplayerGuardReason()};
+          g_lane_telemetry.Cancelled(request.request_id);
+          g_lane_telemetry.Ready(request.request_id);
+        }, BuildResponse);
+  }
   try {
     ProcessPendingBeforeUpdate(run_game_update);
   } catch (...) {
@@ -729,7 +767,8 @@ std::string HandleValidationBatch(std::string_view line, const std::vector<std::
     const std::array<std::string, 4> frame_fields{row[6], row[7], row[9], row[11]};
     const auto expected = ParseRecoveredProbeFrame(frame_fields);
     if (!IsSemanticToken(row[0], 96U) || row[0] == fields[1] || !country ||
-        !IsSemanticToken(row[2], 96U) || row[3] != "auto" || !index || *index >= 16U ||
+        !IsSemanticToken(row[2], 96U) || row[3] != "auto" || !index ||
+        *index >= (native_domain ? kNativeProducerIndexLimit : 16U) ||
         (!native_domain && ((row[5] != "constraint_plan" && !constructor) || *index != 0U || !candidate)) ||
         (native_domain && (row[8] != "-" || row[10] != "-" || *country == UINT32_MAX)) || !expected ||
         expected->expected_instance != reinterpret_cast<std::uintptr_t>(&g_request_lane))
@@ -755,7 +794,7 @@ std::string HandleValidationBatch(std::string_view line, const std::vector<std::
   }
   const auto admitted = g_request_lane.EnqueueBatch(std::move(entries), [](const RuntimeRequest& request) {
     g_lane_telemetry.Enqueue(request.request_id, request.action_type, request.generation);
-  });
+  }, [] { return MultiplayerAdmissionOpen() ? std::string{} : std::string{MultiplayerGuardReason()}; });
   if (!admitted.error.empty()) return ImmediateResponse(fields[1], fields[2],
       admitted.error == "request_id_payload_conflict" ? "conflict" : "rejected", admitted.error);
   const auto deadline = std::chrono::steady_clock::now() + kResponseTimeout;
@@ -792,6 +831,11 @@ std::string HandleValidationBatch(std::string_view line, const std::vector<std::
 
 std::string HandleRequest(std::string_view line, std::vector<std::string>& written_ids) {
   const auto fields = SplitTabs(line);
+  if (fields.size()==4U && fields[0]==kProtocolVersion && fields[2]=="inspect_multiplayer_guard" && fields[3]=="0") {
+    if (!IsSemanticToken(fields[1],96U)) return ImmediateResponse("invalid",fields[2],"rejected","invalid_request_id");
+    return std::string(kProtocolVersion)+'\t'+fields[1]+'\t'+fields[2]+"\tconfirmed\t"+
+        Profile().build_id+"\t0\t"+MultiplayerGuardStatus()+"\tmultiplayer_guard_status\n";
+  }
   if (fields.size() >= 4U && fields[0] == kProtocolVersion && fields[2] == "validate_constraint_candidates")
     return HandleValidationBatch(line, fields, written_ids);
   if (fields.size() >= 4U && fields[0] == kProtocolVersion && fields[3] == "0" &&
@@ -940,11 +984,25 @@ std::string HandleRequest(std::string_view line, std::vector<std::string>& writt
     }
     if (research_submission) {
       const auto index = ParseUint32(fields[5]);
-      if (!index || *index >= 16U || fields[10].empty() || fields[10].size() > 512U)
+      if (!index || *index >= kNativeProducerIndexLimit || fields[10].empty() || fields[10].size() > 512U)
         return ImmediateResponse(request_id, action_type, "rejected", "invalid_research_candidate");
       parsed_request.probe_command_name = fields[4];
       parsed_request.probe_candidate_index = *index;
       parsed_request.research_identity = fields[10];
+      if (fields[10].starts_with("native_movement.")) {
+        const auto end=fields[10].find(';');
+        const auto target=ParseNativeMovementSelector(std::string_view(fields[10]).substr(0,end));
+        if (!target || end==std::string::npos || fields[4]!="fleet_fly_to_coordinates" || *index!=0U)
+          return ImmediateResponse(request_id,action_type,"rejected","invalid_native_movement_selector");
+        parsed_request.probe_movement_target=target;
+      }
+      if (fields[10].starts_with("native_fleet_order.")) {
+        const auto end=fields[10].find(';');
+        const auto target=ParseNativeFleetOrderSelector(std::string_view(fields[10]).substr(0,end));
+        if (!target || end==std::string::npos || fields[4]!="queue_fleet_order_command" || *index!=0U)
+          return ImmediateResponse(request_id,action_type,"rejected","invalid_native_fleet_order_selector");
+        parsed_request.probe_fleet_order_target=target;
+      }
     }
     if (serialized_body_probe) {
       if (fields.size() == 15U && (fields[11] != "read_validate" || !IsQualifiedAffordanceFamily(fields[14])))
@@ -1030,10 +1088,17 @@ std::string HandleRequest(std::string_view line, std::vector<std::string>& writt
         ? ParseRecoveredConstraintCandidate(std::span<const std::string>(fields).subspan(8U))
         : std::optional<RecoveredConstraintCandidate>{};
     if (constraint) constraint->constructor=constructor;
+    const auto movement_target=fields.size()==8U ? ParseNativeMovementSelector(fields[7]) :
+        std::optional<std::array<std::uint32_t,2>>{};
+    const auto fleet_order_target=fields.size()==8U ? ParseNativeFleetOrderSelector(fields[7]) :
+        std::optional<std::array<std::uint32_t,3>>{};
     if ((fields[5] != "auto" && !leader_id) ||
-        !candidate_index || *candidate_index >= 16U || !IsSemanticToken(fields[4], 96U) ||
+        !candidate_index || *candidate_index >= (fields.size() == 8U && fields[7] == "native_domain"
+            ? kNativeProducerIndexLimit : 16U) || !IsSemanticToken(fields[4], 96U) ||
         (fields.size() == 8U && fields[7] != "native_domain" && fields[7] != "native_roundtrip" &&
-         fields[7] != "serialized_roundtrip") ||
+         fields[7] != "serialized_roundtrip" && !movement_target && !fleet_order_target) ||
+        (movement_target && (fields[4]!="fleet_fly_to_coordinates" || *candidate_index!=0U || auto_country)) ||
+        (fleet_order_target && (fields[4]!="queue_fleet_order_command" || *candidate_index!=0U || auto_country)) ||
         (fields.size() == 8U && fields[5] != "auto") ||
         (fields.size() == 14U && (!constraint || fields[5] != "auto" ||
          constraint->expected_instance != reinterpret_cast<std::uintptr_t>(&g_request_lane)))) {
@@ -1045,6 +1110,8 @@ std::string HandleRequest(std::string_view line, std::vector<std::string>& writt
     parsed_request.probe_candidate_index = *candidate_index;
     parsed_request.probe_command_name = fields[4];
     parsed_request.probe_native_domain = fields.size() == 8U && fields[7] != "serialized_roundtrip";
+    parsed_request.probe_movement_target=movement_target;
+    parsed_request.probe_fleet_order_target=fleet_order_target;
     parsed_request.probe_serialization_roundtrip = roundtrip;
     parsed_request.probe_typed_constructor = constructor_probe;
     parsed_request.probe_constructor_rva = constructor_rva;
@@ -1106,7 +1173,7 @@ std::string HandleRequest(std::string_view line, std::vector<std::string>& writt
   const auto admission = g_request_lane.Enqueue(std::move(parsed_request), fingerprint, research_effect,
       [](const RuntimeRequest& request) {
         g_lane_telemetry.Enqueue(request.request_id, request.action_type, request.generation);
-      });
+      }, [] { return MultiplayerAdmissionOpen() ? std::string{} : std::string{MultiplayerGuardReason()}; });
   if (!admission.ticket) return ImmediateResponse(request_id, action_type,
       admission.error == "request_id_payload_conflict" ? "conflict" : "rejected", admission.error);
   const auto completion = g_request_lane.Wait(admission.ticket, kResponseTimeout,
@@ -1201,8 +1268,18 @@ void InitializeRuntime() {
     Log("runtime rejected: %s\n", g_runtime_status);
     return;
   }
+  if (!InstallMultiplayerGuard(*g_game)) {
+    std::snprintf(g_runtime_status,sizeof(g_runtime_status),"%s",MultiplayerGuardReason());
+    Log("runtime multiplayer guard failed: %s\n",g_runtime_status);
+    return;
+  }
   if (!InstallGameIdlerIdleHook(reinterpret_cast<void*>(&GameIdlerIdleHook))) {
     Log("runtime hook failed: %s\n", g_runtime_status);
+    return;
+  }
+  if (!InstallActorControl(*g_game)) {
+    std::snprintf(g_runtime_status,sizeof(g_runtime_status),"actor_control_install_failed");
+    Log("runtime actor control installation failed\n");
     return;
   }
   std::snprintf(g_runtime_status, sizeof(g_runtime_status), "ready");
@@ -1213,6 +1290,15 @@ void InitializeRuntime() {
 
 const char* RuntimeStatus() noexcept { return g_runtime_status; }
 
+int HeadlessPause(bool paused) noexcept {
+  struct Call { bool paused; bool posted = false; } call{paused};
+  const int outcome = GuardedEngineCall([](void* opaque) {
+    auto& call = *static_cast<Call*>(opaque);
+    if (g_game) call.posted = SetHeadlessPause(*g_game, ActiveRecoveredSdk(), call.paused);
+  }, &call, 0);
+  return outcome == 1 ? (call.posted ? 1 : 0) : outcome;
+}
+
 void Initialize() { InitializeRuntime(); }
 
 }  // namespace iag::native_runtime
@@ -1220,6 +1306,11 @@ void Initialize() { InitializeRuntime(); }
 extern "C" __attribute__((visibility("default"))) const char*
 iag_native_runtime_status() {
   return iag::native_runtime::RuntimeStatus();
+}
+
+extern "C" __attribute__((visibility("default"))) int
+iag_headless_set_pause(bool paused) {
+  return iag::native_runtime::HeadlessPause(paused);
 }
 
 __attribute__((constructor)) static void IagNativeRuntimeInitialize() {

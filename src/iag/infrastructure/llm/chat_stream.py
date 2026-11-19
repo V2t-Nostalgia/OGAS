@@ -55,6 +55,7 @@ class ChatCompletionAccumulator:
         self._reasoning: list[str] = []
         self._tool_calls: dict[int, dict[str, Any]] = {}
         self.finish_reason: str | None = None
+        self.usage: dict[str, Any] | None = None
 
     @property
     def emitted_visible_content(self) -> bool:
@@ -62,6 +63,8 @@ class ChatCompletionAccumulator:
 
     def ingest(self, chunk: Any) -> None:
         value = _mapping(chunk)
+        if isinstance(value.get("usage"), dict):
+            self.usage = value["usage"]
         choices = value.get("choices")
         if not isinstance(choices, list) or not choices:
             return
@@ -125,4 +128,8 @@ class ChatCompletionAccumulator:
             message["tool_calls"] = [
                 self._tool_calls[index] for index in sorted(self._tool_calls)
             ]
+        if self.finish_reason is not None:
+            message["finish_reason"] = self.finish_reason
+        if self.usage is not None:
+            message["usage"] = self.usage
         return message

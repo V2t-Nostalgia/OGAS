@@ -15,6 +15,8 @@ class PhaseTwoStateTests(unittest.TestCase):
     def test_unattributed_state_witness_only_reads_sdk_proven_bounded_prefixes(self):
         from unittest.mock import Mock
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.refresh = Mock()
         reader.context = {"world_identity":20}
         reader.sdk = {"build_id":"exact", "object_databases":[
@@ -128,6 +130,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def membership_fixture(self):
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base = 0
         reader.refresh = lambda: None
         actor, other, colony, district, zone, building, external, design, shared = range(0x01000001, 0x0100000a)
@@ -274,6 +278,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def role_fixture(self):
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base = 0
         reader.refresh = lambda: None
         reader.context = {'world_identity': 0x9000}
@@ -399,6 +405,8 @@ class PhaseTwoStateTests(unittest.TestCase):
                 continue
             with self.subTest(kind=kind):
                 reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+                from iag.stellaris.execution.native_world_layout import LAYOUT_452
+                reader.layout = LAYOUT_452
                 reader.base=0;reader.refresh=lambda:None
                 signature=bytes.fromhex(query['signature'])
                 reader.read=lambda address,size:signature
@@ -421,6 +429,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def colony_carrier_fixture(self, tag):
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base = 0
         reader.refresh = lambda: None
         colony, carrier, owner, fleet, controller = (0x01000001, 0x02000002, 0x03000003,
@@ -521,6 +531,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def queue_fixture(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0;reader.refresh=lambda:None
         country,queue,item=0x04000003,0x03000002,0x02000001
         objects={('CCountry',country):0x4000,('CConstructionQueue',queue):0x2000,
@@ -591,6 +603,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_fleet_controller_is_signature_generation_and_stability_checked(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0;reader.refresh=lambda:None
         reader.read=lambda address,size:bytes.fromhex("8b8748040000c3")
         calls=[]
@@ -617,6 +631,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_human_ai_read_is_signature_bound_stable_and_separate_from_country(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0;reader.refresh=lambda:None
         getter=bytes.fromhex("488d05a905d403c3")
         execute=bytes.fromhex("5553504889fb408a6f1ce831d9d2ff408868798a5b1ce825d9d2ff8858734883c4085b5dc3")
@@ -635,6 +651,8 @@ class PhaseTwoStateTests(unittest.TestCase):
         for command, spec in SCALAR_EFFECTS.items():
             with self.subTest(command=command):
                 reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+                from iag.stellaris.execution.native_world_layout import LAYOUT_452
+                reader.layout = LAYOUT_452
                 reader.base=0;reader.refresh=lambda:None
                 reader.object=lambda kind, identity:0x1000
                 reader.country_colonies=lambda actor:(0x01000001,)
@@ -686,6 +704,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_ai_toggle_uses_proven_bit_and_rejects_other_ai_modules(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0;reader.refresh=lambda:None
         reader.object=lambda kind,identity:0x1000
         memory={0x1000+0x1ad8:0x2000,0x2000:0x5265338+16}
@@ -701,6 +721,8 @@ class PhaseTwoStateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"implementation"):reader.country_ai_needs_stations(0)
     def test_market_currency_comes_from_loaded_defines_not_energy_assumption(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0x1000
         reader.read=lambda address,size:bytes.fromhex("488d056985a003488b38488d35978ea203e9baa93200")
         expected=reader.base+0x1d4bd3a+7+0x3a28e97
@@ -710,6 +732,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_resource_readback_preserves_signed_raw_values(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0x1000
         reader.refresh=lambda:None
         reader.object=lambda kind,identity:0x2000
@@ -727,6 +751,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_object_reference_rejects_same_slot_different_generation(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0x1000
         reader.sdk={"object_databases":[{"class":"CFixture","database_rva":8,"null_rva":16,"id_offset":32}]}
         reader.u64=lambda address:{0x1008:0x2000,0x1010:0x9999,0x2018:0x3000,0x3018:0x4000}[address]
@@ -737,6 +763,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_country_colonies_reuses_full_generation_references(self):
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.refresh = lambda: None
         seen = []
         def lookup(kind, identity):
@@ -754,6 +782,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_colony_designation_maps_effective_and_manual_definitions(self):
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base = 0x1000
         reader.sdk = {"definition_databases": [{"class": "CColonyType", "null_rva": 16}]}
         reader.refresh = lambda: None
@@ -775,6 +805,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_colony_query_rejects_changed_signature_and_identity(self):
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base = 0
         reader.refresh = lambda: None
         reader.read = lambda address, size: b"\0"*size
@@ -783,6 +815,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_restricted_systems_uses_same_generation_checked_reference_query(self):
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base = 0x1000
         reader.read = lambda address, size: bytes.fromhex("504989f08bb72c27000085f67e29488b9720270000")
         seen = []
@@ -798,6 +832,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_country_reference_query_rejects_duplicate_or_changing_lists(self):
         reader = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.refresh = lambda: None
         reader.object = lambda kind, identity: 0x2000
         reader.i32 = lambda address: 2
@@ -812,6 +848,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_fleet_template_membership_uses_native_country_manager(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0x1000
         signatures={0x4323f3a:bytes.fromhex("480558250000"),0x2a1b0b0:bytes.fromhex("55535089f54889fb")}
         reader.read=lambda address,size:signatures[address-reader.base]
@@ -825,6 +863,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_template_retirement_is_not_claimed_as_physical_destruction(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0x1000;reader.refresh=lambda:None
         reader.object=lambda kind,identity:0x2000
         reader.u64=lambda address:reader.base+86457936+16
@@ -850,6 +890,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def definition_fixture(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0x1000
         reader.sdk={"definition_databases":[
             {"class":"CFixture","database_rva":8,"null_rva":24,"count_offset":12,"data_offset":0,"key_offset":16},
@@ -896,6 +938,8 @@ class PhaseTwoStateTests(unittest.TestCase):
 
     def test_country_traditions_and_perks_use_separate_native_arrays(self):
         reader=ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        reader.layout = LAYOUT_452
         reader.base=0x1000;reader.refresh=lambda:None
         reader.object=lambda kind,identity:0x2000
         reader.i32=lambda address:1

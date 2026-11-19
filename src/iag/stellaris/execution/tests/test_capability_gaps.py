@@ -64,6 +64,34 @@ class GapLedgerTests(unittest.TestCase):
         self.assertNotIn('chat_message', [n for row in value['ranked_backlog'] for n in row['types']])
         self.assertTrue(ledger.decision('unclassified_fixture', versions={}, state='tomorrow')[0])
 
+    def test_decloaking_is_gameplay_without_granting_native_legality(self):
+        from iag.stellaris.execution.command_classification import frozen_classification, operation_domain
+
+        self.assertEqual(len(frozen_classification()), 120)
+        self.assertEqual(operation_domain('deactivate_cloaking'), 'gameplay')
+        sdk = {**self.sdk, 'commands': [command('deactivate_cloaking'),
+            command('chat_message'), command('execute_button_effect'), command('unknown_fixture')]}
+        ledger = CapabilityGapLedger(Path(self.temp.name)/'decloaking.sqlite', sdk)
+        value = ledger.refresh(assessments={'deactivate_cloaking': {
+            'status': 'native_invalid', 'reason': 'native_is_valid_false_unclassified'}})
+        row = next(r for r in value['commands'] if r['command_name'] == 'deactivate_cloaking')
+        self.assertEqual(row['primary_gap'], 'knowledge_gap')
+        self.assertEqual(row['gap_root'], 'parameter_relationship_unproven')
+        value = ledger.refresh(assessments={'deactivate_cloaking': {
+            'status': 'native_invalid', 'parameter_relationships_understood': True}})
+        row = next(r for r in value['commands'] if r['command_name'] == 'deactivate_cloaking')
+        self.assertEqual(row['primary_gap'], 'state_waiting')
+        self.assertEqual(row['contract_count'], 0)
+        scope = value['funnel']['gameplay']
+        self.assertEqual(scope['known_gameplay_types'], 1)
+        self.assertEqual(scope['gameplay_registered'], 0)
+        self.assertEqual(scope['gameplay_state_waiting'], 1)
+        self.assertEqual(scope['known_non_gameplay_types'], 2)
+        self.assertEqual(scope['unclassified_types'], 1)
+        for name in ('chat_message', 'execute_button_effect'):
+            self.assertFalse(ledger.decision(name, versions={}, state='today')[0])
+        self.assertEqual(operation_domain('unknown_fixture'), 'unclassified')
+
     def test_coarse_complete_inputs_reopen_all_types_without_unproved_narrowing(self):
         self.ledger.refresh(assessments={'waiting': {'status': 'rule_not_satisfied'}})
         versions = {'complete': True, 'complete_identity': 'all-paths-and-native-content-v1'}

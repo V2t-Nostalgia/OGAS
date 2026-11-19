@@ -5,11 +5,46 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from types import SimpleNamespace
 
-from headless_validation import BUILD, CANCEL, START, Engine, HeadlessDayOperator, ScenarioPlanner, Validator, building_effect, main, recoverable_watch_read_failure, provider_candidate_window
+from headless_validation import BUILD, CANCEL, START, Engine, HeadlessDayOperator, ScenarioPlanner, Validator, building_effect, main, recoverable_watch_read_failure, provider_candidate_window, headless
 import test_phase2_capture_candidates as capture_tests
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_capture_sdk_identity_is_checked_before_native_probe_or_authorization(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            catalog = SimpleNamespace(build_id="exact-build", sdk_fingerprint="a" * 64)
+            header = dict(schema="iag.stellaris.command_probe.v4", kind="probe_started",
+                pid=123, build_id=catalog.build_id, sdk_fingerprint=catalog.sdk_fingerprint,
+                serialized_body_capture_enabled=True, update_clone_capture_enabled=True)
+            validator = Validator.__new__(Validator)
+            validator.engine = SimpleNamespace(run=root, manifest=dict(game=dict(pid=123),
+                environment=dict(IAG_COMMAND_PROBE_CAPTURE_BODIES="1")))
+            validator.log = root / "commands.jsonl"
+            validator.metrics = Mock()
+            validator.probe = Mock()
+            validator.status = Mock()
+            validator.catalog = catalog
+            validator.log.write_text(json.dumps(header) + "\n")
+            validator.verify_capture_identity()
+            changes = ({"sdk_fingerprint": "b" * 64}, {"build_id": "other-build"},
+                {"pid": 124}, {"kind": "command"}, {"schema": "old"},
+                {"serialized_body_capture_enabled": False}, {"update_clone_capture_enabled": False})
+            for change in changes:
+                with self.subTest(change=change):
+                    validator.log.write_text(json.dumps({**header, **change}) + "\n")
+                    with patch("headless_validation.MeasuredClient") as client:
+                        client.return_value.describe_recovered_commands.return_value = catalog
+                        with self.assertRaisesRegex(ValueError, "before authorization"):
+                            validator.bind()
+                    validator.probe.assert_not_called()
+                    validator.status.assert_not_called()
+
+    def test_capture_preflight_does_not_require_probe_in_non_capture_mode(self):
+        validator = Validator.__new__(Validator)
+        validator.engine = SimpleNamespace(manifest=dict(environment={}))
+        validator.verify_capture_identity()
+
     def test_watch_shares_only_proven_frozen_inputs_and_never_reuses_native_validity(self):
         from script_candidates.constraints import World
         with tempfile.TemporaryDirectory() as folder:
@@ -64,6 +99,8 @@ class ScenarioTests(unittest.TestCase):
                 v.sdk = {}; v.context = {'game_date':10}
                 v.store = Mock(); v.provider = Mock(); v.engine = Mock(); v.broker = Mock()
                 v.client = Mock()
+                v.domain_provider = Mock()
+                v.domain_provider.actor_control.return_value = {'country_id': 0, 'active': True}
                 v.metrics = MagicMock(); v.results = []; v.gaps = []
                 v.provider.native_suspended = False
                 v.provider.submission_actor_domain.return_value = (0,)
@@ -73,7 +110,7 @@ class ScenarioTests(unittest.TestCase):
                 v.store.variant_identity.return_value = 'variant'
                 v.store.pending.return_value = ()
                 v.store.candidates.side_effect = AssertionError('Historical candidates are not current domains')
-                current = SimpleNamespace(command_name='command',candidate_id='current',
+                current = SimpleNamespace(command_name='command',candidate_id='current',actor_country_id=0,
                     phase=SimpleNamespace(value='execution_observed'))
                 v.store.get.return_value = current
                 v.provider.prepare.return_value = current
@@ -96,12 +133,14 @@ class ScenarioTests(unittest.TestCase):
                     v.generic_capabilities()
                 if missing:
                     pages.assert_not_called(); dispatch.assert_not_called()
+                    v.domain_provider.actor_control.assert_not_called()
                     self.assertEqual(v.gaps[0]['reason'],'instantiation_gap:recipe_missing')
                 else:
                     self.assertIs(pages.call_args.args[1],snapshot)
                     v.provider.prepare.assert_called_once_with(action_type='native_command',country_id=0,
                         target={'object':7},operator=operator)
                     dispatch.assert_called_once()
+                    v.domain_provider.actor_control.assert_called_once_with(0, operation='actor_claim')
                     self.assertEqual(len(v.results),1)
                 v.store.candidates.assert_not_called()
                 v.provider.world.references.assert_not_called()
@@ -273,8 +312,13 @@ class ScenarioTests(unittest.TestCase):
         for state in ({},{"research_state":[{"area":True,"technology":"missing"}]},
                       {"research_state":[{"area":3,"technology":"missing"}]}):
             with self.subTest(state=state),self.assertRaises(ValueError):validator.area_for("missing","native_valid",state)
+        self.assertEqual(validator.area_for("rolled_later","\x13trigger_yes\x13 \x13physics|1 Scientific Method",{}),"society")
+        self.assertNotIn("native_candidate_reason", {r["source"] for r in validator.area_evidence["rolled_later"]})
+        with self.assertRaisesRegex(ValueError,"No observed research area"):
+            validator.area_for("missing","\x13trigger_yes\x13 \x13physics|1 Scientific Method",{})
+        validator.areas['rolled_later']='engineering'
         with self.assertRaisesRegex(ValueError,"disagree"):
-            validator.area_for("rolled_later","physics",{})
+            validator.area_for("rolled_later","",{})
         with self.assertRaisesRegex(ValueError,"disagree"):
             validator.area_for("new_0","native_valid",{"research_state":[{"area":1,"technology":"new_0"}]})
     def test_native_valid_with_unresolved_semantics_does_not_abort_other_provider_candidates(self):
@@ -320,26 +364,34 @@ class ScenarioTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,"clock changes"):engine.establish_galaxy_view(before)
                 self.assertEqual(engine.control.call_count,2)
         with self.assertRaisesRegex(RuntimeError,"known frozen"):engine.establish_galaxy_view(dict(before,view="unknown"))
-    def test_restored_camera_focus_has_one_visual_fallback_without_game_steps_or_clock_changes(self):
+    def test_unconfirmed_native_camera_change_has_no_external_input_fallback(self):
         before={"view":"system 133","days":20,"ticks":200,"date":"2200.01.01",
             "clock":{"paused":True,"speed":3},"input":{"keys":[],"buttons":[]}}
-        after=dict(before,view="galaxy")
         with tempfile.TemporaryDirectory() as folder:
             engine=Engine.__new__(Engine);engine.output=Path(folder);engine.manifest={"game":{"pid":42}}
-            engine.control=Mock(side_effect=["ok view system 133",before,"ok hold",before,"ok view galaxy",after])
-            self.assertEqual(engine.establish_galaxy_view(before),after)
+            engine.control=Mock(side_effect=["ok view system 133",before])
+            with self.assertRaisesRegex(RuntimeError,"clock changes"):
+                engine.establish_galaxy_view(before)
             self.assertEqual([c.args[0] for c in engine.control.call_args_list],
-                ["view galaxy","state","hold Right 2f","state","view galaxy","state"])
-        for altered in (dict(before,ticks=201),dict(before,clock={"paused":False,"speed":3}),
-                        dict(before,input={"keys":["Right"],"buttons":[]})):
-            with self.subTest(altered=altered),tempfile.TemporaryDirectory() as folder:
-                engine.output=Path(folder);engine.control=Mock(side_effect=["ok",before,"ok hold",altered])
-                with self.assertRaisesRegex(RuntimeError,"clock changes"):engine.establish_galaxy_view(before)
-                self.assertEqual(engine.control.call_count,4)
-        with tempfile.TemporaryDirectory() as folder:
-            engine.output=Path(folder);engine.control=Mock(side_effect=["ok",dict(before,input={"keys":["Left"]})])
-            with self.assertRaisesRegex(RuntimeError,"held input"):engine.establish_galaxy_view(before)
-            self.assertEqual(engine.control.call_count,2)
+                ["view galaxy","state"])
+    def test_headless_pause_uses_one_native_post_then_checks_state(self):
+        engine=Engine.__new__(Engine)
+        for paused in (True,False):
+            after={"screen":"game","clock":{"paused":paused}}
+            engine.control=Mock(side_effect=["ok pause post_returned_verify_state","ok tick",after])
+            self.assertEqual(engine.set_paused(paused),after)
+            self.assertEqual([c.args[0] for c in engine.control.call_args_list],
+                ["pause on" if paused else "pause off","tick 2","state"])
+        for reply in ("error pause denied","error pause outcome_unknown",TimeoutError("lost reply")):
+            engine.control=Mock(side_effect=[reply])
+            with self.assertRaises((RuntimeError,TimeoutError)):
+                engine.set_paused(True)
+            self.assertEqual(engine.control.call_count,1)
+        engine.control=Mock(side_effect=["ok pause post_returned_verify_state","ok tick",
+            {"screen":"game","clock":{"paused":False}}])
+        with self.assertRaisesRegex(RuntimeError,"not confirmed; no retry"):
+            engine.set_paused(True)
+        self.assertEqual(engine.control.call_count,3)
     def test_recovery_classifies_only_read_confirmation_failures_not_unknown_native_operations(self):
         for detail in ("runtime_response_timeout","runtime_request_active"):
             self.assertTrue(recoverable_watch_read_failure(RuntimeError(
@@ -359,6 +411,7 @@ class ScenarioTests(unittest.TestCase):
             v.args=SimpleNamespace(country=0,candidates=2);v.provider=Mock(world=world);v.provider.actor_types.return_value=()
             v.watch_operator=Mock()
             v.provider.submission_gap.return_value=None;v.store=Mock();v.client=Mock()
+            v.store.recipe.return_value=None
             from iag.stellaris.execution.tests.test_native_capabilities import context
             v.store.context=context()
             result=v.client.validate_constraint_candidate.return_value
@@ -422,6 +475,8 @@ class ScenarioTests(unittest.TestCase):
                 engine=Engine.__new__(Engine)
                 engine.run=Path(folder)/"run";engine.output=Path(folder);engine.reload_count=0
                 engine.manifest={"game":{"pid":17,"exe":"/game/stellaris"},
+                    "game_sha256":headless.EXACT_BUILDS["4.5.2"][0],
+                    "build_id":headless.EXACT_BUILDS["4.5.2"][1],
                     "libraries":["/lib/headless.so","/lib/ogas.so","/lib/command-probe.so"]}
                 engine.metrics=MagicMock();engine.refresh=Mock();engine.ready=Mock()
                 sequence=[None,None,FileNotFoundError()] if expected else [None]
@@ -630,6 +685,7 @@ class ScenarioTests(unittest.TestCase):
             validator.watch_operator=Mock()
             validator.provider.actor_types.return_value=();validator.provider.submission_gap.return_value=None
             validator.store=Mock();validator.client=Mock()
+            validator.store.recipe.return_value=None
             from iag.stellaris.execution.tests.test_native_capabilities import context
             validator.store.context=context()
             response=validator.client.validate_constraint_candidate.return_value
@@ -1016,6 +1072,8 @@ class ScenarioTests(unittest.TestCase):
             engine=Engine.__new__(Engine)
             engine.run=root/'old';engine.reload_count=0;engine.metrics=MagicMock()
             engine.manifest={'game':{'pid':42,'exe':str(root/'game/stellaris')},
+                'game_sha256':headless.EXACT_BUILDS['4.5.4'][0],
+                'build_id':headless.EXACT_BUILDS['4.5.4'][1],
                 'libraries':{str(root/name):'sha' for name in ('headless.so','ogas.so','command-probe.so')},
                 'environment':{'IAG_COMMAND_PROBE_CAPTURE_BODIES':'1','IAG_NATIVE_RUNTIME_BODY_RESEARCH':'1'},
                 'port':18823}
@@ -1031,6 +1089,7 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(start.call_args.args[0].port,39001)
             self.assertTrue(start.call_args.args[0].capture_command_bodies)
             self.assertTrue(start.call_args.args[0].serialized_body_research)
+            self.assertEqual(start.call_args.kwargs['game_version'],'4.5.4')
             self.assertEqual(engine.run,root/'old-s1')
 
     def test_inspected_scene_path_roundtrip_rebinds_before_more_validation(self):

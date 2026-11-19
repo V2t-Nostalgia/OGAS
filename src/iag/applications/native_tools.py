@@ -14,14 +14,127 @@ def _schema(name, description, properties, required=()):
 
 INSPECT = _schema('inspect_native_capabilities',
     'List promoted actions assigned to this Application. A contract is not current legality; query instances next.', {})
+NAVIGATION = _schema('inspect_fleet_navigation',
+    'Read the qualified native automatic route, travel-time estimate and jump-drive/catapult availability '
+    'for one controlled fleet or up to eight explicitly selected fleets and a known destination. '
+    'Choose fleet_id OR fleet_ids. A group query compares native game-day estimates in one frozen state; '
+    'it does not guarantee synchronized arrival or quantify combat risk. Uses native pathfinding, not an assumed hyperlane-only graph. '
+    'Returns a capability gap on unsupported Runtime versions. No paging, execution or executable offer. '
+    'Active movement predicates do not imply that its execution adapter is qualified.',
+    {'fleet_id': {'type': 'integer', 'minimum': 0, 'maximum': 0xFFFFFFFE},
+     'fleet_ids': {'type':'array','items':{'type':'integer','minimum':0,'maximum':0xFFFFFFFE},
+                   'minItems':1,'maxItems':8,'uniqueItems':True},
+     'destination_system_id': {'type': 'integer', 'minimum': 0, 'maximum': 0xFFFFFFFE}},
+    ('destination_system_id',))
+NAVIGATION['function']['parameters']['oneOf'] = [{'required':['fleet_id'],'not':{'required':['fleet_ids']}},
+                                               {'required':['fleet_ids'],'not':{'required':['fleet_id']}}]
+MARKET = _schema('inspect_market_trade',
+    'Validate one immediate market trade by direction, resource and positive integer lots. No paging. '
+    'A lot uses that resource\'s current native trade unit, not a universal quantity. '
+    'Returns exact resource quantity and a current instance_id, or the native rejection reason. '
+    'Price and fee remain unknown without a current quote. This is not a monthly order. '
+    'Copy the returned instance_id and action_type into a plan; this query does not execute the trade.',
+    {'direction': {'type': 'string', 'enum': ['buy', 'sell']},
+     'resource': {'type': 'string', 'minLength': 1, 'maxLength': 256},
+     'lots': {'type': 'integer', 'minimum': 1, 'maximum': 0x7fffffff}},
+    ('direction', 'resource', 'lots'))
+CONSTRUCTION = _schema('search_construction_candidates',
+    'Find current legal building offers for a resource and objective in one bounded backend search. '
+    'No paging. Unknown effects remain incomparable; partial coverage is not global optimality. '
+    'Choose a current priority from inherited strategy and observed constraints before searching. '
+    'Objectives reorder the same evidence, not new resource facts: do not scan a resource-by-objective grid. '
+    'Change focus only when an observed shortfall or a decision-relevant evidence gap justifies it. '
+    'Copy the returned instance_id into a build_building plan.',
+    {'resource':{'type':'string','description':'A current game resource key; an unknown key returns the available resource domain.'},
+     'objective':{'type':'string','enum':['max_output','balanced','min_input'],'default':'balanced'},
+     'limit':{'type':'integer','minimum':1,'maximum':16,'default':8}}, ('resource',))
 INSTANCES = _schema('inspect_native_instances',
-    'Resolve current parameters for the authorized Country and run native IsValid. Choose a returned instance_id; never invent references. '
-    'Empty domains or rule-false results may become available later. More pages use next_offset and the returned continuation. '
-    'If the current domain changed, restart at offset zero.',
-    {'action_type': {'type': 'string'}, 'offset': {'type': 'integer', 'minimum': 0},
-     'continuation': {'type':'string','pattern':'^[0-9a-f]{32}$'},
-     'caller_values': {'type': 'object', 'description': 'Explicit text inputs only when the recovered contract requests them.'}},
+    'Resolve a complete semantic target directly, or discover actions with semantic parameter filters. '
+    'Use the current authorized capability parameter names/types. Supply target for exact resolution; '
+    'otherwise filters and order_by guide one bounded backend search. No model-side candidate paging. '
+    'Only returned native-valid instance_id values may enter plans. Missing construction evidence is a capability gap, '
+    'not illegality. Coverage and ranking refer to the searched domain, never imply global utility. '
+    'Do not repeat the same query to enumerate more candidates; choose meaningful constraints or an exact target.',
+    {'action_type': {'type': 'string'},
+     'target': {'type': 'object', 'description': 'Complete semantic parameters from the capability contract; never guessed refs.'},
+     'filters': {'type': 'object', 'description': 'Semantic parameter -> {eq:value, in:[values], gte:number, lte:number}; AND semantics.'},
+     'order_by': {'type': 'array', 'maxItems': 4, 'items': {'type': 'object',
+         'properties': {'field': {'type': 'string'}, 'direction': {'type': 'string', 'enum': ['asc','desc']}},
+         'required': ['field','direction'], 'additionalProperties': False}},
+     'limit': {'type': 'integer', 'minimum': 1, 'maximum': 16, 'default': 8},
+     'caller_values': {'type': 'object', 'description': 'Discovery only: explicit inputs for fields whose Recipe requests caller values.'}},
     ('action_type',))
+
+
+def native_instance_schema(capabilities):
+    """Share the authorized action domain between Application and Harness tools."""
+    action_types = sorted({tool['action_type'] for tool in capabilities}
+                         - {'build_building', 'market_buy_resource', 'market_sell_resource'})
+    if not action_types:
+        return None
+    schema = deepcopy(INSTANCES)
+    schema['function']['parameters']['properties']['action_type']['enum'] = action_types
+    # Reuse current authorized contracts, including types, without loading other
+    # departments or requiring a separate capability query just to name filters.
+    signatures = []
+    for tool in capabilities:
+        if tool['action_type'] in action_types and tool.get('parameters') is not None:
+            fields = ', '.join(p['name']+':'+p.get('parameter_type', p.get('type', 'unknown'))
+                               for p in tool['parameters'])
+            signatures.append(tool['action_type']+'('+fields+')')
+    if signatures:
+        schema['function']['description'] += ' Current semantic fields: '+ '; '.join(sorted(set(signatures)))+'.'
+    if 'move_fleet' in action_types:
+        schema['function']['description'] += (
+            ' For move_fleet, use target={fleet_id, destination_system_id} for a known destination; '
+            'the backend locates the current native selector without history or paging. '
+            'Qualified direct-target Runtime versions construct ordinary navigation to the requested system; '
+            'older indexed producers cover adjacent hyperlanes only. Native automatic navigation may use '
+            'eligible gateways, wormholes, L-gates or relays; inspect_fleet_navigation reports the actual route. '
+            'Ordinary move_fleet does not initiate jump drives or catapults. A domain gap is not proof of unreachable space; '
+            'do not substitute a destination or movement mode.')
+    if 'native_queue_fleet_order_command' in action_types:
+        schema['function']['description'] += (
+            ' For native_queue_fleet_order_command supply target={movement_mode, fleet_id, destination_system_id}. '
+            'movement_mode is jump or catapult. This explicit active move replaces current fleet orders. '
+            'The backend constructs an owned native order and rechecks readiness, target and command validity. '
+            'Catapult landing may scatter; do not assume arrival in the requested system. No candidate paging is required.')
+    return schema
+
+
+def construction_schema(capabilities):
+    return deepcopy(CONSTRUCTION) if any(t['action_type'] == 'build_building' for t in capabilities) else None
+
+
+def navigation_schema(capabilities):
+    return deepcopy(NAVIGATION) if any(t['action_type'] in {'move_fleet','native_queue_fleet_order_command'} for t in capabilities) else None
+
+
+def market_schema(capabilities):
+    directions = [direction for direction in ('buy', 'sell')
+                  if any(t['action_type'] == f'market_{direction}_resource' for t in capabilities)]
+    if not directions:
+        return None
+    schema = deepcopy(MARKET)
+    schema['function']['parameters']['properties']['direction']['enum'] = directions
+    return schema
+
+
+def instance_query_name(action_type):
+    if action_type == 'build_building':
+        return 'search_construction_candidates'
+    if action_type in {'market_buy_resource', 'market_sell_resource'}:
+        return 'inspect_market_trade'
+    return 'inspect_native_instances'
+
+
+def native_action_parameters(action_type):
+    schema = deepcopy(EXECUTE['function']['parameters'])
+    if action_type == 'build_building':
+        schema['properties']['instance_id']['pattern'] = r'^(?:[0-9a-f]{32}|B[A-Za-z0-9_-]{16}\.[1-9][0-9]*)$'
+    return schema
+
+
 EXECUTE = _schema('execute_native_instance',
     'Execute one queried instance through the authorized Broker with fresh references, ownership and native IsValid. '
     'The same handle is durably idempotent. Pending/indeterminate is not failure and must not be retried with another handle. '
@@ -48,7 +161,7 @@ def render_receipt(outcome):
 
 class NativeApplicationToolbox:
     """Augment an existing specialist; keep its model loop and execution lock."""
-    native_tool_names = frozenset({'inspect_native_capabilities', 'inspect_native_instances', 'execute_native_instance', 'inspect_native_receipt'})
+    native_tool_names = frozenset({'inspect_native_capabilities', 'inspect_native_instances', 'search_construction_candidates', 'inspect_market_trade', 'inspect_fleet_navigation', 'execute_native_instance', 'inspect_native_receipt'})
 
     def __init__(self, base, service, *, allow_execute):
         self.base, self.service, self.allow_execute = base, service, allow_execute
@@ -58,12 +171,20 @@ class NativeApplicationToolbox:
         return getattr(self.base, name)
 
     def schemas(self):
-        action_types = sorted({t['action_type'] for t in self.service.capabilities()})
-        instances = deepcopy(INSTANCES)
-        instances['function']['parameters']['properties']['action_type']['enum'] = action_types
+        capabilities = self.service.capabilities()
+        instances = native_instance_schema(capabilities)
+        construction = construction_schema(capabilities)
+        market = market_schema(capabilities)
+        navigation = navigation_schema(capabilities)
+        execute = deepcopy(EXECUTE)
+        if construction:
+            execute['function']['parameters'] = native_action_parameters('build_building')
         return [*self.base.schemas(), INSPECT, RECEIPT,
-                *([instances] if action_types else []),
-                *([EXECUTE] if action_types and self.allow_execute and self.service.authority.execution_authorized else [])]
+                *([instances] if instances else []),
+                *([construction] if construction else []),
+                *([market] if market else []),
+                *([navigation] if navigation else []),
+                *([execute] if capabilities and self.allow_execute and self.service.authority.execution_authorized else [])]
 
     def dispatch(self, name, arguments):
         if name == 'inspect_native_capabilities':
@@ -71,9 +192,26 @@ class NativeApplicationToolbox:
                 raise ValueError('Unexpected capability-query arguments')
             result = {'capabilities': self.service.capabilities()}
         elif name == 'inspect_native_instances':
-            if set(arguments) - {'action_type', 'offset', 'caller_values', 'continuation'}:
+            query = instance_query_name(arguments.get('action_type'))
+            if query != 'inspect_native_instances':
+                raise ValueError(f'This action uses {query}; paging is unavailable')
+            if set(arguments) - {'action_type', 'target', 'filters', 'order_by', 'limit', 'caller_values'}:
                 raise ValueError('Unexpected instance-query arguments')
-            result = self.service.available_instances(**arguments)
+            from .native_discovery import query_native_actions
+            result = query_native_actions(self.service, **arguments)
+        elif name == 'inspect_market_trade':
+            if set(arguments) != {'direction', 'resource', 'lots'}:
+                raise ValueError('Market query requires direction, resource and lots only')
+            result = self.service.inspect_market_trade(**arguments)
+        elif name == 'inspect_fleet_navigation':
+            if set(arguments) not in ({'fleet_id', 'destination_system_id'}, {'fleet_ids', 'destination_system_id'}):
+                raise ValueError('Navigation requires fleet and destination only')
+            from .native_discovery import query_fleet_navigation
+            result = query_fleet_navigation(self.service, **arguments)
+        elif name == 'search_construction_candidates':
+            if set(arguments) - {'resource','objective','limit'}:
+                raise ValueError('Construction search accepts resource, objective and limit only')
+            result = self.service.search_construction_candidates(**arguments)
         elif name == 'execute_native_instance':
             if not self.allow_execute or not self.service.authority.execution_authorized:
                 raise ValueError('Application native execution not authorized')

@@ -51,9 +51,6 @@ from iag.applications.joint_plan_review import (
     JointPlanReviewer,
 )
 from iag.applications.registry import builtin_application_registry
-from iag.applications.research_strategy.conversation_agent import (
-    ResearchConversationAgent,
-)
 from iag.applications.save_continuations import (
     continuation_public_summary,
     probe_save_continuations,
@@ -166,7 +163,6 @@ DEFAULT_STRATEGIC_PROMPT = DEFAULT_STRATEGIC_PROMPT_PATH.read_text(
 
 ECONOMY_APPLICATION_ID = "economy_governance"
 SPECIALIST_APPLICATION_IDS = (
-    "research_strategy",
     "fleet_operations",
 )
 
@@ -824,14 +820,9 @@ class ConsoleService:
             "fleet_operations",
             action_store,
         )
-        research_store = self._specialist_store(
-            "research_strategy",
-            action_store,
-        )
         self.application_stores: dict[str, ConversationStore] = {
             ECONOMY_APPLICATION_ID: action_store,
             "fleet_operations": fleet_store,
-            "research_strategy": research_store,
         }
         self.conversation_agent = ConversationAgent(
             self.runtime_config,
@@ -848,15 +839,6 @@ class ConsoleService:
                 fleet_store,
                 action_store,
                 model_pool_runtime=self.application_model_runtimes["fleet_operations"],
-                execution_lock=self._execution_lock,
-                world_state_service=self.world_state_service,
-                read_task_pool=self.read_task_pool,
-            ),
-            "research_strategy": ResearchConversationAgent(
-                self.runtime_config,
-                research_store,
-                action_store,
-                model_pool_runtime=self.application_model_runtimes["research_strategy"],
                 execution_lock=self._execution_lock,
                 world_state_service=self.world_state_service,
                 read_task_pool=self.read_task_pool,
@@ -1211,8 +1193,6 @@ class ConsoleService:
     ) -> bool:
         if application_id == ECONOMY_APPLICATION_ID:
             return True
-        if application_id == "research_strategy":
-            return bool(config.get("experimental_research_tools_enabled", False))
         if application_id == "fleet_operations":
             return any(
                 bool(config.get(key, False))
@@ -3919,8 +3899,7 @@ class ConsoleService:
         previous_next_review = store.get_state("next_review", None)
         selected: list[str] = []
         for application_id in (
-            "research_strategy",
-            "fleet_operations",
+                    "fleet_operations",
             ECONOMY_APPLICATION_ID,
         ):
             if application_id != ECONOMY_APPLICATION_ID:

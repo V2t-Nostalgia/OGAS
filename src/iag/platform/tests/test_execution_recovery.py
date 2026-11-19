@@ -127,13 +127,13 @@ def research_action(request_id="request-r"):
     return PreparedAction(
         request_id=request_id,
         action_intent_id=request_id,
-        application_id="research_strategy",
+        application_id="economy_governance",
         action_type="start_research",
         target=target,
         candidate=CandidateIdentity.for_target(request_id, target),
         source_snapshot=source,
         authority=ExecutionAuthority(
-            application_id="research_strategy",
+            application_id="economy_governance",
             actor_country_id=0,
             execution_authorized=True,
             granted_action_types=("start_research",),

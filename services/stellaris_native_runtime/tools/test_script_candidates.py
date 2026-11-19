@@ -241,6 +241,28 @@ class PlannerTests(unittest.TestCase):
         adapt_object(world, ObjectRef("CPlanet", 0x1000001), block("planet", scalar("owner", "33554434")), "fixture", Content())
         self.assertEqual(world.links[ObjectRef("CPlanet", 0x1000001), "owner"].object_id, 33554434)
 
+    def test_pop_job_database_preserves_generation_and_empty_slots(self):
+        from iag.stellaris.state.state_index import WorldStateIndex
+        from script_candidates.snapshot import SAVE_FAMILIES
+
+        index = WorldStateIndex('pop_jobs=\n{\n\t16777217={type="metallurgist" workforce=200}\n'
+                                '\t2=\n\tnone\n}\ncolony=\n{\n\t1={pop_jobs={16777217}}\n}\n')
+        objects = index.numeric_map(SAVE_FAMILIES['CPopJob'])
+        self.assertEqual(set(objects), {16777217, 2})
+        self.assertIsNone(objects[2])
+        self.assertIn('workforce=200', objects[16777217])
+        self.assertNotIn(1, objects)
+
+    def test_pop_job_colony_ref_is_not_country_ownership(self):
+        world, ref = World(), ObjectRef('CPopJob', 16777217)
+        adapt_object(world, ref, block('job', scalar('type', 'metallurgist'),
+                     scalar('planet', '33554434'), scalar('workforce', '200')),
+                     'save:fixture:pop_jobs:16777217', Content())
+        self.assertEqual(world.facts[ref]['planet'].value, '33554434')
+        self.assertEqual(world.facts[ref]['workforce'].value, '200')
+        self.assertNotIn((ref, 'owner'), world.links)
+        self.assertNotIn((ref, 'controller'), world.links)
+
     def test_repeated_technology_level_pairs_keep_semantics(self):
         world, ref = World(), ObjectRef("CCountry", 1)
         adapt_object(world, ref, block("country", block("tech_status", scalar("technology", "a"), scalar("level", "0"),

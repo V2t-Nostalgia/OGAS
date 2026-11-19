@@ -81,13 +81,16 @@ def watch(client, context, output: Path, sdk_path: Path, *, hours=24.0, poll=30.
     """Low-cost, read-only state/capture/save observation, no implicit experiments."""
     if not 0 < hours <= 72 or not 10 <= poll <= 300:
         raise ValueError("Unbounded observation policy")
+    from iag.stellaris.execution.native_world_layout import live_state_layout
+    sdk = json.loads(sdk_path.read_text())
+    layout = live_state_layout(sdk['build_id'], context['binary_sha256'])
     output.mkdir(parents=True, exist_ok=False)
     os.chmod(output, 0o700)
     settings = Settings(pid=context["pid"], process_start_ticks=str(context["start_ticks"]),
         world_identity=context["world_identity"], binary_sha256=context["binary_sha256"],
-        world_global_rva=0x5733568, date_offset=0xc0, layout_source=context["sdk_fingerprint"],
+        world_global_rva=layout.address(0x5733568), date_offset=0xc0, layout_source=context["sdk_fingerprint"],
         baseline="", sdk=str(sdk_path), save_root=context["save_root"], started_ns=0)
-    observation = ProcessObservation(settings, json.loads(sdk_path.read_text()))
+    observation = ProcessObservation(settings, sdk)
     saves = SaveEvidence(settings, output)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"research"))
     from long_run_capture import CaptureConfig, LongRunCapture

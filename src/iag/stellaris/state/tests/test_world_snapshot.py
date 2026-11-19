@@ -155,7 +155,7 @@ class WorldSnapshotTests(unittest.TestCase):
                 first = snapshot.warm_for_applications(
                     [
                         "fleet_operations",
-                        "research_strategy",
+                        "economy_governance",
                         "economy_governance",
                     ],
                     game_root=Path(temporary),
@@ -163,7 +163,7 @@ class WorldSnapshotTests(unittest.TestCase):
                 snapshot.warm_for_applications(
                     [
                         "fleet_operations",
-                        "research_strategy",
+                        "economy_governance",
                         "economy_governance",
                     ],
                     game_root=Path(temporary),

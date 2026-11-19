@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "profile_id": "stellaris-4.5.4-linux-steam-26557690",
+  "platform": "linux-x86_64",
+  "game_version": "Stellaris 4.5.4 (1b4f)",
+  "binary": {
+    "sha256": "a34b6c817c70214462180498aef9be0276740b8600c8114229db6e52368e1068",
+    "size": 70574568,
+    "elf_build_id": "d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46",
+    "image_size": "0x5152000"
+  },
+  "text": {
+    "rva": "0x6ffab0",
+    "virtual_size": "0x2d99d12",
+    "raw_size": "0x2d99d12",
+    "sha256": "9e383bab7878773b91e00e4d4276fe789d71b2be3f647e5dce29b81873287066"
+  },
+  "legacy_capture_templates_enabled": false,
+  "anchors": [
+    {
+      "name": "CGameIdler::Idle",
+      "rva": "0x9d6770",
+      "prefix_hex": "554157415641554154534881eca8010000"
+    },
+    {
+      "name": "PostCommandToSession",
+      "rva": "0x9db540",
+      "prefix_hex": "554157415641545389f54989ff4c8d25"
+    },
+    {
+      "name": "CCancelResearchTechnologyCommand::CCancelResearchTechnologyCommand",
+      "rva": "0x1183ad0",
+      "prefix_hex": "b8ffffffff48894708c747100000ffff"
+    },
+    {
+      "name": "CTechnologyStatus::IsResearching",
+      "rva": "0xf8bd90",
+      "prefix_hex": "8b575c85d27e2b4c8b4750498d401831"
+    },
+    {
+      "name": "CCountry::AccessTechnologyModule",
+      "rva": "0x1287f30",
+      "prefix_hex": "534889fb488bbf682a00004881c3682a"
+    },
+    {
+      "name": "CFleetFlyToCoordinatesCommand::CFleetFlyToCoordinatesCommand",
+      "rva": "0x11b4a10",
+      "prefix_hex": "b8ffffffff48894708c747100000ffff"
+    },
+    {
+      "name": "CFleetFlyToCoordinatesCommand::IsValid",
+      "rva": "0x11b4d40",
+      "prefix_hex": "55415741564155415453504989ff4c8d"
+    },
+    {
+      "name": "CGalacticObject::CalcFTLPointWith",
+      "rva": "0x14ed490",
+      "prefix_hex": "415653504889f34989fe488b024889d7"
+    },
+    {
+      "name": "CFollowFleetCommand::CFollowFleetCommand",
+      "rva": "0x11c2fe0",
+      "prefix_hex": "448a542408b8ffffffff48894708c747"
+    },
+    {
+      "name": "CFollowFleetCommand::IsValid",
+      "rva": "0x11c3120",
+      "prefix_hex": "415653504889fbbf58000000e80fbe53"
+    },
+    {
+      "name": "CFleet::GetExecutingOrder",
+      "rva": "0x18103d0",
+      "prefix_hex": "488bbfc8020000e9c40b07000f1f4000"
+    },
+    {
+      "name": "CMarketBuyResourceCommand::CMarketBuyResourceCommand",
+      "rva": "0x3208b60",
+      "prefix_hex": "b8ffffffff48894708c747100000ffff"
+    },
+    {
+      "name": "CStrategicResourceDatabase::GetResource",
+      "rva": "0xf56630",
+      "prefix_hex": "5541574156415541545350448b7f1445"
+    },
+    {
+      "name": "CSelectEventOptionCommand::CSelectEventOptionCommand",
+      "rva": "0x143b9a0",
+      "prefix_hex": "415653504989d64889fbb8ffffffff48"
+    },
+    {
+      "name": "CGameState::GetOpenPlayerEvent",
+      "rva": "0xa22750",
+      "prefix_hex": "48638f8c0100004885c97429488b9780"
+    },
+    {
+      "name": "CEventOption::GetFirstKey",
+      "rva": "0x1447220",
+      "prefix_hex": "534889fb4881c6b8040000e84011feff"
+    },
+    {
+      "name": "CDiploActionRespondCommand::CDiploActionRespondCommand",
+      "rva": "0x11a78a0",
+      "prefix_hex": "b8ffffffff48894708c747100000ffff"
+    },
+    {
+      "name": "CCountry::CanRespondToDiploAction",
+      "rva": "0x12455f0",
+      "prefix_hex": "554157415641554154534883ec684885"
+    },
+    {
+      "name": "CCountry::HasAscensionPerk",
+      "rva": "0x128f060",
+      "prefix_hex": "554157415641554154534883ec184889"
+    },
+    {
+      "name": "CSpyNetwork::GetTarget",
+      "rva": "0xef6af0",
+      "prefix_hex": "488b0511ed71034885c074278b4f1c89"
+    },
+    {
+      "name": "CScopeObjectReference::SetCountry",
+      "rva": "0x144bdc0",
+      "prefix_hex": "8b462048c74708040000008947100f57"
+    }
+  ]
+}

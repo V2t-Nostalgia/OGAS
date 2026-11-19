@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from iag.infrastructure.llm.model_pool import ModelEndpoint
 
@@ -20,8 +20,6 @@ class AgentRole(StrEnum):
     ECONOMY = "economy"
     DIPLOMACY = "diplomacy"
     MILITARY = "military"
-    RESEARCH = "research"
-    COORDINATOR = "coordinator"
 
 
 class PlanNodeState(StrEnum):
@@ -66,6 +64,7 @@ class ExpertModelConfig(StrictModel):
 
     expert_id: str = Field(min_length=1, max_length=80)
     endpoint: ModelEndpoint
+    checkpoint_id: str | None = Field(default=None, max_length=240)
     system_prompt: str = Field(default="", max_length=40_000)
     request_options: dict[str, Any] = Field(default_factory=dict)
     reasoning_effort: Literal["minimal", "low", "medium", "high"] = "low"
@@ -76,6 +75,14 @@ class ExpertModelConfig(StrictModel):
         return options
 
 
+class ExpertConsultationRequest(StrictModel):
+    event_id: str = Field(min_length=1)
+    event_chain_id: str = Field(min_length=1)
+    department: Literal["economy", "military", "diplomacy"]
+    count: StrictInt = Field(ge=0, le=2)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
 class HarnessConfig(StrictModel):
     """Immutable-in-process role and cadence configuration."""
 
@@ -83,12 +90,19 @@ class HarnessConfig(StrictModel):
     economy: ModelRoleConfig | None = None
     diplomacy: ModelRoleConfig | None = None
     military: ModelRoleConfig | None = None
-    coordinator: ModelRoleConfig | None = None
     experts: list[ExpertModelConfig] = Field(default_factory=list, max_length=3)
+    expert_mode: Literal["independently_addressed", "shared_checkpoint", "shared_model", "distinct_checkpoints"] = "independently_addressed"
     leader_review_interval_years: int = Field(default=4, ge=3, le=5)
     diplomacy_interval_years: int = Field(default=1, ge=1, le=5)
     department_review_interval_years: int = Field(default=1, ge=1, le=5)
-    research_priorities: list[str] = Field(default_factory=list, max_length=64)
+    leader_review_interval_months: int | None = Field(default=None, ge=1, le=60)
+    diplomacy_interval_months: int | None = Field(default=None, ge=1, le=60)
+    department_review_interval_months: int | None = Field(default=None, ge=1, le=60)
+    max_department_reviews_per_tick: int = Field(default=1, ge=1, le=3)
+    max_construction_tasks_per_plan: int = Field(default=3, ge=0, le=16)
+    economic_observation_mode: Literal["full", "summary", "summary_detail", "summary_query", "evidence_summary"] = "full"
+    military_observation_mode: Literal["full", "strategic"] = "strategic"
+    compact_semantic_evidence: bool = False
     max_experts_in_prompt: int = Field(default=12, ge=1, le=32)
     max_tool_schemas: int = Field(default=8, ge=1, le=32)
     query_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
@@ -105,12 +119,40 @@ class HarnessConfig(StrictModel):
             raise ValueError("HIMA expert_id values must be unique.")
         if len(set(endpoint_ids)) != len(endpoint_ids):
             raise ValueError("Each HIMA expert needs a separate endpoint_id.")
-        if len(set(model_ids)) != len(model_ids):
+        if self.expert_mode == "independently_addressed" and len(set(model_ids)) != len(model_ids):
             raise ValueError(
                 "Each HIMA expert needs a separately configured model_id; "
                 "one prompt repeated over three roles is not an expert ensemble."
             )
+        if self.experts and self.expert_mode != "independently_addressed":
+            checkpoints = [item.checkpoint_id for item in self.experts]
+            if not all(checkpoints):
+                raise ValueError("Explicit expert mode requires checkpoint provenance.")
+            addresses = [(str(item.endpoint.base_url), item.endpoint.model) for item in self.experts]
+            if self.expert_mode != "shared_model" and len(set(addresses)) != len(addresses):
+                raise ValueError("Experts must address separate API instances.")
+            if self.expert_mode == "shared_model" and (len(set(addresses)) != 1 or len(set(checkpoints)) != 1):
+                raise ValueError("Shared-model lenses must identify one API model and checkpoint.")
+            if self.expert_mode == "shared_checkpoint" and len(set(checkpoints)) != 1:
+                raise ValueError("Shared-checkpoint adaptation must identify the same weights.")
+            if self.expert_mode == "distinct_checkpoints" and len(set(checkpoints)) != len(checkpoints):
+                raise ValueError("Distinct-checkpoint mode cannot use aliases of the same weights.")
         return self
+
+    def expert_provenance(self) -> dict[str, Any]:
+        return {
+            "mode": self.expert_mode,
+            "checkpoints": [item.checkpoint_id for item in self.experts],
+            "api_models": [item.endpoint.model for item in self.experts],
+            "original_hima_training_reproduced": False,
+            "qualification": (
+                "One hosted model, separate analytical conversations; no independent model or instance claim."
+                if self.expert_mode == "shared_model" else
+                "Shared weights, independent inference instances; an engineering adaptation, not trained expert diversity."
+                if self.expert_mode == "shared_checkpoint" else
+                "Endpoint/checkpoint configuration is not evidence of HIMA imitation-learning reproduction."
+            ),
+        }
 
     def role(self, role: AgentRole) -> ModelRoleConfig | None:
         if role == AgentRole.SUPREME:
@@ -121,9 +163,14 @@ class HarnessConfig(StrictModel):
             return self.diplomacy
         if role == AgentRole.MILITARY:
             return self.military
-        if role == AgentRole.COORDINATOR:
-            return self.coordinator
         return None
+
+    def review_months(self, role: AgentRole) -> int:
+        if role == AgentRole.SUPREME:
+            return self.leader_review_interval_months or self.leader_review_interval_years * 12
+        if role == AgentRole.DIPLOMACY:
+            return self.diplomacy_interval_months or self.diplomacy_interval_years * 12
+        return self.department_review_interval_months or self.department_review_interval_years * 12
 
     def setup_errors(self) -> list[str]:
         """Return visible configuration diagnostics without blocking startup."""
@@ -133,7 +180,6 @@ class HarnessConfig(StrictModel):
             AgentRole.ECONOMY,
             AgentRole.DIPLOMACY,
             AgentRole.MILITARY,
-            AgentRole.COORDINATOR,
         ):
             role_config = self.role(role)
             if role_config is None:
@@ -147,11 +193,6 @@ class HarnessConfig(StrictModel):
                 "anthropic_messages_compatible",
             }:
                 errors.append(f"model_endpoint_lacks_tool_protocol:{role.value}")
-        if len(self.experts) != 3:
-            errors.append(
-                "hima_experts_not_configured:"
-                f"need_3_got_{len(self.experts)}"
-            )
         for expert in self.experts:
             if not expert.endpoint.enabled:
                 errors.append(
@@ -271,6 +312,13 @@ class HarnessAction(StrictModel):
     priority: int = Field(default=50, ge=0, le=100)
     application_id: str | None = Field(default=None, max_length=96)
 
+    @model_validator(mode="after")
+    def validate_owner(self):
+        from iag.core.research_ownership import require_current_application
+
+        require_current_application(self.application_id)
+        return self
+
 
 class PlanTask(StrictModel):
     node_id: str = Field(min_length=1, max_length=120)
@@ -340,8 +388,6 @@ class TickResult(StrictModel):
 APPLICATION_BY_ROLE: dict[AgentRole, str] = {
     AgentRole.ECONOMY: "economy_governance",
     AgentRole.MILITARY: "fleet_operations",
-    AgentRole.RESEARCH: "research_strategy",
     AgentRole.SUPREME: "etc",
     AgentRole.DIPLOMACY: "etc",
-    AgentRole.COORDINATOR: "etc",
 }

@@ -16,7 +16,7 @@ def builtin_application_registry() -> ApplicationRegistry:
                 application_id="economy_governance",
                 version="0.5.10",
                 display_name_zh="帝国经济总管",
-                description_zh="管理殖民地建设、资源平衡与经济发展。",
+                description_zh="管理殖民地建设、资源平衡、科技路线与经济发展。",
                 agent_roles=("economy_governor",),
                 message_types=(
                     "domain_assessment",
@@ -25,6 +25,8 @@ def builtin_application_registry() -> ApplicationRegistry:
                     "escalation",
                 ),
                 action_types=(
+                    "start_research",
+                    "stop_research",
                     "build_building",
                     "build_district",
                     "build_zone",
@@ -35,6 +37,9 @@ def builtin_application_registry() -> ApplicationRegistry:
                 ),
                 required_platform_capabilities=(
                     "stellaris_save_state_v1",
+                    "stellaris_research_state_v1",
+                    "stellaris.action.start_research.v1",
+                    "stellaris.action.stop_research.v1",
                     "stellaris.execution.v1",
                     "stellaris.action.build_building.v1",
                     "stellaris.action.build_district.v1",
@@ -99,26 +104,6 @@ def builtin_application_registry() -> ApplicationRegistry:
                     "stellaris.action.copy_fleet_template.v1",
                     "stellaris.action.destroy_fleet_template.v1",
                     "stellaris.action.set_system_restriction.v1",
-                ),
-            ),
-            ApplicationManifest(
-                schema_version="iag.application_manifest.v1",
-                application_id="research_strategy",
-                version="0.5.10",
-                display_name_zh="科研战略",
-                description_zh="读取合法科技候选并执行实验性科研选择。",
-                agent_roles=("research_director",),
-                message_types=(
-                    "research_assessment",
-                    "research_selection",
-                    "escalation",
-                ),
-                action_types=("start_research", "stop_research"),
-                required_platform_capabilities=(
-                    "stellaris_research_state_v1",
-                    "stellaris.execution.v1",
-                    "stellaris.action.start_research.v1",
-                    "stellaris.action.stop_research.v1",
                 ),
             ),
             ApplicationManifest(

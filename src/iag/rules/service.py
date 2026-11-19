@@ -153,6 +153,18 @@ class RuleService:
     def load_plan(self) -> LoadPlan:
         return self._load_plan
 
+    def definition_facts(self, key, family, **binding):
+        """Presentation facts from this service's existing immutable index."""
+        from .semantic_facts import compile_definition_facts
+        return compile_definition_facts(self._index, key, family, **binding)
+
+    def definition_nodes(self, key, family):
+        """Effective parsed nodes for deterministic definition consumers."""
+        definitions = self._index.lookup(key, family=family)
+        if len(definitions) != 1:
+            return ()
+        return self._index.definition_nodes(definitions[0].definition_id)
+
     def lookup(
         self,
         key: str,

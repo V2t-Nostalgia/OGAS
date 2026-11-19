@@ -25,6 +25,7 @@ from iag.stellaris.state.extract_game_state import (
 )
 from iag.stellaris.state.fleet_profiles import (
     bare_scalar,
+    direct_bare_scalar,
     integer_scalar,
     integer_values,
     name_hint,
@@ -722,29 +723,37 @@ def extract_ship_profiles(
     items = construction_items(text, state_index=state_index)
     starbases = starbase_map(text, state_index=state_index)
     systems = _system_index(text, state_index=state_index)
-    queue_to_starbase: dict[int, int] = {}
+    from iag.stellaris.state.state_index import WorldStateIndex
+
+    identities = (state_index or WorldStateIndex(text)).starbase_identities()
+    queue_to_starbase: dict[int, list[int]] = {}
     for starbase_index, starbase_block in starbases.items():
         if not starbase_block:
             continue
         queue_id = integer_scalar(starbase_block, "shipyard_build_queue")
         if queue_id not in (None, INVALID_OBJECT_ID):
-            queue_to_starbase[int(queue_id)] = starbase_index
+            queue_to_starbase.setdefault(int(queue_id), []).append(starbase_index)
 
     shipyards: list[dict[str, Any]] = []
     for queue_id, queue in sorted(queues.items()):
         if not queue or integer_scalar(queue, "owner") != owner:
             continue
-        referenced_starbase = queue_to_starbase.get(queue_id)
-        legacy_ship_queue = bare_scalar(queue, "type") == "ships"
-        if referenced_starbase is None and not legacy_ship_queue:
+        linked = queue_to_starbase.get(queue_id, [])
+        if len(linked) != 1:
+            continue
+        starbase_index = linked[0]
+        identity = identities.get(starbase_index, {})
+        if identity.get("owner_country_id") != owner:
             continue
         location = optional_section(queue, "location")
         if integer_scalar(location, "type") != 0:
             continue
-        starbase_index = integer_scalar(location, "id")
-        if starbase_index is None:
-            continue
-        if referenced_starbase is not None and starbase_index != referenced_starbase:
+        queue_type = direct_bare_scalar(queue, "type")
+        location_id = integer_scalar(location, "id")
+        # 4.5.2 symbolic ship queues locate their Station Ship. The legacy
+        # numeric queue contract locates the manager entry; never cross-compare.
+        expected_location = identity.get("station_ship_id") if queue_type == "ships" else starbase_index
+        if queue_type not in {"ships", "0"} or location_id != expected_location:
             continue
         starbase = starbases.get(starbase_index) or ""
         queued_handles = integer_values(queue, "items")
@@ -753,13 +762,10 @@ def extract_ship_profiles(
         )
         shipyards.append(
             {
+                **identity,
                 "build_queue_id": queue_id,
-                "queue_type": bare_scalar(queue, "type"),
-                "queue_link_authority": (
-                    "starbase_shipyard_build_queue"
-                    if referenced_starbase is not None
-                    else "legacy_symbolic_queue_type"
-                ),
+                "queue_type": queue_type,
+                "queue_link_authority": "starbase_shipyard_build_queue",
                 "owner_country_id": owner,
                 "starbase_index": starbase_index,
                 "station_object": integer_scalar(starbase, "station"),
@@ -778,6 +784,7 @@ def extract_ship_profiles(
                     for handle in queued_handles
                 ],
                 **systems.get(starbase_index, {}),
+                "system_id": identity.get("system_id"),
             }
         )
 

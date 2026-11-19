@@ -19,7 +19,7 @@ country=
  {
   fleets_manager=
   {
-   owned_fleets={ }
+   owned_fleets={ { fleet=700 } { fleet=701 } }
   }
   controlled_planets={ 3 }
   founder_species_ref=1
@@ -47,6 +47,24 @@ country=
    level=1
   }
  }
+}
+ships=
+{
+ 500=
+ {
+  fleet=700
+  coordinate={ origin=10 }
+ }
+ 501=
+ {
+  fleet=701
+  coordinate={ origin=20 }
+ }
+}
+fleet=
+{
+ 700={ ships={ 500 } ship_class=shipclass_starbase }
+ 701={ ships={ 501 } ship_class=shipclass_starbase }
 }
 species_db=
 {

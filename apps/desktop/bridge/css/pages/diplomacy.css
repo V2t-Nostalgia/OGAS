@@ -1,0 +1,60 @@
+/* Diplomacy / Galaxy Meeting — station architecture plus the formal state paper. */
+.dip-grid { gap: 1.2rem; }
+.dip-grid > .dip-center { background: color-mix(in srgb, var(--hull) 52%, transparent); }
+
+/* left: counterparts and your own seat */
+.dip-self { margin-top: .9rem; padding-top: .8rem; border-top: 1px solid var(--edge); display: flex; flex-direction: column; gap: .5rem; }
+.dip-actions { display: flex; flex-direction: column; gap: .35rem; align-items: stretch; }
+.dip-actions .btn { justify-content: flex-start; }
+.dip-session-block { margin-top: .9rem; padding-top: .7rem; border-top: 1px solid var(--edge); }
+.dip-session { font-family: var(--font-mono); font-size: .7rem; color: var(--ink-3); }
+.dip-filter { padding: .3rem 0 .6rem; }
+.dip-dossier { display: flex; gap: .7rem; align-items: center; padding-bottom: .6rem; }
+.ident .nm, .ident strong { font-family: var(--font-display); font-stretch: 87.5%; letter-spacing: .04em; }
+.emblem { box-shadow: 0 0 14px color-mix(in srgb, var(--light) 25%, transparent); }
+.linkish { background: none; border: 0; padding: 0; color: var(--signal-2); cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--signal) 40%, transparent); font: inherit; }
+.linkish.tiny { font-size: .72rem; }
+
+/* begin: quiet invitation cards, not tiles */
+.dip-start { display: flex; flex-direction: column; gap: .5rem; }
+.dip-start-card { display: grid; grid-template-columns: 2.4rem 1fr; gap: .7rem; align-items: center; width: 100%; text-align: left; padding: .75rem .8rem;
+  background: color-mix(in srgb, var(--void) 30%, transparent); color: var(--ink); border: 0; border-radius: var(--radius); cursor: pointer;
+  box-shadow: inset 0 0 0 1px var(--edge); transition: box-shadow .2s, background .2s; }
+.dip-start-card:hover { background: color-mix(in srgb, var(--light) 6%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--light) 45%, transparent), 0 0 20px color-mix(in srgb, var(--light) 10%, transparent); }
+.dip-start-card svg { width: 1.7rem; height: 1.7rem; color: var(--signal); filter: drop-shadow(0 0 6px color-mix(in srgb, var(--signal) 50%, transparent)); }
+.dip-start-card .nm { font-size: .9rem; }
+
+/* composer stepper */
+.dip-composer { display: flex; flex-direction: column; gap: .9rem; }
+.dip-steps { display: flex; gap: .3rem; flex-wrap: wrap; }
+.dip-steps > * { display: inline-flex; align-items: baseline; gap: .4rem; font-size: .66rem; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-3); padding: .2rem .55rem; border-radius: 1rem; border: 1px solid var(--edge); background: none; }
+.dip-steps > [aria-current="step"], .dip-steps > .on { color: var(--ink); border-color: var(--light); box-shadow: 0 0 12px color-mix(in srgb, var(--light) 20%, transparent); }
+.dip-kinds { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: .45rem; }
+.dip-kind { text-align: left; padding: .55rem .65rem; border-radius: var(--radius); border: 0; background: color-mix(in srgb, var(--void) 30%, transparent); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--edge); cursor: pointer; display: flex; flex-direction: column; gap: .15rem; font-size: .84rem; }
+.dip-kind .badge-s, .dip-kind .badge { align-self: flex-start; }
+.dip-kind[aria-checked="true"] { color: var(--ink); box-shadow: inset 0 0 0 1px var(--light), 0 0 18px color-mix(in srgb, var(--light) 16%, transparent); background: color-mix(in srgb, var(--light) 7%, transparent); }
+.dip-nav { justify-content: space-between; padding-top: .4rem; border-top: 1px solid var(--edge); }
+.dip-errors { color: var(--alert); font-size: .78rem; margin: 0; padding-left: 1.1rem; }
+.dip-preview-item { display: flex; flex-direction: column; gap: .4rem; }
+
+/* the state paper: the one ceremonial surface of the workspace */
+.doc { padding: 1.4rem 1.5rem 1.1rem; max-width: 46rem; margin: 0 auto; width: 100%;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--light) 5%, transparent), transparent 22%), color-mix(in srgb, var(--void) 55%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--light) 22%, var(--edge)), 0 18px 50px color-mix(in srgb, var(--void) 60%, transparent); }
+.doc .kind { font-size: .66rem; letter-spacing: .5em; }
+.doc .doc-title { margin: 0 0 .9rem; text-align: center; font-family: var(--font-display); font-weight: 300; font-stretch: 87.5%; font-size: 1.45rem; letter-spacing: .08em; color: var(--ink); }
+.doc .body { font-size: .95rem; line-height: 1.7; padding: .8rem 0; }
+.doc .seal { margin-top: 1rem; padding-top: .6rem; border-top: 1px dashed color-mix(in srgb, var(--light) 30%, transparent); overflow-wrap: anywhere; }
+.doc .terms, .doc .signatories { margin-top: .7rem; }
+
+/* rooms & meetings */
+.dip-room-compose { display: flex; gap: .5rem; align-items: flex-end; margin-top: .5rem; }
+.dip-room-compose textarea { min-height: 2.6rem; }
+.dip-parts td, .dip-parts th { font-size: .78rem; }
+.dip-history { font-size: .76rem; color: var(--ink-3); }
+.dip-arch-group { margin-bottom: .9rem; }
+
+/* unavailable: explain, don't fail */
+.dip-off { max-width: 44rem; margin: 6vh auto 0; padding: 2rem 2.2rem; align-items: center; text-align: center; gap: .8rem; }
+.dip-off-mark svg { width: 3.4rem; height: 3.4rem; color: var(--ink-3); filter: drop-shadow(0 0 10px color-mix(in srgb, var(--light) 30%, transparent)); }
+.dip-off-list { text-align: left; margin: .4rem 0; padding-left: 1.2rem; color: var(--ink-2); font-size: .86rem; line-height: 1.7; }

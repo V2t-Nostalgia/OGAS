@@ -11,6 +11,7 @@
 #include "iag_native_runtime/research_session.h"
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/sdk_probe.h"
+#include "research_actor_status_fixture.h"
 
 namespace {
 
@@ -209,6 +210,9 @@ const void* ScopedLookup(const void* country, std::uint32_t id) {
 
 int main() {
   bool ok = true;
+#if !defined(_WIN32)
+  ok &= actor_status_fixture::Check();
+#endif
   const auto& generated = ActiveRecoveredSdk();
   const auto& current = ActiveStellarisProfile();
   ok &= Expect(generated.build_id == current.build_id, "generated SDK/build mismatch");
@@ -252,6 +256,7 @@ int main() {
     ok &= Expect(!builder->SetUnsigned("uncertain", 42, error), "out-of-bounds field accepted");
     ok &= Expect(builder->SetObjectId("leader", "CLeader", 42, error), "leader write failed");
     ok &= Expect(builder->IsValid(), "populated metadata command failed IsValid");
+    ok &= Expect(builder->ResolvedToken() == 0x1234U, "immediate token changed");
   }
   ok &= Expect(g_constructed == 1 && g_destroyed == 1 && g_validated == 1 && g_posted == 0,
                "non-submitting validation violated lifecycle or submitted a command");
@@ -274,10 +279,15 @@ int main() {
     ok &= Expect(builder->SetObjectId("country", "CCountry", 7, error), "country write failed");
     ok &= Expect(builder->SetObjectId("leader", "CLeader", 42, error), "leader write failed");
     ok &= Expect(builder->IsValid(), "submission candidate validation failed");
-    game.PostCommand(builder->ReleaseForSubmission());
+    void* command = builder->ReleaseForSubmission();
+    ok &= Expect(!builder->ResolvedToken(), "released object supplied Writer token evidence");
+    ok &= Expect(!game.PostCommand(command), "uninstalled multiplayer guard allowed submission");
+    // The mock engine still proves ownership transfer independently of the
+    // production admission gate, which must reject this fake build identity.
+    Post(command, false);
   }
   ok &= Expect(g_constructed == 3 && g_destroyed == 3 && g_posted == 1,
-               "ownership transfer caused double deletion or lost the command");
+               "guard rejection lost caller ownership before mock transfer");
   sdk.build_id = "different-build";
   ok &= Expect(NativeCommandBuilder::Create(game, sdk, "hire_leader", error) == nullptr,
                "wrong-build metadata accepted");
@@ -374,6 +384,28 @@ int main() {
   commands[0].token_global_rva = reinterpret_cast<std::uintptr_t>(&g_dynamic_token);
   g_vtable[kTokenSlot] = commands[0].token_getter_rva;
   ok &= Expect(NativeCommandBuilder::Preflight(game, sdk, "hire_leader", error), "registered dynamic token was rejected");
+  {
+    auto dynamic = NativeCommandBuilder::Create(game, sdk, "hire_leader", error);
+    ok &= Expect(dynamic && dynamic->ResolvedToken() == 0x4321U,
+                 "Writer token did not resolve the verified module global");
+    g_dynamic_token = 0x5432U;
+    ok &= Expect(dynamic && dynamic->ResolvedToken() == 0x5432U,
+                 "Writer cached an observed dynamic token");
+    for (const auto invalid : {0U, 0x10000U, UINT32_MAX}) {
+      g_dynamic_token = invalid;
+      ok &= Expect(dynamic && !dynamic->ResolvedToken(), "invalid CBin token accepted");
+    }
+    g_dynamic_token = 0x4321U;
+    g_dynamic_token_getter[0] = 0x90U;
+    ok &= Expect(dynamic && !dynamic->ResolvedToken(), "changed getter accepted");
+    g_dynamic_token_getter[0] = 0x48U;
+    g_dynamic_token_getter[3] ^= 1U;
+    ok &= Expect(dynamic && !dynamic->ResolvedToken(), "different global accepted");
+    g_dynamic_token_getter[3] ^= 1U;
+    g_vtable[kTokenSlot] = reinterpret_cast<std::uintptr_t>(g_token_getter.data());
+    ok &= Expect(dynamic && !dynamic->ResolvedToken(), "changed token slot accepted");
+    g_vtable[kTokenSlot] = commands[0].token_getter_rva;
+  }
   g_dynamic_token = 0U;
   ok &= Expect(!NativeCommandBuilder::Preflight(game, sdk, "hire_leader", error), "unregistered dynamic token was accepted");
   commands[0].token_global_rva = 0U;

@@ -22,6 +22,7 @@
 
 #include "iag_native_runtime/action.h"
 #include "iag_native_runtime/game_api.h"
+#include "iag_native_runtime/multiplayer_guard.h"
 #include "iag_native_runtime/sdk_probe.h"
 #include "iag_native_runtime/state_query.h"
 #include "iag_native_runtime/version_profile.h"
@@ -398,19 +399,22 @@ void ProcessPendingBeforeUpdate(bool run_game_update) {
     FinishRequest(request.generation, "failed", "action_returned_null_command");
     return;
   }
+  if (!g_game->PostCommand(prepared.command)) {
+    g_game->DestroyCommand(prepared.command);
+    FinishRequest(request.generation, "rejected", MultiplayerGuardReason());
+    return;
+  }
   {
     std::lock_guard lock(g_request_mutex);
     if (!g_active_request.has_value() ||
         g_active_request->generation != request.generation) {
-      // The active request cannot normally change while the game thread is in
-      // Prepare. Do not cross heaps by deleting a game-owned clone.
+      // Ownership already belongs to the engine. Never destroy or replay.
       return;
     }
     g_active_request->deadline =
         std::chrono::steady_clock::now() + kExecutionTimeout;
     g_active_request->phase = RequestPhase::kPosted;
   }
-  g_game->PostCommand(prepared.command);
   Log(
       "request=%s action=%s country=%u target=%s posted\n",
       request.request_id.c_str(),

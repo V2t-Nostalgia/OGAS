@@ -1,4 +1,5 @@
 "use strict";
+const { t } = require("./localization");
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -38,10 +39,10 @@ function validateUrl(value, label, allowEmpty = true) {
   try {
     parsed = new URL(text);
   } catch {
-    throw new Error(`${label}必须是有效的 HTTP(S) URL`);
+    throw new Error(t("desktop.url_invalid", { label }));
   }
   if (!["http:", "https:"].includes(parsed.protocol)) {
-    throw new Error(`${label}只允许 HTTP(S) URL`);
+    throw new Error(t("desktop.url_scheme", { label }));
   }
   return text;
 }
@@ -52,7 +53,7 @@ function validateNativeEndpoint(value) {
   if (/^https?:\/\//i.test(text) || /^\\\\\.\\pipe\\[^\\]+/i.test(text) || text.startsWith("/")) {
     return text;
   }
-  throw new Error("原生运行时端点必须是 Windows 命名管道、Unix socket 路径或 HTTP(S) URL");
+  throw new Error(t("desktop.native_endpoint"));
 }
 
 class SettingsStore {
@@ -72,7 +73,7 @@ class SettingsStore {
     this.lastError = null;
     try {
       const raw = JSON.parse(this.fs.readFileSync(this.filePath, "utf8"));
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("设置文件不是对象");
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(t("desktop.settings_object"));
       this.settings.setupComplete = raw.setupComplete === true;
       for (const group of ["session", "model"]) {
         if (!raw[group] || typeof raw[group] !== "object") continue;
@@ -104,14 +105,14 @@ class SettingsStore {
     try {
       return this.safeStorage.decryptString(Buffer.from(this.encryptedApiKey, "base64"));
     } catch {
-      this.lastError = "无法解密已保存的模型密钥";
+      this.lastError = t("desktop.decrypt_failed");
       return "";
     }
   }
 
   save(input) {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
-      throw new Error("设置内容无效");
+      throw new Error(t("desktop.settings_invalid"));
     }
     const next = clone(this.settings);
     next.setupComplete = input.setupComplete === true;
@@ -123,7 +124,7 @@ class SettingsStore {
     for (const key of Object.keys(DEFAULT_SETTINGS.model)) {
       if (model[key] !== undefined) next.model[key] = cleanString(model[key]);
     }
-    next.model.base_url = validateUrl(next.model.base_url, "模型 API 地址");
+    next.model.base_url = validateUrl(next.model.base_url, t("desktop.model_endpoint"));
     next.session.native_endpoint = validateNativeEndpoint(next.session.native_endpoint);
     next.model.provider = cleanString(next.model.provider, 80) || "openai";
     next.model.transport = cleanString(next.model.transport, 80) || "responses";
@@ -135,7 +136,7 @@ class SettingsStore {
         encryptedApiKey = "";
       } else {
         if (!this.safeStorage?.isEncryptionAvailable?.()) {
-          throw new Error("系统安全存储不可用，无法保存模型密钥");
+          throw new Error(t("desktop.secure_storage"));
         }
         encryptedApiKey = this.safeStorage.encryptString(key).toString("base64");
       }

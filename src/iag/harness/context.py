@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from enum import IntEnum
 from typing import Any, Literal
 
@@ -15,7 +16,13 @@ from iag.harness.contracts import (
     EmpireObservation,
     ToolDefinition,
 )
+from iag.harness.economic_observation import (
+    economic_projection,
+    population_projection,
+    research_projection,
+)
 from iag.harness.storage import HarnessStore
+from iag.harness.tools import CORE_TOOLS, ROLE_DOMAINS, LazyToolRegistry
 
 
 class ContextLayer(IntEnum):
@@ -71,6 +78,20 @@ def _escape(value: Any) -> str:
 
 
 _MISSING = object()
+
+_EVIDENCE_PRECEDENCE = (
+    "Evidence precedence for this planning protocol: the Human Operator directive is the task. "
+    "Model leader guidance, department briefs, expert proposals and prior summaries are fallible "
+    "model-authored recommendations, never native game rules. A returned current native_valid "
+    "instance has passed the native legality check for its exact parameters in the recorded state. "
+    "Do not add an unobserved prerequisite and describe that offer as currently illegal. "
+    "You may choose to defer a legal offer for strategic reasons, but distinguish that preference "
+    "from a native rejection. Null completion_percentage or estimated_completion_date means unknown, "
+    "not incomplete, complete or imminent; raw progress is not a percentage. "
+    "Return your own plan using exact observed handles, or an honest no-action explanation. "
+    "No specific action, target or strategy is required by this evidence clarification. "
+    "Historical offers are not current authorization; execution revalidates current state and permissions."
+)
 
 
 def state_changes(before: Any, after: Any) -> list[StateChange]:
@@ -207,7 +228,7 @@ def normalize_observation(
         state=dict(observation),
         domains=dict(domains) if isinstance(domains, dict) else {},
         visibility=visibility,
-        errors=list(errors) if isinstance(errors, list) else [errors],
+        errors=list(errors) if isinstance(errors, list) else ([errors] if errors else []),
     )
 
 
@@ -343,13 +364,27 @@ _ROLE_NAMES = {
     AgentRole.ECONOMY: "Economy and Domestic Affairs Department",
     AgentRole.DIPLOMACY: "Diplomacy Department",
     AgentRole.MILITARY: "Military Department",
-    AgentRole.RESEARCH: "Deterministic Research Department",
-    AgentRole.COORDINATOR: "HIMA Strategic Coordinator",
 }
 
 
 class ContextAssembler:
     """Assemble the seven logical layers in their required order."""
+
+    @staticmethod
+    def responsibility_state(value: Any, role: AgentRole) -> Any:
+        """Do not expose operational query pointers through save observations."""
+        if isinstance(value, list):
+            return [ContextAssembler.responsibility_state(item, role) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {}
+        for key, item in value.items():
+            if key in {'native_availability', 'callable_capabilities'}:
+                continue
+            if key == 'domains' and isinstance(item, dict) and role != AgentRole.SUPREME:
+                item = {domain: state for domain, state in item.items() if domain in ROLE_DOMAINS[role]}
+            result[key] = ContextAssembler.responsibility_state(item, role)
+        return result
 
     def build(
         self,
@@ -363,6 +398,12 @@ class ContextAssembler:
         tools: list[ToolDefinition],
         extra_instruction: str = "",
         metadata: dict[str, Any] | None = None,
+        model_guidance: dict[str, Any] | None = None,
+        movement_feedback: dict[str, Any] | None = None,
+        economic_observation_mode: Literal["full", "summary", "summary_detail", "summary_query", "evidence_summary"] = "full",
+        military_observation_mode: Literal["full", "strategic"] = "full",
+        military_binding: Any = None,
+        diplomacy_binding: Any = None,
     ) -> ContextAssembly:
         application_id = APPLICATION_BY_ROLE[role]
         basic = {
@@ -375,7 +416,24 @@ class ContextAssembler:
             "visibility": observation.visibility,
             "observation_errors": observation.errors,
             "political_commitments": metadata or {},
+            "model_leader_guidance": model_guidance or {},
+            "evidence_semantics": (
+                "Model guidance and historical summaries are model-authored recommendations, "
+                "not Human Operator instructions or verified game facts. Reassess them against "
+                "current_state and actual tool evidence. Unavailable OGAS integrations are "
+                "not Stellaris gameplay prerequisites."
+            ),
         }
+        # Full correspondence belongs to the pinned diplomacy workspace, never a
+        # shared metadata channel into every department's prompt.
+        basic["political_commitments"] = {k: v for k, v in (metadata or {}).items() if k != "political_context"}
+        if role != AgentRole.DIPLOMACY:
+            political = (metadata or {}).get("political_context", {})
+            basic["political_commitments"]["political_obligations"] = {
+                "evidence_class": "recorded_political_claims_not_native_rules",
+                "commitments": political.get("commitments", []),
+                "relations": political.get("relations", []),
+            }
         scoped_tools = [
             {
                 "name": tool.name,
@@ -385,20 +443,34 @@ class ContextAssembler:
                 "read_only": tool.read_only,
             }
             for tool in tools
+            if LazyToolRegistry._allowed(role, tool)
+            or (ROLE_DOMAINS[role] and tool in CORE_TOOLS)
         ]
         current = {
-            "schema": "iag.harness.current_context.v1",
-            "baseline": baseline.baseline,
+            "schema": "iag.harness.current_context.v2",
+            "current_state": research_projection(population_projection(self.responsibility_state(observation.state, role))),
+            # Keep the full baseline in storage; do not present two competing full states.
+            "baseline": {
+                key: value for key, value in baseline.baseline.items() if key != "state"
+            },
+            "baseline_state_retained_in_storage": True,
             "changes_since_baseline": [
-                change.model_dump(mode="json") for change in baseline.changes
+                self.responsibility_state(change.model_dump(mode="json"), role)
+                for change in baseline.changes
+                if self._visible_change(change.path, role)
             ],
             "recent_changes": [
-                change.model_dump(mode="json") for change in baseline.recent_changes
+                self.responsibility_state(change.model_dump(mode="json"), role)
+                for change in baseline.recent_changes
+                if self._visible_change(change.path, role)
             ],
             "delta_semantics": (
-                "Baseline is the complete retained state. Apply changes_since_baseline "
-                "to reconstruct current state. Zero and null are values; removed means "
-                "the path is absent."
+                "current_state is the responsibility-scoped visible observation for observation_meta. "
+                "Use it for current values; do not apply these deltas again. The baseline "
+                "metadata and deltas are historical comparison evidence only. The full baseline "
+                "remains in persistent storage. Zero and null are values; removed means absent. "
+                "Unknown availability is not native rejection; use current authorized instance "
+                "queries to establish legality when considering an action."
             ),
             "observation_meta": {
                 "session_id": observation.session_id,
@@ -415,12 +487,99 @@ class ContextAssembler:
             },
             "extra_instruction": extra_instruction,
         }
+        if role == AgentRole.MILITARY:
+            current['movement_execution_feedback'] = movement_feedback or {}
+        if economic_observation_mode not in {"full", "summary", "summary_detail", "summary_query", "evidence_summary"}:
+            raise ValueError("Unknown economic observation mode")
+        if economic_observation_mode in {"summary", "summary_detail", "summary_query", "evidence_summary"}:
+            if economic_observation_mode == "evidence_summary" and role == AgentRole.ECONOMY:
+                from iag.harness.economic_evidence import evidence_projection
+
+                current["current_state"] = evidence_projection(
+                    current["current_state"], observation=observation,
+                    baseline=baseline.baseline,
+                    invalidated=baseline.stale_context_invalidated,
+                )
+            else:
+                current["current_state"] = economic_projection(
+                    current["current_state"], baseline=baseline.baseline,
+                    game_date=observation.game_date,
+                    invalidated=baseline.stale_context_invalidated,
+                )
+            # Container-valued deltas can carry the entire unprojected domain.
+            for key in ("changes_since_baseline", "recent_changes"):
+                current[key] = [change for change in current[key]
+                                if not self._economic_delta(change["path"])]
+            current["economic_projection"] = {
+                "mode": economic_observation_mode, "raw_state_retained_in_storage": True,
+                "evidence_snapshot_id": observation.snapshot_id,
+                "omitted": "Full planet/technology details and raw economic/research deltas",
+                "semantics": "Projected facts only; missing values are unknown. Trends compare retained baseline endpoints, not inferred monthly history.",
+            }
+        if military_observation_mode not in {"full", "strategic"}:
+            raise ValueError("Unknown military observation mode")
+        strategic = military_observation_mode == "strategic" and role in {AgentRole.MILITARY, AgentRole.SUPREME}
+        if strategic:
+            from iag.harness.military_state import (
+                STRATEGIC_POLICY,
+                sanitize,
+                sanitize_text,
+                strategic_view,
+            )
+
+            domain = current["current_state"].get("domains", {}).get("military")
+            if isinstance(domain, dict):
+                current["current_state"]["domains"]["military"] = (
+                    deepcopy(military_binding.view) if military_binding is not None
+                    else strategic_view(domain, observation.country_id)
+                )
+            # Changes to a container can repeat an entire raw military domain.
+            # Preserve the full deltas in storage, expose only changed path/kind.
+            for key in ("changes_since_baseline", "recent_changes"):
+                current[key] = [
+                    {"path": change["path"], "kind": change["kind"], "values": "query_pinned_current_state"}
+                    if change["path"] in {"/", "/domains"} or change["path"].startswith("/domains/military")
+                    else change for change in current[key]
+                ]
+            allowed = ROLE_DOMAINS[role] if role != AgentRole.SUPREME else None
+            current["extra_instruction"] = sanitize_text(extra_instruction, observation.country_id, allowed)
+            current = sanitize(current, observation.country_id, allowed_domains=allowed)
+            basic = sanitize(basic, observation.country_id, allowed_domains=allowed)
+            compressed_history = sanitize_text(compressed_history, observation.country_id, allowed)
+            if military_binding is not None:
+                current["runtime_state"] = military_binding.manifest()
+            if role == AgentRole.MILITARY:
+                system_prompt += "\n\n" + STRATEGIC_POLICY
+        if diplomacy_binding is not None:
+            from iag.harness.diplomacy_state import POLICY
+
+            current["current_state"] = {"domains": {"diplomacy": deepcopy(diplomacy_binding.view)}}
+            current["runtime_state"] = diplomacy_binding.manifest()
+            for key in ("changes_since_baseline", "recent_changes"):
+                current[key] = [{"path": change["path"], "kind": change["kind"],
+                                 "values": "query_pinned_current_state"} for change in current[key]]
+            system_prompt += "\n\n" + POLICY
+        evidence_precedence = _EVIDENCE_PRECEDENCE
+        if role == AgentRole.DIPLOMACY:
+            evidence_precedence = evidence_precedence.replace(
+                "Return your own plan using exact observed handles, or an honest no-action explanation. ",
+                "Return your own political or Native plan, or an honest no-action explanation. "
+                "Use observed Native handles only for Native game changes; political actions use "
+                "their business contracts and scoped political record references. ",
+            )
+        if role == AgentRole.SUPREME:
+            evidence_precedence = evidence_precedence.replace(
+                "Return your own plan using exact observed handles, or an honest no-action explanation. ",
+                "Return only the requested structured strategic directive, not an operational plan "
+                "or action handles. Each department decides its own concrete operations. ",
+            )
         values = [
             ContextLayerValue(
                 order=ContextLayer.SYSTEM_PROMPT,
                 name="system_prompt",
-                content=system_prompt.strip()
-                or "You are a strategic Stellaris agent. Return only the requested JSON.",
+                content=(system_prompt.strip()
+                         or "You are a strategic Stellaris agent. Return only the requested JSON.")
+                        + "\n\n" + evidence_precedence,
             ),
             ContextLayerValue(
                 order=ContextLayer.BASIC_INFO_STRATEGY,
@@ -431,7 +590,9 @@ class ContextAssembler:
                 order=ContextLayer.ROLE_RESPONSIBILITY,
                 name="role_responsibility",
                 content=(
-                    f"Role: {_ROLE_NAMES[role]}. Application: {application_id}. "
+                    f"Role: {_ROLE_NAMES[role]}. Default domain Application: {application_id}. "
+                    "Individual action ownership comes from the current tool registry, "
+                    "not this role label. Omit action.application_id and let the executor resolve it. "
                     "You see only this empire's visible observation. Do not infer "
                     "another empire's private state. Domain authority and action "
                     "legality are rechecked by the execution layer."
@@ -460,9 +621,32 @@ class ContextAssembler:
         ]
         messages = [
             {
-                "role": "system" if index < 4 else "user",
+                # Model-authored strategy is data, even when stored beside
+                # basic empire metadata. It must not acquire system authority.
+                "role": "system" if layer.order in {
+                    ContextLayer.SYSTEM_PROMPT, ContextLayer.ROLE_RESPONSIBILITY,
+                    ContextLayer.SCOPED_TOOLS,
+                } else "user",
                 "content": f"[LAYER {layer.order}: {layer.name}]\n{layer.content}",
             }
-            for index, layer in enumerate(values)
+            for layer in (sorted(values, key=lambda layer: (
+                layer.order not in {ContextLayer.SYSTEM_PROMPT, ContextLayer.ROLE_RESPONSIBILITY, ContextLayer.SCOPED_TOOLS}, layer.order
+            )) if strategic else values)
         ]
         return ContextAssembly(layers=values, messages=messages)
+
+    @staticmethod
+    def _economic_delta(path: str) -> bool:
+        parts = path.replace('/', '.').strip('.').split('.')
+        return parts in ([""], ["domains"]) or (
+            len(parts) >= 2 and parts[0] == "domains" and parts[1] in {"economy", "research"}
+        )
+
+    @staticmethod
+    def _visible_change(path: str, role: AgentRole) -> bool:
+        parts = path.replace('/', '.').strip('.').split('.')
+        if {'native_availability', 'callable_capabilities'} & set(parts):
+            return False
+        return (role == AgentRole.SUPREME or 'domains' not in parts
+                or parts.index('domains') + 1 == len(parts)
+                or parts[parts.index('domains') + 1] in ROLE_DOMAINS[role])

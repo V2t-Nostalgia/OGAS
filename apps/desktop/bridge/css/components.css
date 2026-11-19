@@ -1,0 +1,129 @@
+/* OGAS Bridge — shared components added during the continuation:
+   action feedback, gate notes, modal dialogs, hints, conversation states.
+   Tokens come from the active celestial theme (see bridge.css). */
+
+.page-head h1::before { content: ''; display: inline-block; width: .9rem; height: 1px; margin-right: .6rem; vertical-align: middle; background: var(--light); box-shadow: 0 0 6px var(--light); opacity: calc(.4 + .6 * var(--illum)); }
+
+/* ---------- compact action feedback ---------- */
+.act { display: inline-flex; align-items: center; gap: .55rem; flex-wrap: wrap; min-width: 0; }
+.act-status { display: inline-flex; align-items: center; gap: .45rem; flex-wrap: wrap; min-width: 0; font-size: .74rem; transition: opacity .8s var(--ease); }
+.act-status:empty { display: none; }
+.act-status.working .tier { position: relative; overflow: hidden; }
+.act-status.working .tier::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: linear-gradient(90deg, transparent, var(--signal-2), transparent); animation: scan 1.2s linear infinite; }
+.act-status.done { animation: settle .5s var(--ease) both; }
+.act-status.receded { opacity: .55; }
+.act-status.refused .msg { color: var(--alert); font-size: .76rem; max-width: 34rem; overflow-wrap: anywhere; }
+.act-status details.more.inline { display: inline-block; }
+.act-status details.more.inline[open] { display: block; flex-basis: 100%; }
+@keyframes settle { from { opacity: 0; transform: translateX(-4px); filter: brightness(1.8); } }
+.btn.armed { border-color: var(--caution); color: var(--caution); background: color-mix(in srgb, var(--caution) 12%, transparent); }
+.gate-note { display: flex; align-items: center; gap: .5rem; font-size: .76rem; color: var(--ink-3); padding: .25rem 0; }
+.refused { color: var(--alert); }
+
+.deflist { display: grid; grid-template-columns: max-content 1fr; gap: .25rem .9rem; margin: 0; font-size: .82rem; }
+.deflist dt { color: var(--ink-3); font-size: .68rem; letter-spacing: .14em; text-transform: uppercase; padding-top: .12rem; }
+.deflist dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.prov { display: inline-flex; align-items: center; gap: .3rem; font-size: .62rem; letter-spacing: .14em; text-transform: uppercase; padding: .05rem .45rem; border: 1px dashed color-mix(in srgb, var(--caution) 55%, transparent); color: var(--caution); border-radius: 2px; white-space: nowrap; }
+.prov.info { border-color: color-mix(in srgb, var(--signal) 45%, transparent); color: var(--signal); }
+.tab-body { padding-top: .7rem; }
+.badge-s.warn { color: var(--caution); border-color: color-mix(in srgb, var(--caution) 45%, transparent); }
+.badge-s.alert { color: var(--alert); border-color: color-mix(in srgb, var(--alert) 45%, transparent); }
+.verbatim { font-family: var(--font-mono); font-size: .78rem; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.stack { display: flex; flex-direction: column; gap: .6rem; min-width: 0; }
+.split { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .9rem; }
+
+/* ---------- modal dialog ---------- */
+dialog.modal { padding: 0; border: 0; background: var(--hull-strong); color: var(--ink); width: min(40rem, 92vw); max-height: 86vh; border-radius: var(--radius);
+  box-shadow: 0 30px 90px rgba(0, 0, 0, .7), inset 0 0 0 1px var(--edge); flex-direction: column; }
+dialog.modal[open] { display: flex; animation: modal-in .26s var(--ease) both; }
+dialog.modal.wide { width: min(64rem, 94vw); }
+dialog.modal::backdrop { background: color-mix(in srgb, var(--void) 62%, transparent); backdrop-filter: blur(3px); }
+@keyframes modal-in { from { opacity: 0; transform: translateY(8px) scale(.985); } }
+.modal-head { display: flex; align-items: center; gap: .6rem; padding: .75rem 1rem; border-bottom: 1px solid var(--edge); position: relative; }
+.modal-head::after { content: ''; position: absolute; left: 1rem; right: 1rem; bottom: -1px; height: 1px; background: linear-gradient(90deg, transparent, var(--light), transparent); opacity: calc(var(--reflect) * .8); }
+.modal-head h2 { margin: 0; flex: 1; font-family: var(--font-display); font-weight: 500; font-size: .8rem; letter-spacing: .22em; text-transform: uppercase; }
+.modal-head .icon-btn { font-size: 1.2rem; }
+.modal-body { padding: 1rem; overflow: auto; min-height: 0; display: flex; flex-direction: column; gap: .8rem; }
+.modal-foot { display: flex; gap: .5rem; justify-content: flex-end; align-items: center; flex-wrap: wrap; padding: .7rem 1rem; border-top: 1px solid var(--edge); }
+
+/* ---------- first-entry hint ---------- */
+.hint-card { position: fixed; left: calc(var(--rail-w) + 1rem); bottom: 1rem; z-index: 65; width: min(23rem, 80vw); padding: .8rem .9rem; display: flex; flex-direction: column; gap: .45rem;
+  background: var(--hull-strong); border: 1px solid color-mix(in srgb, var(--signal) 40%, var(--edge)); border-radius: var(--radius);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, .55), 0 0 26px color-mix(in srgb, var(--signal) 14%, transparent); animation: toast-in .5s var(--ease) both; }
+.hint-card p { margin: 0; font-size: .82rem; color: var(--ink-2); }
+.hint-card.out { animation: hint-out .4s var(--ease) forwards; }
+@keyframes hint-out { to { opacity: 0; transform: translateY(10px); } }
+
+/* ---------- conversation ---------- */
+.convo-console .console-body { min-height: 0; }
+.convo.compact { flex: 1; min-height: 0; }
+.chat-gate { padding: .5rem var(--pad) 0; flex: none; }
+.chat-empty { margin: auto; max-width: 30rem; text-align: center; color: var(--ink-3); padding: 2rem 1rem; }
+.chat-empty p { margin: .5rem 0 0; font-size: .86rem; line-height: 1.55; }
+.chat-empty .label { color: var(--signal-2); }
+.msg.assistant .who span:first-child { color: var(--signal-2); }
+.msg { animation: msg-in .3s var(--ease) both; }
+@keyframes msg-in { from { opacity: 0; transform: translateY(4px); } }
+.job-slot:empty { display: none; }
+.job-slot { padding: 0 var(--pad) .5rem; flex: none; max-height: 42%; overflow: auto; }
+.job-card.running { border-color: color-mix(in srgb, var(--signal) 40%, transparent); position: relative; overflow: hidden; }
+.job-card.running::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: linear-gradient(90deg, transparent, var(--signal-2), transparent); animation: scan 1.6s linear infinite; }
+.job-card.failed { border-color: color-mix(in srgb, var(--alert) 45%, transparent); }
+.job-card.quiet { opacity: .8; }
+.suggest[hidden] { display: none; }
+.suggest .chip { text-align: left; }
+.drawer .convo .messages { padding-top: .6rem; }
+.drawer .role-bar .chip .lamp { width: .4rem; height: .4rem; }
+.drawer .chat-empty { padding: 1.2rem .6rem; }
+
+/* ---------- AI command ---------- */
+.roster .dept-btn .plan-mini { grid-column: 2; display: grid; grid-template-columns: 1fr auto; gap: .15rem .5rem; font-size: .72rem; color: var(--ink-2); margin-top: .2rem; }
+.roster .dept-btn .plan-mini .meter { grid-column: 1 / -1; }
+.roster .dept-btn .err-mini { grid-column: 2; font-size: .7rem; color: var(--alert); overflow-wrap: anywhere; }
+.roster .station { opacity: .85; cursor: default; display: grid; grid-template-columns: auto 1fr; gap: .1rem .6rem; align-items: center; padding: .6rem .5rem; border-top: 1px dashed var(--edge); margin-top: .3rem; }
+.roster .station .sub { grid-column: 2; font-size: .7rem; color: var(--ink-3); }
+.gov-summary { margin-top: .9rem; padding-top: .7rem; border-top: 1px solid var(--edge); display: flex; flex-direction: column; gap: .45rem; align-items: flex-start; }
+.gov-summary p { margin: 0; }
+.plan-card.past { opacity: .72; }
+.plan-card header { margin-bottom: .3rem; }
+.plan-card .tasks { margin-top: .45rem; }
+.task .due { font-family: var(--font-mono); font-size: .7rem; color: var(--ink-3); white-space: nowrap; }
+.task .due.overdue { color: var(--caution); }
+.task .due.soon, .task .due.today { color: var(--signal-2); }
+.exec-detail { padding: .5rem .3rem .7rem 1rem; display: flex; flex-direction: column; gap: .4rem; border-bottom: 1px solid color-mix(in srgb, var(--edge) 60%, transparent); }
+.ladder.legend { margin-bottom: .6rem; }
+details.more.setup { margin-bottom: .6rem; }
+details.more.setup > summary { color: var(--caution); }
+
+a.btn, a.btn:hover { text-decoration: none; }
+.console-head a.btn { text-decoration: none; }
+.planbook .tabs button { padding: .55rem .6rem .5rem; letter-spacing: .1em; }
+.brief-cell.wars { min-width: 9rem; flex: 1 1 9rem; }
+.brief-cell.wars .v { white-space: normal; }
+
+/* ---------- stations: every three-column workspace shares the helm's architecture ----------
+   Side consoles curve slightly toward the player; the central work surface is an
+   open channel over space rather than a third box. */
+.cmd-grid, .mil-grid, .dip-grid { perspective: 1800px; perspective-origin: 50% 42%; gap: 1.2rem; }
+.cmd-grid > .console:first-child, .mil-grid > .console:first-child, .dip-grid > .console:first-child { transform: rotateY(4deg); transform-origin: 0% 50%; animation: wing-in .8s var(--ease) both; --wing-from: -30px; }
+.cmd-grid > .console:last-child, .mil-grid > .console:last-child, .dip-grid > .console:last-child { transform: rotateY(-4deg); transform-origin: 100% 50%; animation: wing-in .8s var(--ease) .06s both; --wing-from: 30px; }
+.console.open { background: linear-gradient(180deg, color-mix(in srgb, var(--hull) 22%, transparent), color-mix(in srgb, var(--hull) 48%, transparent) 70%, color-mix(in srgb, var(--hull-strong) 70%, transparent));
+  box-shadow: none; backdrop-filter: none !important; }
+.console.open::before { padding: 0; -webkit-mask: none; mask: none; inset: 0 8% auto; height: 1px; border-radius: 0;
+  background: linear-gradient(90deg, transparent, var(--light), transparent); opacity: calc((.3 + var(--reflect) * .7) * var(--illum)); }
+.console.open::after { display: none; }
+.console.open .console-head { justify-content: center; }
+.convo-console .messages { padding-left: 8%; padding-right: 8%; }
+.convo-console .composer { margin: 0 6% .4rem; border-top: 0; padding: .7rem .8rem; border-radius: var(--radius);
+  background: color-mix(in srgb, var(--hull-strong) 82%, transparent); box-shadow: inset 0 0 0 1px var(--edge), 0 -10px 30px color-mix(in srgb, var(--void) 50%, transparent); }
+.convo-console .chat-gate { padding-left: 8%; padding-right: 8%; }
+.convo-console .job-slot { padding-left: 8%; padding-right: 8%; }
+.chat-empty .label { font-size: .8rem; letter-spacing: .4em; }
+.chat-empty::before { content: ''; display: block; width: 3.2rem; height: 3.2rem; margin: 0 auto 1rem; border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--signal) 45%, transparent); box-shadow: 0 0 30px color-mix(in srgb, var(--signal) 20%, transparent), inset 0 0 18px color-mix(in srgb, var(--signal) 18%, transparent);
+  background: radial-gradient(circle, color-mix(in srgb, var(--signal-2) 50%, transparent) 0 8%, transparent 9%); }
+@media (max-width: 1100px) {
+  .cmd-grid > .console, .mil-grid > .console, .dip-grid > .console { transform: none !important; }
+  .convo-console .messages, .convo-console .chat-gate, .convo-console .job-slot { padding-left: var(--pad); padding-right: var(--pad); }
+  .convo-console .composer { margin: 0; }
+}

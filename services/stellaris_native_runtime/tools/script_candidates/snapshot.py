@@ -19,6 +19,7 @@ SAVE_FAMILIES = {
     "CCountry": "country", "CFleet": "fleet", "CPlanet": "planet",
     "CGalacticObject": "galactic_object", "CLeader": "leaders", "CShip": "ships",
     "CWar": "war", "CSpecies": "species_db", "CArmy": "army", "CStarbase": "starbase", "CPopGroup": "pop_groups",
+    "CPopJob": "pop_jobs",
     "CColony": "colony", "CBuilding": "buildings", "CDistrict": "districts", "CZone": "zones",
     "CFleetTemplate": "fleet_template", "CShipDesign": "ship_design", "CSector": "sectors",
     "CMegaStructure": "megastructures", "CCosmicStorm": "storms", "CResolution": "resolution",

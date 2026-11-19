@@ -165,7 +165,7 @@ Push a message without waiting for player input:
 
 ```bash
 python3 echo_agent.py \
-  --push-application research_strategy \
+  --push-application economy_governance \
   --push-message 'External IAG message'
 ```
 
@@ -174,6 +174,11 @@ demonstrator stages unsupported IDs under `etc`; a production IAG service must
 derive contacts and routing from reviewed Application descriptors.
 
 ## Live evidence
+
+Historical prototype evidence below predates the 2026-11-14 ownership removal.
+The current contact list contains Economy, Fleet and Other Capabilities only;
+research messages now belong to Economy. The original log is retained as audit,
+not as an available research contact or current-build acceptance.
 
 Two successive live runs established the complete path.
 

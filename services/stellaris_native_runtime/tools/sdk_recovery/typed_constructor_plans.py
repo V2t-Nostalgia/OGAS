@@ -793,10 +793,12 @@ def main():
     parser.add_argument('--sdk', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--header', type=Path)
+    parser.add_argument('--symbol-map', type=Path,
+        help='Exact-ELF reviewed symbol identities for a stripped binary')
     parser.add_argument('--static-fields', action='store_true',
         help='Include unqualified complete-constructor/Writer-field mapping evidence')
     args = parser.parse_args()
-    image, sdk = ElfImage(args.binary), json.loads(args.sdk.read_text())
+    image, sdk = ElfImage(args.binary, symbol_map=args.symbol_map), json.loads(args.sdk.read_text())
     if image.build_id != sdk['build_id'] or hashlib.sha256(image.data).hexdigest() != sdk['sha256']:
         raise ValueError('Exact ELF and SDK mismatch')
     document = recover_constructor_plans(image, sdk)

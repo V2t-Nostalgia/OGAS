@@ -30,7 +30,6 @@ from iag.stellaris.state.fleet_profiles import (
     name_hint,
     name_key,
     optional_section,
-    owned_fleet_ids,
     planet_map,
     player_countries,
     quoted_value,
@@ -136,22 +135,17 @@ def _planet_system_index(
 def _owned_starbase_profiles(
     *,
     owner: int,
-    country_block: str,
+    identities: dict[int, dict[str, Any]],
     starbases: dict[int, str | None],
     systems: dict[int, dict[str, Any]],
     queues: dict[int, str | None],
     known_technologies: set[str],
     game_root: Path,
 ) -> list[dict[str, Any]]:
-    owned_fleets = set(owned_fleet_ids(country_block))
-    starbase_to_system = {
-        starbase_index: int(system_id)
-        for system_id, system in systems.items()
-        for starbase_index in system["starbase_indices"]
-    }
     output: list[dict[str, Any]] = []
     for starbase_index, block in sorted(starbases.items()):
-        if not block:
+        identity = identities.get(starbase_index, {})
+        if not block or identity.get("owner_country_id") != owner:
             continue
         station_object = integer_scalar(block, "station")
         queue = _queue_profile(
@@ -164,20 +158,15 @@ def _owned_starbase_profiles(
             integer_scalar(block, "shipyard_build_queue"),
             owner,
         )
-        if (
-            station_object not in owned_fleets
-            and queue is None
-            and shipyard_queue is None
-        ):
-            continue
         level_id = quoted_value(block, "level")
         if not level_id:
             continue
         level_rule = starbase_level_rule(game_root, level_id)
         modules = _indexed_script_ids(optional_section(block, "modules"))
         buildings = _indexed_script_ids(optional_section(block, "buildings"))
-        system_id = starbase_to_system.get(starbase_index)
+        system_id = identity.get("system_id")
         profile: dict[str, Any] = {
+            **identity,
             "starbase_index": starbase_index,
             "station_object": station_object,
             "system_id": system_id,
@@ -342,9 +331,11 @@ def extract_expansion_profiles(
         repeated_integer(expansion_list, "target_planet")
     )
 
+    from iag.stellaris.state.state_index import WorldStateIndex
+
     starbase_profiles = _owned_starbase_profiles(
         owner=owner,
-        country_block=country,
+        identities=(state_index or WorldStateIndex(text)).starbase_identities(),
         starbases=starbases,
         systems=systems,
         queues=queues,

@@ -422,17 +422,10 @@
 | `src/iag/applications/joint_plan_review.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | 按游戏月份运行压缩的跨领域计划审查，并把建议投递给计划所有者。 | - | `新工程文件` |
 | `src/iag/applications/plan_advisor.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | 使用可选快速模型处理局部计划异常，并限制补丁只能修改受影响分支。 | - | `新工程文件` |
 | `src/iag/applications/registry.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | 平台内置 Application 的唯一登记入口。 | - | `新工程文件` |
-| `src/iag/applications/research_strategy/README.md` | 实验性科研状态、合法候选与科技选择工具。 | 该目录的职责、边界、主要文件和开发注意事项。 | - | `新工程文件` |
-| `src/iag/applications/research_strategy/__init__.py` | 实验性科研状态、合法候选与科技选择工具。 | Save-backed, experimental research selection Application. | - | `新工程文件` |
-| `src/iag/applications/research_strategy/agent_tools.py` | 实验性科研状态、合法候选与科技选择工具。 | 向模型暴露存档约束的三系科研状态、准备与串行确认工具。 | - | `新工程文件` |
-| `src/iag/applications/research_strategy/application.toml` | 实验性科研状态、合法候选与科技选择工具。 | 版本化 manifest 或 Python 构建配置。 | - | `新工程文件` |
-| `src/iag/applications/research_strategy/conversation_agent.py` | 实验性科研状态、合法候选与科技选择工具。 | Independent persistent model agent for research selection. | `ResearchConversationAgent` | `新工程文件` |
-| `src/iag/applications/research_strategy/prompts/research_director_zh.md` | 实验性科研状态、合法候选与科技选择工具。 | 项目说明、设计依据或历史参考文档。 | - | `新工程文件` |
-| `src/iag/applications/research_strategy/tests/README.md` | 实验性科研状态、合法候选与科技选择工具。 | 该目录的职责、边界、主要文件和开发注意事项。 | - | `新工程文件` |
-| `src/iag/applications/research_strategy/tests/test_agent_tools.py` | 实验性科研状态、合法候选与科技选择工具。 | Python 模块；详细职责见邻接 README。 | `RecordingResearchBackend`, `research_profile`, `TechnologyToolboxTests` | `新工程文件` |
-| `src/iag/applications/research_strategy/tests/test_conversation_agent.py` | 实验性科研状态、合法候选与科技选择工具。 | Python 模块；详细职责见邻接 README。 | `FakeRuntimeConfig`, `ResearchConversationAgentTests` | `新工程文件` |
+| `src/iag/applications/economy_governance/research_tools.py` | 经济治理的科研数据与执行能力。 | 存档约束的三系状态、准备与串行确认工具，无独立 Agent。 | `TechnologyToolbox` | `2026-11-14 归属迁移` |
+| `src/iag/applications/economy_governance/tests/test_research_tools.py` | 经济科研能力回归。 | 保留科研验证、拒绝和执行顺序测试。 | `TechnologyToolboxTests` | `2026-11-14 归属迁移` |
 | `src/iag/applications/save_continuations.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | 在新存档到达后续接已授权的确定性跨存档工作流，不重新调用模型。 | - | `新工程文件` |
-| `src/iag/applications/specialist_conversation_agent.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | 运行舰队与科研的隔离会话、计划优先自主循环和局部异常升级。 | - | `新工程文件` |
+| `src/iag/applications/specialist_conversation_agent.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | 运行舰队的隔离会话、计划优先自主循环和局部异常升级。 | - | `新工程文件` |
 | `src/iag/applications/tests/test_execution_architecture.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | Python 模块；详细职责见邻接 README。 | `prohibited_application_imports`, `ExecutionArchitectureTests` | `新工程文件` |
 | `src/iag/applications/tests/test_joint_plan_review.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | Tests for compressed annual coordination without cross-plan mutation. | `runtime_config`, `JointPlanReviewerTests` | `新工程文件` |
 | `src/iag/applications/tests/test_plan_advisor.py` | 平台原生 Application 注册、跨域调度与确定性续接。 | Tests for tightly scoped fast-adviser plan repair. | `PlanExceptionAdvisorTests` | `新工程文件` |
@@ -445,7 +438,7 @@
 | `src/iag/core/context_window.py` | 平台无关核心：政策、会话、上下文和稳定契约。 | Token-budgeted conversation replay with loss-aware rolling summaries. | `estimate_text_tokens`, `estimate_message_tokens`, `estimate_messages_tokens`, `build_context_messages` | `tools/agent_runtime/context_window.py` |
 | `src/iag/core/contracts.py` | 平台无关核心：政策、会话、上下文和稳定契约。 | 定义跨 Agent、Mandate 与执行审计边界；未知字段会被拒绝。 | - | `新工程文件` |
 | `src/iag/core/conversation_store.py` | 平台无关核心：政策、会话、上下文和稳定契约。 | Persistent campaign conversation storage for the IAG agent. | `now_iso`, `ConversationStore` | `tools/agent_runtime/conversation_store.py` |
-| `src/iag/core/paths.py` | 平台无关核心：政策、会话、上下文和稳定契约。 | 集中解析开发工作区中的平台资源路径。 | `project_root`, `vanilla_content_pack_root`, `application_root`, `economy_governance_root`, `fleet_operations_root`, `research_strategy_root` | `新工程文件` |
+| `src/iag/core/paths.py` | 平台无关核心：政策、会话、上下文和稳定契约。 | 集中解析开发工作区中的平台资源路径。 | `project_root`, `vanilla_content_pack_root`, `application_root`, `economy_governance_root`, `fleet_operations_root` | `新工程文件` |
 | `src/iag/core/read_tasks.py` | 平台无关核心：政策、会话、上下文和稳定契约。 | Bounded, recoverable thread workers for pure state reads. | `ReadTaskTimeoutError`, `ReadTask`, `ReadTaskPool`, `tool_is_read_only` | `新工程文件` |
 | `src/iag/core/resource_ledger.py` | 平台无关核心：政策、会话、上下文和稳定契约。 | 按战役与存档哈希原子预留资源，阻止多个 Application 重复消费同一份陈旧库存。 | - | `新工程文件` |
 | `src/iag/core/tests/README.md` | 平台无关核心：政策、会话、上下文和稳定契约。 | 该目录的职责、边界、主要文件和开发注意事项。 | - | `新工程文件` |

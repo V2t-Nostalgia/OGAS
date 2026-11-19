@@ -4,7 +4,7 @@ This directory contains the production-side in-process runtime for verified
 Stellaris native commands. It is deliberately separate from packet execution
 and from reverse-engineering probes.
 
-The active profiles target exact Stellaris `4.5.2 (3270)`, Steam build
+The default profiles target exact Stellaris `4.5.2 (3270)`, Steam build
 `25664273`:
 
 - Linux ELF build ID `121ecb516cbc5f1d39917fbcc36620534384e2c2` exposes
@@ -16,6 +16,14 @@ The active profiles target exact Stellaris `4.5.2 (3270)`, Steam build
   exposes only `move_fleet.v1`, also as `build_validation_pending`.
 - Version-bound 4.4.6 captured command bodies are disabled on both profiles.
   They cannot enter the manifest merely because their old fixtures exist.
+
+An independently selected Linux 4.5.4 profile is available through
+`-DIAG_STELLARIS_VERSION=4.5.4`, with a mandatory matching recovered SDK.
+Its exact Build ID is `d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46`.
+See [the 4.5.4 port runbook](../../docs/runtime/HEADLESS_4_5_4_PORT.md) for
+reproducible Headless/Runtime/Probe builds, real acceptance results and the
+capabilities that remain unqualified. This does not migrate production or
+inherit 4.5.2 capability grants.
 
 `build_validation_pending` is discoverable but not Broker-executable. The
 runtime/Broker overlay removes that exact backend from the enabled set while

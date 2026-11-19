@@ -1,14 +1,34 @@
 """Exact Reader/Clone/first-dispatch correlation; never replay authorization."""
 from __future__ import annotations
+
 import hashlib
 import re
+
 from .serialized_scope import SCOPE, member_scope
 
 SCHEMA = "iag.stellaris.command_probe.v4"
 BODY_LIMIT = 2560
-_NATIVE_DUMMY_SERVER_CREATE_CALLER = "stellaris+0x3d525c2"
+_CALLERS_BY_BUILD = {
+    "121ecb516cbc5f1d39917fbcc36620534384e2c2": {
+        "body": "stellaris+0x3d525c2", "clone": "stellaris+0x3d52427",
+        "pass": "stellaris+0x3ca8300", "execute": "stellaris+0x3ca891d",
+        "validate": "stellaris+0x3ca841f",
+    },
+    "d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46": {
+        "body": "stellaris+0x2c32a62", "clone": "stellaris+0x2c328c7",
+        "pass": "stellaris+0x2b88450", "execute": "stellaris+0x2b88a6d",
+        "validate": "stellaris+0x2b8856f",
+    },
+}
 _EVENT_SCHEMA = "iag.stellaris.command_probe.v4"
 CLONE_CHAIN = "reader_update_clone_first_dispatch.v1"
+
+
+def native_capture_callers(build_id):
+    """Exact-image callsites shared by live correlation and offline indexing."""
+    if not isinstance(build_id, str) or build_id not in _CALLERS_BY_BUILD:
+        raise ValueError("Unsupported body/Reader correlation build identity")
+    return _CALLERS_BY_BUILD[build_id]
 
 
 def _pointer(value):
@@ -44,6 +64,7 @@ def correlate_body_reader(
     game_date,
     submitted_write_member_sha256,
     sdk_fingerprint,
+    build_id,
     max_window_ns=30_000_000_000,
 ):
     """Correlate one submitted object through Writer, Reader, Clone and Execute.
@@ -56,6 +77,7 @@ def correlate_body_reader(
     Execute in the first dispatcher pass after cloning. The overall bound is
     30 seconds by default; submitted-pointer equality is never a link.
     """
+    callers = native_capture_callers(build_id)
     if (
         type(submitted_identity) is not int
         or submitted_identity <= 0
@@ -146,7 +168,7 @@ def correlate_body_reader(
     body = bodies[0]
     if (
         _pointer(body.get("command")) != submitted_identity
-        or body.get("caller") != _NATIVE_DUMMY_SERVER_CREATE_CALLER
+        or body.get("caller") != callers["body"]
         or body.get("serialized_body_complete") is not True
         or type(body.get("serialized_body_size")) is not int
         or not 2 <= body["serialized_body_size"] <= BODY_LIMIT
@@ -242,7 +264,7 @@ def correlate_body_reader(
                 and entry["monotonic_ns"] <= event["monotonic_ns"] <= window_end_ns)
 
     clones = [event for event in events if event.get("phase") == "update_clone" and in_context(event)
-              and event.get("caller") == "stellaris+0x3d52427"
+              and event.get("caller") == callers["clone"]
               and _pointer(event.get("clone_input")) == reader_allocation
               and _pointer(event.get("clone_output")) == _pointer(event.get("command"))
               and _pointer(event.get("clone_output")) is not None
@@ -271,7 +293,7 @@ def correlate_body_reader(
               and event.get("world_identity") == world_identity and event.get("game_date") == game_date
               and event.get("thread_id") == thread_id and event.get("dispatch_pass_id") == pass_id
               and type(event.get("dispatch_pass_id")) is int
-              and event.get("caller") == "stellaris+0x3ca8300"
+              and event.get("caller") == callers["pass"]
               and type(event.get("sequence")) is int and event["sequence"] > clone["sequence"]
               and type(event.get("monotonic_ns")) is int
               and clone["monotonic_ns"] <= event["monotonic_ns"] <= window_end_ns]
@@ -280,7 +302,7 @@ def correlate_body_reader(
     dispatch_pass = passes[0]
     executions = [event for event in events if event.get("phase") == "execute_sync" and in_context(event)
                   and _pointer(event.get("command")) == clone_allocation
-                  and event.get("caller") == "stellaris+0x3ca891d"
+                  and event.get("caller") == callers["execute"]
                   and dispatch_pass["sequence"] < event["sequence"]
                   and dispatch_pass["monotonic_ns"] <= event["monotonic_ns"]]
     if len(executions) != 1:
@@ -293,7 +315,7 @@ def correlate_body_reader(
     validations = [event for event in events if event.get("phase") == "dispatcher_validated" and in_context(event)
                    and _pointer(event.get("command")) == clone_allocation
                    and event.get("dispatch_pass_id") == pass_id
-                   and event.get("caller") == "stellaris+0x3ca841f"
+                   and event.get("caller") == callers["validate"]
                    and dispatch_pass["sequence"] < event["sequence"] < execution["sequence"]
                    and dispatch_pass["monotonic_ns"] <= event["monotonic_ns"] <= execution["monotonic_ns"]
                    and type(event.get("dispatcher_is_valid")) is bool]

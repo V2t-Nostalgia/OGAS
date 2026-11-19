@@ -2,6 +2,15 @@
   "schema": "ogas.architect_command_classification.v1",
   "source": "reviews/ARCH-20261023-recovery-evidence/gap_classes.json",
   "coverage": "Frozen partial census of 120 construction-gap commands; unlisted SDK types remain unclassified.",
+  "corrections": [
+    {
+      "command": "deactivate_cloaking",
+      "from": "session",
+      "to": "gameplay",
+      "evidence": "Exact Linux 4.5.2/4.5.4 CDeactivateFleetCloakingCommand::Execute calls CFleet::DeactivateCloaking, which invokes SetIsCloaked(false); this is fleet gameplay, not session control.",
+      "authorization": "Classification only; current actor ownership, Native IsValid, Broker authorization and multiplayer guard remain mandatory."
+    }
+  ],
   "categories": {
     "gameplay": [
       "prepare_war_command",
@@ -31,6 +40,7 @@
       "create_species_mod_and_start_special_project",
       "create_species_mod_special_project",
       "create_vassal_command",
+      "deactivate_cloaking",
       "diplo_action_propose_command",
       "diplo_action_set_defender_war_goal_command",
       "dismantle_starbase_component_command",
@@ -82,7 +92,6 @@
       "read_tutorial_command",
       "set_advisor_voice_type_command",
       "create_lobby_coop_group_command",
-      "deactivate_cloaking",
       "decrease_game_speed",
       "disable_autogen_and_save",
       "enable_coop_for_country",

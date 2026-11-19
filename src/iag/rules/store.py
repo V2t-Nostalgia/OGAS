@@ -456,6 +456,8 @@ class RuleIndex:
     ) -> None:
         self.load_plan = load_plan
         self.parser_identity = parser.identity
+        self._variables = []
+        self._file_nodes = {}
         self._lock = threading.RLock()
         self._database_path = Path(database_path) if database_path is not None else None
         self._temporary: Path | None = None
@@ -564,6 +566,11 @@ class RuleIndex:
                 )
                 continue
             family = _family(file.relative_path)
+            self._file_nodes[file.relative_path] = (file, nodes)
+            self._variables.extend(
+                (file, node) for node in nodes
+                if node.key and node.key.startswith("@")
+            )
             file_id = file_ids[(file.layer_ordinal, file.relative_path)]
             for ordinal, node in enumerate(nodes):
                 if not node.key or node.key.startswith("@") or node.children is None:
@@ -743,6 +750,11 @@ class RuleIndex:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def parse_errors_for_families(self, *families: str) -> tuple[dict[str, Any], ...]:
+        """Failures that can hide declarations in these engine file namespaces."""
+        return tuple(row for row in self._parse_errors
+                     if not row.get("relative_path") or _family(row["relative_path"]) in families)
+
     @property
     def package(self) -> RulePackage:
         connection = self._connection
@@ -844,6 +856,30 @@ class RuleIndex:
             shadowed_by=shadowed,
             override_certainty=str(row["override_certainty"]),
         )
+
+    def variable_declarations(self, source: SourceRef, name: str):
+        """Exact file-local declarations, otherwise the configured global layer.
+
+        Multiple same-layer declarations remain ambiguous. The caller resolves
+        literals only; this method does not execute script expressions.
+        """
+        local = tuple((file, node) for file, node in self._variables
+                      if node.key == name and file.layer_ordinal == source.layer_ordinal
+                      and file.relative_path == source.relative_path)
+        if local:
+            return local
+        global_rows = tuple((file, node) for file, node in self._variables
+                            if node.key == name and _family(file.relative_path) == "scripted_variables")
+        if not global_rows:
+            return ()
+        layer = max(file.layer_ordinal for file, _ in global_rows)
+        return tuple(row for row in global_rows if row[0].layer_ordinal == layer)
+
+    def inline_nodes(self, script: str):
+        """Immutable AST from the existing effective-file load plan, not a second loader."""
+        if not isinstance(script, str) or any(x in script for x in ("..", "\\", "$", "@")):
+            return None
+        return self._file_nodes.get(f"common/inline_scripts/{script}.txt")
 
     def definition_nodes(self, definition_id: int) -> tuple[Node, ...]:
         with self._lock:

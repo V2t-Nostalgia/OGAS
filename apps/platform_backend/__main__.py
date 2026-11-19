@@ -14,7 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from iag.platform.service import PlatformService, public_value
+from iag.platform import bridge as bridge_module
+from iag.platform.service import ROLES, PlatformService, public_value
+from iag.platform.ui_messages import error_message
 
 
 def make_server(service: PlatformService, *, port: int = 0, token: str | None = None):
@@ -29,6 +31,10 @@ def make_server(service: PlatformService, *, port: int = 0, token: str | None = 
             pass
 
         def _send(self, status, value):
+            if status >= 400 and isinstance(value, dict) and isinstance(value.get("error"), str):
+                descriptor = error_message(value["error"])
+                if descriptor:
+                    value = {**value, "error_message": descriptor}
             body = json.dumps(
                 public_value(value), ensure_ascii=False, allow_nan=False
             ).encode("utf-8")
@@ -72,8 +78,54 @@ def make_server(service: PlatformService, *, port: int = 0, token: str | None = 
 
         def route(self, method, parts, query, body):
             route = parts[0]
+            bridge = service.bridge
             if method == "GET" and route in {"status", "health"}:
                 return service.status()
+            if route == "developer":
+                if method != "GET" or len(parts) not in {2, 3} or parts[1] != "empires":
+                    raise ValueError("Developer observation supports GET empires only.")
+                return service.inspect_developer_empires(int(parts[2]) if len(parts) == 3 else None)
+            if route == "saves" and method == "GET":
+                extra = [service.settings().get("save_directory") or ""]
+                extra += query.get("directory", [])
+                return bridge_module.scan_saves(extra)
+            if route == "identity":
+                action = parts[1] if len(parts) > 1 else ""
+                if method == "GET" and not action:
+                    return {"identity": bridge.identity()}
+                if method == "POST" and action == "inspect":
+                    payload = dict(body)
+                    return {"job": service.queue_job("identity_inspect", None, lambda: service.bridge.inspect(payload))}
+                if method == "POST" and action == "confirm":
+                    return bridge.confirm(body)
+                if method == "POST" and action == "clear":
+                    return bridge.clear()
+            if route == "bridge" and method == "GET" and len(parts) > 1:
+                if parts[1] == "overview":
+                    return bridge.overview()
+                if parts[1] == "galaxy":
+                    return bridge.galaxy(query.get("since", [None])[0])
+                if parts[1] == "executions":
+                    return bridge.executions(int(query.get("limit", ["50"])[0]))
+                if parts[1] == "startup":
+                    return bridge.startup()
+            if route == "events":
+                if method == "GET" and len(parts) == 1:
+                    return bridge.events(
+                        int(query.get("after", ["0"])[0]),
+                        int(query.get("limit", ["100"])[0]),
+                    )
+                if method == "POST" and len(parts) > 1 and parts[1] in {"read", "ack"}:
+                    return bridge.mark(body, "read_at" if parts[1] == "read" else "acknowledged_at")
+            # Private empire state is served only for the player's own empire.
+            if route == "empires" and len(parts) > 2 and parts[2] in bridge_module.PRIVATE_ROUTES:
+                bridge.guard_private(int(parts[1]))
+            if route in {"military", "diplomacy"} and len(parts) > 1:
+                bridge.guard_private(int(parts[1]))
+            if route == "execution" and query.get("country_id"):
+                bridge.guard_private(int(query["country_id"][0]))
+            if route == "empires" and len(parts) > 2 and parts[2] == "health" and method == "GET":
+                return bridge.health(int(parts[1]))
             if route in {"settings", "session"}:
                 if method == "POST":
                     return service.save_settings(body)
@@ -99,6 +151,9 @@ def make_server(service: PlatformService, *, port: int = 0, token: str | None = 
                         else service.empire_config(country)
                     )
                 if sub == "chat":
+                    role_filter = query.get("role", [None])[0]
+                    if role_filter is not None and role_filter not in ROLES:
+                        raise ValueError(f"Unknown model role: {role_filter}.")
                     return (
                         service.chat(country, body)
                         if method == "POST"
@@ -106,7 +161,7 @@ def make_server(service: PlatformService, *, port: int = 0, token: str | None = 
                             "messages": service.store.messages(
                                 service.session_id,
                                 country,
-                                query.get("role", [None])[0],
+                                role_filter,
                             )
                         }
                     )
@@ -183,7 +238,10 @@ def make_server(service: PlatformService, *, port: int = 0, token: str | None = 
                 }
             if route == "jobs" and len(parts) > 1:
                 job = service.jobs.get(parts[1])
-                if job is None or job.get("session_id") != service.session_id:
+                if job is None or (
+                    job.get("session_id") != service.session_id
+                    and job.get("kind") != "identity_inspect"
+                ):
                     raise ValueError("Job is not present in the active game session.")
                 return job
             if route == "tick" and method == "POST":
@@ -219,8 +277,20 @@ def main():
     )
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--no-scheduler", action="store_true")
+    parser.add_argument("--native-play-config", type=Path)
+    parser.add_argument("--developer-mode", action="store_true",
+                        help="Enable authenticated read-only observation of all managed empires")
+    parser.add_argument("--preflight", action="store_true",
+                        help="Check configuration without binding a game or starting the scheduler")
     args = parser.parse_args()
-    service = PlatformService(args.data_dir)
+    service = PlatformService(args.data_dir, native_play_config=args.native_play_config,
+                              developer_mode=args.developer_mode)
+    if args.preflight:
+        try:
+            print(json.dumps(service.preflight()), flush=True)
+        finally:
+            service.close()
+        return 0
     server, token = make_server(service, port=args.port)
 
     def stop(*_):

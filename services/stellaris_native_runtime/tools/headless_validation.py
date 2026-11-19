@@ -311,11 +311,21 @@ class Engine:
         if state.get("screen") != "game":
             raise RuntimeError("Engine has not loaded a real world")
         if not state["clock"]["paused"]:
-            self.control("key space"); self.control("tick 2")
-            state = self.control("state")
+            state = self.set_paused(True)
         if not state["clock"]["paused"]:
             raise RuntimeError("Native pause was not established")
         return self.establish_galaxy_view(state)
+
+    def set_paused(self, paused):
+        """One qualified CPauseGame Post, then observation; never a key or retry."""
+        reply = self.control("pause on" if paused else "pause off")
+        if reply != "ok pause post_returned_verify_state":
+            raise RuntimeError(f"Native pause change was not accepted; no retry: {reply}")
+        self.control("tick 2")
+        state = self.control("state")
+        if state.get("screen") != "game" or state.get("clock", {}).get("paused") is not paused:
+            raise RuntimeError("Native pause change not confirmed; no retry")
+        return state
 
     def establish_galaxy_view(self, before):
         """Avoid the observed system-view RenderShip loop without native patches."""
@@ -332,21 +342,8 @@ class Engine:
         def frozen(state):
             return (all(state.get(key)==before.get(key) for key in ("screen","days","date","ticks"))
                     and state.get("clock")==before.get("clock"))
-        if frozen(after) and str(after.get("view", "")).startswith("system "):
-            # A restored native focus can immediately re-enter its system.
-            # Use the existing Headless camera input, never a guessed field write.
-            # This is one bounded visual setup, not a gameplay Post/Step retry.
-            inputs = after.get("input") or {}
-            if inputs.get("keys") or inputs.get("buttons"):
-                write_new(directory/"unconfirmed.json", {"after":after,"reason":"existing_input_held","automatic_retry":False})
-                raise RuntimeError("Headless render-view setup found existing held input")
-            replies.append(self.control("hold Right 2f"))
-            after = self.control("state")
-            observations.append(after)
-            if frozen(after) and not (after.get("input") or {}).get("keys") and not (after.get("input") or {}).get("buttons"):
-                replies.append(self.control("view galaxy"))
-                after = self.control("state")
-                observations.append(after)
+        # Guarded view galaxy aborts restored native focus before LeaveSystem.
+        # No asynchronous input fallback can outlive its multiplayer admission.
         if (after.get("view") != "galaxy" or after.get("days") != before.get("days")
                 or not frozen(after)):
             write_new(directory/"unconfirmed.json", {"after":after,"observations":observations,
@@ -469,7 +466,8 @@ class Engine:
                     probe_library=libraries["command-probe.so"], save=Path(save), run_dir=next_run,
                     port=next_port, timeout=14400,
                     capture_command_bodies=self.manifest.get("environment", {}).get("IAG_COMMAND_PROBE_CAPTURE_BODIES") == "1",
-                    serialized_body_research=self.manifest.get("environment", {}).get("IAG_NATIVE_RUNTIME_BODY_RESEARCH") == "1"))
+                    serialized_body_research=self.manifest.get("environment", {}).get("IAG_NATIVE_RUNTIME_BODY_RESEARCH") == "1"),
+                    game_version=headless.manifest_game_version(self.manifest))
             self.run = next_run; self.refresh(); self.ready()
 
 
@@ -607,12 +605,28 @@ class Validator:
         return self.client.validate_recovered_command(request_id="probe-" + uuid.uuid4().hex,
             command_name=name, country_id=self.args.country, candidate_index=index, candidate_source="native_domain")
 
+    def verify_capture_identity(self):
+        if self.engine.manifest["environment"].get("IAG_COMMAND_PROBE_CAPTURE_BODIES") != "1":
+            return
+        with self.log.open() as stream:
+            header = json.loads(stream.readline())
+        expected = dict(schema="iag.stellaris.command_probe.v4", kind="probe_started",
+            pid=self.engine.manifest["game"]["pid"], build_id=self.catalog.build_id,
+            sdk_fingerprint=self.catalog.sdk_fingerprint,
+            serialized_body_capture_enabled=True, update_clone_capture_enabled=True)
+        mismatches = {key: dict(expected=value, observed=header.get(key))
+            for key, value in expected.items() if header.get(key) != value}
+        if mismatches:
+            raise ValueError("Command Probe/Runtime identity mismatch before authorization: "
+                + json.dumps(mismatches, sort_keys=True))
+
     def bind(self, context=None):
         old_world = getattr(getattr(self, "provider", None), "world", None)
         if old_world is not None:
             old_world.close()
         self.client = MeasuredClient(self.engine.run / "runtime.sock", self.metrics)
         self.catalog = self.client.describe_recovered_commands(request_id="catalog-" + uuid.uuid4().hex)
+        self.verify_capture_identity()
         sample = self.probe(START)
         self.context = context or {"pid": self.engine.manifest["game"]["pid"],
             "start_ticks": str(self.engine.manifest["game"]["start_ticks"]),
@@ -774,8 +788,9 @@ class Validator:
         sources = []
         if technology in self.areas:
             sources.append({"area":self.areas[technology], "source":"bound_save_or_prior_observation"})
-        for area in set(re.findall(r"\b(engineering|physics|society)\b", reason)):
-            sources.append({"area":area, "source":"native_candidate_reason"})
+        # IsValid text describes prerequisite technologies too. Its localized
+        # icons/words do not identify the candidate technology's research area.
+        # The original reason remains in the native response evidence.
         # ResearchSession::ResearchState emits the native area's array index.
         # New technologies can appear long after the initial save was indexed.
         for row in state.get("research_state") or ():
@@ -808,6 +823,14 @@ class Validator:
         return area
 
     def effect_snapshot(self, candidate):
+        from iag.stellaris.execution.movement_effect import MOVEMENT_SCOPES, fleet_observation
+        if candidate.scope in MOVEMENT_SCOPES:
+            with self.metrics.stage("effect_state_observation", command=candidate.command_name):
+                save = self.engine.snapshot("movement-effect")
+                index = WorldStateIndex(load_gamestate(save))
+                fleet_id = candidate.target['fleet_id']
+                return {'kind': 'saved_fleet_movement', 'save': str(save), 'sha256': headless.sha256(save),
+                        'fleet': fleet_observation(fleet_id, index.numeric_map('fleet').get(fleet_id))}
         if candidate.command_name != BUILD:
             with self.metrics.stage("effect_state_observation", command=candidate.command_name):
                 return self.status()
@@ -831,6 +854,12 @@ class Validator:
     def capture_window(self, world_identity):
         return MeasuredCaptureWindow(self.log, world_identity, self.metrics)
 
+    def claim_execution_actor(self, country):
+        """Explicit test-driver admission; read-only discovery does not claim AI."""
+        control = self.domain_provider.actor_control(country, operation="actor_claim")
+        write_new(self.output / "actor-control" / (uuid.uuid4().hex + ".json"), control)
+        return control
+
     def dispatch(self, validation, *, prerequisite=False):
         candidate = self.domain_provider.register(validation)
         previously_verified = bool(candidate.effect_evidence)
@@ -853,6 +882,7 @@ class Validator:
                     granted_action_types=(candidate.tool.action_type,),
                     allowed_risk_classes=(ActionRisk(candidate.tool.risk_class),), actor_country_id=self.args.country))
             with self.metrics.stage("broker_execution_and_effect", command=validation.command_name):
+                self.claim_execution_actor(candidate.actor_country_id)
                 result = self.broker.execute(prepared)
             promoted = self.store.get(candidate.candidate_id)
             row = {"command": validation.command_name, "candidate_id": candidate.candidate_id,
@@ -906,8 +936,7 @@ class Validator:
                         # This dedicated engine is owned by this experiment.
                         # Its Headless pause is separate from the native named
                         # pause acquired below. No normal game is controlled.
-                        self.engine.control("key space")
-                        self.engine.control("tick 2")
+                        self.engine.set_paused(False)
                         sample = self.probe(START)
                         self.context["game_date"] = sample.game_date_before
                         operator.context["game_date"] = sample.game_date_before
@@ -962,6 +991,7 @@ class Validator:
                                     before = ownership_and_snapshot(world, candidate)
                                     if effect_already_satisfied(candidate, before):
                                         continue
+                                    self.claim_execution_actor(candidate.actor_country_id)
                                     result = dispatch_via_broker(self.broker, self.provider, operator,
                                         candidate, request_id="headless-generic-" + uuid.uuid4().hex)
                                     current = self.store.get(candidate.candidate_id)
@@ -1744,6 +1774,11 @@ class Validator:
                         continue
                     if validation.native_is_valid is True:
                         try:
+                            # Learning may use a partial broad graph; admission needs
+                            # the same exact role closure as every other acquisition route.
+                            registration = self.registration_context(self.watch_operator,data,
+                                actor=self.args.country,
+                                cache=self.watch_cache.setdefault('actor_registration',{}))
                             current = register_candidate(self.store,self.sdk,data,persist=False,**registration)
                             if current.actor_country_id != self.args.country:
                                 raise ValueError("Resolved actor differs from this invocation Country")
@@ -1963,6 +1998,7 @@ class Validator:
     def dispatch_watch(self, candidate, request_id):
         if getattr(self.watch_operator,'_frozen_read_scope',None) is not None:
             raise RuntimeError('Watch cannot submit inside its read phase')
+        self.claim_execution_actor(candidate.actor_country_id)
         result = dispatch_via_broker(self.broker,self.provider,self.watch_operator,candidate,request_id=request_id)
         history = next((r for r in self.store.request_history() if r["request_id"] == request_id), None)
         receipt = ((history or {}).get("result") or {}).get("evidence",{}).get("execution_receipt",{})
@@ -2307,6 +2343,7 @@ def main():
     parser.add_argument("--restore-save",type=Path,help="Restore a snapshot before discovery, including an interrupted load transition")
     parser.add_argument("--research-caller-text",help="Explicit caller text for bounded Watch research; not a recovered gameplay value domain")
     parser.add_argument("--launch-game",type=Path,help="Use the existing launcher in this parent process (Yama-safe native reads)")
+    parser.add_argument("--game-version",choices=tuple(headless.EXACT_BUILDS),default="4.5.2")
     parser.add_argument("--headless-library",type=Path)
     parser.add_argument("--runtime-library",type=Path)
     parser.add_argument("--probe-library",type=Path)
@@ -2354,7 +2391,8 @@ def main():
         headless.start(SimpleNamespace(game=args.launch_game,run_dir=args.run_dir,
             headless_library=args.headless_library,runtime_library=args.runtime_library,
             probe_library=args.probe_library,save=args.input_save,port=args.port,timeout=args.timeout,
-            capture_command_bodies=args.capture_command_bodies,serialized_body_research=args.serialized_body_research))
+            capture_command_bodies=args.capture_command_bodies,serialized_body_research=args.serialized_body_research),
+            game_version=args.game_version)
     root_output = args.output
     args.stop_root = root_output
     for cycle in range(args.cycles):

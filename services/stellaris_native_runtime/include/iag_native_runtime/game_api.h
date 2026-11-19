@@ -42,7 +42,7 @@ class GameApi {
   void ResetCommandSerial(void* command) const noexcept;
   [[nodiscard]] bool IsCommandValid(void* command) const noexcept;
   void DestroyCommand(void* command) const noexcept;
-  void PostCommand(void* command) const noexcept;
+  [[nodiscard]] bool PostCommand(void* command) const noexcept;
 
  private:
   std::uintptr_t module_base_;

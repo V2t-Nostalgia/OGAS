@@ -224,7 +224,7 @@ ACTIONS: tuple[Action, ...] = (
     ),
     Action(
         "start_research",
-        "research_strategy",
+        "economy_governance",
         (field("context_822c"), field("technology_id", STRING)),
     ),
     Action(

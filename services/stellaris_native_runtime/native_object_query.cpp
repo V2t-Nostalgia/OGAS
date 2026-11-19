@@ -8,7 +8,12 @@
 #include <map>
 
 #include "iag_native_runtime/game_api.h"
+#if defined(IAG_NATIVE_RUNTIME_GAME_454)
+#include "iag_native_runtime/native_object_profiles_4_5_4.h"
+#else
 #include "iag_native_runtime/native_object_profiles_4_5_2.h"
+#endif
+#include "iag_native_runtime/native_navigation.h"
 #include "iag_native_runtime/sdk_metadata.h"
 #include "iag_native_runtime/sdk_probe.h"
 #include "iag_native_runtime/serialization_probe.h"
@@ -38,6 +43,9 @@ struct WorldRootProfile {
 // Exact GameState Writer + independent native consumer evidence:
 // manager-224-static-01.json / manager-225-consumers-01.json. These are
 // world-owned CPersistent roots, not fabricated TPdxRefs or Country owners.
+#if defined(IAG_NATIVE_RUNTIME_GAME_454)
+#include "iag_native_runtime/native_query_helpers_4_5_4.inc"
+#else
 constexpr WorldRootProfile kWorldRoots[] = {
     {{"CMarket", 85968856U, 30707168U,
       "554889e54157415641554154534883ec684989f54989fc8b4f2c85c97412498b", 524288U},
@@ -50,11 +58,13 @@ constexpr WorldRootProfile kWorldRoots[] = {
      "415653504989fe488d057a49b301488b00488b98400700004889f7e8c0d396fe4885c0"
      "74058b7010eb05beffffffff4889dfe8e98739fe4180be10020000000f94c130c84883c4085b415ec3", 0U},
 };
+#endif
 const WorldRootProfile* WorldRoot(std::string_view type) {
   for (const auto& profile : kWorldRoots) if (profile.writer.type == type) return &profile;
   return nullptr;
 }
 // Getter evidence remains independent of Writer field names or inferred roles.
+#if !defined(IAG_NATIVE_RUNTIME_GAME_454)
 constexpr AccessorProfile kAccessors[] = {
     {"CFleet", "controller_ref", 43083104U, "8b8748040000c3"},
     {"CFleet", "owner_ref", 43088192U, "8b874c040000c3"},
@@ -88,6 +98,7 @@ constexpr AccessorProfile kAccessors[] = {
      "488d5424084889dee83dbd00004889c3488d7c2408e820c119ff4889d84883c4305bc3"
      "4889c3488d7c2408e80ac119ff4889dfe8a20ce2fe", false, "CConstructionQueue", false, true},
 };
+#endif
 const object_profiles::WriterProfile* Profile(std::string_view type) {
   for (const auto& profile : object_profiles::kWriters) if (profile.type == type) return &profile;
   return nullptr;
@@ -201,6 +212,7 @@ std::map<std::string_view, std::size_t> g_observed_sizes;
 }  // namespace
 
 bool NativeObjectQueryRequiresResearch(const NativeObjectQuery& query) noexcept {
+  if (query.operation == "navigation") return true;
   const auto* accessor = query.operation == "accessor" ? Accessor(query.native_type, query.accessor) : nullptr;
   if (accessor && (accessor->research_only || accessor->explicit_only)) return true;
   for (const auto& name : query.parameter_selectors) {
@@ -211,6 +223,13 @@ bool NativeObjectQueryRequiresResearch(const NativeObjectQuery& query) noexcept 
 }
 
 bool ValidNativeObjectQuery(const NativeObjectQuery& query) noexcept {
+  if (query.operation == "navigation")
+    return query.native_type == "CFleet" && query.reference != UINT32_MAX &&
+        ParseNavigationTarget(query.accessor).has_value() && query.mode == "hash" &&
+        query.paths.empty() && query.parameter_selectors.empty() && query.max_bytes == 0U &&
+        query.require_frozen_date && query.response_budget >= 4096U &&
+        query.response_budget <= kNativeObjectResponseBudget && query.time_budget_us > 0U &&
+        query.time_budget_us <= kNativeObjectFrozenTimeBudgetUs;
   if (NativeObjectQueryRequiresResearch(query) && !query.require_frozen_date) return false;
   if (!query.parameter_selectors.empty()) {
     if (query.operation != "serialize" || !query.require_frozen_date || query.parameter_selectors.size() > 8U)
@@ -454,6 +473,7 @@ std::string NativeObjectUnresolvedJson(
 }
 
 StateQueryResult InspectNativeObject(const GameApi& game, const RecoveredSdk& sdk, const NativeObjectQuery& query) {
+  if (query.operation == "navigation") return Rejected("native_navigation_requires_actor_bound_session");
   if (!NativeObjectQueriesAvailable(game, sdk)) return Rejected("native_object_exact_profile_required");
   if (!ValidNativeObjectQuery(query)) return Rejected("native_object_query_not_qualified");
   if (query.operation == "scoped_ids") return InspectRecoveredScopedIds(game, sdk, query.native_type,

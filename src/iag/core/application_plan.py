@@ -711,6 +711,9 @@ class ApplicationPlanBook:
         fact_provider: Callable[[], dict[str, Any]],
     ) -> None:
         self.store = store
+        from iag.core.research_ownership import require_current_application
+
+        require_current_application(application_id)
         self.application_id = str(application_id)
         self.fact_provider = fact_provider
         self._plan_lock = _shared_plan_lock(store, self.application_id)

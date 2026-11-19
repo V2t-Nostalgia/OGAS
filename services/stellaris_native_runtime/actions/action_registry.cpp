@@ -268,7 +268,8 @@ std::string BuildToolManifestJson(const BuildProfile& profile, const RecoveredSd
   if (recovered_sdk != nullptr && recovered_sdk->build_id == profile.build_id &&
       recovered_sdk->metadata_fingerprint.size() == 64U) {
     const bool object_actor = profile.platform_id == std::string_view{"linux-x86_64"} &&
-        profile.build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} &&
+        (profile.build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} ||
+         profile.build_id == std::string_view{"d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46"}) &&
         profile.move_fleet.fleet_get_controller_ref != 0U;
     output << ",\"recovered_capabilities\":{\"sdk_fingerprint\":\""
            << JsonEscape(recovered_sdk->metadata_fingerprint)

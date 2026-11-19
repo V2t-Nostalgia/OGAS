@@ -1,0 +1,10 @@
+{
+  "format": "ogas-pack/1",
+  "kind": "theme",
+  "id": "black-hole",
+  "name": "Black Hole",
+  "version": "1.0.0",
+  "author": "OGAS",
+  "description": "A quiet singularity: almost no starlight, an ember accretion ring, deep centered shadows and slow, heavy motion.",
+  "entry": "theme.json"
+}

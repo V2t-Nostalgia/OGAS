@@ -191,8 +191,10 @@ def main() -> int:
     parser.add_argument("--windows-binary", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--reference-header", type=Path)
+    parser.add_argument("--linux-symbol-map", type=Path,
+                        help="Explicit exact-image symbol recovery artifact for a stripped ELF")
     args = parser.parse_args()
-    for source in (args.linux_binary, args.windows_binary, args.reference_header):
+    for source in (args.linux_binary, args.windows_binary, args.reference_header, args.linux_symbol_map):
         if source is not None and not source.is_file():
             parser.error(f"input does not exist: {source}")
     work = args.output.resolve()
@@ -217,7 +219,7 @@ def main() -> int:
         f"Current token registry: {len(names)}, RegisterToken={register_token:#x}",
         flush=True,
     )
-    linux = recover_linux(args.linux_binary, work, names)
+    linux = recover_linux(args.linux_binary, work, names, symbol_map=args.linux_symbol_map)
     for stage in (
         "win_extract.py",
         "validate.py",

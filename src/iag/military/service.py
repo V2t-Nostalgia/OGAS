@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from iag.stellaris.execution.broker import ExecutionAuthority
+from iag.stellaris.state.navigation_coverage import navigation_coverage
 
 from .adapter import SaveWorldAdapter
 from .allocation import OperationAllocator
@@ -478,6 +479,7 @@ class MilitaryService:
                 )
             return {
                 "schema": "iag.military_map.v1",
+                "navigation_coverage": navigation_coverage(),
                 "session_id": session_id,
                 "country_id": int(country_id),
                 "snapshot_id": view.snapshot_id,

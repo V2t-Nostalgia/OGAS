@@ -35,7 +35,7 @@ def recover_coordinate_value(image, tokens):
         "CCelestialCoordinate::WriteMembers(CWriter&)",
         "CCelestialCoordinate::SetDisplayHeight(float)",
         "CCelestialCoordinate::GetDisplayHeight const()",
-        "CCelestialCoordinate::RandomizeDisplayHeightIfSet()",
+        "CCelestialCoordinate::InitPostRead()",
         "CCelestialCoordinate::{ctor}(CGalacticObject const*, CFixedPoint const&, CFixedPoint const&)",
         "CGalacticObject::CalcFTLPointWith const(CGalacticObject const*)",
         "CGalacticObject::CalcFTLPointWith const(CCelestialCoordinate const&)",
@@ -86,7 +86,9 @@ def recover_coordinate_value(image, tokens):
             body[scale_index + 1].reg_name(body[scale_index + 1].operands[0].reg) != scale_register or
             body[body.index(stores[0]) - 1].mnemonic != "cvttss2si"):
         return {"recovered": False, "reason": "coordinate_height_conversion_flow_unproven"}
-    inverse_symbol = symbols["CCelestialCoordinate::RandomizeDisplayHeightIfSet()"]
+    # The serialized value's own virtual read-finalizer proves the inverse
+    # conversion without requiring an unreferenced duplicate helper symbol.
+    inverse_symbol = symbols["CCelestialCoordinate::InitPostRead()"]
     inverse_body, inverse_cfg = normal_flow(image, inverse_symbol)
     inverse = [c for i in inverse_body if i.mnemonic == "movss" and (c := _constant(image, i)) and
                c["bytes"] == struct.pack("<f", 1 / scale["value"]).hex()]
@@ -131,11 +133,15 @@ def recover_coordinate_value(image, tokens):
             first.address + first.size + first.operands[1].mem.disp != vtable):
         return {"recovered": False, "reason": "coordinate_constructor_vtable_mismatch"}
     table = image.read(vtable, min(vtables[0]["size"] - 16, 32 * 8))
-    if writer["rva"] not in struct.unpack("<" + "Q" * (len(table) // 8), table):
+    slots = struct.unpack("<" + "Q" * (len(table) // 8), table)
+    if writer["rva"] not in slots:
         return {"recovered": False, "reason": "coordinate_vtable_writer_mismatch"}
+    if inverse_symbol["rva"] not in slots:
+        return {"recovered": False, "reason": "coordinate_vtable_read_finalizer_mismatch"}
     return {"recovered": True, "class": "CCelestialCoordinate", "size": size, "alignment": 8,
             "vtable_rva": vtable, "serializer_rva": writer["rva"], "fields": fields,
             "fixed_scale": int(scale["value"]), "scale_evidence": scale, "inverse_evidence": inverse[0],
+            "inverse_lifecycle_rva": inverse_symbol["rva"],
             "height_setter_rva": height["rva"], "constructor_rva": ctor["rva"],
             "zero_height_and_no_randomize": True, "initialized_extent": end,
             "ftl_providers": [{"name": n, "rva": s["rva"], "abi": "SysV_sret_out_this_toward",

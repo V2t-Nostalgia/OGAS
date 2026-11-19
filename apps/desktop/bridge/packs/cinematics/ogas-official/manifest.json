@@ -1,0 +1,10 @@
+{
+  "format": "ogas-pack/1",
+  "kind": "cinematic",
+  "id": "ogas-official",
+  "name": "OGAS Central Computer",
+  "version": "1.0.0",
+  "author": "OGAS",
+  "description": "The official startup: silence, one beep, a cursor, the central computer printing real initialization, then the bridge awakens.",
+  "entry": "cinematic.json"
+}

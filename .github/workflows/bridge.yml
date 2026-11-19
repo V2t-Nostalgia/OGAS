@@ -1,0 +1,63 @@
+name: Bridge Desktop
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-bridge:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install backend and build dependencies
+        run: python -m pip install -e ".[harness]" pytest
+      - name: Install locked desktop dependencies
+        working-directory: apps/desktop
+        run: |
+          npm ci --no-audit --no-fund
+          node node_modules/electron/install.js
+      - name: Bridge and main-process unit tests
+        working-directory: apps/desktop
+        run: npm test
+      - name: Bridge API tests
+        run: python -m pytest src/iag/platform/tests/test_bridge.py --import-mode=importlib -o "pythonpath=src . modules/galaxy_meeting" -q
+      - name: Real source Electron
+        working-directory: apps/desktop
+        run: npm run test:smoke
+      - name: Freeze current backend and stage optional modules
+        if: github.event_name != 'push'
+        run: |
+          python -m pip install pillow pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PYTHONPATH = "$pwd;$pwd/src;$pwd/modules/galaxy_meeting"
+          python -m PyInstaller --noconfirm --clean --distpath dist --workpath build/desktop/pyinstaller scripts/release/iag_platform_backend.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "from scripts.release.build_desktop import stage_optional_modules; stage_optional_modules()"
+      - name: Build and inspect Bridge package
+        if: github.event_name != 'push'
+        working-directory: apps/desktop
+        run: npm run pack
+      - name: Real packaged Electron
+        if: github.event_name != 'push'
+        working-directory: apps/desktop
+        run: npm run test:packaged
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bridge-smoke-evidence
+          path: apps/desktop/tests/output/bridge-*/

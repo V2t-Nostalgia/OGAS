@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -24,7 +25,10 @@ def test_mainline_adapter_queries_keep_current_offers_and_scope():
     assert ports.owner("campaign", "7", "native_example") == "economy"
     action = next(row for row in catalog if row["name"] == "native_example")
     assert action["parameters"]["required"] == ["instance_id"]
-    result = ports.invoke("campaign", "7", "economy__inspect_native_instances", {"action_type": "native_example"})
+    with patch('iag.applications.native_discovery.query_native_actions', return_value={
+            'instances': [{'instance_id': 'current-offer'}]}) as query:
+        result = ports.invoke("campaign", "7", "economy__inspect_native_instances", {"action_type": "native_example"})
+    query.assert_called_once_with(service, action_type='native_example')
     assert result["instances"][0]["instance_id"] == "current-offer"
     assert ports.catalog("campaign", "8") == []
     service.authority.actor_country_id = 8

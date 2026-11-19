@@ -1,0 +1,16 @@
+{
+  "schema": "ogas.cinematic/1",
+  "style": { "background": "#020302", "foreground": "#d4ecd0", "dim": "#6d8a68", "alert": "#efe7b8", "glow": 0.35, "scanlines": 0.1, "uppercase": true, "font": "mono" },
+  "steps": [
+    { "type": "silence", "ms": 600 },
+    { "type": "tone", "wave": "square", "hz": 880, "ms": 160, "gain": 0.18 },
+    { "type": "cursor", "ms": 420, "blink_ms": 420 },
+    { "type": "print", "text": "ОГАС · OGAS CENTRAL COMPUTER", "text_key": "cinematic.computer", "cps": 220, "style": "title" },
+    { "type": "print", "text": "OPERATOR EMPIRE: {empire}", "text_key": "cinematic.empire", "cps": 260 },
+    { "type": "print", "text": "SAVE {save} · GAME DATE {game_date}", "text_key": "cinematic.save", "cps": 320, "style": "dim" },
+    { "type": "log", "lines": 3 },
+    { "type": "progress", "until": "ready", "sound": true },
+    { "type": "print", "text": "COMMAND BRIDGE · AWAKEN", "text_key": "cinematic.awaken", "cps": 260 },
+    { "type": "transition", "style": "awaken", "ms": 1400 }
+  ]
+}

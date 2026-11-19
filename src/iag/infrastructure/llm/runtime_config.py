@@ -145,6 +145,9 @@ class RuntimeConfig:
     )
 
     def __init__(self, source_path: Path, document: Mapping[str, Any]) -> None:
+        from iag.core.research_ownership import require_current_config
+
+        require_current_config(document)
         self.source_path = source_path.resolve()
         self._lock = RLock()
         self._load_document(document)
@@ -559,6 +562,11 @@ class RuntimeConfig:
         if model_pool is not None and endpoint is not None:
             raise ValueError("Supply model_pool or endpoint, not both.")
         setting_changes = dict(settings or {})
+        from iag.core.research_ownership import require_current_application, require_current_config
+        require_current_application(application_id)
+        require_current_config(setting_changes)
+        if application_model_bindings is not None:
+            require_current_config({'application_model_bindings': application_model_bindings})
         if self._MODEL_KEYS.intersection(setting_changes):
             raise ValueError("Model settings must use their dedicated arguments.")
 

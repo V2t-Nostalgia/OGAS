@@ -118,7 +118,7 @@ class NativeCapability(FrozenContract):
     actor_country_id: int = Field(ge=0, lt=0xFFFFFFFF)
     construction_source: Literal["layout_population", "native_typed_constructor", "captured_reader", "native_domain"] = "layout_population"
     construction_evidence: dict[str, Any] = Field(default_factory=dict)
-    candidate_index: int = Field(default=0, ge=0, le=15)
+    candidate_index: int = Field(default=0, ge=0, lt=16384 * 4096)
     native_identity: str = Field(default="", max_length=1024)
     bindings: tuple[NativeProbeBinding, ...]
     tool: NativeRuntimeTool
@@ -305,6 +305,29 @@ def native_domain_identity(candidate: NativeCapability) -> str:
     The Provider still constructs those objects through the shared Builder.
     """
     fields = {b.field: b for b in candidate.bindings}
+    if candidate.scope == 'controlled_fleet_owned_active_order':
+        for name, kind in (('country_id','CCountry'),('fleet_id','CFleet'),
+                           ('origin_id','CGalacticObject'),('destination_system_id','CGalacticObject')):
+            if fields[name].storage_kind != 'ref' or fields[name].reference_type != kind:
+                raise ValueError('Invalid native active order reference')
+        mode, source = fields['movement_mode'], fields['source_megastructure_id']
+        if mode.storage_kind != 'string' or mode.text_value not in {'jump','catapult'} or source.storage_kind != 'u32':
+            raise ValueError('Invalid native active order selector')
+        return (f"native_fleet_order.{mode.text_value}.{fields['fleet_id'].value}.{fields['destination_system_id'].value};"
+                f"country={fields['country_id'].value};origin={fields['origin_id'].value};source={source.value};queue=2")
+    if candidate.scope in {'controlled_fleet_adjacent_system', 'controlled_fleet_semantic_target'}:
+        for name, kind in (('country_id','CCountry'),('fleet_id','CFleet'),
+                           ('origin_id','CGalacticObject'),('destination_system_id','CGalacticObject')):
+            if fields[name].storage_kind != 'ref' or fields[name].reference_type != kind:
+                raise ValueError('Invalid native movement semantic reference')
+        if any(fields[name].storage_kind != 'i64' for name in ('x','y','height')) or fields['randomized'].value not in (0,1):
+            raise ValueError('Invalid native movement coordinate')
+        prefix = (f"native_movement.{fields['fleet_id'].value}.{fields['destination_system_id'].value};"
+                  if candidate.scope == 'controlled_fleet_semantic_target' else '')
+        return prefix + (f"country={fields['country_id'].value};fleet={fields['fleet_id'].value};"
+                f"origin={fields['origin_id'].value};destination={fields['destination_system_id'].value};"
+                f"x={fields['x'].value};y={fields['y'].value};height={fields['height'].value};"
+                f"randomized={fields['randomized'].value}")
     if candidate.scope == "research_state":
         country, definition = fields["country"], fields["technology"]
         if (country.reference_type != "CCountry" or country.storage_kind != "ref"
@@ -597,7 +620,7 @@ def _reviewed_semantic_replacement(existing, generated, candidates) -> bool:
     """Allow only the reviewed native-domain cancel/research contract adapter."""
     if (generated.action_type!="stop_research" or
             generated.verification_scope!="research_state" or
-            generated.application_id!="research_strategy" or
+            generated.application_id!="economy_governance" or
             any(c.command_name!="cancel_research_technology_command" or
                 not c.native_identity for c in candidates)):
         return False
@@ -1114,7 +1137,9 @@ class NativeCapabilityStore:
 
     def qualify_fleet_recipes(self, sdk=None):
         """Append role/schema refinements without rewriting admission or examples."""
-        from .native_candidates import CommandRecipe, compile_fleet_subject_recipe, fleet_role_recipe
+        from .native_candidates import (CommandRecipe, compile_fleet_subject_recipe,
+                                        compile_single_definition_recipe, fleet_role_recipe)
+        from .native_coordinate_intent import compile_coordinate_recipe
         from .native_relation_graph import RelationSchema
         from .native_sdk import catalog_fingerprint, recovered_command_metadata
         if sdk is not None and (sdk.get('build_id'),catalog_fingerprint(sdk)) != (
@@ -1141,6 +1166,12 @@ class NativeCapabilityStore:
                 recipe = fleet_role_recipe(previous) if fleet_ready and schema is latest else previous
                 if fleet_ready and schema is latest and sdk is not None and recipe.unresolved:
                     recipe=compile_fleet_subject_recipe(recovered_command_metadata(sdk,recipe.command),schema,recipe)
+                if schema is not None and sdk is not None and recipe.unresolved:
+                    recipe=compile_coordinate_recipe(
+                        recovered_command_metadata(sdk,recipe.command),schema,recipe)
+                if schema is not None and sdk is not None and recipe.unresolved:
+                    recipe=compile_single_definition_recipe(sdk,
+                        recovered_command_metadata(sdk,recipe.command),schema,recipe)
                 if schema is not None and schema.sha256!=previous.relation_schema_sha256:
                     recipe = CommandRecipe(**(recipe.model_dump() | {
                         'relation_schema_sha256':schema.sha256,'version':previous.version+1}))
@@ -1378,12 +1409,24 @@ class NativeCapabilityStore:
         tools = {tool.action_type: tool for tool in compiled.tools}
         for name, contracts in grouped.items():
             first = contracts[0][1].tool
+            # The reviewed far-target adapter broadens discovery, not public
+            # parameter types. Retain both evidence variants; prefer its wording.
+            movement_variants = (name == 'move_fleet' and all(
+                c.command_name == 'fleet_fly_to_coordinates'
+                and c.scope in {'controlled_fleet_adjacent_system', 'controlled_fleet_semantic_target'}
+                and c.tool.application_id == first.application_id == 'fleet_operations'
+                and c.tool.risk_class == first.risk_class
+                and [p.model_dump(exclude={'description'}) for p in c.tool.parameters]
+                    == [p.model_dump(exclude={'description'}) for p in first.parameters]
+                for _, c in contracts))
+            if movement_variants:
+                first = next((c.tool for _, c in contracts if c.scope == 'controlled_fleet_semantic_target'), first)
             if any(
                 c.tool.parameters != first.parameters
                 or c.tool.risk_class != first.risk_class
                 for _, c in contracts
-            ):
-                raise ValueError("Ambiguous generated semantic contract")
+            ) and not movement_variants:
+                raise ValueError("Ambiguous generated semantic contract: " + name)
             existing = tools.get(name)
             if existing and (
                 existing.risk_class != first.risk_class

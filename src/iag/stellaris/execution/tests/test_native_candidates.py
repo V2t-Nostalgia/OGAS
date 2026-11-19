@@ -245,6 +245,8 @@ def test_reference_check_consumes_the_bound_graph_without_raw_relation_reads():
     candidate=NativeCandidateService(lambda _:recipe).candidates(recipe.command,0,snapshot).candidates[0]
     bindings=native_candidate_bindings(candidate,recipe,snapshot)
     world=ReadOnlyWorld.__new__(ReadOnlyWorld)
+    from iag.stellaris.execution.native_world_layout import LAYOUT_452
+    world.layout = LAYOUT_452
     world.sdk={'commands':[{'class':'CFixture','token_name':recipe.command}]}
     world.reference_parameter_controls=lambda _:{}
 
@@ -521,7 +523,9 @@ def test_sdk_and_field_bound_producer_domains_are_consumed_without_claiming_exha
     assert len(page.candidates) == 12 and page.gaps == ('domain_incomplete:mode',)
     assert {c.values['mode'] for c in page.candidates} == {7,-2,9}
     assert all(verify_candidate_witness(c,recipe,snapshot) for c in page.candidates)
-    assert candidate_domain_fingerprint(recipe,0,snapshot) is None
+    # A position in these exact observed scalar values may continue, while the
+    # missing exhaustive domain remains a gap and never becomes native validity.
+    assert candidate_domain_fingerprint(recipe,0,snapshot)
     changed = dict(command,fields=[dict(mode,callsite_parameter_evidence=[]),*command['fields'][1:]])
     assert sdk_value_domains(recipe,changed,g.identity)['mode'].sha256 != domains['mode'].sha256
     with pytest.raises(ValueError,match='exact SDK field'):

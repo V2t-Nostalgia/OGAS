@@ -31,8 +31,17 @@ class PlatformStore:
             CREATE TABLE IF NOT EXISTS events (
               id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, country_id INTEGER,
               kind TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS event_state (
+              event_id INTEGER PRIMARY KEY, read_at TEXT, acknowledged_at TEXT);
         """)
         self.db.commit()
+        from iag.core.research_ownership import require_current_database
+
+        try:
+            require_current_database(self.db)
+        except ValueError:
+            self.db.close()
+            raise
 
     def get(self, namespace: str, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -141,6 +150,26 @@ class PlatformStore:
                     request_id,
                 ),
             )
+            row = self.db.execute(
+                "SELECT session_id,country_id,payload FROM executions WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+        if row:
+            # Every ledger outcome is also an event, so the bridge sees uncertain
+            # and verified results without re-reading the whole ledger.
+            payload = json.loads(row["payload"])
+            action = payload.get("action", payload) if isinstance(payload, dict) else {}
+            self.event(
+                row["session_id"],
+                row["country_id"],
+                "execution_finished",
+                {
+                    "request_id": request_id,
+                    "state": state,
+                    "action_type": action.get("action_type"),
+                    "error": result.get("error"),
+                },
+            )
 
     def execution(self, request_id: str) -> dict | None:
         with self._lock:
@@ -192,6 +221,45 @@ class PlatformStore:
                     datetime.now(UTC).isoformat(),
                 ),
             )
+
+    def events_after(
+        self,
+        session_id: str,
+        country_ids: tuple[int, ...],
+        after: int = 0,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Events for the given countries plus session-wide (country-less) events."""
+        marks = ",".join("?" for _ in country_ids) or "NULL"
+        with self._lock:
+            rows = self.db.execute(
+                f"""SELECT e.*, s.read_at, s.acknowledged_at FROM events e
+                    LEFT JOIN event_state s ON s.event_id = e.id
+                    WHERE e.session_id=? AND e.id>?
+                      AND (e.country_id IS NULL OR e.country_id IN ({marks}))
+                    ORDER BY e.id LIMIT ?""",
+                [session_id, int(after), *country_ids, min(max(int(limit), 1), 500)],
+            ).fetchall()
+        return [
+            {**dict(r), "payload": json.loads(r["payload"])} for r in rows
+        ]
+
+    def latest_event_id(self) -> int:
+        with self._lock:
+            return int(self.db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0])
+
+    def mark_events(self, event_ids: list[int], column: str) -> int:
+        if column not in {"read_at", "acknowledged_at"}:
+            raise ValueError("Unknown event state.")
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.db:
+            for event_id in event_ids:
+                self.db.execute(
+                    f"""INSERT INTO event_state(event_id,{column}) VALUES(?,?)
+                        ON CONFLICT(event_id) DO UPDATE SET {column}=COALESCE({column},excluded.{column})""",
+                    (int(event_id), now),
+                )
+        return len(event_ids)
 
     def close(self) -> None:
         with self._lock:

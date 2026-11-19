@@ -33,6 +33,9 @@ class ConversationStore:
         self.conversation_id = conversation_id
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
+        from iag.core.research_ownership import require_current_database
+        with self._connect() as connection:
+            require_current_database(connection)
         self._repair_incomplete_tool_calls()
 
     @contextmanager

@@ -125,13 +125,23 @@ def chat_completion_body(
             {
                 key: value
                 for key, value in message.items()
-                if key not in {"anthropic_content", "responses_output", "usage"}
+                if key not in {"anthropic_content", "responses_output", "usage", "finish_reason"}
             }
             for message in messages
         ],
     }
     overrides = request_body_overrides(options)
     body.update(overrides)
+    # Reserve accounting uses the endpoint ceiling. Do not silently drop that
+    # ceiling on Chat requests, or allow a provider override to exceed it.
+    limits = {key: options[key] for key in ("max_tokens", "max_completion_tokens") if key in options}
+    limits.update({key: overrides[key] for key in ("max_tokens", "max_completion_tokens") if key in overrides})
+    if len(limits) > 1:
+        raise ValueError("Specify only one Chat output token limit.")
+    limit_key, limit = next(iter(limits.items()), ("max_tokens", endpoint.max_output_tokens))
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 < limit <= endpoint.max_output_tokens:
+        raise ValueError("Chat output token limit must be a positive integer within the endpoint ceiling.")
+    body[limit_key] = limit
     thinking = options.get("thinking")
     thinking_enabled = (
         isinstance(thinking, dict)
@@ -277,6 +287,11 @@ async def async_chat_completion_message(
     message = choices[0].get("message")
     if not isinstance(message, dict):
         raise RuntimeError("Chat Completions API returned no assistant message.")
+    message = dict(message)
+    if choices[0].get("finish_reason") is not None:
+        message["finish_reason"] = choices[0]["finish_reason"]
+    if isinstance(raw.get("usage"), dict):
+        message["usage"] = raw["usage"]
     if visible_delta_callback is not None:
         content = str(message.get("content") or "")
         if content:
@@ -335,6 +350,8 @@ async def async_call_model(
                 "The selected transport does not implement Chat Completions."
             )
         raw = await method(endpoint, body)
+        if raw["choices"][0].get("finish_reason") == "length":
+            raise LLMPartialResponseError("Model output reached its token limit; no plan was accepted.")
         return parse_model_json(str(raw["choices"][0]["message"]["content"]))
 
     if provider == "anthropic_messages_compatible":

@@ -496,7 +496,8 @@ class LocalWarTests(unittest.IsolatedAsyncioTestCase):
         )
         adapter._service = self.service
         invocations = await adapter.model_invocations("1")
-        contract = invocations[0]["output_contract"]
+        self.assertIn("PlanBook", invocations[0]["planning_contract"])
+        contract = adapter.action_contracts("mail_send")
         json.dumps(contract)
         examples = contract["formal_war_protocol"]
         self.assertEqual(examples["ultimatum"]["msg_type"], "ultimatum")

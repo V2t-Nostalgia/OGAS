@@ -73,8 +73,8 @@ class CoordinateImage:
              "488d0509aff9024889070f57c00f114708488b0248894708488b014889471048c74718000000004885f6740d8b460889472066c747240000c3b8ffffffff89472066c747240000c3"),
             ("CCelestialCoordinate::WriteMembers(CWriter&)", 36194192,
              "415653504989f64889fb488b57084889f7be20000000e8b5d10602488b53104c89f7be21000000e8a4d10602488d53204c89f7bead2c0000e8538c91ff807b250074124c89f7be2e320000ba01000000e89be00602488b53184885d274144c89f7bead3f00004883c4085b415ee95ed106024883c4085b415ec3"),
-            ("CCelestialCoordinate::RandomizeDisplayHeightIfSet()", 36194560,
-             "53807f2500740a4889fb48837f180074025bc3f3480f2a4308f30f10153f3c3702f30f59c2f3480f2a4b10f30f59cae84c8fbe000f28c8f30f100589a63702f30f59c1f30f58056da637020f57d20f2eca7305e818105afff3480f2cc0488943185bc3"),
+            ("CCelestialCoordinate::InitPostRead()", 36194448,
+             "53807f2500740a4889fb48837f180074025bc3f3480f2a4308f30f1015af3c3702f30f59c2f3480f2a4b10f30f59cae8bc8fbe000f28c8f30f1005f9a63702f30f59c1f30f5805dda637020f57d20f2eca7305e888105afff3480f2cc0488943185bc3"),
             ("CCelestialCoordinate::SetDisplayHeight(float)", 36204256,
              "530f28c8f30f1005dc803702f30f59c1f30f5805c08037024889fb0f57d20f2eca7305e868ea59fff3480f2cc0488943185bc3"),
             ("CCelestialCoordinate::GetDisplayHeight const()", 36204320, "488b4718c3"),
@@ -83,8 +83,8 @@ class CoordinateImage:
                         for name, address, raw in records]
         self.memory = {address: bytes.fromhex(raw) for _, address, raw in records}
         self.symbols.append({"raw": "CCelestialCoordinate_vtable", "name": "vtable for CCelestialCoordinate",
-                             "rva": 0x521F5B0, "size": 128, "type": "STT_OBJECT"})
-        self.memory[0x521F5C0] = struct.pack("<" + "Q" * 14, 36194192, *([0] * 13))
+                             "rva": 0x521F5B0, "size": 80, "type": "STT_OBJECT"})
+        self.memory[0x521F5C0] = struct.pack("<8Q", 0, 0, 0, 36194192, 0, 0, 36194448, 0)
         self.memory[0x45FEFC8] = struct.pack("<f", 100000)
         self.memory[0x45FEFB8] = struct.pack("<f", 0.5)
         self.memory[0x45F8560] = struct.pack("<f", 1 / 100000)
@@ -145,6 +145,14 @@ class CoordinateRecoveryTests(unittest.TestCase):
         self.assertEqual(self.model["fixed_scale"], 100000)
         self.assertEqual(self.model["size"], 40)
         self.assertTrue(self.model["zero_height_and_no_randomize"])
+        self.assertEqual(self.model["inverse_lifecycle_rva"], 36194448)
+        self.assertFalse(any("RandomizeDisplayHeightIfSet" in s["name"] for s in self.image.symbols))
+
+    def test_inverse_conversion_requires_the_actual_coordinate_read_finalizer(self):
+        self.image.memory[0x521F5C0] = struct.pack("<8Q", 0, 0, 0, 36194192, 0, 0, 0, 0)
+        result = recover_coordinate_value(self.image, TOKENS)
+        self.assertFalse(result["recovered"])
+        self.assertEqual(result["reason"], "coordinate_vtable_read_finalizer_mismatch")
 
     def test_inverse_conversion_disagreement_fails_closed(self):
         self.image.memory[0x45F8560] = struct.pack("<f", 1 / 32768)

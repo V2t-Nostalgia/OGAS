@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from iag.stellaris.execution.action_registry import ActionRisk, BuildBuildingTarget, ResearchTarget
 from iag.stellaris.execution.broker import ExecutionAuthority, IdempotencyConflict, _COMPLETED_REQUESTS
@@ -111,12 +111,64 @@ class NativePlayTests(unittest.TestCase):
             granted_action_types=(self.cap.tool.action_type,), allowed_risk_classes=(ActionRisk(self.cap.tool.risk_class),),
             actor_country_id=0)
         self.service = NativePlayService(self.provider, self.authority, campaign_id='play')
+        # This fixture simulates command dispatch; native control protocol tests
+        # exercise the real lifecycle methods independently.
+        self.claim = Mock(return_value={'active': True})
+        def claim(service, **kwargs):
+            return self.claim(service, **kwargs)
+        claim_patch = patch.object(NativePlayService, 'control_native_ai', new=claim)
+        claim_patch.start()
+        self.addCleanup(claim_patch.stop)
+        retire_patch = patch.object(NativePlayService, 'retire_native_ai', autospec=True,
+                                    return_value={'active': False, 'registered': False})
+        retire_patch.start()
+        self.addCleanup(retire_patch.stop)
 
     def offer(self):
         with self.provider.using_operator(self.op):
             result = self.service.available_instances(self.cap.tool.action_type)
         self.assertEqual(result['status'], 'native_valid')
         return result['instances'][0]
+
+    def test_unknown_action_feedback_uses_only_current_grants_without_native_calls(self):
+        for invalid in ('production_monitoring', 'research_status', '', 'monitor', 'inspect_capabilities', 'query', []):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, 'assignment/risk/authority') as failure:
+                    self.service.available_instances(invalid)
+                message = str(failure.exception)
+                self.assertIn('inspect_native_capabilities', message)
+                self.assertIn(json.dumps([self.cap.tool.action_type]), message)
+        denied = NativePlayService(self.provider, self.authority.model_copy(update={'granted_action_types': ()}), campaign_id='play')
+        with self.assertRaises(ValueError) as failure:
+            denied.available_instances(self.cap.tool.action_type)
+        self.assertIn('values: []', str(failure.exception))
+        self.assertNotIn(self.cap.tool.action_type, str(failure.exception))
+        self.assertEqual(self.client.checks, 0)
+        self.assertEqual(self.op.calls, 0)
+
+    def test_native_domain_effect_hooks_are_injected_at_construction(self):
+        self.provider.context['token'] = 'b' * 64
+        area = lambda *_: 'physics'
+        reader = lambda _: {'save': 'fixture.sav', 'items': []}
+        checker = lambda *_: True
+        self.provider.enable_native_domain(area_for=area, effect_reader=reader, effect_checker=checker)
+        domain = self.provider.native_domain_provider
+        self.assertIs(domain.area_for, area)
+        self.assertIs(domain.effect_reader, reader)
+        self.assertIs(domain.effect_checker, checker)
+        self.assertTrue(domain._custom_effect_reader)
+        self.assertIs(domain.store, self.store)
+        self.assertIs(domain.client, self.client)
+        with self.provider.using_operator(self.op):
+            self.assertEqual(domain._state(), self.op.status())
+        self.assertIsNone(domain.operator)
+
+    def test_native_domain_default_does_not_claim_nonresearch_effects(self):
+        self.provider.context['token'] = 'b' * 64
+        self.provider.enable_native_domain()
+        domain = self.provider.native_domain_provider
+        self.assertFalse(domain._custom_effect_reader)
+        self.assertIsNone(domain.effect_checker(SimpleNamespace(scope='ordinary_new_building'), {}, {}))
 
     def test_generated_native_valid_tool_current_query_and_fresh_dispatch(self):
         self.assertIn(self.cap.tool.action_type, {t['action_type'] for t in self.service.capabilities()})
@@ -127,6 +179,7 @@ class NativePlayTests(unittest.TestCase):
         self.assertEqual(result.status, 'confirmed_by_packet', result.model_dump_json())
         self.assertEqual(self.client.checks, 2)
         self.assertEqual(self.op.calls, 1)
+        self.claim.assert_called_once_with(self.service)
         evidence=list(self.provider.output.glob('prepare-*/parameter-witness.json'))
         self.assertEqual(len(evidence),1)
         self.assertFalse(json.loads(evidence[0].read_text())['native_validity_reused'])
@@ -157,6 +210,38 @@ class NativePlayTests(unittest.TestCase):
                     parameter_witness=(witness,snapshot))
         self.assertEqual(self.client.checks,0)
         self.assertEqual(self.op.calls,0)
+
+    def test_same_date_unpaused_dispatch_freezes_before_claim(self):
+        offer = self.offer()
+        frame = dict(self.op.status(), paused=False)
+        def claim(service, **kwargs):
+            self.assertTrue(frame['paused'])
+            self.assertEqual(self.op.calls, 0)
+        self.claim.side_effect = claim
+        with patch.object(self.op, 'status', side_effect=lambda: dict(frame)), \
+                patch.object(self.op, 'pause', create=True,
+                             side_effect=lambda: frame.update(paused=True) or True) as pause, \
+                self.provider.using_operator(self.op):
+            result = self.service.execute_instance(offer['instance_id'])
+        self.assertEqual(result.status, 'confirmed_by_packet')
+        pause.assert_called_once()
+        self.claim.assert_called_once_with(self.service)
+
+    def test_claim_failure_never_reaches_broker_post(self):
+        offer = self.offer()
+        self.claim.side_effect = ValueError('multiplayer_join_attempt')
+        with self.provider.using_operator(self.op), self.assertRaisesRegex(ValueError, 'multiplayer_join_attempt'):
+            self.service.execute_instance(offer['instance_id'])
+        self.assertEqual(self.op.calls, 0)
+
+    def test_revoked_authority_does_not_claim(self):
+        offer = self.offer()
+        self.service.authority = self.authority.model_copy(update={'execution_authorized': False})
+        with self.provider.using_operator(self.op):
+            result = self.service.execute_instance(offer['instance_id'])
+        self.assertEqual(result.status, 'rejected')
+        self.claim.assert_not_called()
+        self.assertEqual(self.op.calls, 0)
 
     def test_reviewed_native_domain_offers_use_broker_semantic_models_offline(self):
         for action_type, target, model in (
@@ -206,6 +291,22 @@ class NativePlayTests(unittest.TestCase):
         self.assertEqual(self.client.checks,0)
         self.assertEqual(self.op.calls,0)
 
+    def test_research_public_parameter_semantics_preserve_durable_offer(self):
+        target = {'area':'society', 'technology_id':'tech_fixture',
+                  'expected_current_technology_id':None}
+        cap = self.cap.model_copy(update={'target':target})
+        row = self.service._record_offer('start_research', cap, self.op.status(),
+            {'verification_state':'native_valid', 'execution_observed':False},
+            {'strategy':'native_domain'})
+        durable = json.loads((self.service.offers/(row['instance_id']+'.json')).read_text())
+        self.assertEqual(durable['parameters'], target)
+        self.assertEqual(row['parameters'], target)
+        self.assertEqual(row['parameter_semantics']['decision_owner'], 'Economy Department')
+        self.assertIn('not the observed current selection', row['parameter_semantics']['technology_id'])
+        self.assertNotIn('parameter_semantics', durable)
+        self.assertEqual(self.op.calls, 0)
+        self.assertEqual(self.client.checks, 0)
+
     def test_native_domain_uses_its_semantic_enumerator_not_flat_sdk_fields(self):
         native = self.cap.model_copy(update={'construction_source':'native_domain'})
         domain=SimpleNamespace(native_suspended=False)
@@ -243,6 +344,43 @@ class NativePlayTests(unittest.TestCase):
         self.assertEqual(result.status, 'confirmed_by_packet')
         self.assertEqual(self.op.calls, 1)
 
+    def test_native_enumerator_can_discover_without_historical_contract_or_live_flag(self):
+        from unittest.mock import Mock
+
+        domain = SimpleNamespace(native_suspended=False, candidate_page=Mock(),
+            command_for_action=Mock(return_value='native_fixture'),
+            command_candidate_page=Mock(return_value={'candidates':[self.cap],
+                'sources':[{'strategy':'native_domain'}], 'rejected':[],
+                'evaluated':1, 'next_offset':None, 'candidate_count':1}))
+        self.provider.native_domain_provider = domain
+        with patch.object(self.store, 'contracts', return_value=()), patch.object(
+            self.service, 'capabilities', return_value=[{'action_type':self.cap.tool.action_type,
+                'execution_ready':False, 'verification_state':'native_valid', 'execution_observed':False}]), \
+                patch.object(self.service, '_instance_result', side_effect=lambda _action,result:result):
+            with self.provider.using_operator(self.op):
+                result = self.service.available_instances(self.cap.tool.action_type)
+                self.assertEqual(len(result['instances']), 1)
+                self.assertEqual(result['status'], 'native_valid')
+                with self.assertRaisesRegex(ValueError, 'assignment/risk/authority'):
+                    self.service.available_instances('unauthorized_action')
+        domain.command_for_action.assert_called_once_with(self.cap.tool.action_type)
+        domain.command_candidate_page.assert_called_once()
+        domain.candidate_page.assert_not_called()
+        self.assertEqual(self.op.calls, 0)
+
+    def test_unadvertised_enumerator_does_not_enable_unavailable_contract(self):
+        from unittest.mock import Mock
+
+        domain = SimpleNamespace(command_for_action=Mock(return_value=None))
+        self.provider.native_domain_provider = domain
+        with patch.object(self.service, 'capabilities', return_value=[{
+            'action_type':self.cap.tool.action_type, 'execution_ready':False}]), \
+                patch.object(self.service, '_instance_result', side_effect=lambda _action,result:result):
+            result = self.service.available_instances(self.cap.tool.action_type)
+        self.assertEqual(result['reason'], 'invocation_path_unavailable')
+        self.assertEqual(result['instances'], [])
+        self.assertEqual(self.op.calls, 0)
+
     def test_terminal_result_survives_restart_without_status_or_post(self):
         offer = self.offer()
         with self.provider.using_operator(self.op):
@@ -255,6 +393,7 @@ class NativePlayTests(unittest.TestCase):
         repeated = restarted.execute_instance(offer['instance_id'])
         self.assertEqual(repeated, first)
         self.assertEqual(self.op.calls, 1)
+        self.claim.assert_called_once_with(self.service)
 
     def test_page_preflight_failure_closes_evidence_without_native_isolation(self):
         from iag.stellaris.execution.native_runtime import NativeValidationNotStarted

@@ -1,0 +1,33 @@
+/* Military theatre — built on the station architecture (components.css). */
+.mil-theatre .console-body { position: relative; }
+.mil-stage { position: relative; flex: 1; min-height: 0; display: flex; }
+.mil-theatre .map-wrap { background: transparent; }
+.mil-theatre .map-legend { bottom: 3rem; }
+.mil-pickbar { position: absolute; left: 50%; top: .6rem; transform: translateX(-50%); z-index: 4; display: flex; align-items: center; gap: .6rem; padding: .4rem .5rem .4rem .9rem;
+  border-radius: 2rem; background: color-mix(in srgb, var(--hull-strong) 90%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--light) 45%, transparent), 0 0 24px color-mix(in srgb, var(--light) 18%, transparent); font-size: .82rem; }
+.mil-ladder { position: absolute; left: 50%; bottom: .6rem; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; justify-content: center;
+  padding: .35rem .9rem; border-radius: 2rem; background: color-mix(in srgb, var(--hull-strong) 70%, transparent); }
+.mil-ladder .sep-arrow { color: var(--ink-3); }
+.ladder .rung { display: inline-flex; gap: .3rem; align-items: baseline; font-size: .66rem; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); padding-right: .5rem; border-right: 1px solid var(--edge); }
+.ladder .rung:last-of-type { border-right: 0; }
+.ladder .rung b { font-family: var(--font-display); font-weight: 400; font-size: .95rem; color: var(--ink-3); }
+.ladder .rung.on b { color: var(--ink); }
+.ladder .rung.on.t-controlled b, .ladder .rung.on.t-arrived b { color: var(--ok); }
+.ladder-legend { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+.op-title { font-family: var(--font-display); font-weight: 300; font-stretch: 87.5%; font-size: 1.35rem; letter-spacing: .08em; }
+.mil-sec { display: flex; flex-direction: column; gap: .35rem; padding-top: .55rem; border-top: 1px solid color-mix(in srgb, var(--edge) 60%, transparent); }
+.sys-tag { cursor: default; background: color-mix(in srgb, var(--void) 40%, transparent); color: var(--ink-2); }
+button.sys-tag { cursor: pointer; }
+.sys-tag.st-controlled { border-color: color-mix(in srgb, var(--ok) 55%, transparent); color: var(--ok); }
+.sys-tag.st-arrived { border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+.sys-tag.st-accepted { border-color: color-mix(in srgb, var(--signal) 45%, transparent); }
+.cmd-row, .grp-mini { display: flex; flex-direction: column; gap: .2rem; padding: .35rem 0; border-bottom: 1px solid color-mix(in srgb, var(--edge) 45%, transparent); }
+.cmd-row { flex-direction: row; align-items: center; gap: .5rem; }
+.readiness { display: flex; flex-direction: column; gap: .25rem; }
+.fleet-pick.as-row { width: 100%; background: none; border: 0; border-bottom: 1px solid color-mix(in srgb, var(--edge) 50%, transparent); color: inherit; text-align: left; cursor: pointer; padding: .45rem .2rem; }
+.fleet-pick.as-row:hover { background: color-mix(in srgb, var(--light) 5%, transparent); }
+.stepper .step input, .stepper .step select { max-width: 100%; }
+.stepper .btn[aria-pressed="true"] { border-color: var(--light); color: var(--ink); box-shadow: 0 0 14px color-mix(in srgb, var(--light) 30%, transparent); }
+details.more.release { padding-top: .4rem; }
+.mil-theatre .map-legend { top: 1.8rem; bottom: auto; left: .3rem; }
+.mil-order .tabs button { padding: .55rem .5rem .5rem; letter-spacing: .08em; }

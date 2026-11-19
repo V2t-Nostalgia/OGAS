@@ -173,7 +173,7 @@ class FakeNativeClient:
                     {
                         "action_type": "stop_research",
                         "action_version": 1,
-                        "application_id": "research_strategy",
+                        "application_id": "economy_governance",
                         "description": "Stop research.",
                         "risk_class": "destructive_state_change",
                         "verification_state": "live_verified",
@@ -238,7 +238,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         self.broker = ExecutionBroker(
             backends=(self.backend,),
             application_action_types={
-                "research_strategy": frozenset({"start_research", "stop_research"})
+                "economy_governance": frozenset({"start_research", "stop_research"})
             },
             snapshot_validator=lambda _snapshot: None,
             candidate_validator=lambda _action: None,
@@ -310,7 +310,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         suffix: str,
         *,
         technology_id: str = "tech_shields_2",
-        application_id: str = "research_strategy",
+        application_id: str = "economy_governance",
     ) -> PreparedAction:
         target = ResearchTarget(
             area="physics",
@@ -378,7 +378,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         stale = ExecutionBroker(
             backends=(self.backend,),
             application_action_types={
-                "research_strategy": frozenset({"start_research"})
+                "economy_governance": frozenset({"start_research"})
             },
             snapshot_validator=lambda _snapshot: (_ for _ in ()).throw(
                 RuntimeError("stale snapshot")
@@ -392,7 +392,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         invalid_candidate = ExecutionBroker(
             backends=(self.backend,),
             application_action_types={
-                "research_strategy": frozenset({"start_research"})
+                "economy_governance": frozenset({"start_research"})
             },
             snapshot_validator=lambda _snapshot: None,
             candidate_validator=lambda _action: (_ for _ in ()).throw(
@@ -407,7 +407,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         second_broker = ExecutionBroker(
             backends=(self.backend,),
             application_action_types={
-                "research_strategy": frozenset({"start_research"})
+                "economy_governance": frozenset({"start_research"})
             },
             snapshot_validator=lambda _snapshot: None,
             candidate_validator=lambda _action: None,
@@ -435,7 +435,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         broker = ExecutionBroker(
             backends=(backend,),
             application_action_types={
-                "research_strategy": frozenset({"start_research"})
+                "economy_governance": frozenset({"start_research"})
             },
             snapshot_validator=lambda _snapshot: None,
             candidate_validator=lambda _action: None,
@@ -481,7 +481,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         action = PreparedAction(
             request_id=f"{self.prefix}:native-stop",
             action_intent_id=f"intent:{self.prefix}",
-            application_id="research_strategy",
+            application_id="economy_governance",
             action_type="stop_research",
             target=target,
             candidate=CandidateIdentity.for_target(
@@ -493,7 +493,7 @@ class ExecutionBrokerTests(unittest.TestCase):
                 save_sha256="a" * 64,
             ),
             authority=ExecutionAuthority(
-                application_id="research_strategy",
+                application_id="economy_governance",
                 execution_authorized=True,
                 granted_action_types=("stop_research",),
                 allowed_risk_classes=(ActionRisk.DESTRUCTIVE_STATE_CHANGE,),
@@ -503,7 +503,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         broker = ExecutionBroker(
             backends=(backend,),
             application_action_types={
-                "research_strategy": frozenset({"stop_research"})
+                "economy_governance": frozenset({"stop_research"})
             },
             snapshot_validator=lambda _snapshot: None,
             candidate_validator=lambda _action: None,
@@ -1189,7 +1189,7 @@ class ExecutionBrokerTests(unittest.TestCase):
         broker = ExecutionBroker(
             backends=(native, proxy),
             application_action_types={
-                "research_strategy": frozenset({"start_research", "stop_research"})
+                "economy_governance": frozenset({"start_research", "stop_research"})
             },
             snapshot_validator=lambda _snapshot: None,
             candidate_validator=lambda _action: None,
@@ -1200,7 +1200,7 @@ class ExecutionBrokerTests(unittest.TestCase):
             save_sha256="a" * 64,
         )
         authority = ExecutionAuthority(
-            application_id="research_strategy",
+            application_id="economy_governance",
             execution_authorized=True,
             granted_action_types=("start_research", "stop_research"),
             allowed_risk_classes=(
@@ -1219,7 +1219,7 @@ class ExecutionBrokerTests(unittest.TestCase):
             return PreparedAction(
                 request_id=f"{self.prefix}:{action_type}",
                 action_intent_id=f"intent:{self.prefix}",
-                application_id="research_strategy",
+                application_id="economy_governance",
                 action_type=action_type,
                 target=target,
                 candidate=CandidateIdentity.for_target(

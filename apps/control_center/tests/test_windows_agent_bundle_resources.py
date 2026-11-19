@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from iag.core.paths import fleet_operations_root, research_strategy_root
+from iag.core.paths import fleet_operations_root
 from scripts.release.build_release import ReleaseError, windows_agent_health
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -18,10 +18,6 @@ class WindowsAgentBundleResourceTests(unittest.TestCase):
             (
                 fleet_operations_root() / "prompts" / "fleet_operator_zh.md",
                 "iag/applications/fleet_operations/prompts",
-            ),
-            (
-                research_strategy_root() / "prompts" / "research_director_zh.md",
-                "iag/applications/research_strategy/prompts",
             ),
         )
         spec = (ROOT / "apps/control_center/IAGWindowsAgent.spec").read_text(
@@ -37,7 +33,7 @@ class WindowsAgentBundleResourceTests(unittest.TestCase):
             (stage / "IAGWindowsAgent.exe").touch()
             with self.assertRaisesRegex(
                 ReleaseError,
-                "fleet_operator_zh.md.*research_director_zh.md",
+                "fleet_operator_zh.md",
             ):
                 windows_agent_health(stage)
 

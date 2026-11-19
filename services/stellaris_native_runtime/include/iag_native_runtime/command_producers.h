@@ -10,10 +10,14 @@
 #include "iag_native_runtime/sdk_metadata.h"
 
 namespace iag::native_runtime {
+[[nodiscard]] bool NativeMovementTargetAvailable(const class GameApi&, const struct RecoveredSdk&);
 
 class GameApi;
 class NativeCommandBuilder;
 struct RecoveredConstraintCandidate;
+
+// Addressable native selector positions, not a per-request scan budget.
+inline constexpr std::uint32_t kNativeProducerIndexLimit = 16384U * 4096U;
 
 inline constexpr std::array<std::string_view, 8> kNativeObjectCountryTypes = {
     "CFleet", "CShip", "CLeader", "CArmy", "CPopFaction", "CPlanet", "CColony", "CStarbase"};
@@ -30,6 +34,12 @@ struct NativeProducerCandidate {
   std::uint32_t country_id = UINT32_MAX;
   std::uint32_t colony_id = UINT32_MAX;
   std::uint32_t zone_id = UINT32_MAX;
+  std::uint32_t fleet_id = UINT32_MAX;
+  std::uint32_t destination_id = UINT32_MAX;
+  std::optional<std::uint32_t> fleet_order_mode;
+  std::uint32_t source_megastructure_id = UINT32_MAX;
+  std::array<std::int64_t, 3> coordinate{};
+  bool randomized = false;
   std::size_t candidate_count = 0;
   std::size_t query_calls = 0;
   bool truncated = false;
@@ -57,6 +67,19 @@ struct NativeProducerCandidate {
 [[nodiscard]] NativeProducerCandidate ResolveNativeProducerCandidate(
     const GameApi& game, const RecoveredSdk& sdk, const RecoveredCommand& command,
     std::uint32_t country_id, std::uint32_t candidate_index);
+// Exact semantic target; no enumeration index or caller-supplied coordinates.
+[[nodiscard]] std::optional<std::array<std::uint32_t, 2>> ParseNativeMovementSelector(std::string_view value);
+[[nodiscard]] NativeProducerCandidate ResolveNativeMovementTarget(
+    const GameApi& game, const RecoveredSdk& sdk, const RecoveredCommand& command,
+    std::uint32_t country_id, const std::array<std::uint32_t, 2>& target);
+// Mode 0 is an active jump-drive order, mode 1 an active catapult order.
+[[nodiscard]] bool NativeFleetOrderAvailable(const GameApi&, const RecoveredSdk&);
+[[nodiscard]] std::optional<std::array<std::uint32_t, 3>> ParseNativeFleetOrderSelector(std::string_view value);
+[[nodiscard]] NativeProducerCandidate ResolveNativeFleetOrderTarget(
+    const GameApi&, const RecoveredSdk&, const RecoveredCommand&, std::uint32_t country,
+    const std::array<std::uint32_t, 3>& target);
+[[nodiscard]] bool PopulateNativeFleetOrder(
+    const GameApi&, const RecoveredSdk&, const NativeProducerCandidate&, NativeCommandBuilder&, std::string& error);
 [[nodiscard]] bool PopulateNativeProducerCandidate(
     const GameApi& game, const RecoveredSdk& sdk,
     const NativeProducerCandidate& candidate, NativeCommandBuilder& builder,

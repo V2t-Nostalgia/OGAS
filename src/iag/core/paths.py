@@ -46,8 +46,3 @@ def economy_governance_root() -> Path:
 def fleet_operations_root() -> Path:
     """Locate fleet-operations resources in source and frozen builds."""
     return application_root("fleet_operations")
-
-
-def research_strategy_root() -> Path:
-    """Locate research-strategy resources in source and frozen builds."""
-    return application_root("research_strategy")

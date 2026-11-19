@@ -19,6 +19,7 @@ country=
  0=
  {
   ship_design_collection={ ship_design={ 100 } }
+  fleets_manager={ owned_fleets={ { fleet=700 } } }
   tech_status=
   {
    technology="tech_lasers_1"
@@ -29,6 +30,18 @@ country=
    level=1
   }
  }
+}
+ships=
+{
+ 0=
+ {
+  fleet=700
+  coordinate={ origin=13 }
+ }
+}
+fleet=
+{
+ 700={ ships={ 0 } ship_class=shipclass_starbase }
 }
 ship_design=
 {

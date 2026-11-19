@@ -321,7 +321,7 @@ class WorldSnapshot:
         _ = self.index
         if "economy_governance" in requested:
             warm("economy", self._economy_state_base)
-        if requested.intersection({"research_strategy", "fleet_operations"}):
+        if requested.intersection({"economy_governance", "fleet_operations"}):
             warm("research", lambda: self.research_profile(game_root=game_root))
         if "fleet_operations" in requested:
             warm("fleet", self.fleet_profile)

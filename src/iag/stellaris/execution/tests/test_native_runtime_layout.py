@@ -65,6 +65,7 @@ class NativeRuntimeLayoutTests(unittest.TestCase):
         active_profiles = (
             "stellaris_4_5_2.cpp",
             "stellaris_4_5_2_windows.cpp",
+            "stellaris_4_5_4.cpp",
         )
         historical_profiles = (
             "stellaris_4_4_6.cpp",
@@ -77,12 +78,12 @@ class NativeRuntimeLayoutTests(unittest.TestCase):
 
         verifier = RUNTIME_ROOT / "tools" / "version_profile" / "verify_binary.py"
         self.assertTrue(verifier.is_file())
-        for platform in ("linux", "windows"):
+        for version, platform in (("4_5_2", "linux"), ("4_5_2", "windows"), ("4_5_4", "linux")):
             manifest_path = (
                 RUNTIME_ROOT
                 / "versions"
                 / "manifests"
-                / f"stellaris_4_5_2_{platform}.json"
+                / f"stellaris_{version}_{platform}.json"
             )
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(manifest["schema_version"], 1)

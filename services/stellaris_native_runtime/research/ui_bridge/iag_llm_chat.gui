@@ -359,41 +359,6 @@ guiTypes = {
         }
 
         buttonType = {
-            name = "contact_research"
-            position = { x = 31 y = 220 }
-            size = { x = 200 y = 34 }
-            spriteType = "GFX_standard_button_200_34_button"
-            buttonText = "Research Strategy"
-            buttonFont = "cg_16b"
-            clicksound = confirmation
-            oversound = mouse_over
-        }
-
-        instantTextBoxType = {
-            name = "active_research"
-            position = { x = 35 y = 227 }
-            font = "cg_16b"
-            borderSize = { x = 0 y = 0 }
-            maxWidth = 12
-            maxHeight = 20
-            text = ""
-            text_color_code = "H"
-            alwaysTransparent = yes
-        }
-
-        instantTextBoxType = {
-            name = "unread_research"
-            position = { x = 207 y = 227 }
-            font = "cg_16b"
-            borderSize = { x = 0 y = 0 }
-            maxWidth = 20
-            maxHeight = 20
-            text = ""
-            text_color_code = "R"
-            alwaysTransparent = yes
-        }
-
-        buttonType = {
             name = "contact_etc"
             position = { x = 31 y = 268 }
             size = { x = 200 y = 34 }

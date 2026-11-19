@@ -1,4 +1,5 @@
 #include "iag_native_runtime/game_api.h"
+#include "iag_native_runtime/multiplayer_guard.h"
 
 #include <cstring>
 
@@ -83,11 +84,13 @@ std::optional<std::uint32_t> GameApi::FleetControllerRef(
   if (fleet == nullptr ||
       profile_.platform_id == nullptr || profile_.build_id == nullptr ||
       profile_.platform_id != std::string_view{"linux-x86_64"} ||
-      profile_.build_id != std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} ||
+      (profile_.build_id != std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} &&
+       profile_.build_id != std::string_view{"d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46"}) ||
       profile_.move_fleet.fleet_get_controller_ref == 0U) {
     return std::nullopt;
   }
   // Exact CFleet::GetControllerRef: mov eax,[rdi+0x448]; ret. The
+  // Both qualified Linux builds have this identical getter body. The
   // projection is valid only for a previously resolved typed CFleet.
   constexpr unsigned char signature[] = {0x8b, 0x87, 0x48, 0x04, 0, 0, 0xc3};
   const auto* getter = reinterpret_cast<const void*>(
@@ -260,8 +263,8 @@ void GameApi::DestroyCommand(void* command) const noexcept {
   reinterpret_cast<CommandDestructorFn>(const_cast<void*>(method))(command);
 }
 
-void GameApi::PostCommand(void* command) const noexcept {
-  FunctionAt<PostCommandFn>(profile_.core.post_command_to_session)(command, false);
+bool GameApi::PostCommand(void* command) const noexcept {
+  return GuardedPostCommand(*this, command);
 }
 
 }  // namespace iag::native_runtime

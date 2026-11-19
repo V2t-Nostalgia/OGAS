@@ -132,7 +132,7 @@ std::unique_ptr<NativeCommandBuilder> ConstructTypedCommand(
     return nullptr;
   };
   if (!SerializedBodyResearchEnabled() || sdk.platform!="linux-x86_64" ||
-      sdk.build_id!="121ecb516cbc5f1d39917fbcc36620534384e2c2" ||
+      sdk.platform!=game.profile().platform_id || sdk.build_id!=game.profile().build_id ||
       sdk.metadata_fingerprint!=ExperimentalTypedConstructorSdk() ||
       sdk.metadata_fingerprint!=candidate.sdk_fingerprint || !Fixture(game,candidate))
     return gap("typed_constructor_exact_armed_singleplayer_fixture_required");
@@ -221,7 +221,7 @@ StateQueryResult ProbeTypedConstructor(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view command,
     const RecoveredConstraintCandidate& candidate, std::uintptr_t constructor_rva) {
   if (!SerializedBodyResearchEnabled() || sdk.platform!="linux-x86_64" ||
-      sdk.build_id!="121ecb516cbc5f1d39917fbcc36620534384e2c2" ||
+      sdk.platform!=game.profile().platform_id || sdk.build_id!=game.profile().build_id ||
       sdk.metadata_fingerprint!=ExperimentalTypedConstructorSdk() ||
       sdk.metadata_fingerprint!=candidate.sdk_fingerprint || !Fixture(game,candidate))
     return Gap("typed_constructor_exact_armed_singleplayer_fixture_required");

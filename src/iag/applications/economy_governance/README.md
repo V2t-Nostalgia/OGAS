@@ -12,5 +12,7 @@
 
 模型不能编造候选，也不能凭自然语言宣布执行成功。候选合法性来自规则引擎；执行事实来自 Host Bridge、网络确认或后续存档。
 
-科研和舰队工具不再聚合到本 Agent。它们分别由 `research_strategy` 与
-`fleet_operations` 的独立会话 Agent 管理，并把可见结论回报到战役总账。
+科研由本经济部门唯一负责。`research_tools.py` 提供三系状态、规则和受控执行，
+直接并入本部门工具集合，不调用其他科研 Agent。Native 科研工具也属于
+`economy_governance`，沿用 PlanBook、Scheduler、Broker 和执行前合法性复核。
+`fleet_operations` 保持独立，不能替经济部门选择科技。

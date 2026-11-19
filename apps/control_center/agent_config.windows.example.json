@@ -4,30 +4,30 @@
       "pool_id": "primary",
       "display_name": "主模型池",
       "endpoints": [
-      {
-        "endpoint_id": "primary-official",
-        "display_name": "主供应端点",
-        "model_id": "primary-model",
-        "model": "YOUR_MODEL",
-        "model_transport": "openai_sdk",
-        "provider": "chat_completions_compatible",
-        "base_url": "https://api.openai.com/v1",
-        "supports_reasoning": false,
-        "model_context_window_tokens": 128000,
-        "auth_mode": "bearer",
-        "api_key": "YOUR_API_KEY",
-        "max_output_tokens": 8192,
-        "priority": 0,
-        "enabled": true,
-        "supports_tools": true,
-        "responses_path": "/responses",
-        "chat_completions_path": "/chat/completions",
-        "models_path": "/models",
-        "timeout_seconds": 120,
-        "probe_timeout_seconds": 10,
-        "rate_limit_cooldown_seconds": 300,
-        "sdk_max_retries": 2
-      }
+        {
+          "endpoint_id": "primary-official",
+          "display_name": "主供应端点",
+          "model_id": "primary-model",
+          "model": "YOUR_MODEL",
+          "model_transport": "openai_sdk",
+          "provider": "chat_completions_compatible",
+          "base_url": "https://api.openai.com/v1",
+          "supports_reasoning": false,
+          "model_context_window_tokens": 128000,
+          "auth_mode": "bearer",
+          "api_key": "YOUR_API_KEY",
+          "max_output_tokens": 8192,
+          "priority": 0,
+          "enabled": true,
+          "supports_tools": true,
+          "responses_path": "/responses",
+          "chat_completions_path": "/chat/completions",
+          "models_path": "/models",
+          "timeout_seconds": 120,
+          "probe_timeout_seconds": 10,
+          "rate_limit_cooldown_seconds": 300,
+          "sdk_max_retries": 2
+        }
       ]
     }
   ],
@@ -66,25 +66,6 @@
       }
     },
     {
-      "profile_id": "research-default",
-      "display_name": "科研战略默认配置",
-      "application_id": "research_strategy",
-      "pool_id": "primary",
-      "model_id": "primary-model",
-      "inherit_model_from_application_id": "economy_governance",
-      "request_options": {
-        "temperature": 0.15,
-        "request_body_overrides": {}
-      },
-      "application_options": {
-        "tool_calling_enabled": true,
-        "context_compression_enabled": true,
-        "context_compression_trigger_percent": 80,
-        "context_compression_target_percent": 35,
-        "context_compression_min_recent_segments": 8
-      }
-    },
-    {
       "profile_id": "fleet-default",
       "display_name": "舰队行动默认配置",
       "application_id": "fleet_operations",
@@ -106,7 +87,6 @@
   ],
   "application_model_bindings": {
     "economy_governance": "economy-default",
-    "research_strategy": "research-default",
     "fleet_operations": "fleet-default"
   },
   "minimum_confidence": 0.72,
@@ -122,8 +102,12 @@
   "display": "",
   "xauthority": "",
   "stellaris_window_regex": "Stellaris",
-  "process_names": ["stellaris"],
-  "transport_process_names": ["steam"],
+  "process_names": [
+    "stellaris"
+  ],
+  "transport_process_names": [
+    "steam"
+  ],
   "host_ip": "",
   "host_udp_port": 0,
   "network_interface": "",
@@ -158,7 +142,7 @@
   "maximum_new_fleet_initial_ships": 5,
   "experimental_civilian_ship_tools_enabled": false,
   "experimental_colonization_tools_enabled": false,
-  "minimum_colonization_habitability": 0.30,
+  "minimum_colonization_habitability": 0.3,
   "experimental_starbase_tools_enabled": false,
   "experimental_starbase_replacement_enabled": false,
   "experimental_research_tools_enabled": false,

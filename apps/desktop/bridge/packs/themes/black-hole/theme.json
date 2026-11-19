@@ -1,0 +1,25 @@
+{
+  "schema": "ogas.theme/1",
+  "celestial": { "body": "blackhole", "icon": "blackhole", "hue": "#ff9d5c" },
+  "light": { "from_deg": null, "radial": true, "color": "#ffb37a", "temperature_k": 3000, "intensity": 0.6 },
+  "palette": {
+    "void": "#010102", "void_2": "#07060b",
+    "hull": "rgba(11, 10, 16, 0.78)", "hull_strong": "rgba(17, 15, 24, 0.95)", "edge": "rgba(255, 176, 120, 0.13)",
+    "ink": "#eee8f4", "ink_2": "#b9afc6", "ink_3": "#9087a0",
+    "signal": "#ff9d5c", "signal_2": "#ffd0a6",
+    "ok": "#7fd6a8", "caution": "#e8b65c", "alert": "#ff5f6d", "uncertain": "#b9a0ff", "recorded": "#9db0ff", "pending": "#c6bad8"
+  },
+  "surface": { "reflection": 0.18, "sheen_s": 40, "blur_px": 10, "shadow_len": 28, "shadow": "rgba(0, 0, 0, 0.8)", "radius_px": 3 },
+  "atmosphere": {
+    "stars": { "density": 0.22, "brightness": 0.6, "twinkle_s": [7, 16], "tint": ["#ffffff", "#ffe0c8"] },
+    "nebulae": [
+      { "x": 0.64, "y": 0.4, "r": 0.42, "color": "#3a1606", "alpha": 0.24 },
+      { "x": 0.2, "y": 0.2, "r": 0.6, "color": "#140a22", "alpha": 0.3 }
+    ],
+    "body": { "type": "blackhole", "x": 0.66, "y": 0.4, "radius": 0.055, "disk": "#ff8a3d", "lensing": "#ffd2a0", "tilt": 0.26, "rotation_s": 300, "intensity": 0.75 },
+    "vignette": 0.68,
+    "breath_s": 60
+  },
+  "motion": { "tempo": 0.6 },
+  "sound": { "ambience": { "root_hz": 41, "spread": 0.2, "brightness": 0.15, "gain": 0.55 }, "ui": { "timbre": "deep", "pitch": 0.7 } }
+}

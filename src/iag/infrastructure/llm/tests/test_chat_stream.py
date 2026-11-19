@@ -9,6 +9,13 @@ from iag.infrastructure.llm.chat_stream import ChatCompletionAccumulator
 
 
 class ChatCompletionAccumulatorTests(unittest.TestCase):
+    def test_length_and_trailing_usage_are_preserved(self) -> None:
+        accumulator = ChatCompletionAccumulator()
+        accumulator.ingest({"choices": [{"delta": {"content": "{}"}, "finish_reason": "length"}]})
+        accumulator.ingest({"choices": [], "usage": {"completion_tokens": 16}})
+        self.assertEqual(accumulator.message()["finish_reason"], "length")
+        self.assertEqual(accumulator.message()["usage"], {"completion_tokens": 16})
+
     def test_reasoning_is_retained_but_never_emitted(self) -> None:
         visible: list[str] = []
         accumulator = ChatCompletionAccumulator(visible.append)

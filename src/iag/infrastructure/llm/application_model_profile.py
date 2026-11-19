@@ -28,6 +28,10 @@ class ApplicationModelProfile(BaseModel):
     @model_validator(mode="after")
     def validate_json_options(self) -> "ApplicationModelProfile":
         """Reject values that cannot survive explicit JSON persistence."""
+        from iag.core.research_ownership import require_current_application
+
+        require_current_application(self.application_id)
+        require_current_application(self.inherit_model_from_application_id)
         if self.inherit_model_from_application_id == self.application_id:
             raise ValueError("An Application cannot inherit its own model route.")
         json.dumps(self.request_options, ensure_ascii=False)

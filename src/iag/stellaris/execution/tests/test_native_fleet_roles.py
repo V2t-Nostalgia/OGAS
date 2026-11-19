@@ -44,7 +44,7 @@ def fixture(*, kind2=0x41c6, actor=0, missing_country=False):
         record = NativeSerializedRecord(owner,MANAGER,ordinal,(10+ordinal*40,50+ordinal*40),'c'*64,json.dumps(values))
         edge = RelationEdge(owner,ref,FLEETS,ordinal,record.byte_range,'c'*64,(100,),ordinal)
         return record, edge
-    # a owns normal f0 and leased-out f1. b owns leased-in f2.
+    # a owns normal f0 and delegated f1. b owns delegated f2.
     for owner, entries in ((a,[(f0,None,None),(f1,0x41c6,b)]),(b,[(f2,kind2,a)])):
         pair = [entry(owner,ref,index,kind,controller) for index,(ref,kind,controller) in enumerate(entries)]
         records[owner,MANAGER] = tuple(record for record,_ in pair)
@@ -84,6 +84,95 @@ def test_owned_and_controlled_are_distinct_complete_domains_with_intact_foreign_
     ships = graph.role_domain('CShip','controlled')
     assert ships.complete and ships.references==(0x200000c,0x400000e)
     assert len(ships.members[1].paths)==2
+
+
+def test_unknown_build_cannot_borrow_a_qualified_fleet_role_profile():
+    graph,scan = fixture()
+    graph = replace(graph,identity=replace(graph.identity,build='unqualified-build'))
+    result = qualify_fleet_domains(graph,scan,scan)
+    for native_type in ('CFleet','CShip'):
+        for role in ('owned','controlled'):
+            domain = result.role_domain(native_type,role)
+            assert not domain.complete
+            assert 'fleet_role_build_unqualified' in domain.gaps
+            assert not any(member.qualified for member in domain.members)
+
+
+def test_shipped_role_profile_evidence_digests_and_454_ruling_match():
+    import hashlib
+    import re
+    from pathlib import Path
+    from iag.stellaris.execution.native_fleet_roles import FLEET_ROLE_PROFILES
+    for profile in FLEET_ROLE_PROFILES.values():
+        assert re.fullmatch('[0-9a-f]{64}', profile.ruling_sha256)
+        for reference in (profile.ruling_reference, *profile.qualification_references):
+            assert re.fullmatch('[0-9a-f]{64}', reference.split('#sha256=')[1])
+    profile = FLEET_ROLE_PROFILES['d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46']
+    root = Path(__file__).resolve().parents[5]
+    ruling = root/'docs/runtime/FLEET_ROLE_RULING_4_5_4_20261115.md'
+    assert hashlib.sha256(ruling.read_bytes()).hexdigest() == profile.ruling_sha256
+
+
+@pytest.mark.parametrize('status', [0x41c6, 0x41a1])
+@pytest.mark.parametrize('actor', [0, 0x1000001])
+def test_454_qualified_lost_control_and_lease_keep_owner_and_controller_distinct(status, actor):
+    from iag.stellaris.execution.native_fleet_roles import fleet_role_profile
+    profile = fleet_role_profile('d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46')
+    graph, scan = fixture(kind2=status, actor=actor)
+    getters = {node:tuple(value.model_copy(update={
+        'function_rva':dict(profile.getter_rvas)[value.accessor]}) for value in values)
+        for node,values in graph.qualified_accessors.items()}
+    graph = replace(graph, identity=replace(graph.identity,build=profile.build),
+                    qualified_accessors=MappingProxyType(getters))
+    result = qualify_fleet_domains(graph,scan,scan)
+    owned = result.role_domain('CFleet','owned')
+    controlled = result.role_domain('CFleet','controlled')
+    assert owned.complete and controlled.complete
+    assert owned.references == ((0x2000002,0x3000003) if actor == 0 else (0x4000004,))
+    assert controlled.references == ((0x2000002,0x4000004) if actor == 0 else (0x3000003,))
+    assert all(member.qualified and member.controller == graph.actor for member in controlled.members)
+    assert result.role_domain('CShip','controlled').complete
+
+
+@pytest.mark.parametrize('failure', ['wrong_getter', 'wrong_controller', 'unknown_status'])
+def test_454_delegated_roles_still_require_current_native_proof(failure):
+    from iag.stellaris.execution.native_fleet_roles import fleet_role_profile
+    profile = fleet_role_profile('d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46')
+    graph,scan = fixture(kind2=0x5555 if failure=='unknown_status' else 0x41a1)
+    getters = {node:tuple(value.model_copy(update={
+        'function_rva':dict(profile.getter_rvas)[value.accessor],
+        **({'value':0x1000001} if failure=='wrong_controller' and
+           node.reference==0x4000004 and value.accessor=='controller_ref' else {})})
+        for value in values) for node,values in graph.qualified_accessors.items()}
+    graph = replace(graph,identity=replace(graph.identity,build=profile.build),
+        qualified_accessors=graph.qualified_accessors if failure=='wrong_getter' else MappingProxyType(getters))
+    result = qualify_fleet_domains(graph,scan,scan)
+    assert not result.role_domain('CFleet','controlled').complete
+    assert not any(member.node.reference==0x4000004 and member.qualified
+                   for member in result.role_domain('CFleet','controlled').members)
+
+
+def test_fleet_role_qualification_uses_each_profiles_own_getter_addresses(monkeypatch):
+    from iag.stellaris.execution import native_fleet_roles as roles
+    original = roles.fleet_role_profile(BUILD)
+    alternate = replace(original,build='test-profile',ruling_sha256='e'*64,
+        getter_rvas=(('owner_ref',101),('controller_ref',102)))
+    monkeypatch.setattr(roles,'FLEET_ROLE_PROFILES',MappingProxyType({
+        BUILD:original,alternate.build:alternate}))
+    graph,scan = fixture()
+    graph = replace(graph,identity=replace(graph.identity,build=alternate.build))
+    wrong = qualify_fleet_domains(graph,scan,scan)
+    assert not wrong.role_domain('CFleet','controlled').complete
+    getters = {node:tuple(value.model_copy(update={'function_rva':dict(alternate.getter_rvas)[value.accessor]})
+        for value in values) for node,values in graph.qualified_accessors.items()}
+    graph = replace(graph,qualified_accessors=MappingProxyType(getters))
+    actual = qualify_fleet_domains(graph,scan,scan)
+    assert actual.role_domain('CFleet','controlled').complete
+    assert actual.role_domain('CFleet','controlled').references==(0x2000002,0x4000004)
+    baseline,baseline_scan = fixture()
+    baseline = qualify_fleet_domains(baseline,baseline_scan,baseline_scan)
+    assert baseline.role_domain('CFleet','controlled').complete
+    assert actual.role_domain('CFleet','controlled').evidence_sha256 != baseline.role_domain('CFleet','controlled').evidence_sha256
 
 
 @pytest.mark.parametrize('kind',[0x41a1,0x5555])
@@ -444,19 +533,45 @@ def test_record_boundary_recovery_migrates_existing_recipe_without_revalidation(
 
 
 @pytest.mark.parametrize('native_type',['CFleet','CShip'])
-def test_single_object_bootstrap_uses_ruled_controller_and_exact_scalar_sources(native_type):
+@pytest.mark.parametrize('storage_kind',['ref','reference_array'])
+def test_single_object_bootstrap_uses_ruled_controller_and_exact_scalar_sources(native_type, storage_kind):
     from types import SimpleNamespace
     schema=SimpleNamespace(build=BUILD,sdk='b'*64,sha256='d'*64,definitions=())
     old=recipe().model_copy(update={'fields':(),'unresolved':('field_source_unrecovered:x:ref',)})
-    command=dict(token_name='test',fields=[dict(name='x',kind='ref',ref=native_type),
+    command=dict(token_name='test',fields=[dict(name='x',kind=storage_kind,ref=native_type),
         dict(name='y',kind='bool')])
     current=compile_fleet_subject_recipe(command,schema,old)
     assert not current.unresolved and current.version==2
     assert current.fields[0].source=='role' and current.fields[0].role=='controlled'
+    assert current.fields[0].array_policy == ('singleton' if storage_kind=='reference_array' else 'none')
     assert current.fields[1].source=='sdk_value'
     assert not current.mutually_unconstrained
     assert compile_fleet_subject_recipe(command,schema,current) is current
     assert compile_fleet_subject_recipe(dict(command,token_name='different'),schema,old) is old
+
+
+def test_single_array_bootstrap_keeps_current_control_and_singleton_witness():
+    from types import SimpleNamespace
+    from iag.stellaris.execution.native_candidates import native_candidate_bindings
+    schema=SimpleNamespace(build=BUILD,sdk='b'*64,sha256='d'*64,definitions=())
+    old=recipe().model_copy(update={'fields':(),'unresolved':('unknown',)})
+    command=dict(token_name='test',fields=[dict(name='x',kind='reference_array',ref='CFleet')])
+    current=compile_fleet_subject_recipe(command,schema,old)
+    graph,scan=fixture()
+    snapshot=CandidateSnapshot(qualify_fleet_domains(graph,scan,scan))
+    page=NativeCandidateService(lambda _:current).candidates('test',0,snapshot)
+    assert [tuple(n.reference for n in c.values['x']) for c in page.candidates] == [(0x2000002,), (0x4000004,)]
+    for candidate in page.candidates:
+        assert derive_witness_actor(current,candidate,snapshot)==0
+        bindings=native_candidate_bindings(candidate,current,snapshot)
+        assert bindings[0].storage_kind=='reference_array' and len(bindings[0].reference_ids)==1
+    stale=CandidateSnapshot(replace(snapshot.graph,identity=replace(snapshot.graph.identity,world=99)))
+    assert not verify_candidate_witness(page.candidates[0],current,stale)
+    for values in ((), (NativeNode('CFleet',0x3000003),),
+            (*page.candidates[0].values['x'], *page.candidates[1].values['x'])):
+        forged=replace(page.candidates[0],values=MappingProxyType({'x':values}))
+        assert not verify_candidate_witness(forged,current,snapshot)
+    assert compile_fleet_subject_recipe(command,SimpleNamespace(build='unknown',sdk='b'*64),old) is old
 
 
 @pytest.mark.parametrize('extra',[dict(name='y',kind='ref',ref='CFleet'),

@@ -9,18 +9,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 from incremental_recovered_commands import write_new
 from sdk_recovery.emit_ogas import catalog_fingerprint, recovered_command_name
+
 from iag.stellaris.execution.native_command_evidence import (  # noqa: F401
-    CLONE_CHAIN, correlate_body_reader,
+    CLONE_CHAIN,
+    correlate_body_reader,
+    native_capture_callers,
 )
 
 SCHEMA = "iag.stellaris.command_probe.v4"
 BODY_LIMIT = 2560
-_NATIVE_DUMMY_SERVER_CREATE_CALLER = "stellaris+0x3d525c2"
 _EVENT_SCHEMA = "iag.stellaris.command_probe.v4"
 
 
@@ -29,6 +31,7 @@ def parse_body_record(event, header, sdk, *, world_identity):
 
 
 def _parse_body_record(event, header, sdk, world_identity, fingerprint):
+    callers = native_capture_callers(sdk['build_id'])
     if (header.get("kind") != "probe_started" or header.get("schema") != SCHEMA
             or header.get("build_id") != sdk["build_id"]
             or header.get("sdk_fingerprint") != fingerprint
@@ -57,7 +60,7 @@ def _parse_body_record(event, header, sdk, world_identity, fingerprint):
     source = event.get("serialized_source_command")
     if (not isinstance(source, str) or not re.fullmatch(r"0x[0-9a-f]+", source)
             or int(source, 16) == 0 or source != event.get("command")
-            or event.get("caller") != "stellaris+0x3d525c2"):
+            or event.get("caller") != callers['body']):
         raise ValueError("body_capture_not_native_dummy_server_boundary")
     for field in ("sequence", "monotonic_ns", "thread_id", "game_date"):
         if type(event.get(field)) is not int or event[field] < 0:
@@ -80,7 +83,8 @@ def _parse_body_record(event, header, sdk, world_identity, fingerprint):
     frames = event.get("first_seen_stack", [])
     # Only positively identify the recovered AI posting callsite. Other
     # callers are unknown, not automatically UI or authorized user intent.
-    producer = "ai" if "stellaris+0x26fddc5" in frames else "unknown"
+    producer = ("ai" if sdk['build_id'] == '121ecb516cbc5f1d39917fbcc36620534384e2c2'
+                and "stellaris+0x26fddc5" in frames else "unknown")
     return {"schema": "ogas.native_command_body.capture.v1", "build_id": sdk["build_id"],
             "sdk_fingerprint": fingerprint, "process_id": header["pid"],
             "world_identity": world_identity, "game_date": event["game_date"],

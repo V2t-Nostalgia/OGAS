@@ -169,6 +169,7 @@ class ResearchTarget(SemanticTarget):
     )
     expected_current_technology_id: str | None = Field(
         default=None,
+        description="Selection precondition checked by the save-backed research executor. Native-domain offers do not populate this guard; it is not an observation of the current research slot.",
         max_length=160,
         pattern=TECHNOLOGY_ID_RE.pattern,
     )

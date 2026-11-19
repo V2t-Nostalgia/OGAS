@@ -129,6 +129,48 @@ class StubTransport:
 
 
 class ModelClientTests(unittest.IsolatedAsyncioTestCase):
+    def test_chat_output_budget_defaults_and_explicit_limits(self) -> None:
+        endpoint = base_endpoint()
+        self.assertEqual(chat_completion_body(endpoint, [])["max_tokens"], 8000)
+        for key in ("max_tokens", "max_completion_tokens"):
+            for options in ({key: 128}, {"request_body_overrides": {key: 128}}):
+                with self.subTest(options=options):
+                    body = chat_completion_body(endpoint, [], request_options=options)
+                    self.assertEqual(body[key], 128)
+                    self.assertEqual(set(body) & {"max_tokens", "max_completion_tokens"}, {key})
+        for value in (None, 0, -1, True, 1.5, "128", 8001):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                chat_completion_body(endpoint, [], request_options={"max_tokens": value})
+        with self.assertRaises(ValueError):
+            chat_completion_body(endpoint, [], request_options={
+                "max_tokens": 16, "request_body_overrides": {"max_completion_tokens": 16},
+            })
+
+    async def test_chat_budget_and_truncation_metadata_survive_sdk_wire(self) -> None:
+        observed = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            observed.update(json.loads(request.content))
+            return httpx.Response(200, json={
+                "choices": [{"message": {"role": "assistant", "content": '{"actions":[]}'},
+                             "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 16, "total_tokens": 26},
+            })
+
+        def factory(**kwargs: Any) -> AsyncOpenAI:
+            return AsyncOpenAI(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+        message = await async_chat_completion_message(base_endpoint(), [],
+            request_options={"max_tokens": 16}, transport=OpenAISDKTransport(factory))
+        self.assertEqual(observed["max_tokens"], 16)
+        self.assertEqual(message["finish_reason"], "length")
+        self.assertEqual(message["usage"]["completion_tokens"], 16)
+        replay = chat_completion_body(base_endpoint(), [message])["messages"][0]
+        self.assertNotIn("finish_reason", replay)
+        self.assertNotIn("usage", replay)
+        with self.assertRaises(LLMPartialResponseError):
+            await async_call_model(base_endpoint(), {}, transport=OpenAISDKTransport(factory))
+
     async def test_anthropic_tool_history_and_schema_are_native(self) -> None:
         tools = [
             {

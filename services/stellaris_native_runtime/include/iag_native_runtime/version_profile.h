@@ -315,6 +315,62 @@ struct CommandAllocationBindings {
   std::size_t executable_plt_size = 0;
 };
 
+struct SessionBindings {
+  FunctionAnchor is_multiplayer{};
+  FunctionAnchor get_local_player{};
+  FunctionAnchor pause_constructor{};
+  std::uintptr_t pause_destructor = 0;
+  FunctionAnchor get_country_ship_designs{};
+  std::uintptr_t null_federation = 0;
+  std::uintptr_t federation_vtable = 0;
+  std::uintptr_t cheat_manager = 0;
+};
+
+struct SerializationAnchor {
+  std::uintptr_t rva = 0;
+  const char* prefix = nullptr;
+};
+
+struct SerializationIoBindings {
+  SerializationAnchor blob_constructor{}, blob_destructor{};
+  SerializationAnchor file_constructor{}, file_destructor{};
+  SerializationAnchor writer_constructor{}, writer_destructor{};
+  SerializationAnchor write_command{}, creator{};
+};
+
+// Typed navigation ABI. Each supported ELF supplies its own byte-checked
+// functions; absent bindings leave this optional capability unavailable.
+struct NavigationBindings {
+  FunctionAnchor fleet_mobile{}, jump_construct{}, jump_ready{}, jump_possible{};
+  FunctionAnchor jump_clone{}, jump_destroy{}, jump_cooldown{};
+  FunctionAnchor queue_construct{}, queue_destroy{}, queue_valid{};
+  FunctionAnchor catapult_find{}, catapult_construct{}, catapult_ready{};
+  FunctionAnchor catapult_possible{}, catapult_destroy{}, catapult_clone{};
+  FunctionAnchor coordinate_to_galactic{}, calculate_ftl_point{};
+  FunctionAnchor path_construct{}, path_destroy{}, path_days{}, path_extra{}, path_access{};
+  FunctionAnchor bypass_extra{}, bypass_usable{};
+  std::uintptr_t coordinate_vtable = 0;
+  std::uintptr_t path_vtable = 0;
+  std::uintptr_t queue_vtable = 0;
+  FunctionAnchor fleet_owner{}, fleet_origin{}, system_hyperlane_writer{};
+  FunctionAnchor hyperlane_writer{}, hyperlane_stride{};
+};
+
+struct AffordanceBindings {
+  FunctionAnchor economy_can_buy{}, tradition_possible{}, economy_getter{};
+};
+
+struct ColonyCarrierBindings {
+  FunctionAnchor getter{}, lookup{}, planet_visitor{}, ship_visitor{}, planet_owner{}, ship_owner{};
+  std::uintptr_t dispatch_table = 0;
+  std::uintptr_t planet_interface_vtable = 0;
+  std::uintptr_t ship_interface_vtable = 0;
+};
+
+struct ObjectOwnershipBindings {
+  FunctionAnchor leader{}, army{}, faction{}, ship{}, planet{}, starbase{};
+};
+
 struct BuildProfile {
   const char* platform_id;
   const char* game_version;
@@ -343,6 +399,12 @@ struct BuildProfile {
   std::size_t required_anchor_count;
   ProducerQueryBindings producer_queries{};
   CommandAllocationBindings command_allocation{};
+  SessionBindings session{};
+  SerializationIoBindings serialization_io{};
+  NavigationBindings navigation{};
+  AffordanceBindings affordance{};
+  ColonyCarrierBindings colony_carrier{};
+  ObjectOwnershipBindings object_ownership{};
 };
 
 // Version-specific profiles remain available to offline tests and evidence
@@ -351,6 +413,7 @@ struct BuildProfile {
 const BuildProfile& ActiveStellarisProfile();
 const BuildProfile& Stellaris446Profile();
 const BuildProfile& Stellaris452Profile();
+const BuildProfile& Stellaris454Profile();
 #if defined(_WIN32)
 const BuildProfile& Stellaris446WindowsProfile();
 const BuildProfile& Stellaris452WindowsProfile();

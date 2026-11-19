@@ -50,8 +50,31 @@ def register(name: str | None) -> str:
     return aliases.get(name, re.sub(r"^(r\d+)[dwb]$", r"\1", name))
 
 
+def recovered_symbols(path: Path, *, image_sha256: str, build_id: str, ranges: list) -> list:
+    """Load an explicit reverse-engineering artifact for one unmodified ELF."""
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if value["schema"] != "ogas.recovered_symbol_map.v1":
+        raise ValueError("Unsupported recovered symbol map schema")
+    if value["sha256"] != image_sha256 or value["build_id"] != build_id:
+        raise ValueError("Recovered symbol map does not match the exact ELF identity")
+    symbols = value["symbols"]
+    if not symbols:
+        raise ValueError("Recovered symbol map is empty")
+    for symbol in symbols:
+        address, size = symbol["rva"], symbol["size"]
+        if symbol["type"] not in {"STT_FUNC", "STT_OBJECT"} or not symbol["raw"] or not symbol["evidence"]:
+            raise ValueError("Recovered symbol lacks a supported type, name or evidence")
+        if not isinstance(address, int) or not isinstance(size, int) or size < 0:
+            raise ValueError("Invalid recovered symbol address or size")
+        if not any(start <= address and address + max(size, 1) <= start + length
+                   and (symbol["type"] != "STT_FUNC" or flags & 1)
+                   for start, length, flags in ranges):
+            raise ValueError(f"Recovered symbol outside its ELF segment: {symbol['raw']}")
+    return symbols
+
+
 class ElfImage:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, symbol_map: Path | None = None) -> None:
         self.path = path
         self.data = path.read_bytes()
         with path.open("rb") as stream:
@@ -76,17 +99,31 @@ class ElfImage:
             ]
             table = elf.get_section_by_name(".symtab")
             if table is None:
-                raise ValueError("Linux ELF has no .symtab")
-            self.symbols = [
-                {
-                    "raw": s.name,
-                    "rva": int(s["st_value"]),
-                    "size": int(s["st_size"]),
-                    "type": s["st_info"]["type"],
-                }
-                for s in table.iter_symbols()
-                if s["st_value"]
-            ]
+                if symbol_map is None:
+                    raise ValueError("Linux ELF has no .symtab; an exact-image recovered symbol map is required")
+                self.symbols = recovered_symbols(
+                    symbol_map, image_sha256=hashlib.sha256(self.data).hexdigest(),
+                    build_id=self.build_id,
+                    ranges=[(int(s["p_vaddr"]), int(s["p_memsz"]), int(s["p_flags"]))
+                            for s in elf.iter_segments() if s["p_type"] == "PT_LOAD"],
+                )
+                self.symbol_source = "recovered_symbol_map"
+                self.symbol_map_sha256 = hashlib.sha256(symbol_map.read_bytes()).hexdigest()
+            else:
+                if symbol_map is not None:
+                    raise ValueError("A recovered map cannot replace an existing ELF symbol table")
+                self.symbol_source = "elf_symbol"
+                self.symbol_map_sha256 = None
+                self.symbols = [
+                    {
+                        "raw": s.name,
+                        "rva": int(s["st_value"]),
+                        "size": int(s["st_size"]),
+                        "type": s["st_info"]["type"],
+                    }
+                    for s in table.iter_symbols()
+                    if s["st_value"]
+                ]
             self.plt_names = {}
             plt = elf.get_section_by_name(".plt")
             relocations = elf.get_section_by_name(".rela.plt")
@@ -462,7 +499,7 @@ def extract_serializer(
     }
 
 
-def recover_linux(binary: Path, work: Path, tokens: dict[int, str]) -> dict:
+def recover_linux(binary: Path, work: Path, tokens: dict[int, str], *, symbol_map: Path | None = None) -> dict:
     outputs = ("linux_index.json", "linux_classes.json", "linux_tokens.json", "linux_symbol_refs.json",
                "linux_sdk.json", "linux_constructor_callsites.json")
     if any((work / name).exists() for name in outputs):
@@ -470,7 +507,7 @@ def recover_linux(binary: Path, work: Path, tokens: dict[int, str]) -> dict:
     from callsite_arguments import apply_callsite_evidence, recover_callsites
     from recovery_plans import enrich_linux
 
-    image = ElfImage(binary)
+    image = ElfImage(binary, symbol_map)
     serializers = {}
     command_classes = set()
     globals_by_address: dict[int, str] = {}
@@ -600,18 +637,20 @@ def recover_linux(binary: Path, work: Path, tokens: dict[int, str]) -> dict:
                 "CCountry22AccessTechnologyModule",
             )
         ):
-            functions[image.name(s)] = {"rva": s["rva"], "evidence": "elf_symbol"}
+            functions[image.name(s)] = {"rva": s["rva"], "evidence": image.symbol_source}
     result = {
         "schema_version": "iag.recovered_sdk.v1",
         "platform": "linux-x86_64",
         "build_id": image.build_id,
         "sha256": hashlib.sha256(image.data).hexdigest(),
         "dwarf_sections": image.debug_sections,
+        "symbol_source": image.symbol_source,
+        "symbol_map_sha256": image.symbol_map_sha256,
         "token_name_source": "current_matching_windows_token_registry",
         "commands": sorted(commands, key=lambda c: c["class"]),
         "functions": functions,
         "globals": {
-            name: {"rva": address, "evidence": "elf_symbol"}
+            name: {"rva": address, "evidence": image.symbol_source}
             for address, name in sorted(globals_by_address.items())
         },
     }

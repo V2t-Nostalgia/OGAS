@@ -116,6 +116,30 @@ def test_ready_candidate_keeps_its_submission_opportunity(tmp_path, monkeypatch)
     validator.client.submit_recovered_command.assert_not_called()
 
 
+def test_positive_watch_uses_admission_context_separate_from_learning_graph(tmp_path, monkeypatch):
+    validator, plan, responses = watch_fixture(tmp_path, monkeypatch)
+    original = validator.registration_context
+    validator.registration_context = Mock(wraps=original)
+    outcome = validator.complete_watch(plan, (responses[0], illegal(responses[1])))
+    validator.registration_context.assert_called_once()
+    call = validator.registration_context.call_args
+    assert call.args[0] is validator.watch_operator
+    assert call.args[1]['command'] == plan.command
+    assert call.kwargs == {'actor':0, 'cache':validator.watch_cache['actor_registration']}
+    assert outcome['assessment']['status'] == 'native_valid'
+    validator.client.submit_recovered_command.assert_not_called()
+
+
+def test_positive_watch_cannot_bypass_failed_admission_context(tmp_path, monkeypatch):
+    validator, plan, responses = watch_fixture(tmp_path, monkeypatch)
+    validator.registration_context = Mock(side_effect=ValueError('actor_graph_frame_changed'))
+    outcome = validator.complete_watch(plan, (responses[0], illegal(responses[1])))
+    assert outcome['assessment']['status'] == 'resolver_gap'
+    assert outcome['assessment']['reason'] == 'actor_graph_frame_changed'
+    assert 'candidate' not in outcome and not validator.store.contracts()
+    validator.client.submit_recovered_command.assert_not_called()
+
+
 def test_uncertain_native_result_still_isolates_even_after_positive(tmp_path, monkeypatch):
     validator, plan, responses = watch_fixture(tmp_path, monkeypatch, admission_gap=True)
     with pytest.raises(RuntimeError, match='completion uncertain'):

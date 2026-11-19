@@ -8,11 +8,15 @@ that the synchronized save actually exposes.
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
+from iag.stellaris.game_knowledge import parse_clausewitz, strip_clausewitz_comments
 from iag.stellaris.state.planet_profiles import (
+    STRUCTURAL_TOKEN_RE,
     find_braced_section,
     parse_numeric_map,
 )
@@ -22,6 +26,37 @@ if TYPE_CHECKING:
 
 RESEARCH_AREAS = ("physics", "society", "engineering")
 TECHNOLOGY_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+RESEARCH_STATE_CONTRACT = {
+    "decision_owner": "Economy Department owns physics, society and engineering research, for every technology purpose. Beneficiary departments supply strategic goals; Economy selects the technology.",
+    "slot_status": "selected = a technology key is recorded in the research queue; empty = an explicitly observed empty queue; unknown = insufficient queue evidence. Selection is independent of progress.",
+    "progress": "The numeric scalar saved on the same queue item as the selected technology, in raw saved research-progress units. Numeric 0 establishes zero amount, independently of elapsed research duration; null is an unknown amount. Completion fraction, rate, retained investment after switching and ETA require additional evidence.",
+    "queue_date_raw": "The date field on the same queue item as the selected technology, with unverified temporal meaning; it supplies neither progress nor completion time.",
+    "selection_started_at": "Verified game date when the currently selected research began. Unknown: the available save queue date has no established start-time semantics.",
+    "stored_research_points": "The separately saved area research-point reserve; distinct from progress of the selected technology.",
+    "selection_change": "A Native-valid start_research offer supports selecting that target at the captured state, including a different target in an occupied slot. Execution requires fresh validation.",
+}
+
+
+def research_slot_semantics(field: dict[str, Any]) -> dict[str, str | None]:
+    current = field.get("current")
+    current = current if isinstance(current, dict) else {}
+    progress = current.get("progress")
+    return {
+        "selection_started_at": None,
+        "slot_status": "selected" if current.get("technology_id") else
+            "empty" if field.get("queue_observation") == "empty" else "unknown",
+        "progress_quality": "observed" if type(progress) in (int, float) and math.isfinite(progress) else "unknown",
+    }
+
+
+def research_profile_semantics(profile: dict[str, Any]) -> dict[str, Any]:
+    """Present selection and amount as independent facts; keep original evidence."""
+    result = deepcopy(profile)
+    result["semantics"] = deepcopy(RESEARCH_STATE_CONTRACT)
+    for field in result.get("fields", {}).values():
+        field.update(research_slot_semantics(field))
+    return result
 
 
 def optional_section(text: str, name: str) -> str:
@@ -82,30 +117,42 @@ def _quoted_values(block: str) -> list[str]:
     return re.findall(r'"([A-Za-z0-9_.-]+)"', block)
 
 
+def _queue_records(queue: str) -> Iterator[dict[str, str]]:
+    # The general Clausewitz parser skips anonymous blocks; isolate each item first.
+    queue = strip_clausewitz_comments(queue)
+    depth = 0
+    start = 0
+    for token in STRUCTURAL_TOKEN_RE.finditer(queue):
+        if token.group() == "{":
+            if depth == 0:
+                start = token.end()
+            depth += 1
+        elif token.group() == "}":
+            depth -= 1
+            if depth == 0:
+                yield {
+                    key: value
+                    for key, value in parse_clausewitz(queue[start:token.start()])
+                    if isinstance(value, str)
+                }
+
+
 def _queue_profile(status: str, area: str) -> dict[str, Any] | None:
-    queue = optional_section(status, f"{area}_queue")
-    if not queue:
+    record = next((
+        item for item in _queue_records(optional_section(status, f"{area}_queue"))
+        if TECHNOLOGY_ID_RE.fullmatch(item.get("technology", ""))
+    ), None)
+    if record is None:
         return None
-    technology = re.search(
-        r'(?m)^\s*technology="([A-Za-z0-9_.-]+)"\s*$',
-        queue,
-    )
-    if technology is None:
-        return None
-    progress = re.search(
-        r"(?m)^\s*progress=(-?\d+(?:\.\d+)?)\s*$",
-        queue,
-    )
-    completion_date = re.search(
-        r'(?m)^\s*date=\s*"([^"]+)"\s*$',
-        queue,
-    )
+    progress = re.fullmatch(r"-?\d+(?:\.\d+)?", record.get("progress", ""))
     return {
-        "technology_id": technology.group(1),
-        "progress": float(progress.group(1)) if progress else None,
-        "estimated_completion_date": (
-            completion_date.group(1) if completion_date else None
-        ),
+        "technology_id": record["technology"],
+        "progress": float(progress.group()) if progress else None,
+        "progress_unit": "raw_saved_progress_not_percentage",
+        "completion_percentage": None,
+        "estimated_completion_date": None,
+        "queue_date_raw": record.get("date"),
+        "queue_date_semantics": "unverified; not an estimated completion date",
     }
 
 def _stored_points(status: str) -> dict[str, float | None]:
@@ -216,8 +263,15 @@ def extract_research_profile(
     for area in RESEARCH_AREAS:
         alternatives_for_area = alternative_by_area[area]
         always_for_area = always_by_area[area]
+        current = _queue_profile(status, area)
+        try:
+            queue = find_braced_section(status, f"{area}_queue", allow_indent=True)
+            queue_observation = "technology_record" if current else "empty" if not queue.strip() else "unparsed"
+        except ValueError:
+            queue_observation = "missing"
         fields[area] = {
-            "current": _queue_profile(status, area),
+            "current": current,
+            "queue_observation": queue_observation,
             "alternatives": alternatives_for_area,
             "always_available": always_for_area,
             "legal_candidate_ids": list(
@@ -228,7 +282,7 @@ def extract_research_profile(
         }
 
     date_match = re.search(r'(?m)^date="([^"]+)"\s*$', text)
-    return {
+    return research_profile_semantics({
         "schema": "iag.stellaris_research_state.v1",
         "schema_version": 1,
         "game_date": date_match.group(1) if date_match else None,
@@ -240,4 +294,4 @@ def extract_research_profile(
         "always_available_unclassified": unclassified,
         "stored_points_by_technology": _stored_points_by_technology(status),
         "candidate_authority": "synchronized_save_tech_status",
-    }
+    })

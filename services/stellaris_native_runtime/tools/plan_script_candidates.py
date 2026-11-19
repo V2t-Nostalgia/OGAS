@@ -122,6 +122,8 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--sdk", type=Path, required=True)
     args.add_argument("--elf", type=Path, required=True)
+    args.add_argument("--symbol-map", type=Path,
+                      help="Exact ELF SHA/Build-ID bound recovered symbols for stripped game images")
     args.add_argument("--tokens", type=Path, help="Exact-version recovered token registry, for serializer-backed native enum predicates")
     args.add_argument("--parser-bridge", type=Path, required=True)
     args.add_argument("--game-root", type=Path, required=True)
@@ -149,7 +151,7 @@ def main():
     parser_sha256 = hashlib.sha256(values.parser_bridge.read_bytes()).hexdigest()
     values.output.mkdir(parents=True, exist_ok=False)
     source_manifest = archive_sources(values.output, values.parser_bridge)
-    image = ElfImage(values.elf)
+    image = ElfImage(values.elf, values.symbol_map)
     if values.recover_values:
         from sdk_recovery.value_recovery import refine_catalog
         from sdk_recovery.callsite_arguments import apply_callsite_evidence

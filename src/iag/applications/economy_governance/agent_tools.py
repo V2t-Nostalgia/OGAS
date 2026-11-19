@@ -590,7 +590,7 @@ class AgentToolbox:
     # _load_lock performs the one-time reconciliation before either result is
     # exposed, so concurrent callers share one initialized turn snapshot.
     parallel_read_tools: ClassVar[frozenset[str]] = frozenset(
-        {"inspect_empire_state", "list_legal_construction_candidates"}
+        {"inspect_empire_state", "list_legal_construction_candidates", "inspect_research_state"}
     )
 
     def __init__(
@@ -614,6 +614,12 @@ class AgentToolbox:
         self.execute_fn = execute_fn
         self.world_snapshot = world_snapshot
         self.world_state_service = world_state_service
+        from .research_tools import TechnologyToolbox
+
+        self.technology = TechnologyToolbox(
+            config, store, allow_execute=allow_execute,
+            world_snapshot=world_snapshot, world_state_service=world_state_service,
+        )
         self._load_lock = threading.RLock()
         self.runtime_root = Path(self.config["runtime_root"]).expanduser()
         configured_runs = Path(
@@ -680,6 +686,7 @@ class AgentToolbox:
             self.inconclusive_rewrite_policy == "block_until_save"
         )
         self.successful_executions: list[dict[str, Any]] = []
+        self.research_executions: list[dict[str, Any]] = []
         self.provisional_executions: list[dict[str, Any]] = []
         self.maximum_constructions = max(
             1,
@@ -694,11 +701,12 @@ class AgentToolbox:
         return bool(
             self.review_recorded
             or self.successful_executions
+            or self.research_executions
             or self.provisional_executions
         )
 
     def confirmed_turn_actions(self) -> list[dict[str, Any]]:
-        return list(self.successful_executions)
+        return [*self.successful_executions, *self.research_executions]
 
     def provisional_turn_actions(self) -> list[dict[str, Any]]:
         return list(self.provisional_executions)
@@ -762,7 +770,7 @@ class AgentToolbox:
         return result
 
     def schemas(self) -> list[dict[str, Any]]:
-        schemas = [*READ_TOOLS, *PLAN_TOOLS]
+        schemas = [*READ_TOOLS, *PLAN_TOOLS, *self.technology.schemas()]
         if self.research.enabled:
             schemas.extend(RESEARCH_TOOLS)
         if self.allow_execute:
@@ -1344,6 +1352,16 @@ class AgentToolbox:
             "execution_channel": self._execution_channel_status(),
         }
 
+    def inspect_plan_state(self) -> dict[str, Any]:
+        """One Economy plan owns construction and research facts together."""
+        state = self.inspect_empire_state()
+        self.technology.world_snapshot = self.world_snapshot
+        return {
+            **state,
+            "research": self.technology.inspect(),
+            "last_research_execution": self.store.get_state("last_research_execution", None),
+        }
+
     def list_legal_construction_candidates(self) -> dict[str, Any]:
         self._load()
         assert self.snapshot is not None
@@ -1762,6 +1780,11 @@ class AgentToolbox:
     ) -> tuple[dict[str, Any], str]:
         if not isinstance(arguments, dict):
             raise AgentToolError("Tool arguments must be a JSON object.")
+        if name in self.technology.tool_names:
+            result,summary = self.technology.dispatch(name, arguments)
+            if name == "execute_prepared_research" and result.get("success") is True:
+                self.research_executions.append({"tool":name, **result})
+            return result,summary
         if name == "inspect_empire_state":
             result = self.inspect_empire_state()
             state = result["state"]

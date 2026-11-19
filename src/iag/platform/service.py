@@ -24,6 +24,7 @@ from iag.platform.session_policy import (
 )
 
 from .async_runtime import AsyncRuntime
+from .bridge import PLATFORM_VERSION, BridgeService
 from .diplomacy_war import DiplomacyWarCoordinator
 from .execution import PlatformExecutor
 from .modules import ModuleManager
@@ -31,7 +32,7 @@ from .observation import ObservationSource
 from .secrets import SecretStore
 from .store import PlatformStore
 
-ROLES = ("supreme_leader", "economy", "diplomacy", "military", "coordinator")
+ROLES = ("supreme_leader", "economy", "diplomacy", "military")
 RULE_CONFIG_KEYS = frozenset(
     {
         "rules",
@@ -152,7 +153,10 @@ class PlatformTools:
             },
             {
                 "name": "political_context",
-                "description": "Read effective formal commitments and fulfillment.",
+                "description": (
+                    "Read the optional Galaxy Meeting backend's formal commitments and fulfillment. "
+                    "This is not the Native Session action catalog or a check of game diplomacy legality."
+                ),
                 "domain": "diplomacy",
                 "read_only": True,
             },
@@ -199,21 +203,38 @@ class PlatformTools:
                 },
             },
         ]
+        # Discovery must not advertise an uninitialized/failed optional writer.
+        # Native diplomatic contracts are supplied separately by NativePorts.
+        if self.service._diplomacy is None or self.service.errors.get("diplomacy"):
+            result = [tool for tool in result if tool["name"] != "diplomacy_action"]
+        elif self.service.autonomous_domain_allowed(country_id, "diplomacy_action")[0]:
+            actions = self.service._diplomacy.action_contracts()["actions"]
+            writer = next(tool for tool in result if tool["name"] == "diplomacy_action")
+            writer["application_id"] = "etc"
+            writer["parameters"]["properties"]["action"]["enum"] = list(actions)
+            writer["description"] += " Custom politics is independent of Native commands. Discover exact payloads with inspect_diplomacy_actions."
+            result.append({"name": "inspect_diplomacy_actions", "domain": "diplomacy", "application_id": "etc",
+                           "read_only": True, "tags": ["observation_detail"],
+                           "description": "Read Galaxy Meeting business action contracts. No action parameter lists all operations; selecting an action returns its payload schema and actual semantics. Not a Native catalog or execution.",
+                           "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": list(actions)}}, "additionalProperties": False}})
         from iag.rules.tools import RULE_TOOL_DEFINITIONS
 
         for item in RULE_TOOL_DEFINITIONS:
             result.append({**item["function"], "domain": "general", "read_only": True})
+        result = [tool for tool in result if tool.get("read_only", True)
+                  or self.service.autonomous_domain_allowed(country_id, tool["name"])[0]]
         if self.service.native_ports.adapters:
             return result + self.service.native_ports.catalog(session_id, country_id)
         capabilities = self.service.executor.capabilities()
         for tool in capabilities["tools"]:
+            if not self.service.autonomous_domain_allowed(country_id, tool["action_type"])[0]:
+                continue
             spec = self.service.executor.broker.registry.get(
                 tool["action_type"], tool["action_version"]
             )
             domain = {
                 "economy_governance": "economy",
                 "fleet_operations": "military",
-                "research_strategy": "research",
             }.get(tool["application_id"], "general")
             result.append(
                 {
@@ -241,6 +262,11 @@ class PlatformTools:
             )
         if name == "political_context":
             return self.service.political_context(country_id)
+        if name == "inspect_diplomacy_actions":
+            allowed, reason = self.service.autonomous_domain_allowed(country_id, "diplomacy_action")
+            if not allowed:
+                raise PermissionError(reason)
+            return self.service._diplomacy.action_contracts(arguments.get("action"))
         if name == "military_status":
             return self.service.military_status(country_id)
         if name.startswith("rules_"):
@@ -251,8 +277,19 @@ class PlatformTools:
 
 
 class PlatformService:
-    def __init__(self, data_dir: Path, *, completion_fn=None, native_adapters=(), native_capability_provider=None):
+    def __init__(self, data_dir: Path, *, completion_fn=None, native_adapters=(), native_capability_provider=None,
+                 native_play_config=None, developer_mode=False):
+        from .native_composition import ConfiguredNativeServices
         from .native_ports import NativePorts
+        self.native_composition = None
+        self.developer_mode = bool(developer_mode)
+        native_adapters = tuple(native_adapters)
+        config_path = Path(native_play_config) if native_play_config is not None else Path(data_dir) / "native-play.json"
+        if config_path.is_file() or native_play_config is not None:
+            if native_adapters:
+                raise ValueError("Choose caller-owned native adapters or a trusted native-play config")
+            self.native_composition = ConfiguredNativeServices.from_path(config_path, rules_service_factory=self.rules)
+            native_adapters = self.native_composition.adapters
         self.native_ports = NativePorts(native_adapters)
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -292,6 +329,7 @@ class PlatformService:
         self._thread = None
         self._session_producer = None
         self._session_producer_key = None
+        self.bridge = BridgeService(self)
 
     @property
     def session_id(self):
@@ -300,7 +338,13 @@ class PlatformService:
         )
 
     def settings(self):
-        return self.store.get("settings", "global", {})
+        settings = {"autonomy_enabled": True, **self.store.get("settings", "global", {})}
+        if self.native_composition:
+            endpoint = self.native_composition.session_endpoints.get(str(settings.get("session_id", "default")))
+            if endpoint is not None:
+                # The operator's Native composition pins the process for every empire.
+                settings["native_endpoint"] = endpoint
+        return settings
 
     def save_settings(self, patch):
         allowed = {
@@ -359,8 +403,15 @@ class PlatformService:
                         "observation_epoch must be a non-negative integer."
                     )
             settings = {**self.settings(), **copy.deepcopy(patch)}
+            if self.native_composition:
+                endpoint = self.native_composition.session_endpoints.get(str(settings.get("session_id", "default")))
+                if endpoint is not None:
+                    if "native_endpoint" in patch and patch["native_endpoint"] != endpoint:
+                        raise ValueError("Platform and configured Native empires must use the same Runtime endpoint")
+                    settings["native_endpoint"] = endpoint
             if settings.get("session_id", old_session) != old_session and any(
-                j["state"] in {"queued", "running"} for j in self.jobs.values()
+                j["state"] in {"queued", "running"} and j["kind"] != "identity_inspect"
+                for j in self.jobs.values()
             ):
                 raise RuntimeError(
                     "Wait for active empire work to finish before changing game sessions."
@@ -374,9 +425,15 @@ class PlatformService:
                 for key in ("matrix_access_token",):
                     if key in diplomacy:
                         self.secrets.set("diplomacy/" + key, str(diplomacy.pop(key)))
-            if settings.get("native_endpoint") != old_endpoint:
-                self.gate.invalidate("native_endpoint_changed")
-            self.store.put("settings", "global", settings)
+            with self.native_ports.lock:
+                if settings.get("session_id", old_session) != old_session:
+                    self.native_ports.release_session(old_session,
+                        replacement_session=settings["session_id"])
+                elif settings.get("native_endpoint") != old_endpoint:
+                    self.native_ports.release_session(old_session)
+                if settings.get("native_endpoint") != old_endpoint:
+                    self.gate.invalidate("native_endpoint_changed")
+                self.store.put("settings", "global", settings)
             if old_session != self.session_id:
                 self.gate.invalidate(
                     "game_session_changed",
@@ -384,9 +441,12 @@ class PlatformService:
                 )
                 self.observations = ObservationSource(self.data_dir / "snapshots")
                 self.executor.observations = self.observations
+                self.bridge = BridgeService(self)
                 self.harnesses.clear()
                 self._rule_scopes.clear()
-                self.jobs.clear()
+                # An identity inspection chooses the session; keep its record.
+                for key in [k for k, j in self.jobs.items() if j["kind"] != "identity_inspect"]:
+                    self.jobs.pop(key, None)
                 if self._diplomacy:
                     self.async_runtime.run(self._diplomacy.close())
                     self._diplomacy = None
@@ -471,7 +531,7 @@ class PlatformService:
                 "Choose only normal AI empires; fallen, awakened and other special countries are excluded."
             )
         selected = set(ai_ids) | ({player} if manage_player else set())
-        with self._lock:
+        with self._lock, self.native_ports.lock:
             self.store.put(
                 "selection",
                 self.session_id,
@@ -491,6 +551,9 @@ class PlatformService:
                 self.register_empire(
                     {"country_id": key, "name": choices[key]["name"], "enabled": True}
                 )
+            for empire in self.empires():
+                if empire["country_id"] not in selected:
+                    self._release_native_control(empire["country_id"])
         return {"selection": self.empire_selection(), "empires": self.empires()}
 
     def execution_config(self, country_id):
@@ -563,7 +626,10 @@ class PlatformService:
             "name": str(value.get("name") or current.get("name") or country_id),
             "enabled": bool(value.get("enabled", current.get("enabled", True))),
         }
-        self.store.put("empires/" + self.session_id, str(country_id), empire)
+        with self._lock, self.native_ports.lock:
+            self.store.put("empires/" + self.session_id, str(country_id), empire)
+            if not empire["enabled"]:
+                self._release_native_control(country_id)
         return empire
 
     def require_scope(self, session_id, country_id):
@@ -595,6 +661,9 @@ class PlatformService:
                     **self.empire_config(country_id).get("roles", {}),
                     **copy.deepcopy(patch["roles"]),
                 }
+            from iag.core.research_ownership import require_current_config
+
+            require_current_config(value)
             for name, role in list(value.get("roles", {}).items()) + [
                 ("expert/" + str(i), r) for i, r in enumerate(value.get("experts", []))
             ]:
@@ -609,7 +678,10 @@ class PlatformService:
             self._harness_config(country_id, value)  # validate before publishing
             for secret_key, secret in secret_updates.items():
                 self.secrets.set(secret_key, secret)
-            self.store.put("config/" + self.session_id, str(country_id), value)
+            with self.native_ports.lock:
+                self.store.put("config/" + self.session_id, str(country_id), value)
+            if not value.get("execution_authorized") or not value.get("allowed_actions"):
+                self._release_native_control(country_id)
             harness = self.harnesses.get((self.session_id, country_id))
             if harness:
                 harness.configure_empire(
@@ -618,6 +690,15 @@ class PlatformService:
                     config=self._harness_config(country_id, value),
                 )
             return value
+
+    def _release_native_control(self, country_id):
+        key = f"native_ai_release/{country_id}"
+        try:
+            self.native_ports.release_control(self.session_id, country_id)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.errors[key] = f"Configuration saved; Native AI release pending: {error}"
+            raise RuntimeError(self.errors[key]) from error
+        self.errors.pop(key, None)
 
     def _endpoint(self, country_id, name, value):
         model = dict(value)
@@ -660,6 +741,9 @@ class PlatformService:
         return ModelEndpoint.model_validate(defaults)
 
     def _harness_config(self, country_id, value=None):
+        from iag.core.research_ownership import require_current_config
+
+        require_current_config(value if value is not None else self.empire_config(country_id))
         from iag.harness import HarnessConfig
 
         value = value or self.empire_config(country_id)
@@ -686,6 +770,7 @@ class PlatformService:
                 config["experts"].append(
                     {
                         "expert_id": expert.get("expert_id", f"expert-{i}"),
+                        "checkpoint_id": expert.get("checkpoint_id"),
                         "endpoint": endpoint,
                         "reasoning_effort": expert.get("reasoning_effort", "low"),
                         "system_prompt": expert.get("system_prompt", ""),
@@ -695,7 +780,79 @@ class PlatformService:
         config["leader_review_interval_years"] = value.get(
             "leader_review_interval_years", 4
         )
+        for name in ("expert_mode", "diplomacy_interval_years", "department_review_interval_years",
+                     "leader_review_interval_months", "diplomacy_interval_months",
+                     "department_review_interval_months", "max_department_reviews_per_tick",
+                     "max_construction_tasks_per_plan",
+                     "max_tool_schemas",
+                     "query_max_output_chars", "compact_semantic_evidence", "economic_observation_mode"):
+            if name in value:
+                config[name] = value[name]
         return HarnessConfig.model_validate(config)
+
+    def preflight(self):
+        """Local configuration diagnostics only. Never tick, query, bind or Post."""
+        return {
+            "schema": "ogas.platform.preflight.v1",
+            "gameplay_started": False,
+            "native": (self.native_composition.preflight() if self.native_composition else
+                       {"configured": bool(self.native_ports.adapters), "native_probe_performed": False}),
+            "empires": [{"country_id": e["country_id"],
+                         "setup_errors": self._harness_config(e["country_id"]).setup_errors(),
+                         "expert_provenance": self._harness_config(e["country_id"]).expert_provenance(),
+                         "execution_authorized": self.empire_config(e["country_id"]).get("execution_authorized", False)}
+                        for e in self.empires()],
+        }
+
+    def inspect_developer_empires(self, country_id=None):
+        """Read persisted state only; never initialize, tick, bind or query a model."""
+        if not self.developer_mode:
+            raise PermissionError("Developer observation is disabled at backend startup.")
+        session = self.session_id
+        if country_id is not None:
+            self.require_scope(session, country_id)
+        empires = [e for e in self.empires()
+                   if country_id is None or e["country_id"] == country_id]
+        rows = []
+        for empire in empires:
+            country = empire["country_id"]
+            config = self.empire_config(country)
+            roles = {}
+            for name, role in config.get("roles", {}).items():
+                endpoint = role.get("model", role.get("endpoint", {}))
+                roles[name] = {"model": endpoint.get("model"),
+                               "provider": endpoint.get("provider"),
+                               "has_api_key": bool(endpoint.get("has_api_key")),
+                               "reasoning_effort": role.get("reasoning_effort", "low")}
+            harness = self._harness
+            runtime = (harness.inspect_empire(session, str(country), wait=False)
+                       if (session, country) in self.harnesses else None)
+            rows.append({
+                **empire, "enabled": self.empire_enabled(country),
+                "configuration": {"roles": roles,
+                    "expert_count": len(config.get("experts", [])),
+                    "execution_authorized": config.get("execution_authorized", False),
+                    "allowed_actions": config.get("allowed_actions", []),
+                    "permission_revision": config.get("permission_revision", 0)},
+                "runtime": runtime,
+                "runtime_initialized": (session, country) in self.harnesses,
+                "native_ai_control_last_observation": copy.deepcopy(
+                    self.native_ports.control_states.get((session, str(country)))),
+                "last_model_observation": self.store.get("model_observation/" + session, str(country)),
+                "jobs": [copy.deepcopy(job) for job in list(self.jobs.values())
+                         if job.get("session_id") == session and job.get("country_id") == country],
+                "receipts": self.store.executions(session, country),
+                "issues": {key: value for key, value in self.errors.items()
+                           if "/" not in key or key.rsplit("/", 1)[-1] == str(country)},
+            })
+        return {"schema": "ogas.platform.developer_empires.v1", "read_only": True,
+                "session_id": session, "session": public_value(self.gate.status()),
+                "observation": {"snapshot_id": self.observations.snapshot.identity.sha256
+                                if self.observations.snapshot else None,
+                                "revision": self.observations.revision,
+                                "timeline": self.observations.timeline,
+                                "game_date": self.observations.game_date},
+                "empires": rows}
 
     def harness(self, country_id):
         from iag.harness import AgentHarness
@@ -707,8 +864,11 @@ class PlatformService:
                     "tool_provider": self.tools,
                     "submit_callback": self.submit,
                     "verify_callback": self.verify,
+                    "reconcile_callback": self.reconcile,
                     "dispatch_allowed": self.dispatch_allowed,
                     "application_resolver": self.resolve_application,
+                    "action_preparer": self.prepare_harness_action,
+                    "autonomy_allowed": self._current_autonomy_allowed,
                 }
                 if self.completion_fn:
                     options["completion_fn"] = self.completion_fn
@@ -736,13 +896,31 @@ class PlatformService:
                 self.harnesses[key] = self._harness
             return self._harness
 
+    def prepare_harness_action(self, session_id, country_id, action):
+        self.require_scope(session_id, country_id)
+        if action.action_type == "diplomacy_action":
+            payload = self._diplomacy.prepare_action(country_id, action.arguments["action"], action.arguments.get("payload", {}))
+            return action.model_copy(update={"arguments": {"action": action.arguments["action"], "payload": payload}})
+        if (action.action_type not in {"military_create_operation", "diplomacy_action"}
+                and self.native_ports.adapters):
+            return self.native_ports.prepare_action(session_id, country_id, action)
+        return action
+
     def resolve_application(self, session_id, country_id, action_type, role, arguments):
         self.require_scope(session_id, country_id)
         if action_type == "military_create_operation":
             return "fleet_operations"
         if action_type == "diplomacy_action":
+            if str(getattr(role, "value", role)) != "diplomacy":
+                raise ValueError("Political actions belong to the diplomacy department")
             return "etc"
         if self.native_ports.adapters:
+            from iag.harness.contracts import AgentRole
+            from iag.harness.tools import ROLE_DOMAINS
+            tools = [tool for tool in self.native_ports.catalog(session_id, country_id)
+                     if not tool["read_only"] and tool["name"] == action_type]
+            if any(tool["domain"] not in ROLE_DOMAINS[AgentRole(role)] for tool in tools):
+                raise ValueError("Native action is outside the planning department's role")
             return self.native_ports.owner(session_id, country_id, action_type)
         catalog = self.executor.capabilities()
         owners = {
@@ -755,6 +933,8 @@ class PlatformService:
         return None
 
     def autonomous_domain_allowed(self, country_id, action_type):
+        if not self._current_autonomy_allowed():
+            return False, "multiplayer_autonomy_unavailable: " + self.gate.status().reason
         if not self.empire_enabled(int(country_id)):
             return False, "Empire is not enabled for governance."
         config = self.empire_config(int(country_id))
@@ -781,6 +961,8 @@ class PlatformService:
         if self.native_ports.adapters:
             application = self.native_ports.owner(session_id, country_id, action_type)
             allowed, reason = self.autonomous_domain_allowed(country, action_type)
+            if application and allowed:
+                self._prepare_native_control()
             return {"allowed": bool(application) and allowed, "reason": reason if application else "No current native Application capability"}
         try:
             self.gate.check("game_write", actor_country_id=country)
@@ -821,10 +1003,12 @@ class PlatformService:
         country = int(raw["country_id"])
         action = raw["action_type"]
         if action not in {"military_create_operation", "diplomacy_action"} and self.native_ports.adapters:
-            allowed, reason = self.autonomous_domain_allowed(country, action)
-            if not allowed:
-                raise SessionWriteDenied(reason)
-            return self.native_ports.submit(request)
+            with self.native_ports.lock:
+                self.require_scope(raw["session_id"], raw["country_id"])
+                allowed, reason = self.autonomous_domain_allowed(country, action)
+                if not allowed:
+                    raise SessionWriteDenied(reason)
+                return self.native_ports.submit(request)
         if action in {"military_create_operation", "diplomacy_action"}:
             allowed, reason = self.autonomous_domain_allowed(country, action)
             if not allowed:
@@ -863,8 +1047,9 @@ class PlatformService:
                     )
                 else:
                     arguments = raw["arguments"]
+                    validated_payload = self._diplomacy.prepare_action(country, arguments["action"], arguments.get("payload", {}))
                     payload = {
-                        **arguments.get("payload", {}),
+                        **validated_payload,
                         "action": arguments["action"],
                         "request_id": str(uuid.uuid5(uuid.NAMESPACE_URL, request_id)),
                     }
@@ -879,6 +1064,12 @@ class PlatformService:
                 }
                 self.store.finish_execution(request_id, receipt, "uncertain")
                 raise
+            if action == "diplomacy_action" and result.get("status") in {"uncertain", "sending", "pending"}:
+                receipt = {"accepted": True, "verified": False, "run_id": request_id,
+                           "error": "Political delivery outcome is unknown; reconcile the existing mail, do not resend.",
+                           "evidence": {"domain_result": result, "effect_scope": "galaxy_meeting", "native_effect_verified": False}}
+                self.store.finish_execution(request_id, receipt, "uncertain")
+                return receipt
             domain_failed = (
                 not isinstance(result, dict)
                 or result.get("ok") is False
@@ -909,7 +1100,9 @@ class PlatformService:
                 "accepted": True,
                 "verified": True,
                 "run_id": request_id,
-                "evidence": {"domain_result": result},
+                "evidence": {"domain_result": result,
+                             "effect_scope": "galaxy_meeting" if action == "diplomacy_action" else "military_operation_record",
+                             "native_effect_verified": False},
             }
             self.store.finish_execution(request_id, receipt, "confirmed_domain_state")
             return receipt
@@ -932,12 +1125,16 @@ class PlatformService:
         session_id=None,
         run_models=True,
         process_diplomacy=True,
+        run_political_models=None,
     ):
         lock = self._empire_locks.setdefault(country_id, threading.Lock())
         with lock:
+            if not self._current_autonomy_allowed():
+                return {"state": "autonomy_blocked", "reason": self.gate.status().reason}
             self.require_scope(session_id or self.session_id, country_id)
             if not self.empire_enabled(country_id):
                 return {"state": "empire_disabled", "country_id": country_id}
+            self._prepare_native_control()
             observation = self.visible(country_id)
             harness = self.harness(country_id)
             try:
@@ -961,8 +1158,14 @@ class PlatformService:
                 run_models=run_models,
             )
             result = public_value(result)
+            if run_models and event is None:
+                self.store.put("model_observation/" + self.session_id, str(country_id), {
+                    "snapshot_id": observation.get("snapshot_id"),
+                    "timeline": observation.get("timeline"),
+                })
             date_synced = self._sync_diplomacy_date() if process_diplomacy else False
-            if run_models and self._diplomacy and process_diplomacy and date_synced:
+            political_models = run_models if run_political_models is None else run_political_models
+            if political_models and self._diplomacy and process_diplomacy and date_synced:
                 try:
                     result["diplomacy_triggers"] = self._run_diplomacy_triggers(
                         country_id, harness, observation
@@ -980,6 +1183,7 @@ class PlatformService:
 
     def _run_diplomacy_triggers(self, country_id, harness, observation):
         results = []
+        self._require_current_autonomy()
         triggers = self.async_runtime.run(self._diplomacy.model_invocations(country_id))
         allowed, reason = self.autonomous_domain_allowed(country_id, "diplomacy_action")
         if not allowed:
@@ -995,6 +1199,8 @@ class PlatformService:
         for trigger in triggers[:8]:
             trigger_id = trigger["trigger_id"]
             try:
+                harness.configure_empire(self.session_id, str(country_id),
+                                        metadata_patch={"political_context": self.political_context(country_id)})
                 context = trigger.get("context") or {}
                 result = harness.run_diplomacy_trigger(
                     self.session_id,
@@ -1008,50 +1214,24 @@ class PlatformService:
                     },
                 )
                 if not result.get("ok"):
+                    if not result.get("retryable", True) and not result.get("already_processed"):
+                        self.store.event(self.session_id, country_id, "diplomacy_trigger_planning_hold", result)
                     results.append(
                         {
                             "trigger_id": trigger_id,
+                            "status": "held" if not result.get("retryable", True) else "pending",
                             "error": result.get("error"),
                             "retryable": bool(result.get("retryable", True)),
                         }
                     )
                     continue
-                response = result.get("response", {})
-                actions = (
-                    response.get("actions") if isinstance(response, dict) else None
-                )
-                if not isinstance(actions, list) or any(
-                    not isinstance(item, dict) for item in actions
-                ):
-                    evidence = {
-                        "trigger_id": trigger_id,
-                        "error": "Diplomacy model must return an actions list.",
-                        "response": response,
-                        "event_chain_id": context.get("event_chain_id", trigger_id),
-                    }
-                    self.store.event(
-                        self.session_id,
-                        country_id,
-                        "diplomacy_trigger_terminal_failure",
-                        evidence,
-                    )
-                    consumed = self.async_runtime.run(
-                        self._diplomacy.finish_trigger(trigger_id, country_id, [])
-                    )
-                    results.append(
-                        {
-                            "trigger_id": trigger_id,
-                            "status": "failed",
-                            "error": evidence["error"],
-                            "evidence": evidence,
-                            "terminal": consumed,
-                        }
-                    )
-                    continue
+                # The Harness has already imported and scheduled the department plan.
+                # Acknowledge the trigger without a second direct execution path.
+                self._require_current_autonomy()
                 applied = self.async_runtime.run(
-                    self._diplomacy.finish_trigger(trigger_id, country_id, actions)
+                    self._diplomacy.finish_trigger(trigger_id, country_id, [])
                 )
-                results.append({"trigger_id": trigger_id, "result": applied})
+                results.append({"trigger_id": trigger_id, "planning": result["planning"], "result": applied})
             except Exception as error:  # noqa: BLE001 - isolate one diplomacy trigger
                 evidence = {
                     "trigger_id": trigger_id,
@@ -1064,6 +1244,8 @@ class PlatformService:
         return results
 
     def queue_job(self, kind, country_id, callback):
+        if kind in {"governance", "chat"}:
+            self._require_current_autonomy()
         with self._lock:
             completed = [
                 key
@@ -1083,19 +1265,49 @@ class PlatformService:
         }
 
         def run():
+            if self.jobs[job_id]["state"] == "cancelled":
+                return
             self.jobs[job_id]["state"] = "running"
             try:
+                if kind in {"governance", "chat"} and not self._current_autonomy_allowed():
+                    self.jobs[job_id].update(state="cancelled", error=self.gate.status().reason)
+                    return
                 result = callback()
+                if self.jobs[job_id]["state"] == "cancelled":
+                    return
                 self.jobs[job_id].update(state="completed", result=public_value(result))
             except Exception as error:  # noqa: BLE001 - job must record failure
+                if self.jobs[job_id]["state"] == "cancelled":
+                    return
                 self.jobs[job_id].update(state="failed", error=str(error))
                 if country_id is not None:
                     self.store.message(
                         session, country_id, "system", "system", str(error)
                     )
+                self.store.event(
+                    session,
+                    country_id,
+                    "job_failed",
+                    {"job_id": job_id, "job_kind": kind, "error": str(error)},
+                )
 
         self.pool.submit(run)
         return dict(self.jobs[job_id])
+
+    def _current_autonomy_allowed(self):
+        # Cached status is for display, never a side-effect admission permit.
+        if self.gate.process_revocation():
+            return False
+        try:
+            status = self.executor.native_status()
+            self.gate.observe_native_guard(status.get("multiplayer_guard"))
+        except Exception:
+            self.gate.invalidate("Current native guard could not be confirmed")
+        return self.gate.autonomy_allowed()
+
+    def _require_current_autonomy(self):
+        if not self._current_autonomy_allowed():
+            raise SessionWriteDenied("multiplayer_autonomy_unavailable: " + self.gate.status().reason)
 
     def session_producer(self):
         settings = self.settings()
@@ -1122,9 +1334,17 @@ class PlatformService:
     def _poll_session(self):
         # Endpoint changes and native evidence application must be atomic with
         # respect to each other; an old in-flight probe cannot reopen writes.
-        return self.session_producer().poll(
+        self.session_producer().poll(
             {"session_id": self.session_id, "timeline": self.observations.timeline}
         )
+        status = self.gate.status()
+        if status.sticky_locked:
+            if self._harness is not None:
+                self._harness.revoke_autonomy(self.session_id, status.reason)
+            for job in self.jobs.values():
+                if job.get("session_id") == self.session_id and job.get("state") in {"queued", "running"}:
+                    job.update(state="cancelled", error=status.reason)
+        return status
 
     def connect_game(self):
         result = self.executor.connect()
@@ -1153,19 +1373,24 @@ class PlatformService:
             },
         }
 
+        job_ref = {}
+
         def invoke():
             result = self._run_empire(country_id, event, process_diplomacy=False)
-            self.store.message(
+            text = self._chat_response_text(result, role)
+            self.store.message(self.session_id, country_id, role, "assistant", text)
+            self.store.event(
                 self.session_id,
                 country_id,
-                role,
-                "assistant",
-                self._chat_response_text(result, role),
+                "department_reply",
+                {"role": role, "job_id": job_ref.get("job_id"), "excerpt": text[:240]},
             )
             return result
 
+        job = self.queue_job("chat", country_id, invoke)
+        job_ref["job_id"] = job["job_id"]
         return {
-            "job": self.queue_job("chat", country_id, invoke),
+            "job": job,
             "messages": self.store.messages(self.session_id, country_id, role),
         }
 
@@ -1450,7 +1675,7 @@ class PlatformService:
 
     def military_status(self, country_id):
         self.require_scope(self.session_id, country_id)
-        if not self.empire_enabled(country_id):
+        if not self.empire_enabled(country_id) and not self.bridge.is_player(country_id):
             raise PermissionError("Military status is disabled for this empire.")
         status = self.military().status(self.session_id, country_id)
         try:
@@ -1461,7 +1686,8 @@ class PlatformService:
 
     def military_action(self, country_id, payload, *, plan_only=False):
         self.require_scope(self.session_id, country_id)
-        if not self.empire_enabled(country_id):
+        self._require_current_autonomy()
+        if not self.empire_enabled(country_id) and not self.bridge.is_player(country_id):
             raise PermissionError("Military operations are disabled for this empire.")
         operation = payload.get("operation")
         service = self.military()
@@ -1470,33 +1696,41 @@ class PlatformService:
         }
         if operation == "create_group":
             operation_id = arguments.pop("operation_id", None)
+            world = self.visible(country_id)
+            self._require_current_autonomy()
             return service.create_group(
                 self.session_id,
                 country_id,
                 arguments,
                 operation_id=operation_id,
-                world=self.visible(country_id),
+                world=world,
             )
         if operation == "create_operation":
+            world = self.visible(country_id)
+            authority = self.military_authority(country_id)
+            self._require_current_autonomy()
             return service.create(
                 self.session_id,
                 country_id,
                 arguments,
-                self.visible(country_id),
-                authority=self.military_authority(country_id),
+                world,
+                authority=authority,
                 executor=None if plan_only else self.executor.submit_prepared,
             )
         if operation == "edit_operation":
             operation_id = arguments.pop("operation_id")
+            world = self.visible(country_id)
+            self._require_current_autonomy()
             return service.edit(
                 self.session_id,
                 country_id,
                 operation_id,
-                world=self.visible(country_id),
+                world=world,
                 **arguments,
             )
         if operation in {"release_task", "release_control"}:
             operation_id = arguments.pop("operation_id", None)
+            self._require_current_autonomy()
             return service.release(
                 self.session_id,
                 country_id,
@@ -1515,12 +1749,17 @@ class PlatformService:
             config = dict(self.settings().get("diplomacy", {}))
             identities = config.pop("countries", [])
             if not identities:
+                # The confirmed player corresponds as a human; every other
+                # governed empire answers through its Diplomacy department.
+                player = self.bridge.player_country_id()
                 identities = [
                     {"country_id": str(item["country_id"]),
                      "display_name": item.get("name") or str(item["country_id"]),
                      "mxid": f"@country-{item['country_id']}:ogas.local",
-                     "control": "human"}
+                     "control": "human" if player in (None, item["country_id"]) else "llm",
+                     **({} if player in (None, item["country_id"]) else {"model_role": "diplomacy"})}
                     for item in self.empires()
+                    if item["country_id"] == player or self.empire_enabled(item["country_id"])
                 ]
             claimable_countries = config.pop("claimable_countries", [])
             policies = dict(config.pop("policies", {}) or {})
@@ -1539,7 +1778,8 @@ class PlatformService:
                 secret = self.secrets.get("diplomacy/" + key)
                 if secret:
                     config[key] = secret
-            adapter = DiplomacyAdapter(self.data_dir / "diplomacy", **config)
+            adapter = DiplomacyAdapter(self.data_dir / "diplomacy",
+                                       write_allowed=self._current_autonomy_allowed, **config)
             try:
                 self.async_runtime.run(adapter.start())
                 restored = getattr(adapter, "_service", None)
@@ -1588,7 +1828,7 @@ class PlatformService:
 
     def diplomacy_status(self, country_id):
         self.require_scope(self.session_id, country_id)
-        if not self.empire_enabled(country_id):
+        if not self.empire_enabled(country_id) and not self.bridge.is_player(country_id):
             raise PermissionError("Diplomacy is disabled for this empire.")
         result = self.async_runtime.run(self.diplomacy().desktop_get(country_id))
         result["game_executions"] = self.diplomacy_war.records(country_id)
@@ -1596,7 +1836,8 @@ class PlatformService:
 
     def diplomacy_action(self, country_id, payload, *, operator=False):
         self.require_scope(self.session_id, country_id)
-        if not self.empire_enabled(country_id):
+        self._require_current_autonomy()
+        if not self.empire_enabled(country_id) and not self.bridge.is_player(country_id):
             raise PermissionError("Diplomacy is disabled for this empire.")
         # Stamp formal decisions with the current observation, before evaluating
         # whether a response met its ultimatum deadline.
@@ -1616,9 +1857,44 @@ class PlatformService:
         return result
 
     def verify(self, request, receipt):
+        if request.action_type == "diplomacy_action":
+            result = self.reconcile(request)
+            return {"verified": bool(result and result["verified"]),
+                    "state": "verified" if result and result["verified"] else "pending",
+                    "evidence": result["evidence"] if result else {}}
         if request.application_id in self.native_ports.adapters:
             return self.native_ports.verify(request, receipt)
         return self.executor.verify(request, receipt)
+
+    def reconcile(self, request):
+        self.require_scope(request.session_id, request.country_id)
+        if request.action_type == "diplomacy_action":
+            request_id = "domain-" + hashlib.sha256(
+                f"{request.session_id}/{int(request.country_id)}/{request.idempotency_key}".encode()
+            ).hexdigest()
+            record = self.store.execution(request_id)
+            if record is None:
+                return None
+            if (record["session_id"] != request.session_id or record["country_id"] != int(request.country_id)
+                    or record["payload"] != {"action_type": request.action_type, "arguments": request.arguments}):
+                raise ValueError("Political execution identity differs from the recorded request")
+            result = record["result"]
+            if result and record["state"] == "uncertain":
+                if not self._current_autonomy_allowed():
+                    return result
+                mail_id = result.get("evidence", {}).get("domain_result", {}).get("mail_id")
+                if mail_id:
+                    delivery = self.async_runtime.run(self.diplomacy().execute(
+                        str(request.country_id), {"action": "mail_retry", "mail_id": mail_id}))
+                    if delivery["status"] == "sent":
+                        result = {**result, "accepted": True, "verified": True, "error": None,
+                                  "evidence": {"domain_result": delivery, "effect_scope": "galaxy_meeting",
+                                               "native_effect_verified": False}}
+                        self.store.finish_execution(request_id, result, "confirmed_domain_state")
+            return result
+        if request.application_id in self.native_ports.adapters:
+            return self.native_ports.reconcile(request)
+        return None
 
     def _sync_diplomacy_date(self):
         """Synchronize the diplomacy clock before any pending game write."""
@@ -1626,6 +1902,7 @@ class PlatformService:
         if not self.observations.game_date:
             return False
         try:
+            self._require_current_autonomy()
             adapter = self.diplomacy()
             self.async_runtime.run(
                 adapter.update_game_date(self.observations.game_date)
@@ -1643,6 +1920,7 @@ class PlatformService:
         ):
             return []
         try:
+            self._require_current_autonomy()
             result = self.diplomacy_war.tick(country_id)
             self.errors.pop(f"diplomacy_war/{country_id}", None)
             return result
@@ -1656,7 +1934,36 @@ class PlatformService:
                 self.diplomacy().political_context(country_id)
             )
         except (RuntimeError, ValueError) as error:
-            return {"commitments": [], "relations": [], "unavailable": str(error)}
+            return {
+                "commitments": [], "relations": [], "unavailable": str(error),
+                "status": "unavailable", "source": "galaxy_meeting",
+                "observation_complete": False,
+                "availability_scope": "optional_formal_commitments_backend_only",
+                "meaning": (
+                    "These empty lists are compatibility placeholders, not observed empty game relations. "
+                    "This backend error does not establish whether Native Session diplomacy actions "
+                    "are available or legal. Discover native capability and instance queries separately; "
+                    "their current grants, parameter sources and native checks remain authoritative."
+                ),
+            }
+
+    def _prepare_native_control(self):
+        if not self.native_ports.adapters:
+            return {}
+        with self.native_ports.lock:
+            self._require_current_autonomy()
+            countries = [empire["country_id"] for empire in self.empires()
+                         if self.empire_enabled(empire["country_id"])
+                         and self.execution_config(empire["country_id"]).get("execution_authorized")
+                         and self.execution_config(empire["country_id"]).get("allowed_actions")]
+            # Caller-owned bindings retain actor authority; the shared gate
+            # supplies the current process-wide multiplayer decision.
+            result = self.native_ports.synchronize_control(self.session_id, countries)
+            for empire in self.empires():
+                country = empire["country_id"]
+                if (self.session_id, str(country)) not in self.native_ports.controlled:
+                    self.errors.pop(f"native_ai_release/{country}", None)
+            return result
 
     def tick(self, *, run_models=True):
         if not self._tick_lock.acquire(blocking=False):
@@ -1665,12 +1972,25 @@ class PlatformService:
             previous_timeline = self.observations.timeline
             changed = self.observations.update(self.settings(), self.session_id)
             self.errors.pop("observation", None)
+            self.bridge._mark_observed(changed=changed)
+            if changed:
+                self.store.event(
+                    self.session_id,
+                    None,
+                    "observation_changed",
+                    {"game_date": self.observations.game_date},
+                )
             if previous_timeline != self.observations.timeline:
                 self.gate.invalidate("save_timeline_reloaded")
-            self._poll_session()
+            policy = self._poll_session()
+            if not self._current_autonomy_allowed():
+                return {"state": "autonomy_blocked", "reason": policy.reason, "changed": changed, "jobs": []}
+            self._prepare_native_control()
             diplomacy_date_synced = self._sync_diplomacy_date()
             jobs = []
             for empire in self.empires():
+                if not self._current_autonomy_allowed():
+                    break
                 country = empire["country_id"]
                 if not self.empire_enabled(country):
                     continue
@@ -1681,11 +2001,14 @@ class PlatformService:
                     try:
                         self.executor.broker.refresh_native_capabilities()
                         self._military.capabilities = self.executor.broker.capabilities()
+                        world = self.visible(country)
+                        authority = self.military_authority(country)
+                        self._require_current_autonomy()
                         self._military.tick(
                             self.session_id,
                             country,
-                            world=self.visible(country),
-                            authority=self.military_authority(country),
+                            world=world,
+                            authority=authority,
                             executor=self.executor.submit_prepared,
                         )
                     except (ValueError, RuntimeError) as error:
@@ -1699,7 +2022,11 @@ class PlatformService:
                     )
                 if not active:
                     models = bool(
-                        changed
+                        (changed or (self.observations.snapshot is not None and
+                         self.store.get("model_observation/" + self.session_id, str(country)) != {
+                             "snapshot_id": self.observations.snapshot.identity.sha256,
+                             "timeline": self.observations.timeline,
+                         }))
                         and run_models
                         and self.settings().get("autonomy_enabled", False)
                     )
@@ -1708,8 +2035,8 @@ class PlatformService:
                         self.queue_job(
                             "governance",
                             country,
-                            lambda c=country, s=session, m=models: self._run_empire(
-                                c, session_id=s, run_models=m
+                            lambda c=country, s=session, m=models, p=bool(run_models and self.settings().get("autonomy_enabled", False)): self._run_empire(
+                                c, session_id=s, run_models=m, run_political_models=p
                             ),
                         )
                     )
@@ -1735,7 +2062,7 @@ class PlatformService:
             else None,
         )
         return {
-            "version": "0.7.0a1",
+            "version": PLATFORM_VERSION,
             "session": session,
             "empires": self.empires(),
             "available_countries": self.observations.countries(),
@@ -1768,8 +2095,9 @@ class PlatformService:
     def close(self):
         self._stop.set()
         if self._thread:
-            self._thread.join(timeout=5)
+            self._thread.join()
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.native_ports.close()
         if self._session_producer:
             self._session_producer.stop()
         if self._diplomacy:
@@ -1781,4 +2109,6 @@ class PlatformService:
             if close:
                 close()
         self.async_runtime.close()
+        if self.native_composition:
+            self.native_composition.close()
         self.store.close()

@@ -1,0 +1,17 @@
+export default {
+  'overview.points': '{n} 点',
+  'set.scheduler.running': '运行中', 'set.scheduler.manual': '手动',
+  'platform.native_authority_unavailable': '当前无可用的原生执行授权',
+  'builtin.blue-white-star.name': '蓝白恒星',
+  'builtin.blue-white-star.description': '年轻的蓝白恒星位于舰艏上方，清冷锐利的星光映出明亮反光与短而清晰的阴影。',
+  'builtin.yellow-star.name': '黄色恒星',
+  'builtin.yellow-star.description': '成熟的黄色恒星低悬于左舷后方，温暖的金色光线、柔和光泽与悠长阴影交织在琥珀色星云中。',
+  'builtin.black-hole.name': '黑洞',
+  'builtin.black-hole.description': '静默的奇点几乎遮蔽了所有星光，余烬般的吸积环环绕中心，阴影深邃，运动缓慢而厚重。',
+  'builtin.ogas-official.name': 'OGAS 中央计算机',
+  'builtin.ogas-official.description': '官方启动序列：静默、提示音与闪烁光标，中央计算机输出真实初始化进度，随后唤醒舰桥。',
+  'cinematic.computer': 'ОГАС · OGAS 中央计算机',
+  'cinematic.empire': '操作员所属帝国：{empire}',
+  'cinematic.save': '存档 {save} · 游戏日期 {game_date}',
+  'cinematic.awaken': '指挥舰桥 · 启动',
+};

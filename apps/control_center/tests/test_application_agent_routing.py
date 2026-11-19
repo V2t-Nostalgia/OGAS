@@ -18,9 +18,6 @@ from iag.applications.economy_governance.conversation_agent import (
 from iag.applications.fleet_operations.conversation_agent import (
     FleetConversationAgent,
 )
-from iag.applications.research_strategy.conversation_agent import (
-    ResearchConversationAgent,
-)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -74,11 +71,11 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
                 ) as start_job:
                     result = self.service.start_chat(
                         "检查科研",
-                        "research_strategy",
+                        "economy_governance",
                         expected_conversation_id=expected,
                     )
                     start_job.assert_called_once_with(
-                        "chat:research_strategy", ANY, conversation_id=active
+                        "chat:economy_governance", ANY, conversation_id=active
                     )
                 self.assertEqual(result, {"state": "running"})
 
@@ -106,7 +103,7 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
                 status=400,
             )
 
-    def test_builds_three_agents_with_isolated_histories(self) -> None:
+    def test_builds_two_agents_with_isolated_histories(self) -> None:
         self.assertIsInstance(
             self.service.application_agents["economy_governance"],
             ConversationAgent,
@@ -115,14 +112,11 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
             self.service.application_agents["fleet_operations"],
             FleetConversationAgent,
         )
-        self.assertIsInstance(
-            self.service.application_agents["research_strategy"],
-            ResearchConversationAgent,
-        )
+        self.assertEqual(set(self.service.application_agents), {"economy_governance", "fleet_operations"})
         paths = {
             store.path.resolve() for store in self.service.application_stores.values()
         }
-        self.assertEqual(len(paths), 3)
+        self.assertEqual(len(paths), 2)
 
     def test_reports_default_shared_and_dedicated_model_routes(self) -> None:
         routes = {
@@ -136,14 +130,13 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
                 "economy_governance",
                 "etc",
                 "fleet_operations",
-                "research_strategy",
             },
         )
         self.assertEqual(
             routes["economy_governance"]["binding_mode"],
             "dedicated",
         )
-        for application_id in ("fleet_operations", "research_strategy"):
+        for application_id in ("fleet_operations",):
             self.assertEqual(routes[application_id]["binding_mode"], "inherited")
             self.assertEqual(
                 routes[application_id]["model_source_application_id"],
@@ -158,9 +151,9 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
             )
         )
 
-    def test_selected_specialist_response_stays_in_private_thread(self) -> None:
-        class FakeResearchAgent:
-            application_id = "research_strategy"
+    def test_research_uses_economy_conversation(self) -> None:
+        class FakeEconomyAgent:
+            application_id = "economy_governance"
             display_name = "科研战略"
 
             def __init__(self, store: Any) -> None:
@@ -172,14 +165,6 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
                     str(kwargs.get("user_content") or ""),
                     kind="operator_message",
                     metadata={"application_id": self.application_id},
-                )
-                kwargs["audit_event_callback"](
-                    {
-                        "tool": "inspect_research_state",
-                        "success": True,
-                        "summary": "已读取三系科研状态。",
-                        "run_id": None,
-                    }
                 )
                 kwargs["visible_event_callback"](
                     "assistant_final",
@@ -205,26 +190,26 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
                     },
                 }
 
-        self.service.application_agents["research_strategy"] = FakeResearchAgent(
-            self.service.application_stores["research_strategy"]
+        self.service.application_agents["economy_governance"] = FakeEconomyAgent(
+            self.service.application_stores["economy_governance"]
         )
         self.service._start_job = lambda _kind, action, **_kwargs: action()
         main_before = self.service.conversation_store.public_messages()
 
-        result = self.service.start_chat("检查科研", "research_strategy")
+        result = self.service.start_chat("检查科研", "economy_governance")
         main_after = self.service.conversation_store.public_messages()
         research = self.service.conversation_payload(
-            application_id="research_strategy"
+            application_id="economy_governance"
         )
 
         self.assertEqual(result["final_content"], "工程学优先。")
-        self.assertEqual(main_after, main_before)
-        self.assertEqual(research["application_id"], "research_strategy")
+        self.assertGreater(len(main_after), len(main_before))
+        self.assertEqual(research["application_id"], "economy_governance")
         self.assertEqual(research["messages"][-1]["content"], "工程学优先。")
         economy = self.service.conversation_payload(
             application_id="economy_governance"
         )
-        self.assertFalse(
+        self.assertTrue(
             any(item["content"] == "工程学优先。" for item in economy["messages"])
         )
 
@@ -232,7 +217,6 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
         unique_messages = {
             "economy_governance": "经济线程独有消息",
             "fleet_operations": "舰队线程独有消息",
-            "research_strategy": "科研线程独有消息",
         }
         for application_id, content in unique_messages.items():
             self.service.application_stores[application_id].append(
@@ -253,7 +237,6 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
 
         self.assertIn(unique_messages["fleet_operations"], fleet_contents)
         self.assertNotIn(unique_messages["economy_governance"], fleet_contents)
-        self.assertNotIn(unique_messages["research_strategy"], fleet_contents)
         self.assertEqual(set(contacts), set(unique_messages))
         for application_id, content in unique_messages.items():
             self.assertEqual(
@@ -278,10 +261,6 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
             contacts["fleet_operations"]["running"],
             contacts["fleet_operations"]["tools_enabled"],
         )
-        self.assertEqual(
-            contacts["research_strategy"]["running"],
-            contacts["research_strategy"]["tools_enabled"],
-        )
 
     def test_legacy_economy_only_binding_is_inherited_without_rewrite(self) -> None:
         document = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -304,10 +283,6 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
                 item["application_id"]: item
                 for item in service.application_agent_routes()
             }
-            self.assertEqual(
-                routes["research_strategy"]["binding_mode"],
-                "inherited",
-            )
             self.assertEqual(
                 routes["fleet_operations"]["binding_mode"],
                 "inherited",
@@ -335,7 +310,7 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
             with started_lock:
                 started.append(agent.application_id)
                 received_snapshots.append(world_snapshot)
-                if len(started) == 3:
+                if len(started) == 2:
                     all_started.set()
             if not all_started.wait(1):
                 raise AssertionError("Application workers started serially.")
@@ -354,7 +329,6 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
             for application_id in (
                 "economy_governance",
                 "fleet_operations",
-                "research_strategy",
             )
         }
         self.service._application_tools_enabled = lambda *_args: True
@@ -400,7 +374,7 @@ class ApplicationAgentRoutingTests(unittest.TestCase):
         )
 
         self.assertEqual(set(started), set(self.service.application_agents))
-        self.assertEqual(received_snapshots, [pinned_snapshot] * 3)
+        self.assertEqual(received_snapshots, [pinned_snapshot] * 2)
         self.assertTrue(all(item["success"] for item in result["applications"]))
         self.assertEqual(
             result["world_snapshot"]["applications"],

@@ -1,0 +1,17 @@
+/* Settings */
+.set-grid { gap: 1.2rem; }
+.set-nav .console-body { padding-top: 0; }
+.set-nav .grp { padding: .9rem .7rem .3rem; }
+.set-content .console-body { padding-top: .2rem; }
+.set-section { max-width: 64rem; }
+.set-block > h3 { font-family: var(--font-display); font-weight: 400; font-stretch: 87.5%; font-size: .86rem; letter-spacing: .26em; }
+.pack-card .sw { height: 6.2rem; position: relative; overflow: hidden; }
+.pack-card .sw .body { position: absolute; width: 1.4rem; height: 1.4rem; margin: -.7rem 0 0 -.7rem; border-radius: 50%; }
+.pack-card .sw .body.blackhole { width: 1.1rem; height: 1.1rem; }
+.pack-card .sw .glass { position: absolute; left: 12%; right: 12%; bottom: 14%; height: 34%; border: 1px solid; border-radius: 3px; backdrop-filter: blur(4px); }
+.pack-card .sw .ink { position: absolute; left: 18%; bottom: 25%; display: flex; gap: .3rem; }
+.pack-card .sw .ink i { width: 1.6rem; height: .22rem; border-radius: 1px; }
+.pack-card .sw.cine { display: grid; place-items: center; background: #020302; color: #cfe9c8; font-family: var(--font-mono); font-size: 1.4rem; text-shadow: 0 0 10px #cfe9c8; }
+.role-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(26rem, 1fr)); gap: .9rem; }
+.role-card { background: color-mix(in srgb, var(--void) 30%, transparent); }
+.recip .check { font-size: .84rem; padding: .15rem 0; }

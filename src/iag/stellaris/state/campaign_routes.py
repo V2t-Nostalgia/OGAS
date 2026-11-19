@@ -32,6 +32,7 @@ from iag.stellaris.state.fleet_profiles import (
     repeated_integer,
 )
 from iag.stellaris.state.invasion_profiles import extract_invasion_profiles
+from iag.stellaris.state.navigation_coverage import navigation_coverage
 from iag.stellaris.state.planet_profiles import find_braced_section
 
 if TYPE_CHECKING:
@@ -1971,6 +1972,7 @@ class CampaignRoutePlanner:
         fleet_role = self._fleet_role(fleet, pressure, garrisons)
         return {
             "schema": "iag.campaign_route_options.v2",
+            "navigation_coverage": navigation_coverage(),
             "game_date": self.fleet_profile.get("game_date"),
             "owner_country_id": self.owner,
             "active_war_ids": self.active_war_ids,

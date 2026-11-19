@@ -742,7 +742,7 @@ class CandidatePage:
 
 
 def candidate_domain_fingerprint(recipe, actor, snapshot, *, caller_values=None):
-    """Identify a complete semantic search domain, never a validity snapshot.
+    """Identify a stable known search domain, never a validity snapshot.
 
     A later query must acquire its own graph and witnesses. An equal digest
     permits continuing only the enumeration position; it conveys no cached
@@ -780,7 +780,12 @@ def candidate_domain_fingerprint(recipe, actor, snapshot, *, caller_values=None)
             collections.append((node.native_type, node.reference, path, collection.element_class,
                                 collection.cardinality, targets))
             pending.extend(edge.target for edge in collection.edges)
-    if any(not domain.complete for domain in snapshot.domains.values()):
+    # Recovered scalar literals are intentionally not claimed exhaustive. Their
+    # exact known values can still be paged; new values invalidate this digest.
+    # Incomplete object/authority relations remain ineligible for continuation.
+    scalar_sources = {f.name for f in recipe.fields if f.source == 'sdk_value'}
+    if any(not domain.complete and (name not in scalar_sources or not domain.values)
+           for name, domain in snapshot.domains.items()):
         return None
     tuples = snapshot.native_tuples
     if recipe.native_tuple_source and (tuples is None or not tuples.complete
@@ -940,6 +945,19 @@ class NativeCandidateService:
                     'source_sha256':_digest(domain.model_dump(mode='json',by_alias=True)),
                     'complete':domain.complete,'scanned_slots':domain.scanned_slots,
                     'array_policy':'singleton_research_proposal' if kind=='reference_array' else None}
+            elif kind == 'definition_pointer':
+                native_type = f.get('ref') or f.get('definition_type')
+                domain = reference_domains.get(native_type)
+                if not isinstance(domain, NativeValueDomain):
+                    gaps.append('native_definition_domain_unavailable:'+name+':'+str(native_type))
+                    continue
+                if (domain.snapshot != identity or domain.source != 'current_native_definition_database'
+                        or any(not isinstance(key,str) or not key or '\0' in key
+                               or len(key.encode('utf-8')) > 512 for key in domain.values)):
+                    raise ValueError('Research definition source differs from its frozen invocation')
+                values = domain.values
+                sources[name] = {'source':'current_native_definition', 'native_type':native_type,
+                    'source_sha256':domain.sha256, 'complete':domain.complete}
             elif name in scoped:
                 domain = scoped[name]
                 if (not isinstance(domain,NativeScopedDomain) or kind != 'u32'
@@ -998,7 +1016,7 @@ class NativeCandidateService:
 
     def continuation_cursor(self, command, actor, snapshot, *, offset, domain_sha256, caller_values=None,
                             preferred_nodes=()):
-        """Re-establish a position in a freshly acquired, unchanged full domain."""
+        """Re-establish a position in a fresh, unchanged known domain, not validity."""
         recipe = self.recipe_for(command)
         if (recipe is None or type(offset) is not int or offset < 0 or not domain_sha256
                 or candidate_domain_fingerprint(recipe,actor,snapshot,caller_values=caller_values) != domain_sha256):
@@ -1260,6 +1278,7 @@ def _typed_value(f, value):
         return isinstance(value, NativeNode) and value.native_type == f.native_type
     if f.storage_kind == 'reference_array':
         return (isinstance(value, tuple) and len(value) <= 16
+                and (f.array_policy != 'singleton' or len(value) == 1)
                 and all(isinstance(v, NativeNode) and v.native_type == f.native_type for v in value)
                 and len(set(value)) == len(value))
     if f.storage_kind == 'bool':
@@ -1362,12 +1381,13 @@ def fleet_role_recipe(recipe):
     Country-owned Writer paths are not the Fleet command domain. Non-actor
     constraints (such as a ship belonging to a supplied fleet) remain binding.
     """
-    from .native_fleet_roles import BUILD, RULING_SHA
-    if recipe.build!=BUILD or recipe.unresolved or recipe.native_tuple_source:
+    from .native_fleet_roles import fleet_role_profile
+    profile = fleet_role_profile(recipe.build)
+    if profile is None or recipe.unresolved or recipe.native_tuple_source:
         return recipe
     fields = []
     actor_anchors = {'$actor',*(f.name for f in recipe.fields if f.source=='actor')}
-    ruling = 'RULING-20261025-fleet-control-domain.md#sha256='+RULING_SHA
+    ruling = profile.ruling_reference
     for f in recipe.fields:
         if (f.native_type in {'CFleet','CShip'} and f.source=='role'
                 and f.role in {'owned','controlled'}
@@ -1394,8 +1414,7 @@ def fleet_role_recipe(recipe):
             fields.append(f)
             continue
         evidence = (*f.evidence,*(e for c in f.constraints for e in c.evidence),RecipeEvidence(
-            source='oracle_table',references=('RULING-20261025-fleet-control-domain.md#sha256='+RULING_SHA,
-                'fleet-186-foreign-owner-audit-01.json#sha256=a24d7ed75b0d545c599e5f154ac24b59e7c3f099cdab00111f550b6773b43219')))
+            source='oracle_table',references=(ruling,*profile.qualification_references)))
         role = 'owned' if f.role=='owned' and any(e.source in {'isvalid_static','producer_attestation'}
             for e in (*f.evidence,*(e for c in f.constraints for e in c.evidence))) else 'controlled'
         fields.append(f.model_copy(update=dict(source='role',role=role,constraints=kept,evidence=evidence)))
@@ -1405,20 +1424,20 @@ def fleet_role_recipe(recipe):
 
 
 def compile_fleet_subject_recipe(command, schema, previous):
-    """Recover a sole Fleet/Ship subject; never infer multi-object independence."""
-    from .native_fleet_roles import BUILD, RULING_SHA
-    if (not previous.unresolved or previous.native_tuple_source or schema.build!=BUILD
+    """Recover a sole Fleet/Ship subject or singleton array, not multi-object independence."""
+    from .native_fleet_roles import fleet_role_profile
+    profile = fleet_role_profile(schema.build)
+    if (not previous.unresolved or previous.native_tuple_source or profile is None
             or (previous.build,previous.sdk)!=(schema.build,schema.sdk)
             or command['token_name']!=previous.command):
         return previous
     metadata=command.get('population_fields',command.get('fields',()))
     objects=[f for f in metadata if f['kind'] in {'ref','reference_array','definition_pointer'}]
-    if (len(objects)!=1 or objects[0]['kind']!='ref'
+    if (len(objects)!=1 or objects[0]['kind'] not in {'ref','reference_array'}
             or objects[0].get('ref') not in {'CFleet','CShip'}):
         return previous
     evidence=(RecipeEvidence(source='oracle_table',references=(
-        'RULING-20261025-fleet-control-domain.md#sha256='+RULING_SHA,
-        'fleet-187-ruling-raw-01.tar.gz#sha256=8e31aa5f8c4de082de2e0f647eec3f2d79970810c22068983d2c9a4c848d38cc',
+        profile.ruling_reference, *profile.qualification_references,
         'sdk:'+schema.sdk+':'+command['token_name']+':'+_digest(metadata))),)
     result=compile_reference_recipe(command,schema,actor_field=None,relations={},version=previous.version+1,
         role_domains={objects[0]['name']:('controlled',evidence)})
@@ -1549,7 +1568,8 @@ def native_candidate_bindings(candidate, recipe, snapshot, *, caller_values=None
 
 
 def compile_reference_recipe(command, schema, *, actor_field, relations, version=1,
-                             mutually_unconstrained=(), role_domains=None, parameter_selectors=None):
+                             mutually_unconstrained=(), role_domains=None, parameter_selectors=None,
+                             definition_domains=None):
     """Bind recovered path rules to SDK fields, without a per-Command resolver.
 
     ``relations`` is recovered knowledge: field -> (role, constraints). Missing
@@ -1563,8 +1583,9 @@ def compile_reference_recipe(command, schema, *, actor_field, relations, version
     names = {f['name'] for f in metadata}
     role_domains = dict(role_domains or {})
     parameter_selectors = dict(parameter_selectors or {})
+    definition_domains = dict(definition_domains or {})
     if (actor_field is not None and actor_field not in names
-            or (set(relations) | set(role_domains) | set(parameter_selectors))-names
+            or (set(relations) | set(role_domains) | set(parameter_selectors) | set(definition_domains))-names
             or set(parameter_selectors) & (set(relations) | set(role_domains))):
         raise ValueError('Recipe fields differ from exact SDK command')
     for index, f in enumerate(metadata):
@@ -1585,10 +1606,17 @@ def compile_reference_recipe(command, schema, *, actor_field, relations, version
                 role='selected_by',source='native_selector',selector=parameter_selectors[name]))
             continue
         relation = relations.get(name)
-        if kind=='ref' and name in role_domains:
+        if name in definition_domains:
+            if kind != 'definition_pointer' or not f.get('definition_type'):
+                raise ValueError('Definition domain differs from the exact SDK field')
+            fields.append(RecipeField(name=name,native_type=f['definition_type'],storage_kind=kind,
+                role='unconstrained',source='native_enumerator',evidence=definition_domains[name]))
+            continue
+        if kind in {'ref','reference_array'} and name in role_domains:
             role, evidence = role_domains[name]
             fields.append(RecipeField(name=name,native_type=native_type,storage_kind=kind,
-                role=role,source='role',constraints=relation[1] if relation else (),evidence=evidence))
+                role=role,source='role',constraints=relation[1] if relation else (),evidence=evidence,
+                array_policy='singleton' if kind=='reference_array' else 'none'))
             continue
         text = caller_text_evidence(f,command)
         if text:
@@ -1624,6 +1652,46 @@ def compile_reference_recipe(command, schema, *, actor_field, relations, version
     return CommandRecipe(command=command['token_name'],build=schema.build,sdk=schema.sdk,
         relation_schema_sha256=schema.sha256,version=version,fields=tuple(fields),
         mutually_unconstrained=tuple(mutually_unconstrained))
+
+
+def compile_single_definition_recipe(sdk, command, schema, previous):
+    """Recover one definition with an explicit actor or qualified Fleet subject.
+
+    Colony/job membership joins, multiple definitions, opaque storage and
+    constructor maps are excluded. Definition membership is a typed parameter
+    source, never a statement that gameplay rules accept every definition.
+    """
+    if not previous.unresolved or previous.construction_evidence is not None:
+        return previous
+    fields = command.get('population_fields', command['fields'])
+    actors = [f for f in fields if f['kind'] == 'ref' and f.get('ref') == 'CCountry']
+    objects = [f for f in fields if f['kind'] in {'ref', 'reference_array', 'definition_pointer'}]
+    definitions = [f for f in fields if f['kind'] == 'definition_pointer']
+    if len(definitions) != 1 or len(objects) != 2:
+        return previous
+    role_domains = {}
+    actor_field = actors[0]['name'] if len(actors) == 1 else None
+    if actor_field is None:
+        from .native_fleet_roles import fleet_role_profile
+        profile = fleet_role_profile(schema.build)
+        subjects = [f for f in objects if f['kind'] == 'ref' and f.get('ref') in {'CFleet', 'CShip'}]
+        if profile is None or len(subjects) != 1:
+            return previous
+        role_domains[subjects[0]['name']] = ('controlled', (RecipeEvidence(source='oracle_table',
+            references=(profile.ruling_reference, *profile.qualification_references)),))
+    field = definitions[0]
+    databases = [db for db in sdk.get('definition_databases', ()) if db['class'] == field.get('definition_type')]
+    if (not databases or field.get('confidence') != 'direct_dataflow' or not field.get('evidence_rva')
+            or not field.get('definition_null_rva') or field.get('pointer_key_offset') is None
+            or any(db.get('null_rva') != field['definition_null_rva']
+                   or db.get('key_offset') != field['pointer_key_offset'] for db in databases)):
+        return previous
+    evidence = RecipeEvidence(source='producer_attestation', references=(
+        'sdk-definition-writer:'+schema.sdk+':'+command['token_name']+':'+field['name']+':'+_digest(field),
+        'sdk-definition-database:'+schema.sdk+':'+_digest(databases)))
+    recipe = compile_reference_recipe(command,schema,actor_field=actor_field,relations={},
+        version=previous.version+1,definition_domains={field['name']:(evidence,)}, role_domains=role_domains)
+    return previous if recipe.unresolved else recipe
 
 
 @dataclass(frozen=True)
@@ -1813,9 +1881,10 @@ def project_relation_example(command, schema, sample, *, actor_field, max_depth=
         if isinstance(value,tuple):
             return [value_document(item) for item in value]
         return value
-    from .native_fleet_roles import BUILD, RULING_SHA
+    from .native_fleet_roles import fleet_role_profile
+    profile = fleet_role_profile(identity.build)
     roles = []
-    if identity.build==BUILD:
+    if profile is not None:
         for name in reference_fields:
             node = sample.values[name]
             if node.native_type not in {'CFleet','CShip'}:
@@ -1825,7 +1894,7 @@ def project_relation_example(command, schema, sample, *, actor_field, max_depth=
                 members = [m for m in domain.members if m.node==node and m.qualified]
                 if domain.complete and domain.actor==sample.graph.actor and len(members)==1:
                     roles.append(ObservedRoleDomain(field=name,native_type=node.native_type,role=role,
-                        ruling_sha256=RULING_SHA,domain_sha256=domain.evidence_sha256,
+                        ruling_sha256=profile.ruling_sha256,domain_sha256=domain.evidence_sha256,
                         member_sha256=_digest(asdict(members[0]))))
     return RecipeObservation(command=sample.command,build=schema.build,sdk=schema.sdk,
         schema_sha256=schema.sha256,command_fields_sha256=_digest(metadata),actor_field=actor_field,
@@ -1872,11 +1941,12 @@ def infer_observed_recipe(command, schema, observations, *, actor_field, version
                     raise ValueError('Observation path target differs from the SDK field')
             index[row.field,row.anchor] = row
         indexes.append(index)
-        from .native_fleet_roles import BUILD, RULING_SHA
+        from .native_fleet_roles import fleet_role_profile
+        profile = fleet_role_profile(observation.build)
         roles = {}
         for row in observation.roles or ():
             field = fields.get(row.field,{})
-            if (observation.build!=BUILD or row.ruling_sha256!=RULING_SHA or field.get('kind')!='ref'
+            if (profile is None or row.ruling_sha256!=profile.ruling_sha256 or field.get('kind')!='ref'
                     or field.get('ref')!=row.native_type or row.field==actor_field):
                 raise ValueError('Observation role differs from the qualified ruling or SDK field')
             roles[row.field,row.role] = row
@@ -1942,7 +2012,7 @@ def infer_observed_recipe(command, schema, observations, *, actor_field, version
             references = tuple(sorted({reference for index in role_indexes
                 for reference in (index[name,role].domain_sha256,index[name,role].member_sha256)}))
             inferred_roles[name] = (role,(*prior_evidence,*evidence,RecipeEvidence(source='oracle_table',
-                references=('RULING-20261025-fleet-control-domain.md#sha256='+RULING_SHA,
+                references=(profile.ruling_reference,
                             *('qualified-role:sha256='+ref for ref in references)))))
         elif anchor != 'static':
             # Sorting is only canonical representation, never path selection.

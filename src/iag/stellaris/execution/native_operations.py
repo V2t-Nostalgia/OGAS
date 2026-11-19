@@ -19,6 +19,7 @@ from .native_process import check_process
 from .native_session import constraint_request, request
 from .native_sdk import catalog_fingerprint, field_layout, population_layout_complete
 from .native_runtime import NativeValidationNotStarted
+from .native_world_layout import live_state_layout
 
 
 def native_provider_page(client, catalog, state, command, indices, output):
@@ -151,6 +152,29 @@ def inline_payload_identity(event: dict, command: dict, platform: str):
     return tuple(values) if values else None
 
 
+def _request_writer_token(command, proof):
+    if proof is None or proof.get("scope") != "command_token_and_complete_0x41_block.v1":
+        return None
+    token = command.get("token")
+    if type(token) is int:
+        if 0 < token <= 0xffff and proof.get("command_token", token) == token:
+            return token
+        return None
+    evidence = command.get("token_evidence") or {}
+    resolved = proof.get("command_token")
+    if (token is None and evidence.get("kind") == "module_global"
+            and type(evidence.get("global_rva")) is int and evidence["global_rva"] > 0
+            and type(command.get("token_getter")) is int and command["token_getter"] > 0
+            and proof.get("available") is True and proof.get("token_source") == "module_global"
+            and type(proof.get("token_global_rva")) is int
+            and proof["token_global_rva"] == evidence["global_rva"]
+            and type(proof.get("token_getter_rva")) is int
+            and proof["token_getter_rva"] == command["token_getter"]
+            and type(resolved) is int and 0 < resolved <= 0xffff):
+        return resolved
+    return None
+
+
 def correlate_captured_submission(events, identity, command, platform, *, request_write_proof=None):
     """Prove a unique submission -> execution, allowing a native clone.
 
@@ -166,18 +190,19 @@ def correlate_captured_submission(events, identity, command, platform, *, reques
         return without_dispatch, dict(metadata, reason="entry_not_unique")
     entry = entries[0]
     body_events, body_correlation = [], {"capture_present": False}
-    if (type(command.get("token")) is int and request_write_proof is not None
-            and request_write_proof.get("scope") == "command_token_and_complete_0x41_block.v1"):
+    token = _request_writer_token(command, request_write_proof)
+    if token is not None:
         body_events, body_correlation = correlate_body_reader(
             events,
             submitted_identity=identity,
             class_name=command["class"],
             vtable=command["vtable"],
-            token=command["token"],
+            token=token,
             world_identity=entry.get("world_identity"),
             game_date=entry.get("game_date"),
             submitted_write_member_sha256=request_write_proof.get("member_sha256"),
             sdk_fingerprint=request_write_proof.get("sdk_fingerprint"),
+            build_id=request_write_proof.get("build_id"),
         )
     if body_correlation.get("kind") == "body_reader_identity":
         return body_events, body_correlation
@@ -355,6 +380,7 @@ def evidence_levels(events: list[dict], *, effect: bool | None, complete: bool) 
 
 class PhaseTwoOperator:
     def __init__(self, client, context: dict, sdk: dict, output: Path):
+        layout = live_state_layout(sdk['build_id'], context['binary_sha256'])
         self._lock_fd = None
         output.mkdir(parents=True, exist_ok=False)
         output.chmod(0o700)
@@ -370,13 +396,14 @@ class PhaseTwoOperator:
                 self.close()
                 raise RuntimeError("Another research operator holds time control") from None
         self.catalog = client.describe_recovered_commands(request_id="phase2-op-" + uuid.uuid4().hex)
-        if (self.catalog.process_id != context["pid"] or self.catalog.instance_id != context["instance_id"]
+        if (self.catalog.build_id != layout.build_id
+                or self.catalog.process_id != context["pid"] or self.catalog.instance_id != context["instance_id"]
                 or self.catalog.sdk_fingerprint != context["sdk_fingerprint"]
                 or catalog_fingerprint(sdk) != context["sdk_fingerprint"]):
             raise RuntimeError("Research runtime identity changed")
         settings = Settings(pid=context["pid"], process_start_ticks=str(context["start_ticks"]),
             world_identity=context["world_identity"], binary_sha256=context["binary_sha256"],
-            world_global_rva=0x5733568, date_offset=0xc0, layout_source=context["sdk_fingerprint"],
+            world_global_rva=layout.address(0x5733568), date_offset=0xc0, layout_source=context["sdk_fingerprint"],
             baseline="", sdk="", save_root=context["save_root"], started_ns=0)
         self.observation = ProcessObservation(settings, sdk)
         self.log = Path(context["command_log"])
@@ -556,7 +583,7 @@ class PhaseTwoOperator:
             raise UncertainEffect("Posted command lacks an allocation correlation identity")
         metadata = next((c for c in self.sdk["commands"] if c["class"] == class_name), None)
         writer = payload.get('submission_writer') or {}
-        proof = dict(writer,sdk_fingerprint=self.context['sdk_fingerprint']) if writer.get('available') is True else None
+        proof = dict(writer,sdk_fingerprint=self.context['sdk_fingerprint'],build_id=self.sdk['build_id']) if writer.get('available') is True else None
         events, complete = window.finish(identity,class_name,command=metadata,platform=self.sdk["platform"],request_write_proof=proof)
         before_drops = before.get("capture",{}).get("dropped")
         after_drops = after.get("capture",{}).get("dropped")
@@ -590,7 +617,7 @@ class PhaseTwoOperator:
         metadata = next((c for c in self.sdk["commands"] if c["class"] == descriptor["class_name"]), None)
         events, complete = window.finish(descriptor["identity"],descriptor["class_name"],
             command=metadata,platform=self.sdk["platform"],request_write_proof=(
-                dict(pending['response']['payload']['submission_writer'],sdk_fingerprint=self.context['sdk_fingerprint'])
+                dict(pending['response']['payload']['submission_writer'],sdk_fingerprint=self.context['sdk_fingerprint'],build_id=self.sdk['build_id'])
                 if (pending.get('response',{}).get('payload',{}).get('submission_writer') or {}).get('available') is True else None))
         before_drops = pending.get("capture_drops_before")
         after_drops = after.get("capture", {}).get("dropped")

@@ -7,8 +7,19 @@ from iag.harness.contracts import (
     ExpertModelConfig,
     HarnessConfig,
     ModelRoleConfig,
+    ToolDefinition,
 )
 from iag.infrastructure.llm.model_pool import ModelEndpoint
+
+
+class PoliticalPlanTools:
+    """An explicit writable catalog for orchestration fixtures, not a live backend."""
+    def catalog(self, **kwargs):
+        return [ToolDefinition(name="diplomacy_action", domain="diplomacy", application_id="etc",
+                               description="Fixture political operation", read_only=False)]
+
+    def invoke(self, **kwargs):
+        raise AssertionError("Write operations cannot be called as read tools")
 
 
 def endpoint(name: str, *, supports_tools: bool = True) -> ModelEndpoint:
@@ -43,7 +54,6 @@ def full_config(**updates: Any) -> HarnessConfig:
         "economy": role("economy"),
         "diplomacy": role("diplomacy"),
         "military": role("military"),
-        "coordinator": role("coordinator"),
         "experts": [
             ExpertModelConfig(
                 expert_id="alpha",

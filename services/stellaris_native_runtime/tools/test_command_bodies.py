@@ -1,18 +1,24 @@
 import copy
 import hashlib
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
-from command_bodies import BODY_LIMIT, SCHEMA, correlate_body_reader, index_capture, parse_body_record
+from command_bodies import (
+    BODY_LIMIT,
+    SCHEMA,
+    correlate_body_reader,
+    index_capture,
+    parse_body_record,
+)
 from sdk_recovery.emit_ogas import catalog_fingerprint
 from serialized_command_scope import member_scope
 
 
 class CommandBodyCaptureTests(unittest.TestCase):
     def setUp(self):
-        self.sdk = {"build_id": "exact-build", "commands": [{"token": 23, "token_name": "example",
+        self.sdk = {"build_id": "121ecb516cbc5f1d39917fbcc36620534384e2c2", "commands": [{"token": 23, "token_name": "example",
             "class": "CExampleCommand", "vtable": 4096, "fields": [
                 {"kind": "ref", "ref": "CCountry", "name": "actor", "linux_off": 28}]}]}
         self.fingerprint = catalog_fingerprint(self.sdk)
@@ -38,6 +44,22 @@ class CommandBodyCaptureTests(unittest.TestCase):
         self.assertEqual(result["producer"], "ai")
         self.assertFalse(result["replay_authorized"])
         self.assertIsNone(result["native_is_valid"])
+
+    def test_454_index_requires_current_boundary_and_never_reuses_old_ai_identity(self):
+        self.sdk['build_id'] = 'd949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46'
+        fingerprint = catalog_fingerprint(self.sdk)
+        self.header.update(build_id=self.sdk['build_id'], sdk_fingerprint=fingerprint)
+        self.event['serialized_body_sdk_fingerprint'] = fingerprint
+        with self.assertRaisesRegex(ValueError, 'native_dummy_server_boundary'):
+            self.parse()
+        self.event['caller'] = 'stellaris+0x2c32a62'
+        result = self.parse()
+        self.assertEqual(result['producer'], 'unknown')
+        self.assertEqual(result['build_id'], self.sdk['build_id'])
+        self.assertFalse(result['replay_authorized'])
+        self.sdk['build_id'] = 'unreviewed'
+        with self.assertRaisesRegex(ValueError, 'build identity'):
+            self.parse()
 
     def test_foreign_build_sdk_pid_token_type_vtable_and_world_fail_closed(self):
         for key, value in (("build_id", "other"), ("sdk_fingerprint", "other"), ("pid", 0),
@@ -129,9 +151,66 @@ class BodyReaderCorrelationTests(unittest.TestCase):
                               dispatch_pass_id=13,caller="stellaris+0x3ca8300")
         self.events[6].update(command="0x789",dispatch_pass_id=13,dispatcher_is_valid=True,caller="stellaris+0x3ca841f")
         self.events[7].update(command="0x789",dispatch_pass_id=13,caller="stellaris+0x3ca891d")
-        self.context = dict(submitted_identity=0x123,class_name="CExampleCommand",vtable=4096,
-            token=1000,world_identity=91,game_date=10,submitted_write_member_sha256=self.digest,
-            sdk_fingerprint="a"*64)
+        self.context = {"submitted_identity": 0x123, "class_name": "CExampleCommand", "vtable": 4096,
+            "token": 1000, "world_identity": 91, "game_date": 10,
+            "submitted_write_member_sha256": self.digest, "sdk_fingerprint": "a"*64,
+            "build_id": "121ecb516cbc5f1d39917fbcc36620534384e2c2"}
+
+    def test_submission_uses_sdk_bound_dynamic_writer_token_without_metadata_rewrite(self):
+        from phase2_operations import correlate_captured_submission
+
+        command = dict(token=None, token_getter=0x2100, vtable=4096,
+                       token_evidence=dict(kind="module_global", global_rva=0x3100),
+                       **{"class": "CExampleCommand"})
+        writer = dict(available=True, scope="command_token_and_complete_0x41_block.v1",
+                      command_token=1000, token_source="module_global", token_getter_rva=0x2100,
+                      token_global_rva=0x3100, member_sha256=self.digest,
+                      sdk_fingerprint="a"*64, build_id=self.context["build_id"])
+        for build in (self.context["build_id"], "d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46"):
+            rows = copy.deepcopy(self.events)
+            if build != self.context["build_id"]:
+                for index, caller in {1: "2c32a62", 4: "2c328c7", 5: "2b88450",
+                                      6: "2b8856f", 7: "2b88a6d"}.items():
+                    rows[index]["caller"] = "stellaris+0x" + caller
+            proof = dict(writer, build_id=build)
+            selected, result = correlate_captured_submission(
+                rows, 0x123, command, "linux-x86_64", request_write_proof=proof)
+            self.assertEqual(result["kind"], "body_reader_identity")
+            self.assertEqual(len(selected), 8)
+            self.assertIsNone(command["token"])
+            for patch in ({"token_source": "immediate"}, {"token_getter_rva": 0x2101},
+                          {"token_global_rva": 0x3101}, {"token_global_rva": True},
+                          {"available": False}, {"command_token": 0}, {"command_token": True},
+                          {"command_token": 65536}, {"command_token": 1001},
+                          {"member_sha256": "b"*64}, {"sdk_fingerprint": "b"*64}):
+                with self.subTest(build=build, patch=patch):
+                    selected, result = correlate_captured_submission(
+                        rows, 0x123, command, "linux-x86_64", request_write_proof=proof | patch)
+                    self.assertNotEqual(result["kind"], "body_reader_identity")
+                    self.assertNotIn("execute_sync", [event["phase"] for event in selected])
+            for patch in ({"token": 0}, {"token": 999}, {"token_evidence": {}},
+                          {"token_getter": 0}, {"token_evidence": dict(kind="unresolved")}):
+                with self.subTest(build=build, metadata=patch):
+                    selected, result = correlate_captured_submission(
+                        rows, 0x123, command | patch, "linux-x86_64", request_write_proof=proof)
+                    self.assertNotIn("execute_sync", [event["phase"] for event in selected])
+
+    def test_454_callers_require_the_matching_verified_build(self):
+        rows = [dict(event) for event in self.events]
+        for index, caller in {1: "2c32a62", 4: "2c328c7", 5: "2b88450",
+                              6: "2b8856f", 7: "2b88a6d"}.items():
+            rows[index]["caller"] = "stellaris+0x" + caller
+        context = dict(self.context, build_id="d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46")
+        selected, proof = correlate_body_reader(rows, **context)
+        self.assertEqual(len(selected), 8)
+        self.assertEqual(proof["kind"], "body_reader_identity")
+        for events, binding in ((rows, self.context), (self.events, context)):
+            selected, proof = correlate_body_reader(events, **binding)
+            self.assertFalse(selected)
+            self.assertEqual(proof["reason"], "writer_body_identity_incomplete")
+        for identity in (None, "", "other"):
+            with self.assertRaisesRegex(ValueError, "build identity"):
+                correlate_body_reader(rows, **dict(context, build_id=identity))
 
     def test_independent_digest_and_observed_reader_clone_first_dispatch_chain(self):
         events, proof = correlate_body_reader(self.events,**self.context)

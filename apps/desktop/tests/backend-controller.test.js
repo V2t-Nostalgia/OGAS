@@ -23,14 +23,14 @@ test("parses split readiness lines and rejects malformed readiness", () => {
     '{"event":"ready","port":43210,"token":"12345678"}',
   ]);
   assert.equal(parseReadiness('{"event":"ready","port":43210,"token":"12345678"}').port, 43210);
-  assert.throws(() => parseReadiness('{"event":"ready","port":0,"token":"12345678"}'), /端口无效/);
-  assert.throws(() => parseReadiness('{"event":"ready","port":1234,"token":"x"}'), /访问令牌无效/);
+  assert.throws(() => parseReadiness('{"event":"ready","port":0,"token":"12345678"}'), /Invalid port/);
+  assert.throws(() => parseReadiness('{"event":"ready","port":1234,"token":"x"}'), /Invalid access token/);
 });
 
 test("API path and log restrictions remain local and redact credentials", () => {
   assert.equal(assertApiPath("/api/platform/status?x=1"), "/api/platform/status?x=1");
-  assert.throws(() => assertApiPath("https://evil.invalid/api/platform/status"), /只允许/);
-  assert.throws(() => assertApiPath("/api/platform/../secret"), /本机相对路径/);
+  assert.throws(() => assertApiPath("https://evil.invalid/api/platform/status"), /only permits/);
+  assert.throws(() => assertApiPath("/api/platform/../secret"), /local relative paths/);
   assert.equal(
     sanitizeLogLine('Authorization: Bearer supersecrettoken api_key=abc123', ["supersecrettoken"]),
     "Authorization: Bearer [REDACTED] api_key=[REDACTED]",
@@ -64,7 +64,7 @@ test("starts, authenticates, restarts, and stops a real child HTTP backend", asy
   assert.equal(updated.name, "Updated Session");
   await assert.rejects(
     controller.request("http://example.invalid/api/platform/status"),
-    /只允许/,
+    /only permits/,
   );
   const restarted = await controller.restart();
   assert.equal(restarted.phase, "ready");

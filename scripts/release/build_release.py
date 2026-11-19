@@ -659,13 +659,6 @@ def windows_agent_health(stage: Path) -> list[str]:
         / "fleet_operations"
         / "prompts"
         / "fleet_operator_zh.md",
-        stage
-        / "_internal"
-        / "iag"
-        / "applications"
-        / "research_strategy"
-        / "prompts"
-        / "research_director_zh.md",
     )
     missing_prompts = [path for path in required_prompts if not path.is_file()]
     if missing_prompts:

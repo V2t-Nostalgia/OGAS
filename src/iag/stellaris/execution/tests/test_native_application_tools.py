@@ -17,8 +17,23 @@ class NativeApplicationToolTests(unittest.TestCase):
         self.service.capabilities.return_value = [{'action_type': 'native_fixture'}]
         self.assertEqual(self.toolbox.dispatch('inspect_native_capabilities', {})[0],
                          {'capabilities': [{'action_type': 'native_fixture'}]})
-        self.toolbox.dispatch('inspect_native_instances', {'action_type': 'native_fixture', 'offset': 32})
-        self.service.available_instances.assert_called_once_with(action_type='native_fixture', offset=32)
+        with patch('iag.applications.native_discovery.query_native_actions', return_value={'instances': []}) as query:
+            self.toolbox.dispatch('inspect_native_instances', {'action_type': 'native_fixture', 'target': {'object_id': 32}})
+        query.assert_called_once_with(self.service, action_type='native_fixture', target={'object_id': 32})
+        with self.assertRaisesRegex(ValueError, 'Unexpected instance-query'):
+            self.toolbox.dispatch('inspect_native_instances', {'action_type': 'native_fixture', 'offset': 32})
+        self.service.available_instances.assert_not_called()
+        self.service.execute_instance.assert_not_called()
+
+    def test_navigation_is_role_filtered_and_non_paginated(self):
+        self.assertNotIn('inspect_fleet_navigation', {s['function']['name'] for s in self.toolbox.schemas()})
+        self.service.capabilities.return_value = [{'action_type': 'move_fleet'}]
+        self.assertIn('inspect_fleet_navigation', {s['function']['name'] for s in self.toolbox.schemas()})
+        with patch('iag.applications.native_discovery.query_fleet_navigation', return_value={'route': []}) as query:
+            self.toolbox.dispatch('inspect_fleet_navigation', {'fleet_id': 17, 'destination_system_id': 38})
+            query.assert_called_once_with(self.service, fleet_id=17, destination_system_id=38)
+            with self.assertRaisesRegex(ValueError, 'Navigation requires'):
+                self.toolbox.dispatch('inspect_fleet_navigation', {'fleet_id': 17, 'destination_system_id': 38, 'offset': 0})
         self.service.execute_instance.assert_not_called()
 
     def test_action_type_schema_comes_from_assigned_capabilities_not_model_guesses(self):

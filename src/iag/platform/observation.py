@@ -204,6 +204,7 @@ class ObservationSource:
             errors = {}
             domains = {}
             factories = {
+                "diplomacy": lambda: self._diplomacy_profile(snapshot, country_id),
                 "economy": lambda: copy.deepcopy(
                     snapshot.economy_state(owner=country_id)
                 ),
@@ -263,6 +264,12 @@ class ObservationSource:
                 "visibility": "owned_country_and_observed_contacts",
                 "errors": errors,
             }
+
+    @staticmethod
+    def _diplomacy_profile(snapshot, country_id):
+        from iag.stellaris.state.diplomacy_profiles import diplomacy_profile
+
+        return diplomacy_profile(snapshot, country_id)
 
     def galaxy_map(self, country_id: int) -> dict:
         state = self.visible(country_id)

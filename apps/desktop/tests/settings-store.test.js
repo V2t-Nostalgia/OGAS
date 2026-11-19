@@ -42,7 +42,7 @@ test("refuses plaintext secret fallback and invalid endpoint values", (t) => {
   const file = path.join(directory, "settings.json");
   const unavailable = new SettingsStore(file, { safeStorage: { isEncryptionAvailable: () => false } });
   unavailable.load();
-  assert.throws(() => unavailable.save({ setupComplete: false, modelApiKey: "secret" }), /安全存储不可用/);
+  assert.throws(() => unavailable.save({ setupComplete: false, modelApiKey: "secret" }), /secure storage is unavailable/);
   const store = new SettingsStore(file, { safeStorage: encryption });
   store.load();
   assert.throws(() => store.save({ setupComplete: false, model: { base_url: "file:///bad" } }), /HTTP/);

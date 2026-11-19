@@ -175,8 +175,12 @@ class PlatformExecutor:
 
     def native_status(self):
         client = self.native_client()
+        guard = client.inspect_multiplayer_guard()
         describe = getattr(client, "describe_session", None)
-        return describe() if callable(describe) and client.available() else None
+        status = describe() if callable(describe) and client.available() else None
+        values = status.model_dump(mode="json") if hasattr(status, "model_dump") else dict(status or {})
+        values["multiplayer_guard"] = guard
+        return values
 
     def connect(self):
         client = self.native_client()
@@ -185,7 +189,7 @@ class PlatformExecutor:
                 "Native runtime could not connect. Check the installed runtime and game build."
             )
         status = self.native_status()
-        return status.model_dump(mode="json") if status is not None else {
+        return status if status is not None else {
             "connected": True, "write_allowed": False,
             "reason": "Mainline session authority must be supplied by its existing provider",
         }

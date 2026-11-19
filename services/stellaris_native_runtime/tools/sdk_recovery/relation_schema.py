@@ -893,9 +893,14 @@ def fleet_ship_witnesses(image):
     decoded from native Writer output, with same-snapshot typed resolution and
     a mandatory reverse-edge check. This is not an object-memory accessor.
     """
-    if image.build_id != '121ecb516cbc5f1d39917fbcc36620534384e2c2':
+    from .fleet_relation_profiles import ADDRESSES_454, BLOCKS_454, BUILD_452, BUILD_454
+
+    if image.build_id not in (BUILD_452, BUILD_454):
         return (),()
     functions = {}
+
+    def at(address):
+        return ADDRESSES_454[address] if image.build_id == BUILD_454 else address
 
     def function(address, raw):
         symbol = image.by_address.get(address)
@@ -906,24 +911,27 @@ def fleet_ship_witnesses(image):
             sha256=hashlib.sha256(image.read(address,symbol['size'])).hexdigest())
 
     def block(address, expected):
+        if image.build_id == BUILD_454:
+            expected = BLOCKS_454[address]
+        address = at(address)
         code = bytes.fromhex(expected)
         if image.read(address,len(code)) != code:
             raise ValueError('native_relation_instruction_witness_changed')
         return dict(rva=address,bytes=code.hex())
 
-    writer = function(0x291bc70,'_ZN6CFleet12WriteMembersER7CWriter')
-    reader = function(0x291c620,'_ZN6CFleet10ReadMemberER7CReaderi')
-    mutation = function(0x292d430,'_ZN6CFleet7AddShipEP5CShip14CSimpleBitMaskI22EAddShipParameterFlagsS3_ENS_11EQuestionerE')
-    getter = function(0x2a9e050,'_ZNK5CShip8GetFleetEv')
+    writer = function(at(0x291bc70),'_ZN6CFleet12WriteMembersER7CWriter')
+    reader = function(at(0x291c620),'_ZN6CFleet10ReadMemberER7CReaderi')
+    mutation = function(at(0x292d430),'_ZN6CFleet7AddShipEP5CShip14CSimpleBitMaskI22EAddShipParameterFlagsS3_ENS_11EQuestionerE')
+    getter = function(at(0x2a9e050),'_ZNK5CShip8GetFleetEv')
     ship_writers = {s['rva']:s for s in image.symbols if s['raw']=='_ZN5CShip12WriteMembersER7CWriter'}
     if len(ship_writers) != 1:
         raise ValueError('native_relation_ship_writer_ambiguous')
     ship_writer = function(next(iter(ship_writers)),'_ZN5CShip12WriteMembersER7CWriter')
-    uint_writer = image.target_name(0x1bf5480)
-    typed_insert = image.target_name(0x1bfd6d0)
+    uint_writer = image.target_name(at(0x1bf5480))
+    typed_insert = image.target_name(at(0x1bfd6d0))
     if (uint_writer != 'void CWriter::WriteUniformWithSpace<unsigned int>(int, unsigned int const*, int)'
             or 'CPdxArray<TPdxRef<CShip>, int>::InsertAtEmplace<TPdxRef<CShip>>' not in typed_insert.replace(' >','>')
-            or image.target_name(0x572d078) != 'TPdxRef<CFleet>::_pDatabase'):
+            or image.target_name(at(0x572d078)) != 'TPdxRef<CFleet>::_pDatabase'):
         raise ValueError('native_relation_typed_destination_changed')
     # Exact branch token, full-width copy, same destination member, and a
     # separate game mutation path. No integer-name heuristic grants a type.
@@ -935,7 +943,7 @@ def fleet_ship_witnesses(image):
         reader_dispatch=block(0x291c994,'81fb152c00000f84cf030000'),
         reader_array=block(0x291cd8e,'488d7424184c89f7e8951d28ff'),
         reader_copy=block(0x291cda3,'498d9f180300004531e44989e6488b442420428b04a0890424418bb72c0300004889df4c89f2e802092eff'),
-        typed_insert=dict(rva=0x1bfd6d0,name=typed_insert),
+        typed_insert=dict(rva=at(0x1bfd6d0),name=typed_insert),
         mutation=dict(function=mutation,member=block(0x292d691,'498dbf18030000'),
             insert=block(0x292d6b7,'e814002dff')),
         runtime_requirement='same_snapshot_typed_resolution_and_reciprocal_reference',backlink_path=[0x2c56])
@@ -943,17 +951,17 @@ def fleet_ship_witnesses(image):
         member_offset=0x9c0,writer=ship_writer,getter=getter,
         writer_value=block(0x2a9c5d3,'418b95c00900004c89f7be562c0000'),
         getter_body=block(0x2a9e050,'488b0521f0c8024885c0742a8b8fc009000089ca81e2ffffff003b50207317488b401848c1e204488b4410084885c074053948307407488b05f3efc802c3'),
-        database=dict(rva=0x572d078,name=image.target_name(0x572d078)),
+        database=dict(rva=at(0x572d078),name=image.target_name(at(0x572d078))),
         generation_comparison=block(0x2a9e081,'3948307407'),
         runtime_requirement='every_non_null_reference_resolves_in_same_typed_snapshot')
     fields = extract_serializer(image,ship_writers[ship_writer['rva']],{})['fields']
-    field = next((f for f in fields if f['evidence_rva']==0x2a9c5e2),None)
+    field = next((f for f in fields if f['evidence_rva']==at(0x2a9c5e2)),None)
     if not field or (field['token'],field['linux_off'],field['kind']) != (0x2c56,0x9c0,'u32'):
         raise ValueError('native_relation_writer_getter_member_mismatch')
     entries = []
     for owner,proof,call,callee,cardinality in (
-        ('CFleet',forward,0x291befd,0x1bf5480,'list'),
-        ('CShip',backward,0x2a9c5e2,None,'single')):
+        ('CFleet',forward,at(0x291befd),at(0x1bf5480),'list'),
+        ('CShip',backward,at(0x2a9c5e2),None,'single')):
         symbol = functions[proof['writer']['rva']]
         instruction = next(i for i in image.instructions(symbol) if i.address==call)
         if instruction.mnemonic!='call' or instruction.operands[0].type!=X86_OP_IMM:
@@ -1164,13 +1172,15 @@ def recover_relation_schema(image, sdk, *, max_depth=4, max_functions=256):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--elf',type=Path,required=True)
+    parser.add_argument('--symbol-map',type=Path,
+                        help='Exact-image recovered symbols for a stripped ELF')
     parser.add_argument('--sdk',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--depth',type=int,default=4)
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
-    report = recover_relation_schema(ElfImage(args.elf),json.loads(args.sdk.read_text(encoding='utf-8')),max_depth=args.depth)
+    report = recover_relation_schema(ElfImage(args.elf,args.symbol_map),json.loads(args.sdk.read_text(encoding='utf-8')),max_depth=args.depth)
     with args.output.open('x',encoding='utf-8') as stream:
         json.dump(report,stream,indent=2)
     print(json.dumps({'output':str(args.output),'schema_sha256':report['schema_sha256'],

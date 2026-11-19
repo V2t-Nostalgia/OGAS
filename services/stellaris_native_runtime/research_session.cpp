@@ -1,4 +1,5 @@
 #include "iag_native_runtime/research_session.h"
+#include "iag_native_runtime/actor_control.h"
 #include "iag_native_runtime/typed_constructor.h"
 #include "iag_native_runtime/native_object_query.h"
 
@@ -16,7 +17,9 @@
 
 #include "iag_native_runtime/command_builder.h"
 #include "iag_native_runtime/command_producers.h"
+#include "iag_native_runtime/native_navigation.h"
 #include "iag_native_runtime/game_api.h"
+#include "iag_native_runtime/multiplayer_guard.h"
 #include "iag_native_runtime/serialization_probe.h"
 
 namespace iag::native_runtime {
@@ -37,13 +40,14 @@ bool Prefix(const GameApi& game, std::uintptr_t rva, std::span<const unsigned ch
 bool ExactSession(const GameApi& game) {
   // Recovered from this exact ELF: IsMultiplayer(), GetLocalPlayer(), and the
   // named CPauseGame(CString const&, bool) producer, not a raw pause-bit write.
-  static constexpr unsigned char multiplayer[] = {0x8a,0x87,0x80,0x01,0x00,0x00,0xc3};
-  static constexpr unsigned char local_player[] = {0x53,0x48,0x89,0xfb,0xe8,0x87,0x9c,0xff,0xff};
-  static constexpr unsigned char pause_ctor[] = {0x55,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x41,0x89,0xd7};
+  const auto& p = game.profile().session;
+  const auto verified = [&](const FunctionAnchor& anchor) {
+    return anchor.offset && anchor.prefix && anchor.prefix_size &&
+        Prefix(game, anchor.offset, {anchor.prefix, anchor.prefix_size});
+  };
   return game.profile().platform_id == std::string_view{"linux-x86_64"} &&
-      game.profile().build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"} &&
-      Prefix(game, 0x1afea60, multiplayer) && Prefix(game, 0x1b089c0, local_player) &&
-      Prefix(game, 0x20c90d0, pause_ctor);
+      verified(p.is_multiplayer) && verified(p.get_local_player) &&
+      verified(p.pause_constructor) && p.cheat_manager && p.pause_destructor;
 }
 
 const void* Idler(const GameApi& game) {
@@ -59,26 +63,27 @@ std::uint32_t Date(const GameApi& game) {
 }
 
 bool SinglePlayerController(const GameApi& game, std::uint32_t country) {
+  if (!MultiplayerWriteAllowed(game)) return false;
   const void* idler = Idler(game);
   if (!idler || Read<unsigned char>(idler, 0x180U) != 0U || !game.CurrentGameState()) return false;
   const void* actor = game.LocalObservedCountry();
-  const auto* player = game.FunctionAt<const void* (*)(const void*)>(0x1b089c0)(game.CurrentGameState());
+  const auto* player = game.FunctionAt<const void* (*)(const void*)>(game.profile().session.get_local_player.offset)(game.CurrentGameState());
   return actor && actor == player && game.CountryId(actor) == country && country != UINT32_MAX;
 }
 
-bool LiveExecutionCountry(const GameApi& game, std::uint32_t country) {
-  if (country == UINT32_MAX) return false;
+const void* LiveExecutionCountry(const GameApi& game, std::uint32_t country) {
+  if (country == UINT32_MAX) return nullptr;
   const auto& sdk = ActiveRecoveredSdk();
   const RecoveredObjectDatabase* countries = nullptr;
   for (const auto& database : sdk.object_databases) {
     if (database.class_name != "CCountry") continue;
-    if (countries != nullptr) return false;
+    if (countries != nullptr) return nullptr;
     countries = &database;
   }
-  if (countries == nullptr || sdk.build_id != game.profile().build_id) return false;
+  if (countries == nullptr || sdk.build_id != game.profile().build_id) return nullptr;
   const auto* actor = game.ResolvePdxObject(
       {countries->database_rva, countries->null_rva, countries->id_offset}, country);
-  return actor != nullptr && game.CountryId(actor) == country;
+  return actor != nullptr && game.CountryId(actor) == country ? actor : nullptr;
 }
 
 std::string PauseOwner(const GameApi& game) {
@@ -102,9 +107,9 @@ std::unique_ptr<NativeCommandBuilder> PauseCommand(
   game.FunctionAt<void (*)(void*, const char*)>(strings.construct)(name.data(), who.c_str());
   bool populated = false;
   try {
-    populated = command->ReconstructFromProducer(0x20c9d30,
+    populated = command->ReconstructFromProducer(game.profile().session.pause_destructor,
         [&](void* value) {
-          game.FunctionAt<void (*)(void*, const void*, bool)>(0x20c90d0)(value, name.data(), paused);
+          game.FunctionAt<void (*)(void*, const void*, bool)>(game.profile().session.pause_constructor.offset)(value, name.data(), paused);
         }, error);
   } catch (...) {
     game.FunctionAt<void (*)(void*)>(strings.destroy)(name.data());
@@ -121,19 +126,43 @@ bool Token(std::string_view token) {
   return true;
 }
 
-bool Reviewed(std::string_view name) {
-  // These use already recovered country-scoped native providers. Enabling a
-  // new family requires source/effect review, not simply an IsValid=true row.
-  return name == "research_technology_command" ||
-      name == "cancel_research_technology_command" || name == "add_buildable_to_queue_command";
+bool NativeProducerAvailable(const GameApi& game, std::string_view name) {
+  // Use the same exact-build, signature-qualified producers as discovery.
+  // Effect verification is a separate receipt tier, not a second family list.
+  const auto commands = NativeProducerCommands(game, ActiveRecoveredSdk());
+  return std::find(commands.begin(), commands.end(), name) != commands.end();
 }
 
 StateQueryResult Rejected(std::string detail) {
   return {"rejected", "{}", std::move(detail)};
 }
 
-std::string ResearchState(const GameApi& game, const RecoveredSdk& sdk) {
-  const auto* country = static_cast<const unsigned char*>(game.LocalObservedCountry());
+bool IsResearchProjectSentinel(const GameApi& game, const void* definition) {
+  struct Profile { std::string_view build; std::uintptr_t global, vptr, invalid; };
+  // Exact CTechQueueItem project constructors use this singleton, not nullptr.
+  constexpr Profile profiles[]{
+      {"121ecb516cbc5f1d39917fbcc36620534384e2c2",0x572cc08U,0x51db3b0U,0x1a42810U},
+      {"d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46",0x460fe88U,0x40be410U,0x91b800U}};
+  constexpr std::array<unsigned char,3> invalid{0x31,0xc0,0xc3};
+  for (const auto& p : profiles) {
+    if (p.build != game.profile().build_id) continue;
+    const auto* global = reinterpret_cast<const void*>(game.Address(p.global));
+    const auto* table = reinterpret_cast<const void*>(game.Address(p.vptr));
+    if (!definition || !game.IsModulePointer(global) ||
+        !game.IsModulePointer(static_cast<const unsigned char*>(global)+sizeof(void*)-1U) ||
+        !game.IsModulePointer(table) ||
+        !game.IsModulePointer(static_cast<const unsigned char*>(table)+0x18U-1U) ||
+        !Prefix(game,p.invalid,invalid)) return false;
+    return Read<const void*>(global,0U)==definition &&
+        Read<std::uintptr_t>(definition,0U)==game.Address(p.vptr) &&
+        Read<std::uintptr_t>(table,0x10U)==game.Address(p.invalid);
+  }
+  return false;
+}
+
+std::string ResearchState(const GameApi& game, const RecoveredSdk& sdk, const void* actor) {
+  if (!actor) return "null";
+  const auto* country = static_cast<const unsigned char*>(actor);
   const auto* status = country + game.profile().producer_queries.technology_status_offset;
   if (Read<const void*>(status, 0x10U) != country) return "null";
   std::ostringstream out;
@@ -144,12 +173,22 @@ std::string ResearchState(const GameApi& game, const RecoveredSdk& sdk) {
     const auto count = Read<std::int32_t>(status, 0x5cU + area * 24U);
     if (count < 0 || count > 64 || (count && !data)) return "null";
     for (std::int32_t index = 0; index < count; ++index) {
-      const auto* definition = Read<const void*>(data, static_cast<std::size_t>(index) * 0x28U + 0x18U);
-      const auto key = NativeCommandBuilder::DefinitionKeyForObject(game, sdk, "CTechnology", definition);
-      if (key.empty() || key.find_first_of("\"\\\t\r\n") != std::string::npos) return "null";
+      const auto* entry = data + static_cast<std::size_t>(index) * 0x28U;
+      const auto* definition = Read<const void*>(entry,0x18U);
+      const auto project = Read<std::uint32_t>(entry,0x20U);
+      std::string key;
+      if (project != UINT32_MAX) {
+        if (!IsResearchProjectSentinel(game,definition)) return "null";
+      } else {
+        key = NativeCommandBuilder::DefinitionKeyForObject(game,sdk,"CTechnology",definition);
+        if (key.empty() || key.find_first_of("\"\\\t\r\n") != std::string::npos) return "null";
+      }
       if (!first) out << ',';
       first = false;
-      out << "{\"area\":" << area << ",\"technology\":\"" << key << "\"}";
+      out << "{\"area\":" << area;
+      if (project != UINT32_MAX) out << ",\"special_project_id\":" << project;
+      else out << ",\"technology\":\"" << key << '"';
+      out << '}';
     }
   }
   out << ']';
@@ -177,8 +216,11 @@ StateQueryResult InspectFederationNullObject(const GameApi& game, const Recovere
   (void)game;(void)sdk;(void)country;
   return Rejected("federation_null_inspection_linux_only");
 #else
-  static constexpr unsigned char getter[]={0x83,0xfe,0x02,0x74,0x14,0x83,0xfe,0x01,0x74,0x25,0x85,0xf6,0x75,0x63};
-  if(!SerializedBodyResearchEnabled() || !Prefix(game,0x2340c20,getter))
+  const auto& session=game.profile().session;
+  const auto& getter=session.get_country_ship_designs;
+  if(!SerializedBodyResearchEnabled() || !getter.offset || !getter.prefix || !getter.prefix_size ||
+     !session.null_federation || !session.federation_vtable ||
+     !Prefix(game,getter.offset,{getter.prefix,getter.prefix_size}))
     return Rejected("federation_null_inspection_exact_getter_required");
   struct Mapping {std::uintptr_t begin,end;std::string permissions,path;};
   std::vector<Mapping> maps;
@@ -195,7 +237,7 @@ StateQueryResult InspectFederationNullObject(const GameApi& game, const Recovere
     for(const auto& map:maps) if(pointer>=map.begin && pointer<map.end && bytes<=map.end-pointer && map.permissions.starts_with("r")) return true;
     return false;
   };
-  const auto global=game.Address(0x572d440);
+  const auto global=game.Address(session.null_federation);
   if(!readable(global,sizeof(void*))) return Rejected("federation_null_global_unreadable");
   const auto instance=Read<std::uintptr_t>(reinterpret_cast<const void*>(global),0U);
   if(!instance || !readable(instance,0x270U)) return Rejected("federation_null_instance_unreadable");
@@ -205,7 +247,7 @@ StateQueryResult InspectFederationNullObject(const GameApi& game, const Recovere
   if(!actor || !readable(reinterpret_cast<std::uintptr_t>(actor)+0x1be8,4U)) return Rejected("federation_null_actor_unresolved");
   const auto federation=Read<std::uint32_t>(actor,0x1be8U);
   if(federation!=UINT32_MAX) return Rejected("federation_null_actor_has_non_null_federation_reference");
-  const auto* result=game.FunctionAt<const void* (*)(const void*,int)>(0x2340c20)(actor,1);
+  const auto* result=game.FunctionAt<const void* (*)(const void*,int)>(getter.offset)(actor,1);
   const auto vptr=Read<std::uintptr_t>(reinterpret_cast<const void*>(instance),0U);
   const auto map=std::find_if(maps.begin(),maps.end(),[&](const auto& value){return instance>=value.begin && instance<value.end;});
   if(map==maps.end() || Read<std::uintptr_t>(reinterpret_cast<const void*>(global),0U)!=instance ||
@@ -215,8 +257,8 @@ StateQueryResult InspectFederationNullObject(const GameApi& game, const Recovere
      <<",\"null_instance\":"<<instance<<",\"mapping_begin\":"<<map->begin<<",\"mapping_end\":"<<map->end
      <<",\"mapping_size\":"<<map->end-map->begin<<",\"mapping_permissions\":\""<<map->permissions
      <<"\",\"anonymous\":"<<(map->path.find_first_not_of(' ')==std::string::npos?"true":"false")
-     <<",\"first_qword\":"<<vptr<<",\"expected_null_vptr\":"<<game.Address(0x51e1240)+0x10U
-     <<",\"expected_null_vptr_matches\":"<<(vptr==game.Address(0x51e1240)+0x10U?"true":"false")
+     <<",\"first_qword\":"<<vptr<<",\"expected_null_vptr\":"<<game.Address(session.federation_vtable)+0x10U
+     <<",\"expected_null_vptr_matches\":"<<(vptr==game.Address(session.federation_vtable)+0x10U?"true":"false")
      <<",\"const_getter_result\":"<<reinterpret_cast<std::uintptr_t>(result)
      <<",\"getter_equals_null_plus_a8\":"<<(reinterpret_cast<std::uintptr_t>(result)==instance+0xa8U?"true":"false")
      <<",\"world_identity\":"<<reinterpret_cast<std::uintptr_t>(game.CurrentGameState())
@@ -227,6 +269,21 @@ StateQueryResult InspectFederationNullObject(const GameApi& game, const Recovere
 
 }  // namespace
 
+bool SetHeadlessPause(const GameApi& game, const RecoveredSdk& sdk, bool paused) {
+  if (!MultiplayerWriteAllowed(game) || !ExactSession(game) ||
+      sdk.build_id != game.profile().build_id || !Idler(game)) return false;
+  const auto owner = PauseOwner(game);
+  if (owner.starts_with("OGAS-") && owner != "OGAS-Headless") return false;
+  std::string error;
+  auto command = PauseCommand(game, sdk, "OGAS-Headless", paused, error);
+  if (!command) return false;
+  void* value = command->ReleaseForSubmission();
+  if (!value) return false;
+  if (game.PostCommand(value)) return true;
+  game.DestroyCommand(value);
+  return false;
+}
+
 StateQueryResult ResearchSession::BindReadOnly(
     const GameApi& game, const RecoveredSdk& sdk, std::uint32_t actor, std::uint32_t controller,
     std::uint64_t world, std::uint64_t instance, std::uint64_t actual_instance,
@@ -235,8 +292,10 @@ StateQueryResult ResearchSession::BindReadOnly(
       !ExactSession(game) || !SinglePlayerController(game,controller) || !LiveExecutionCountry(game,actor) ||
       !world || world != reinterpret_cast<std::uintptr_t>(game.CurrentGameState()) ||
       !instance || instance != actual_instance || !Token(token)) return Rejected("native_read_grant_identity_or_authority_mismatch");
+  const auto generation=ActorControlWorldGeneration();
   for (auto it=read_grants_.begin(); it!=read_grants_.end();) {
-    if (it->second.world!=world || it->second.instance!=instance) it=read_grants_.erase(it);
+    if (it->second.world!=world || it->second.instance!=instance || it->second.generation!=generation)
+      it=read_grants_.erase(it);
     else ++it;
   }
   const auto key=std::string(token);
@@ -244,7 +303,7 @@ StateQueryResult ResearchSession::BindReadOnly(
   if (found!=read_grants_.end() && (found->second.actor!=actor || found->second.controller!=controller))
     return Rejected("native_read_grant_token_conflict");
   if (found==read_grants_.end() && read_grants_.size()>=128U) return Rejected("native_read_grant_capacity");
-  read_grants_[key]={actor,controller,world,instance};
+  read_grants_[key]={actor,controller,world,instance,generation};
   return {"confirmed", "{\"schema\":\"ogas.native_read_grant.v1\",\"world_identity\":" + std::to_string(world) +
       ",\"instance_id\":" + std::to_string(instance) + ",\"actor_country_id\":" + std::to_string(actor) +
       ",\"controller_country_id\":" + std::to_string(controller) + ",\"game_date\":" + std::to_string(Date(game)) +
@@ -258,11 +317,12 @@ bool ResearchSession::AuthorizeRead(
   if (read_only) {
     const auto found=read_grants_.find(std::string(token));
     if (found==read_grants_.end() || found->second.actor!=country ||
-        found->second.world!=world || found->second.instance!=instance) {
+        found->second.world!=world || found->second.instance!=instance ||
+        found->second.generation!=ActorControlWorldGeneration()) {
       error="native_read_grant_mismatch"; return false;
     }
     controller=found->second.controller;
-  } else if (world!=world_ || instance!=instance_ || token!=token_) {
+  } else if (world!=world_ || instance!=instance_ || token!=token_ || world_generation_!=ActorControlWorldGeneration()) {
     error="native_read_research_grant_mismatch"; return false;
   }
   if (!ExactSession(game) || !SinglePlayerController(game,controller) || !LiveExecutionCountry(game,country) ||
@@ -276,6 +336,47 @@ StateQueryResult ResearchSession::Control(
     const GameApi& game, const RecoveredSdk& sdk, std::string_view operation,
     std::uint32_t country, std::uint64_t world, std::uint64_t instance,
     std::uint64_t actual_instance, std::uint32_t date, std::string_view token) {
+  if (world_ && world_generation_ != ActorControlWorldGeneration()) {
+    world_=0U; instance_=0U; country_=UINT32_MAX; initial_date_=0U; posts_=0U;
+    token_.clear(); pause_owned_=false; permits_.clear(); read_grants_.clear();
+  }
+  if (operation == "actor_status" || operation == "actor_claim" || operation == "actor_release") {
+    // The controller owns the existing grant; the requested actor is a live
+    // generation-bearing reference. Status neither binds nor grants writes.
+    if (sdk.metadata_fingerprint.size() != 64U || sdk.build_id != game.profile().build_id ||
+        !world_ || !instance_ || !Token(token) || !instance || instance != actual_instance ||
+        Date(game) != date) return Rejected("research_actor_state_identity_mismatch");
+    std::string error;
+    if (!AuthorizeRead(game, country, world, instance, token, false, error)) return Rejected(error);
+    const auto paused = NativeProducerFixturePaused(game);
+    if (!paused) return Rejected("research_pause_state_unknown");
+    const auto* actor = LiveExecutionCountry(game, country);
+    const auto state = ResearchState(game, sdk, actor);
+    if (state == "null") return Rejected("research_actor_state_unresolved");
+    const auto guard = MultiplayerGuardStatus();
+    if (!MultiplayerAdmissionOpen()) return Rejected("research_actor_state_guard_unconfirmed");
+    if (!AuthorizeRead(game, country, world, instance, token, false, error)) return Rejected(error);
+    if (Date(game) != date || NativeProducerFixturePaused(game) != paused ||
+        LiveExecutionCountry(game, country) != actor)
+      return Rejected("research_actor_state_changed");
+    if (operation != "actor_status") {
+      if (!*paused) return Rejected("actor_control_requires_paused_session");
+      const bool changed = operation == "actor_claim"
+          ? ClaimActorControl(game,actor,country,world,instance,error)
+          : ReleaseActorControl(game,country,world,instance,error);
+      if (!changed) return Rejected(error);
+    }
+    std::ostringstream out;
+    out << "{\"schema\":\"ogas.phase2.actor_state.v1\",\"world_identity\":" << world_
+        << ",\"instance_id\":" << instance_ << ",\"country_id\":" << country
+        << ",\"controller_country_id\":" << country_ << ",\"game_date\":" << date
+        << ",\"paused\":" << (*paused ? "true" : "false")
+        << ",\"single_player\":true,\"authorized\":true,\"multiplayer_guard\":" << guard
+        << ",\"post_invocations\":" << posts_ << ",\"research_state\":" << state
+        << ",\"native_ai_control\":" << ActorControlStatus(game,country,world,instance)
+        << ",\"submitted\":false}";
+    return {"confirmed", out.str(), "research_actor_state_no_world_change"};
+  }
   if (sdk.metadata_fingerprint.size() != 64U || sdk.build_id != game.profile().build_id ||
       !ExactSession(game) || !SinglePlayerController(game, country)) return Rejected("research_exact_single_player_actor_required");
   if (!world || reinterpret_cast<std::uintptr_t>(game.CurrentGameState()) != world ||
@@ -285,6 +386,7 @@ StateQueryResult ResearchSession::Control(
   if (operation == "bind") {
     if (world_ || !*paused) return Rejected("research_binding_requires_fresh_paused_session");
     world_ = world; instance_ = instance; country_ = country; initial_date_ = date; token_ = token;
+    world_generation_ = ActorControlWorldGeneration();
   } else if (world_ != world || instance_ != instance || country_ != country || token_ != token) {
     return Rejected("research_grant_mismatch");
   }
@@ -308,7 +410,10 @@ StateQueryResult ResearchSession::Control(
     if (!command) return Rejected("research_pause_constructor:" + error);
     void* value = command->ReleaseForSubmission();
     if (!value) return Rejected("research_ownership_transfer_failed");
-    game.PostCommand(value);
+    if (!game.PostCommand(value)) {
+      game.DestroyCommand(value);
+      return Rejected(MultiplayerGuardReason());
+    }
     pause_owned_ = operation == "pause";
     return {"pending", "{\"post_invoked\":true,\"submitted\":false,\"executed\":false}",
             "research_pause_post_returned_verify_state_and_capture"};
@@ -321,11 +426,11 @@ StateQueryResult ResearchSession::Control(
       << ",\"instance_id\":" << instance_ << ",\"country_id\":" << country_
       << ",\"game_date\":" << date << ",\"initial_date\":" << initial_date_
       << ",\"single_player\":true,\"human_ai\":"
-      << (Read<unsigned char>(reinterpret_cast<const void*>(game.Address(0x572b8c0)), 0x79U) ? "true" : "false")
+      << (Read<unsigned char>(reinterpret_cast<const void*>(game.Address(game.profile().session.cheat_manager)), 0x79U) ? "true" : "false")
       << ",\"paused\":" << (*paused ? "true" : "false")
-      << ",\"authorized\":true"
+      << ",\"authorized\":true,\"multiplayer_guard\":" << MultiplayerGuardStatus()
       << ",\"pause_owned\":" << (pause_owned_ && *paused && PauseOwner(game) == "OGAS-" + token_.substr(0,24) ? "true" : "false")
-      << ",\"research_state\":" << ResearchState(game, sdk)
+      << ",\"research_state\":" << ResearchState(game, sdk, game.LocalObservedCountry())
       << ",\"capture\":" << CaptureStats(operation == "capture_stop", operation == "capture_resume")
       << ",\"post_invocations\":" << posts_ << ",\"submitted\":false}";
   return {"confirmed", out.str(), "research_session_no_world_change"};
@@ -336,7 +441,8 @@ bool ResearchSession::AuthorizeSubmission(
     std::uint64_t world, std::uint64_t instance, std::uint32_t date,
     std::string_view token, std::string& error) const {
   if (!AuthorizeContext(game, country, world, instance, date, token, error)) return false;
-  if (!Reviewed(command)) { error = "research_command_effect_not_reviewed"; return false; }
+  if (!ActorControlAllowsSubmission(game,country,world,instance,error)) return false;
+  if (!NativeProducerAvailable(game, command)) { error = "research_native_producer_unavailable"; return false; }
   return true;
 }
 
@@ -378,7 +484,10 @@ StateQueryResult ResearchSession::InspectObject(
   const auto before=Date(game);
   if (query.require_frozen_date && (before!=date || NativeProducerFixturePaused(game)!=true))
     return Rejected("native_object_fixed_date_required");
-  auto result = InspectNativeObject(game, sdk, query);
+  if (!ValidNativeObjectQuery(query)) return Rejected("native_object_query_not_qualified");
+  auto result = query.operation == "navigation"
+      ? InspectNativeNavigation(game, sdk, country, query.reference, *ParseNavigationTarget(query.accessor))
+      : InspectNativeObject(game, sdk, query);
   if (!AuthorizeRead(game, country, world, instance, token, read_only, error)) return Rejected(error);
   const auto after=Date(game);
   if (before!=after) return Rejected("native_object_changed_inside_game_thread_query");
@@ -465,7 +574,7 @@ bool ResearchSession::AuthorizeContext(
   // or AI capability class. Native IsValid and the actor binding still apply.
   if (!ExactSession(game) || !SinglePlayerController(game, country_)) error = "research_exact_single_player_actor_required";
   else if (!LiveExecutionCountry(game, country)) error = "research_execution_country_reference_unresolved";
-  else if (world != world_ || instance != instance_ || token != token_ ||
+  else if (world_generation_ != ActorControlWorldGeneration() || world != world_ || instance != instance_ || token != token_ ||
            reinterpret_cast<std::uintptr_t>(game.CurrentGameState()) != world_ || date != Date(game)) error = "research_grant_or_fixture_mismatch";
   else if (NativeProducerFixturePaused(game) != true) error = "research_submission_requires_paused_fixture";
   else if (posts_ >= 1024U) error = "research_session_post_budget_exhausted";
@@ -485,8 +594,12 @@ bool ResearchSession::TransferValidated(
   if(writer_evidence) *writer_evidence=NativeSubmissionBodyEvidence(game,builder);
   void* value = builder.ReleaseForSubmission();
   if (!value) { error = "research_ownership_transfer_failed"; return false; }
+  if (!game.PostCommand(value)) {
+    game.DestroyCommand(value);
+    error = MultiplayerGuardReason();
+    return false;
+  }
   ++posts_;
-  game.PostCommand(value);
   return true;
 }
 
@@ -577,14 +690,19 @@ bool ResearchSession::ConstraintPermit(
     error = "research_exact_candidate_approval_missing";
     return false;
   }
+  if (!ActorControlAllowsSubmission(game,country,candidate.expected_world,candidate.expected_instance,error)) return false;
   // Consume before transfer. Even an uncertain result can never replay this
   // permit; the transport also retains its side-effect request ID.
   permits_.erase(found);
   if(writer_evidence) *writer_evidence=NativeSubmissionBodyEvidence(game,builder);
   void* value = builder.ReleaseForSubmission();
   if (!value) { error = "research_ownership_transfer_failed"; return false; }
+  if (!game.PostCommand(value)) {
+    game.DestroyCommand(value);
+    error = MultiplayerGuardReason();
+    return false;
+  }
   ++posts_;
-  game.PostCommand(value);
   return true;
 }
 

@@ -302,6 +302,7 @@ def verify_bundle() -> None:
     renderer = ROOT / "dist" / "desktop" / "win-unpacked" / "resources" / "app.asar"
     if not renderer.is_file():
         raise BuildError("Packaged renderer archive is missing")
+    run(["node", "tools/verify-bundle.cjs", str(renderer)], cwd=DESKTOP)
     cwtools = packaged / "resources" / "rules-parser" / "CwtoolsBridge.exe"
     if not cwtools.is_file():
         raise BuildError("Self-contained CWTools bridge is missing from the packaged backend")
@@ -378,6 +379,7 @@ def main() -> int:
                 env=os.environ.copy(),
             )
         if not arguments.skip_installer:
+            run([arguments.python, str(DESKTOP / "build" / "make_icon.py")], cwd=DESKTOP)
             run(
                 ["npx", "electron-builder", "--win", "nsis", "--x64", "--publish", "never"],
                 cwd=DESKTOP,

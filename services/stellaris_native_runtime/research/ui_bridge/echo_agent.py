@@ -14,7 +14,6 @@ PROTOCOL = "IAGUI1"
 APPLICATIONS = {
     "fleet_operations",
     "economy_governance",
-    "research_strategy",
     "etc",
 }
 

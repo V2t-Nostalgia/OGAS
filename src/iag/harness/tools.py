@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from copy import deepcopy
+from difflib import SequenceMatcher
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -34,18 +37,19 @@ class SandboxQueryResult(BaseModel):
 
 
 ROLE_DOMAINS: dict[AgentRole, set[str]] = {
-    AgentRole.SUPREME: {"general", "economy", "diplomacy", "military", "research"},
-    AgentRole.ECONOMY: {"general", "economy", "research"},
-    AgentRole.DIPLOMACY: {"general", "diplomacy"},
-    AgentRole.MILITARY: {"general", "military"},
-    AgentRole.RESEARCH: {"general", "research"},
-    AgentRole.COORDINATOR: {"general", "economy", "diplomacy", "military", "research"},
+    AgentRole.SUPREME: set(),
+    AgentRole.ECONOMY: {"economy", "research"},
+    AgentRole.DIPLOMACY: {"diplomacy"},
+    AgentRole.MILITARY: {"military"},
 }
 
 CORE_TOOLS = (
     ToolDefinition(
         name="search_tools",
-        description="Search discoverable capabilities for this role and domain.",
+        description=(
+            "Search role-scoped read-only tools and plan-only action contracts. "
+            "Writable contracts describe structured-plan actions, not callable functions."
+        ),
         parameters={
             "type": "object",
             "properties": {"query": {"type": "string"}},
@@ -56,7 +60,10 @@ CORE_TOOLS = (
     ),
     ToolDefinition(
         name="load_tools",
-        description="Load exact read-only tool schemas after discovery.",
+        description=(
+            "Load exact read-only tool schemas after discovery. Writable names return "
+            "plan-only argument contracts and never become callable functions."
+        ),
         parameters={
             "type": "object",
             "properties": {
@@ -71,7 +78,10 @@ CORE_TOOLS = (
         name="run_readonly_query",
         description=(
             "Run a bounded Monty Python read-only query over loaded tool data. "
-            "The program must assign its JSON-serializable output to result."
+            "Use exact loaded names, including Application prefixes: "
+            "result = call_tool('exact_loaded_name', {argument_name: value}). "
+            "The program must assign its JSON-serializable output to result. "
+            "Loaded tools may also be called directly through their function schemas."
         ),
         parameters={
             "type": "object",
@@ -147,10 +157,13 @@ class LazyToolRegistry:
 
     @staticmethod
     def _allowed(role: AgentRole, tool: ToolDefinition) -> bool:
-        return not tool.domain or tool.domain in ROLE_DOMAINS[role]
+        return tool.domain in ROLE_DOMAINS[role]
 
     def initial(self, role: AgentRole) -> list[ToolDefinition]:
-        return [tool for tool in CORE_TOOLS if role in ROLE_DOMAINS]
+        return list(CORE_TOOLS) if ROLE_DOMAINS[role] else []
+
+    def scoped_catalog(self, session_id: str, country_id: str, role: AgentRole) -> tuple[ToolDefinition, ...]:
+        return tuple(tool for tool in self.catalog(session_id, country_id) if self._allowed(role, tool))
 
     def search(
         self,
@@ -191,20 +204,21 @@ class LazyToolRegistry:
         country_id: str,
         role: AgentRole,
         names: list[str],
+        include_plan_actions: bool = False,
     ) -> list[ToolDefinition]:
         by_name = {tool.name: tool for tool in self.catalog(session_id, country_id)}
         resolved: list[ToolDefinition] = []
         for name in names:
             tool = by_name.get(name)
-            if tool is None:
-                raise ToolRegistryError(f"Unknown tool: {name}")
-            if not self._allowed(role, tool):
+            if tool is None or not self._allowed(role, tool):
+                raise ToolRegistryError("Tool is unavailable in this responsibility scope")
+            if not tool.read_only and not include_plan_actions:
                 raise ToolRegistryError(
-                    f"Tool {name!r} is outside the {role.value} role scope"
-                )
-            if not tool.read_only:
-                raise ToolRegistryError(
-                    f"Monty queries may only call read-only tools; {name!r} is writable"
+                    f"Planning queries may only call read-only tools; {name!r} is a writable, "
+                    "structured-plan-only action. Loading it returns metadata, not callable access. "
+                    "Use search_tools to discover its read-only parameter query and pass the action "
+                    "name as a query argument, not as the function to call. Put the exact action "
+                    "and current parameter evidence into your final structured plan."
                 )
             resolved.append(tool)
         return resolved
@@ -226,9 +240,14 @@ class LazyToolRegistry:
         *,
         session_id: str,
         country_id: str,
+        role: AgentRole,
         name: str,
         arguments: dict[str, Any],
     ) -> Mapping[str, Any]:
+        tool, = self.resolve(session_id=session_id, country_id=country_id, role=role, names=[name])
+        action_domain = tool.parameters.get('properties', {}).get('action_type', {}).get('enum')
+        if action_domain is not None and arguments.get('action_type') not in action_domain:
+            raise ToolRegistryError("Action is unavailable in this responsibility scope")
         if self.provider is None:
             raise ToolRegistryError("No tool provider is configured")
         value = self.provider.invoke(
@@ -264,20 +283,170 @@ class ModelToolSession:
         self.loaded: dict[str, ToolDefinition] = {
             tool.name: tool for tool in registry.initial(role)
         }
+        self.capabilities = registry.scoped_catalog(session_id, country_id, role)
+        self.loaded.update({tool.name: tool for tool in self.capabilities
+                            if tool.read_only and {'native_capability_discovery', 'observation_detail'} & set(tool.tags)})
         self.sandbox = MontyReadOnlySandbox(
             registry,
             timeout_seconds=query_timeout_seconds,
             memory_bytes=query_memory_bytes,
             max_suspensions=query_max_suspensions,
             max_output_chars=query_max_output_chars,
+            observation_callback=self._record_observation,
         )
         self.query_tools_used: list[str] = []
+        self.observations: list[dict[str, Any]] = []
+
+    def evidence(self) -> list[dict[str, Any]]:
+        """Bounded factual handoff, separate from a model-authored brief."""
+        return json.loads(json.dumps(self.observations[-16:]))
+
+    def _record_observation(self, name: str, arguments: dict[str, Any], result: Mapping[str, Any]) -> None:
+        if result.get('schema') == 'scientific_computation.v1':
+            self.observations.append({'tool': name,
+                'arguments': {k: deepcopy(arguments[k]) for k in ('binding', 'variables') if k in arguments},
+                'evidence_kind': 'model_program_computation_not_game_rule',
+                'result': deepcopy(dict(result))})
+            return
+        if result.get('schema') in {'construction_search.v1', 'construction_search.v2', 'market_intent.v1', 'native_action_query.v1'}:
+            self.observations.append({'tool':name, 'arguments':deepcopy(arguments),
+                'evidence_kind':'actual_read_only_tool_result', 'result':deepcopy(dict(result))})
+            return
+        if result.get('schema') in {'economic_detail.v1', 'economic_query.v1', 'military_runtime_query.v1'}:
+            raw = json.dumps(result, sort_keys=True, separators=(',', ':'))
+            self.observations.append({'tool': name, 'arguments': deepcopy(arguments),
+                                     'evidence_kind': 'actual_read_only_tool_result',
+                                     'result_sha256': hashlib.sha256(raw.encode()).hexdigest(),
+                                     'result': json.loads(raw)})
+            return
+        if not isinstance(result.get("instances"), list):
+            return
+        raw = json.dumps(result, sort_keys=True, separators=(",", ":"))
+        summary = {key: result[key] for key in (
+            "status", "reason", "domain_sizes", "domain_complete", "domain_truncated",
+            "domain_status", "next_offset", "continuation", "evaluated", "variant_gaps",
+        ) if key in result}
+        summary["instances"] = [{key: offer[key] for key in (
+            "instance_id", "action_type", "application_id", "parameters", "snapshot",
+            "validation_evidence_id",
+        ) if key in offer} for offer in result["instances"][:16]]
+        summary["rejected"] = list(result.get("rejected", []))[:16]
+        if "candidate_evidence" in result:
+            # Keep sourced presentation facts in the existing expert/department
+            # handoff; an authored brief must not replace the underlying evidence.
+            summary["candidate_evidence"] = deepcopy(result["candidate_evidence"])
+        summary["scope"] = (
+            "This is one bounded candidate page. Rejections apply only to tested tuples; "
+            "an incomplete/empty page does not establish that the action or all targets are illegal. "
+            "Use an exact semantic target or meaningful discovery constraints; do not invent parameters. "
+            "An offered instance is not an executed action; fresh validation still occurs at submission."
+        )
+        self.observations.append({"tool": name, "arguments": arguments,
+            "evidence_kind": "actual_read_only_tool_result", "result_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+            "result": summary})
 
     def schemas(self) -> list[dict[str, Any]]:
         return [tool.schema() for tool in self.loaded.values()]
 
+    def capability_directory(self) -> dict[str, Any]:
+        """A turn-stable projection of the authorized registry, never a second registry."""
+        from iag.applications.native_tools import instance_query_name
+
+        if self.role == AgentRole.SUPREME:
+            return {"role": self.role.value, "actions": [], "preloaded_queries": [],
+                    "department_responsibilities": {
+                        "economy": "Economic development, production and research outcomes",
+                        "military": "Readiness, defense and force deployment outcomes",
+                        "diplomacy": "Foreign relations and diplomatic outcomes"},
+                    "policy": "Set strategic objectives. Departments decide operational means; no operational tools are assigned to this role."}
+        return {
+            "role": self.role.value,
+            "policy": (
+                "Native game commands require fresh legal instances. Galaxy Meeting political actions use their "
+                "business contracts and current political records, not Native instances. A custom political "
+                "agreement can exist without a game counterpart. All writes are structured-plan-only."
+                if self.role == AgentRole.DIPLOMACY else
+                "Assigned capability is not current legality. Query fresh instances; writes are structured-plan-only."
+            ),
+            "actions": [{"action_type": tool.name, "description": tool.description,
+                         "application_id": tool.application_id, "arguments_schema": tool.parameters,
+                         "instance_queries": [query.name for query in self.capabilities
+                            if query.read_only and query.application_id == tool.application_id
+                            and query.name.endswith(instance_query_name(tool.name))]}
+                        for tool in self.capabilities if not tool.read_only],
+            "preloaded_queries": [tool.name for tool in self.loaded.values()
+                                  if tool.name not in {item.name for item in CORE_TOOLS}],
+        }
+
+    def plan_action_errors(self, document: dict[str, Any]) -> list[dict[str, Any]]:
+        """Advisory matches from this role's registry projection; never rewrite intent."""
+        actions = [{'action_type': tool.name, 'description': tool.description}
+                   for tool in self.registry.scoped_catalog(self.session_id, self.country_id, self.role)
+                   if not tool.read_only]
+        names = {item['action_type'] for item in actions}
+        errors = []
+        tasks = document.get('tasks', [])
+        if not isinstance(tasks, list):
+            return errors  # The existing plan validator reports structural errors.
+        for task in tasks:
+            if not isinstance(task, dict) or not isinstance(task.get('action'), dict):
+                continue
+            name = task['action'].get('action_type')
+            if not isinstance(name, str) or name in names:
+                continue
+            issue = {'node_id': task.get('node_id'), 'action_type': name}
+            words = set(re.findall(r'[a-z0-9]+', name.lower()))
+            if words & {'assess', 'analyze', 'analyse', 'evaluate', 'summarize', 'summarise', 'report', 'record'}:
+                issue.update(kind='analysis_step_not_action', guidance=(
+                    'Move this analysis into objective/strategy_summary, remove its operational task, '
+                    'and explicitly repair depends_on references and the task graph. Do not replace '
+                    'analysis with an unrelated executable action.'))
+            else:
+                ranked = []
+                for item in actions:
+                    candidate = item['action_type']
+                    similarity = SequenceMatcher(None, name.lower(), candidate.lower()).ratio()
+                    terms = set(re.findall(r'[a-z0-9]+', (candidate+' '+item['description']).lower()))
+                    overlap = len(words & terms) / max(1, len(words))
+                    if similarity >= .78 or (len(words & terms) >= 2 and overlap >= .8):
+                        ranked.append((max(similarity, overlap*.85), candidate))
+                candidates = [name for _, name in sorted(ranked, key=lambda x: (-x[0], x[1]))[:3]]
+                issue.update(kind='unknown_or_unavailable_action', candidates=candidates,
+                    guidance=('Did you mean one of these authorized actions? These are suggestions, not aliases or proof of legality. '
+                              if candidates else 'No reliable authorized action match was found. ')
+                    + 'Choose explicitly from the authorized catalog with evidenced parameters, or return an honest wait plan.')
+            errors.append(issue)
+        return errors
+
+    def query_error_feedback(self, name: str, arguments: Mapping[str, Any], error: Exception) -> dict[str, Any]:
+        """Explain a failed read call without exposing foreign schemas or executing a retry."""
+        scoped = self.registry.scoped_catalog(self.session_id, self.country_id, self.role)
+        reads = {tool.name: tool for tool in (*self.registry.initial(self.role), *scoped) if tool.read_only}
+        result = {'success': False, 'error': f'{type(error).__name__}: {error}', 'automatic_retry': False}
+        tool = reads.get(name)
+        if tool is None:
+            ranked = sorted(((SequenceMatcher(None, name, candidate).ratio(), candidate)
+                             for candidate in reads), key=lambda item: (-item[0], item[1]))
+            candidates = [candidate for score, candidate in ranked
+                          if score >= .82 and score >= ranked[0][0] - .08][:3]
+            result.update(error_kind='unknown_or_unavailable_query', candidates=candidates,
+                          guidance='Use an exact authorized read-only tool name; suggestions are not aliases. Load it first if necessary. No call was retried.')
+            return result
+        properties = tool.parameters.get('properties', {})
+        missing = sorted(set(tool.parameters.get('required', [])) - set(arguments))
+        unknown = sorted(set(arguments) - set(properties)) if properties else []
+        if missing or unknown:
+            result.update(error_kind='query_arguments', missing_parameters=missing,
+                          unrecognized_parameters=unknown, parameters_schema=tool.parameters,
+                          guidance='Correct the argument keys using this authorized schema. This is a query-argument error, not evidence of game illegality. Do not guess parameter values or instance handles.')
+        else:
+            result.update(error_kind='query_failed', guidance='Inspect the reported failure and current evidence. No automatic retry or permission change was performed.')
+        return result
+
     def handle(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         values = dict(arguments)
+        if not ROLE_DOMAINS[self.role]:
+            raise ToolRegistryError("This role receives strategic context, not operational tools")
         if name == "search_tools":
             query = str(values.get("query") or "")
             found = self.registry.search(
@@ -286,7 +455,7 @@ class ModelToolSession:
                 role=self.role,
                 query=query,
                 limit=int(values.get("limit", 8) or 8),
-                read_only_only=True,
+                read_only_only=False,
             )
             return {
                 "success": True,
@@ -297,9 +466,19 @@ class ModelToolSession:
                         "description": tool.description,
                         "domain": tool.domain,
                         "application_id": tool.application_id,
+                        "read_only": tool.read_only,
+                        "use": "load_and_query" if tool.read_only else "structured_plan_only",
+                        **({"action_type": tool.name, "arguments_schema": tool.parameters}
+                           if not tool.read_only else {}),
                     }
                     for tool in found
                 ],
+                "write_policy": (
+                    "Only read-only tools may be loaded or called here. For a write, "
+                    "copy its exact action_type and argument schema into a structured plan; "
+                    "the Scheduler/Broker validates and submits it later. A contract is not "
+                    "proof of current legality: query current parameter instances first."
+                ),
             }
         if name == "load_tools":
             raw_names = values.get("names", [])
@@ -310,13 +489,35 @@ class ModelToolSession:
                 country_id=self.country_id,
                 role=self.role,
                 names=[str(item) for item in raw_names],
+                include_plan_actions=True,
             )
-            for tool in tools:
+            queries = [tool for tool in tools if tool.read_only]
+            for tool in queries:
                 self.loaded[tool.name] = tool
             return {
                 "success": True,
-                "loaded": [tool.name for tool in tools],
-                "schemas": [tool.schema() for tool in tools],
+                "loaded": [tool.name for tool in queries],
+                "schemas": [tool.schema() for tool in queries],
+                "query_interface": {
+                    "calling_convention": (
+                        "Use the exact loaded name, including its Application prefix; "
+                        "short names are not aliases. For Monty, assign the output to result. "
+                        "Set the query's inputs.arguments object using the corresponding "
+                        "function schema; it becomes the variable arguments inside Monty. "
+                        "Alternatively call the loaded function directly, without Monty."
+                    ),
+                    "templates": [
+                        {"tools": [tool.name],
+                         "code": f"result = call_tool({json.dumps(tool.name)}, arguments)",
+                         "required_arguments": tool.parameters.get("required", [])}
+                        for tool in queries
+                    ],
+                },
+                "plan_actions": [
+                    {"action_type": tool.name, "arguments_schema": tool.parameters,
+                     "use": "structured_plan_only"}
+                    for tool in tools if not tool.read_only
+                ],
             }
         if name == "run_readonly_query":
             raw_tools = values.get("tools", [])
@@ -328,30 +529,68 @@ class ModelToolSession:
                 if str(item) not in self.loaded
             ]
             if unloaded:
+                # Distinguish a missing read-tool load from an action that must
+                # never become callable, even after load_tools returns its schema.
+                self.registry.resolve(session_id=self.session_id, country_id=self.country_id,
+                                      role=self.role, names=unloaded)
                 raise ToolRegistryError(
                     "Tools must be loaded before query use: "
                     + ", ".join(sorted(unloaded))
+                    + ". Call load_tools with these exact names first."
                 )
             raw_inputs = values.get("inputs", {})
             if not isinstance(raw_inputs, dict):
                 raise ToolRegistryError("run_readonly_query.inputs must be an object")
-            result = self.sandbox.execute(
-                session_id=self.session_id,
-                country_id=self.country_id,
-                role=self.role,
-                code=str(values.get("code") or ""),
-                tool_names=[str(item) for item in raw_tools],
-                inputs=raw_inputs,
-            )
+            observation_start = len(self.observations)
+            try:
+                result = self.sandbox.execute(
+                    session_id=self.session_id,
+                    country_id=self.country_id,
+                    role=self.role,
+                    code=str(values.get("code") or ""),
+                    tool_names=[str(item) for item in raw_tools],
+                    inputs=raw_inputs,
+                )
+            except SandboxQueryError as error:
+                # A callback can succeed before Monty formatting/output fails.
+                # Retain its bounded evidence without rerunning the callback.
+                fresh = self.observations[observation_start:]
+                evidence = fresh[-16:]
+                while evidence and len(json.dumps(evidence).encode()) > self.sandbox.max_output_chars:
+                    evidence = evidence[:-1]
+                return {
+                    "success": False, "error": str(error), "query_completed": False,
+                    "automatic_retry": False, "completed_read_evidence": evidence,
+                    "evidence_truncated": len(evidence) != len(fresh),
+                    "guidance": (
+                        "The query program failed; completed_read_evidence contains only actual "
+                        "read callback results from this attempt, not a successful whole program "
+                        "or executed actions. Use their exact handles and partial-domain scope. "
+                        "Do not print large raw responses; project only needed fields into result, "
+                        "or call the already loaded read-only function directly."
+                    ),
+                }
             self.query_tools_used.extend(result.tools_used)
             return {
                 "success": True,
                 "result": result.result,
                 "stdout": result.stdout,
                 "tools_used": result.tools_used,
+                "provenance": {
+                    "kind": "read_only_callbacks" if result.tools_used else "computation_only",
+                    "queried_callbacks": result.tools_used,
+                    "meaning": (
+                        "Callbacks were invoked; use each result's source and freshness metadata."
+                        if result.tools_used else
+                        "No observation tool was called. This is model-authored computation, "
+                        "not fresh game evidence or verification of its input assertions."
+                    ),
+                },
             }
         tool = self.loaded.get(name)
         if tool is None:
+            self.registry.resolve(session_id=self.session_id, country_id=self.country_id,
+                                  role=self.role, names=[name])
             raise ToolRegistryError(
                 f"Tool {name!r} has not been discovered and loaded in this turn"
             )
@@ -362,10 +601,15 @@ class ModelToolSession:
         result = self.registry.invoke(
             session_id=self.session_id,
             country_id=self.country_id,
+            role=self.role,
             name=name,
             arguments=values,
         )
-        return {"success": True, "result": dict(result)}
+        self._record_observation(name, values, result)
+        scope = ({"page_scope": self.observations[-1]["result"]["scope"]}
+                 if isinstance(result.get("instances"), list)
+                 and result.get('schema') not in {'construction_search.v1', 'construction_search.v2', 'market_intent.v1', 'native_action_query.v1'} else {})
+        return {"success": True, **scope, "result": dict(result)}
 
 
 class MontyReadOnlySandbox:
@@ -379,12 +623,14 @@ class MontyReadOnlySandbox:
         memory_bytes: int = 32_000_000,
         max_suspensions: int = 32,
         max_output_chars: int = 16_000,
+        observation_callback: Callable | None = None,
     ) -> None:
         self.registry = registry
         self.timeout_seconds = float(timeout_seconds)
         self.memory_bytes = int(memory_bytes)
         self.max_suspensions = int(max_suspensions)
         self.max_output_chars = int(max_output_chars)
+        self.observation_callback = observation_callback
 
     def execute(
         self,
@@ -432,6 +678,7 @@ class MontyReadOnlySandbox:
             response = self.registry.invoke(
                 session_id=session_id,
                 country_id=country_id,
+                role=role,
                 name=tool.name,
                 arguments=json.loads(encoded),
             )
@@ -439,14 +686,26 @@ class MontyReadOnlySandbox:
             if len(rendered) > 512_000:
                 raise ValueError("Read-only tool response exceeds 512000 characters")
             tools_used.append(tool.name)
+            if self.observation_callback is not None:
+                self.observation_callback(tool.name, json.loads(encoded), json.loads(rendered))
             return json.loads(rendered)
 
         external: dict[str, Any] = {"call_tool": checked_call}
+
+        def bind_query(name: str) -> Callable[..., Any]:
+            def query(arguments: Mapping[str, Any] | None = None, **kwargs: Any) -> Any:
+                if arguments is not None and not isinstance(arguments, Mapping):
+                    raise TypeError("Use keyword arguments or one argument object")
+                values = dict(arguments or {})
+                if values.keys() & kwargs.keys():
+                    raise TypeError("Duplicate query argument")
+                values.update(kwargs)
+                return checked_call(name, values)
+            return query
+
         for tool in loaded:
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tool.name):
-                external[tool.name] = (
-                    lambda arguments=None, _name=tool.name: checked_call(_name, arguments)
-                )
+                external[tool.name] = bind_query(tool.name)
         limits = {
             "max_feed_duration_secs": self.timeout_seconds,
             "max_memory": self.memory_bytes,
@@ -483,6 +742,12 @@ class MontyReadOnlySandbox:
         except Exception as error:
             raise SandboxQueryError(
                 f"Monty read-only query failed: {type(error).__name__}: {error}"
+                + "\nExact loaded callback names (do not strip prefixes): "
+                + json.dumps(sorted(loaded_by_name))
+                + ". Use result = call_tool('exact_loaded_name', {argument_name: value}), "
+                "with arguments from that tool's schema, or call the loaded tool directly. "
+                "The output variable must be named result. No automatic query retry occurred; "
+                f"completed read callbacks before this error: {json.dumps(tools_used)}."
             ) from error
         rendered = rendered_output.output.strip()
         if not rendered:

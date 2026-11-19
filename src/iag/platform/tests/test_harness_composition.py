@@ -24,6 +24,7 @@ from iag.platform.session_policy import (
     SessionMode,
 )
 from iag.platform.store import PlatformStore
+from iag.platform.tests._guard_fixture import install_guard_provider
 from iag.rules.candidates import RuleCandidateRequest, validate_native_candidate
 from iag.rules.constraints import Truth
 
@@ -53,6 +54,18 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         self.service._diplomacy = None
         self.service.close()
         self.temporary.cleanup()
+
+    def allow_native_guard(self):
+        install_guard_provider(self.service)
+        self.service.gate.observe_native_guard({
+            "schema": "ogas.multiplayer_guard.v1", "process_id": 12345,
+            "process_start_ticks": "12345", "installed": True,
+            "sticky_locked": False, "write_allowed": True, "reason": "fixture_single_player",
+        })
+        self.service.gate.observe(SessionEvidence(
+            self.service.gate.epoch, SessionMode.SINGLE_PLAYER,
+            SessionEvidenceKind.NATIVE_SESSION_STATE, "fixture", "fixture", (0, 1),
+        ))
 
     def test_failed_diplomacy_configuration_closes_started_transport(self) -> None:
         self.service.modules.loaded["galaxy_meeting"] = object()
@@ -130,7 +143,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         capability = {
             "tools": [
                 {
-                    "application_id": "research_strategy",
+                    "application_id": "economy_governance",
                     "action_type": "dynamic_command",
                     "action_version": 1,
                 }
@@ -141,6 +154,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             granted_action_types=frozenset({"dynamic_command"}),
         )
         gate = self.service.gate
+        gate.observe_native_guard(install_guard_provider(self.service)["multiplayer_guard"])
         gate.observe(
             SessionEvidence(
                 epoch=gate.epoch,
@@ -153,7 +167,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         )
         task = {
             "role": "economy",
-            "application_id": "research_strategy",
+            "application_id": "economy_governance",
             "action": {"action_type": "dynamic_command", "arguments": {}},
         }
         with (
@@ -176,7 +190,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
                     AgentRole.ECONOMY,
                     {},
                 ),
-                "research_strategy",
+                "economy_governance",
             )
             self.assertTrue(
                 self.service.dispatch_allowed("default", "0", task)["allowed"]
@@ -185,6 +199,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             self.assertFalse(denied["allowed"])
 
     def test_unchanged_save_dispatches_scheduler_with_models_disabled(self) -> None:
+        self.allow_native_guard()
         self.service.store.put(
             "settings",
             "global",
@@ -240,10 +255,17 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             )
             for action_type in ("military_create_operation", "diplomacy_action")
         ]
-        # Domain work is allowed without a native single-player write gate once granted.
-        self.assertTrue(all(item["allowed"] for item in decisions))
+        # Empire grants cannot bypass the process-wide single-player guard.
+        self.assertTrue(all(not item["allowed"] for item in decisions))
+        self.allow_native_guard()
+        self.assertTrue(all(self.service.dispatch_allowed("default", "0", {
+            "action": {"action_type": action, "arguments": {}},
+        })["allowed"] for action in ("military_create_operation", "diplomacy_action")))
 
     def test_domain_error_is_not_reported_as_verified(self) -> None:
+        self.allow_native_guard()
+        from iag.diplomacy.adapter import DiplomacyAdapter
+        self.service._diplomacy = DiplomacyAdapter(self.service.data_dir / "test-diplomacy.sqlite", transport_mode="memory")
         self.service.save_empire_config(
             0,
             {
@@ -252,6 +274,8 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             },
         )
         with patch.object(
+            self.service._diplomacy, "prepare_action", return_value={"recipients": ["1"], "content": "test"}
+        ), patch.object(
             self.service,
             "diplomacy_action",
             return_value={"ok": False, "error": "domain rejected action"},
@@ -268,17 +292,21 @@ class HarnessCompositionReviewTests(unittest.TestCase):
                     "idempotency_key": uuid.uuid4().hex,
                     "action_type": "diplomacy_action",
                     "target_id": "",
-                    "arguments": {"action": "notify", "payload": {}},
+                    "arguments": {"action": "mail_send", "payload": {"recipients": ["1"], "content": "test"}},
                     "priority": 50,
                 }
             )
         self.assertFalse(receipt["accepted"])
         self.assertFalse(receipt["verified"])
 
-    def test_invalid_diplomacy_output_does_not_remain_pending_forever(self) -> None:
+    def test_failed_diplomacy_plan_is_explicitly_held_without_direct_execution(self) -> None:
+        self.allow_native_guard()
         finished: list[tuple[str, str, list[dict]]] = []
 
         class FakeDiplomacy:
+            async def political_context(self, country_id):
+                return {"commitments": [], "mail": []}
+
             async def model_invocations(self, country_id):
                 self.country_id = country_id
                 return [
@@ -302,25 +330,27 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         )
         self.service._diplomacy = FakeDiplomacy()
         harness = SimpleNamespace(
+            configure_empire=lambda *_args, **_kwargs: None,
             run_diplomacy_trigger=lambda *_args, **_kwargs: {
-                "ok": True,
-                "response": {"actions": "not-an-action-list"},
+                "ok": False, "retryable": False,
+                "error": "department_planner: invalid plan after bounded corrections",
             }
         )
         result = self.service._run_diplomacy_triggers(0, harness, {})
         self.assertEqual(
-            result[0]["error"], "Diplomacy model must return an actions list."
+            result[0]["error"], "department_planner: invalid plan after bounded corrections"
         )
-        self.assertEqual(len(finished), 1)
-        self.assertEqual(finished[0][2], [])
+        self.assertEqual(result[0]["status"], "held")
+        self.assertEqual(finished, [])
         rows = self.service.store.db.execute(
             "SELECT payload FROM events WHERE session_id=? AND country_id=? AND kind=?",
-            ("default", 0, "diplomacy_trigger_terminal_failure"),
+            ("default", 0, "diplomacy_trigger_planning_hold"),
         ).fetchall()
         self.assertTrue(rows)
-        self.assertIn("not-an-action-list", rows[-1]["payload"])
+        self.assertIn("invalid plan after bounded corrections", rows[-1]["payload"])
 
     def test_manual_chat_does_not_finish_unrelated_diplomacy_triggers(self) -> None:
+        self.allow_native_guard()
         finished: list[str] = []
 
         class FakeDiplomacy:
@@ -435,7 +465,10 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             server.server_close()
             thread.join(2)
 
-    def test_human_diplomacy_remains_available_in_multiplayer(self) -> None:
+    def test_human_diplomacy_is_denied_in_multiplayer(self) -> None:
+        native = install_guard_provider(self.service)
+        native["multiplayer_guard"].update(process_start_ticks="456790",
+                                           sticky_locked=True, write_allowed=False)
         class FakeDiplomacy:
             async def desktop_post(self, country_id, payload):
                 return {
@@ -455,12 +488,14 @@ class HarnessCompositionReviewTests(unittest.TestCase):
                 authorized_country_ids=(0,),
             )
         )
-        with patch.object(self.service, "diplomacy", return_value=FakeDiplomacy()):
-            result = self.service.diplomacy_action(0, {"action": "notify"})
-        self.assertTrue(result["ok"])
+        with patch.object(self.service, "diplomacy", return_value=FakeDiplomacy()) as adapter:
+            with self.assertRaisesRegex(RuntimeError, "multiplayer_autonomy_unavailable"):
+                self.service.diplomacy_action(0, {"action": "notify"})
+            adapter.assert_not_called()
         self.assertFalse(gate.status().write_allowed)
 
     def test_formal_response_uses_current_clock_before_delivery(self) -> None:
+        self.allow_native_guard()
         class Adapter:
             date = "2200.01.01"
             fail = False
@@ -492,6 +527,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             self.assertEqual(adapter.sends, 1)
 
     def test_diplomacy_game_actions_require_enabled_and_synced_clock(self) -> None:
+        self.allow_native_guard()
         class SyncAdapter:
             def __init__(self, *, fail: bool = False):
                 self.fail = fail
@@ -582,6 +618,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             thread.join(2)
 
     def test_release_control_accepts_group_id_without_operation_id(self) -> None:
+        self.allow_native_guard()
         calls = []
         fake = SimpleNamespace(
             release=lambda *args, **kwargs: calls.append((args, kwargs)) or {"ok": True}
@@ -595,6 +632,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         self.assertEqual(calls[0][1]["group_id"], "group-1")
 
     def test_disabled_empire_military_routes_are_rejected(self) -> None:
+        self.allow_native_guard()
         with patch.object(self.service, "empire_enabled", return_value=False):
             with self.assertRaises(PermissionError):
                 self.service.military_status(0)
@@ -602,6 +640,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
                 self.service.military_action(0, {"operation": "create_group"})
 
     def test_autonomous_military_creation_is_local_planning_only(self) -> None:
+        self.allow_native_guard()
         calls = []
         fake = SimpleNamespace(
             create=lambda *args, **kwargs: calls.append((args, kwargs)) or {"ok": True}
@@ -622,6 +661,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         self.assertIsNone(calls[0][1]["executor"])
 
     def test_diplomacy_exception_preserves_harness_tick_event(self) -> None:
+        self.allow_native_guard()
         class FakeDiplomacy:
             async def model_invocations(self, _country_id):
                 raise RuntimeError("diplomacy unavailable")
@@ -667,6 +707,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         self.assertIn("diplomacy_triggers_error", rows[-1]["payload"])
 
     def test_diplomacy_trigger_grant_denial_leaves_trigger_pending(self) -> None:
+        self.allow_native_guard()
         calls = []
 
         class FakeDiplomacy:

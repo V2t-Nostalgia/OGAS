@@ -1,0 +1,26 @@
+{
+  "schema": "ogas.theme/1",
+  "celestial": { "body": "star", "icon": "sun", "hue": "#ffcf7a" },
+  "light": { "from_deg": 225, "color": "#ffd08a", "temperature_k": 5200, "intensity": 1.05 },
+  "palette": {
+    "void": "#070503", "void_2": "#171008",
+    "hull": "rgba(28, 20, 10, 0.68)", "hull_strong": "rgba(40, 28, 14, 0.93)", "edge": "rgba(255, 210, 140, 0.17)",
+    "ink": "#fff4e2", "ink_2": "#dfc6a0", "ink_3": "#ad9573",
+    "signal": "#ffc66e", "signal_2": "#ffe4ad",
+    "ok": "#a2e38f", "caution": "#ff9f43", "alert": "#ff6b5b", "uncertain": "#d7a8ff", "recorded": "#9cc8ff", "pending": "#e8d0a4"
+  },
+  "surface": { "reflection": 0.42, "sheen_s": 18, "blur_px": 12, "shadow_len": 22, "shadow": "rgba(12, 5, 0, 0.62)", "radius_px": 3 },
+  "atmosphere": {
+    "stars": { "density": 0.75, "brightness": 0.85, "twinkle_s": [4, 10], "tint": ["#fff4e0", "#ffe2b0", "#ffffff"] },
+    "nebulae": [
+      { "x": 0.1, "y": 0.92, "r": 0.72, "color": "#a8561a", "alpha": 0.2 },
+      { "x": 0.76, "y": 0.18, "r": 0.5, "color": "#6b3a14", "alpha": 0.15 },
+      { "x": 0.42, "y": 0.62, "r": 0.4, "color": "#d98a2b", "alpha": 0.05 }
+    ],
+    "body": { "type": "star", "x": -0.05, "y": 1.06, "radius": 0.07, "color": "#fff6dc", "halo": "#ffb54d", "halo_r": 1.1, "intensity": 1.0 },
+    "vignette": 0.3,
+    "breath_s": 30
+  },
+  "motion": { "tempo": 0.9 },
+  "sound": { "ambience": { "root_hz": 82, "spread": 0.4, "brightness": 0.45, "gain": 0.5 }, "ui": { "timbre": "warm", "pitch": 0.9 } }
+}

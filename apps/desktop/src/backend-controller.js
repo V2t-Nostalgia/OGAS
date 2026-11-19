@@ -1,4 +1,5 @@
 "use strict";
+const { t } = require("./localization");
 
 const { EventEmitter } = require("node:events");
 const { spawn } = require("node:child_process");
@@ -8,9 +9,10 @@ const MAX_LINE_LENGTH = 64 * 1024;
 const MAX_LOG_LINES = 240;
 
 class BackendUnavailableError extends Error {
-  constructor(message = "本地平台后端尚未就绪") {
+  constructor(message = t("desktop.backend_unavailable")) {
     super(message);
     this.name = "BackendUnavailableError";
+    this.code = "BACKEND_UNAVAILABLE";
   }
 }
 
@@ -64,10 +66,10 @@ function parseReadiness(line) {
   if (!value || typeof value !== "object" || value.event !== "ready") return null;
   const port = Number(value.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error("后端 ready 消息中的端口无效");
+    throw new Error(t("desktop.backend_port"));
   }
   if (typeof value.token !== "string" || value.token.length < 8) {
-    throw new Error("后端 ready 消息中的访问令牌无效");
+    throw new Error(t("desktop.backend_token"));
   }
   return {
     port,
@@ -90,14 +92,14 @@ function sanitizeLogLine(line, secrets = []) {
 
 function assertApiPath(path) {
   if (typeof path !== "string" || !path.startsWith("/api/platform/")) {
-    throw new Error("IPC 只允许访问 /api/platform/ 路径");
+    throw new Error(t("desktop.path_scope"));
   }
   if (path.length > 2048 || /[\u0000-\u001f\\]/.test(path)) {
-    throw new Error("API 路径格式无效");
+    throw new Error(t("desktop.path_invalid"));
   }
   const parsed = new URL(path, "http://127.0.0.1");
   if (parsed.origin !== "http://127.0.0.1" || parsed.hash || !parsed.pathname.startsWith("/api/platform/")) {
-    throw new Error("API 路径必须保持为本机相对路径");
+    throw new Error(t("desktop.path_local"));
   }
   return parsed.pathname + parsed.search;
 }
@@ -133,7 +135,7 @@ class BackendController extends EventEmitter {
     this.logs = [];
     this.state = {
       phase: "stopped",
-      message: "本地平台后端尚未启动",
+      message: t("desktop.stopped_initial"),
       version: null,
       restartAttempt: 0,
     };
@@ -182,7 +184,7 @@ class BackendController extends EventEmitter {
   }
 
   async _startProcess() {
-    this._publish("starting", "正在启动本地平台后端…", { version: null });
+    this._publish("starting", t("desktop.starting"), { version: null });
     this.readyPromise = new Promise((resolve, reject) => {
       this.readyResolve = resolve;
       this.readyReject = reject;
@@ -192,12 +194,12 @@ class BackendController extends EventEmitter {
     try {
       specification = await this.commandFactory();
     } catch (error) {
-      this._publish("error", `无法定位平台后端：${error.message}`);
+      this._publish("error", t("desktop.locate_failed", { detail: error.message }));
       throw error;
     }
 
     const { command, args = [], cwd, env = {} } = specification;
-    this._publish("starting", "平台后端正在初始化…");
+    this._publish("starting", t("desktop.initializing"));
     const child = this.spawnImpl(command, args, {
       cwd,
       windowsHide: true,
@@ -224,7 +226,7 @@ class BackendController extends EventEmitter {
         this.token = ready.token;
         this.origin = `http://127.0.0.1:${ready.port}`;
         this.restartAttempt = 0;
-        this._publish("ready", "平台后端已就绪", { version: ready.version });
+        this._publish("ready", t("desktop.ready"), { version: ready.version });
         this.readyResolve?.(this.publicState());
         this.readyResolve = null;
         this.readyReject = null;
@@ -241,7 +243,7 @@ class BackendController extends EventEmitter {
     });
 
     const timeout = setTimeout(() => {
-      this._fail(new Error(`平台后端在 ${Math.round(this.startupTimeoutMs / 1000)} 秒内未发送 ready`));
+      this._fail(new Error(t("desktop.startup_timeout", { seconds: Math.round(this.startupTimeoutMs / 1000) })));
     }, this.startupTimeoutMs);
     timeout.unref?.();
 
@@ -271,20 +273,20 @@ class BackendController extends EventEmitter {
     this.origin = null;
     this.token = null;
     if (this.readyReject) {
-      this.readyReject(new Error(`平台后端在就绪前退出（code=${code}, signal=${signal}）`));
+      this.readyReject(new Error(t("desktop.early_exit", { code: String(code), signal: String(signal) })));
       this.readyReject = null;
       this.readyResolve = null;
     }
     if (expected) {
-      this._publish("stopped", "本地平台后端已停止");
+      this._publish("stopped", t("desktop.stopped"));
       return;
     }
-    const detail = `本地平台后端意外退出（code=${code ?? "null"}, signal=${signal ?? "none"}）`;
+    const detail = t("desktop.unexpected_exit", { code: code ?? "null", signal: signal ?? "none" });
     this._publish("error", detail);
     if (this.autoRestart && this.restartAttempt < this.maxRestarts) {
       this.restartAttempt += 1;
       const delay = Math.min(12_000, 750 * 2 ** (this.restartAttempt - 1));
-      this._publish("restarting", `${detail}；${(delay / 1000).toFixed(1)} 秒后自动重启`);
+      this._publish("restarting", t("desktop.restarting", { detail, seconds: (delay / 1000).toFixed(1) }));
       this.restartTimer = setTimeout(() => {
         this.restartTimer = null;
         this.start().catch(() => {});
@@ -299,7 +301,7 @@ class BackendController extends EventEmitter {
     }
     const method = String(options.method || "GET").toUpperCase();
     if (!['GET', 'POST'].includes(method)) {
-      throw new Error("仅支持 GET 和 POST API 请求");
+      throw new Error(t("desktop.method"));
     }
     const safePath = assertApiPath(path);
     const controller = new AbortController();
@@ -311,7 +313,7 @@ class BackendController extends EventEmitter {
       if (options.body !== undefined) {
         headers["Content-Type"] = "application/json";
         body = JSON.stringify(options.body);
-        if (Buffer.byteLength(body) > 2 * 1024 * 1024) throw new Error("请求内容超过 2 MiB 限制");
+        if (Buffer.byteLength(body) > 2 * 1024 * 1024) throw new Error(t("desktop.request_size"));
       }
       const response = await this.fetchImpl(this.origin + safePath, {
         method,
@@ -327,7 +329,7 @@ class BackendController extends EventEmitter {
         try {
           payload = JSON.parse(raw);
         } catch {
-          throw new BackendHttpError(response.status, `平台后端返回了非 JSON 响应（HTTP ${response.status}）`, raw.slice(0, 500));
+          throw new BackendHttpError(response.status, t("desktop.response_json", { status: response.status }), raw.slice(0, 500));
         }
       }
       if (!response.ok) {
@@ -336,7 +338,7 @@ class BackendController extends EventEmitter {
       }
       return payload;
     } catch (error) {
-      if (error?.name === "AbortError") throw new Error("平台后端请求超时");
+      if (error?.name === "AbortError") throw Object.assign(new Error(t("desktop.timeout")), { code: "BACKEND_TIMEOUT" });
       throw error;
     } finally {
       clearTimeout(timer);
@@ -382,10 +384,10 @@ class BackendController extends EventEmitter {
     const child = this.child;
     if (!child) {
       this.stopping = false;
-      this._publish("stopped", "本地平台后端已停止");
+      this._publish("stopped", t("desktop.stopped"));
       return;
     }
-    this._publish("stopping", "正在停止本地平台后端…");
+    this._publish("stopping", t("desktop.stopping"));
     await this._terminateChild(child);
     this.stopping = false;
     if (this.child === child) {
@@ -393,7 +395,7 @@ class BackendController extends EventEmitter {
       this.origin = null;
       this.token = null;
     }
-    this._publish("stopped", "本地平台后端已停止");
+    this._publish("stopped", t("desktop.stopped"));
   }
 
   async restart() {

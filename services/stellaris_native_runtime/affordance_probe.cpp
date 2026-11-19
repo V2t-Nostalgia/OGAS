@@ -10,7 +10,6 @@
 
 namespace iag::native_runtime {
 namespace {
-constexpr char kBuild[] = "121ecb516cbc5f1d39917fbcc36620534384e2c2";
 
 template <typename T>
 T Read(const void* value, std::size_t offset) {
@@ -33,14 +32,11 @@ const RecoveredField* UniqueField(
   return result;
 }
 
-bool ExactPrefix(const GameApi& game, std::uintptr_t rva, std::string_view hex) {
-  const auto* code = reinterpret_cast<const unsigned char*>(game.Address(rva));
-  if (hex.empty() || hex.size()%2U || !game.IsTextPointer(code) ||
-      !game.IsTextPointer(code+hex.size()/2U-1U)) return false;
-  const auto nibble = [](char c) { return c <= '9' ? c-'0' : c-'a'+10; };
-  for (std::size_t i = 0; i < hex.size()/2U; ++i)
-    if (code[i] != (nibble(hex[2U*i])<<4U | nibble(hex[2U*i+1U]))) return false;
-  return true;
+bool ExactPrefix(const GameApi& game, const FunctionAnchor& binding) {
+  if (!binding.offset || !binding.prefix || !binding.prefix_size) return false;
+  const auto* code=reinterpret_cast<const unsigned char*>(game.Address(binding.offset));
+  return game.IsTextPointer(code) && game.IsTextPointer(code+binding.prefix_size-1U) &&
+      std::memcmp(code,binding.prefix,binding.prefix_size)==0;
 }
 
 std::string HexText(std::string_view text) {
@@ -75,7 +71,7 @@ std::string ProbeQualifiedAffordance(
     const GameApi& game, const RecoveredSdk& sdk, const RecoveredCommand& metadata,
     const void* reader, std::uint32_t country, std::string_view family) {
   if (game.profile().platform_id != std::string_view{"linux-x86_64"} ||
-      game.profile().build_id != std::string_view{kBuild} || sdk.build_id != kBuild ||
+      sdk.platform != game.profile().platform_id || sdk.build_id != game.profile().build_id ||
       !reader || !QualifiedAffordanceLayout(metadata,family)) return Gap("qualified_family_layout_required");
   if (Read<std::uintptr_t>(reader,0U) != game.Address(metadata.vtable_rva)) return Gap("reader_vtable_changed");
   const bool economy = family == "economy_can_buy";
@@ -96,28 +92,26 @@ std::string ProbeQualifiedAffordance(
   if (key.empty()) return Gap("current_definition_membership_unresolved");
   // Signatures, receiver recovery and call arguments are in the exact ELF
   // two-family-call-abi evidence. No UI receiver or EventScope is constructed.
-  const std::uintptr_t rva = economy ? 0x24edb00U : 0x20f04c0U;
-  const auto prefix = economy ? "55415741564154534883ec704989d44989f74989fe488b5f20488b034889dfff5010" :
-      "554157415641554154534883ec684989d64989f74889fb488b07ff501084c00f84b2";
-  if (!ExactPrefix(game,rva,prefix)) return Gap("qualified_predicate_signature_mismatch");
+  const auto& bindings=game.profile().affordance;
+  const auto& predicate=economy ? bindings.economy_can_buy : bindings.tradition_possible;
+  if (!ExactPrefix(game,predicate)) return Gap("qualified_predicate_signature_mismatch");
   const void* receiver = subject;
   const void* argument = actor;
   if (economy) {
-    if (!ExactPrefix(game,0x23443d0U,
-        "534889fb488bbf502a00004881c3502a0000488b07ff9088000000488d0dae933e0384c0480f45cb488b015bc3"))
+    if (!ExactPrefix(game,bindings.economy_getter))
       return Gap("economy_getter_signature_mismatch");
-    receiver = game.FunctionAt<const void* (*)(const void*)>(0x23443d0U)(actor);
+    receiver = game.FunctionAt<const void* (*)(const void*)>(bindings.economy_getter.offset)(actor);
     if (!receiver || Read<const void*>(receiver,0x10U) != actor) return Gap("economy_country_backlink_mismatch");
     argument = subject;
   }
   NativeReason reason(game);
   if (!reason.get()) return Gap("native_reason_lifecycle_unavailable");
   const auto begin = std::chrono::steady_clock::now();
-  const bool value = game.FunctionAt<bool (*)(const void*,const void*,void*)>(rva)(receiver,argument,reason.get());
+  const bool value = game.FunctionAt<bool (*)(const void*,const void*,void*)>(predicate.offset)(receiver,argument,reason.get());
   const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();
   std::ostringstream out;
   out << "{\"status\":\"observed\",\"called\":true,\"family\":\"" << family
-      << "\",\"predicate_rva\":" << rva << ",\"country_id\":" << country
+      << "\",\"predicate_rva\":" << predicate.offset << ",\"country_id\":" << country
       << ",\"subject_key_hex\":\"" << HexText(key) << "\",\"result\":" << (value ? "true" : "false")
       << ",\"native_reason_utf8_hex\":\"" << HexText(reason.text()) << "\",\"predicate_ns\":" << elapsed
       << ",\"actor_field_offset\":" << actor_field->offset << ",\"subject_field_offset\":" << definition_field->offset

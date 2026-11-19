@@ -12,6 +12,7 @@
 
 #include "iag_native_runtime/command_builder.h"
 #include "iag_native_runtime/command_producers.h"
+#include "iag_native_runtime/native_navigation.h"
 #include "iag_native_runtime/game_api.h"
 #include "iag_native_runtime/serialization_probe.h"
 #include "iag_native_runtime/native_object_query.h"
@@ -37,6 +38,32 @@ bool ConstraintToken(std::string_view value, std::size_t maximum) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
         c == '_' || c == '.' || c == ':' || c == '-';
   });
+}
+
+bool ImmediateMarketQuantity(const GameApi& game, const RecoveredCommand& command,
+                             const RecoveredField& field, std::int64_t value) {
+  const auto& market = game.profile().market_trade;
+  const bool buy = command.name == "market_buy_resource_command" &&
+      command.class_name == "CMarketBuyResourceCommand";
+  const bool sell = command.name == "market_sell_resource_command" &&
+      command.class_name == "CMarketSellResourceCommand";
+  if ((!buy && !sell) || value <= 0 || value > INT32_MAX ||
+      field.name != "multiplier" || field.storage_kind != "i32" ||
+      field.offset != 0x38U || field.width != 4U || !field.native_type.empty() ||
+      market.command_size != 0x40U || command.size != market.command_size) return false;
+  const auto constructor = buy ? market.construct_buy_command : market.construct_sell_command;
+  const auto predicate = buy ? market.validate_buy_command : market.validate_sell_command;
+  if (!constructor || !predicate || command.is_valid_rva != predicate) return false;
+  // The qualified Linux constructor copies STradeData then stores its signed
+  // integer argument. Factory's default 1 is a sample, not an enum domain.
+  // Keep the same positive-int contract as the existing market Action; the
+  // current native predicate still decides affordability and trade legality.
+  constexpr unsigned char tail[] = {0x0f,0x10,0x46,0x08,0x0f,0x11,0x47,0x28,
+                                    0x89,0x57,0x38,0xc3};
+  const auto* address = reinterpret_cast<const unsigned char*>(game.Address(constructor + 0x36U));
+  return game.profile().platform_id == std::string_view{"linux-x86_64"} &&
+      game.IsTextPointer(address) && game.IsTextPointer(address + sizeof(tail) - 1U) &&
+      std::memcmp(address, tail, sizeof(tail)) == 0;
 }
 
 bool ValidUtf8Text(std::string_view text) {
@@ -469,7 +496,8 @@ bool PlanConstraintCandidate(
       if (!number || (field->storage_kind == "i32" && (*number < INT32_MIN || *number > INT32_MAX)) ||
           (field->storage_kind == "u32" && (*number < 0 || *number > UINT32_MAX)) ||
           (field->storage_kind == "bool" && (*number < 0 || *number > 1)) ||
-          (field->storage_kind != "bool" && (scoped == nullptr || !field->scalar_candidates.empty()) &&
+          (field->storage_kind != "bool" && !ImmediateMarketQuantity(game, command, *field, *number) &&
+           (scoped == nullptr || !field->scalar_candidates.empty()) &&
            std::find(field->scalar_candidates.begin(), field->scalar_candidates.end(), *number) == field->scalar_candidates.end())) {
         report.reason = "constraint_plan_scalar_without_recovered_domain";
         return false;
@@ -744,7 +772,11 @@ bool PlanNativeProducer(
   report.world_identity = reinterpret_cast<std::uintptr_t>(game.CurrentGameState());
   for (const auto id : ids) {
     report.country = id;
-    report.producer = ResolveNativeProducerCandidate(game, sdk, command, id, options.candidate_index);
+    report.producer = options.native_fleet_order_target
+        ? ResolveNativeFleetOrderTarget(game,sdk,command,id,*options.native_fleet_order_target)
+        : options.native_movement_target
+        ? ResolveNativeMovementTarget(game,sdk,command,id,*options.native_movement_target)
+        : ResolveNativeProducerCandidate(game, sdk, command, id, options.candidate_index);
     // Skip empty countries without native calls. Do not multiply the native
     // query budget by scanning many countries after a rule evaluation.
     if (report.producer->reason.empty() || report.producer->query_calls != 0U || options.country_id ||
@@ -992,14 +1024,22 @@ std::string DescribeRecoveredCommands(
   out << "{\"schema_version\":\"iag.recovered_command_catalog.v1\",\"build_id\":"
       << Quote(sdk.build_id) << ",\"process_id\":" << process_id
       << ",\"sdk_fingerprint\":" << Quote(sdk.metadata_fingerprint)
-      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":45";
+      << ",\"instance_id\":" << instance_id << ",\"probe_revision\":46"
+      << ",\"native_navigation_query_version\":"
+      << (game && NativeNavigationAvailable(*game,sdk) ? 1 : 0);
+  out << ",\"native_movement_target_version\":"
+      << (game && NativeMovementTargetAvailable(*game,sdk) ? 1 : 0);
+  out << ",\"native_fleet_order_target_version\":"
+      << (game && NativeFleetOrderAvailable(*game,sdk) ? 1 : 0);
 #if defined(__linux__)
   out << ",\"request_lane_capacity\":64,\"request_pipeline_limit\":8,\"request_drain_budget_us\":8000,\"semantic_validation_batch_limit\":16";
   out << ",\"semantic_validation_sources\":[\"constraint_plan\",\"native_domain\",\"native_typed_constructor\"]";
 #else
   out << ",\"request_lane_capacity\":1,\"request_pipeline_limit\":1,\"request_drain_budget_us\":0,\"semantic_validation_batch_limit\":0";
 #endif
-  if (game && NativeObjectQueriesAvailable(*game, sdk)) {
+  const bool object_queries=game && NativeObjectQueriesAvailable(*game,sdk);
+  const bool navigation_queries=game && NativeNavigationAvailable(*game,sdk);
+  if (object_queries) {
     out << ",\"native_object_query_types\":[";
     bool first_profile = true;
     for (const auto type : NativeObjectQueryTypes()) {
@@ -1026,12 +1066,18 @@ std::string DescribeRecoveredCommands(
       out << Quote(db.class_name);
     }
     out << "],\"native_object_query_max_bytes\":524288,\"native_object_query_batch_max_objects\":0"
-        << ",\"native_object_output_modes\":[\"hash\",\"full\",\"paths\"],\"native_object_response_budget\":2097152"
-        << ",\"native_object_time_budget_us\":8000,\"native_object_frozen_time_budget_us\":2000000"
         << ",\"native_object_read_only_grants\":true,\"native_scoped_parameter_queries\":true";
   }
+  if (object_queries || navigation_queries) {
+    // Navigation uses the same bounded query wire, independently of serializer
+    // qualification. Do not advertise object types or selectors on its behalf.
+    out << ",\"native_object_output_modes\":" << (object_queries ? "[\"hash\",\"full\",\"paths\"]" : "[\"hash\"]")
+        << ",\"native_object_response_budget\":2097152"
+        << ",\"native_object_time_budget_us\":8000,\"native_object_frozen_time_budget_us\":2000000";
+  }
   if (game != nullptr && game->profile().platform_id == std::string_view{"linux-x86_64"} &&
-      game->profile().build_id == std::string_view{"121ecb516cbc5f1d39917fbcc36620534384e2c2"}) {
+      sdk.platform == game->profile().platform_id && sdk.build_id == game->profile().build_id &&
+      game->profile().serialization_io.creator.rva != 0U) {
     out << ",\"serialization_probe\":\"native_writer_reader_roundtrip_non_submitting\"";
     out << ",\"serialized_body_inspection\":" << (SerializedBodyResearchEnabled() ? "true" : "false");
     out << ",\"qualified_affordance_families\":[\"economy_can_buy\",\"tradition_is_possible\"]";
@@ -1090,7 +1136,19 @@ std::string DescribeRecoveredCommands(
       out << Quote(name);
     }
   }
-  out << "],\"commands\":[";
+  out << "],\"native_candidate_index_limits\":{";
+  first_provider = true;
+  if (game != nullptr) {
+    for (const auto name : NativeProducerCommands(*game, sdk)) {
+      const auto* command = FindRecoveredCommand(sdk, name);
+      if (!first_provider) out << ',';
+      first_provider = false;
+      out << Quote(name) << ':' << (command && (command->class_name == "CAddBuildableToQueueCommand" ||
+          command->class_name == "CFleetFlyToCoordinatesCommand")
+          ? kNativeProducerIndexLimit : kCandidateLimit);
+    }
+  }
+  out << "},\"commands\":[";
   bool first = true;
   for (const auto& command : sdk.commands) {
     if (!first) out << ',';
@@ -1128,7 +1186,7 @@ StateQueryResult ProbeRecoveredCommand(
       options.expected_frame->expected_world != report.world_identity ||
       options.expected_frame->expected_date != report.date_before)) {
     report.reason = "native_domain_decision_frame_changed";
-  } else if (options.candidate_index >= kCandidateLimit) {
+  } else if (options.candidate_index >= (options.native_domain ? kNativeProducerIndexLimit : kCandidateLimit)) {
     report.reason = "candidate_index_out_of_range";
   } else if (options.transfer_validated && !options.native_domain && !options.constraint_candidate) {
     report.reason = "research_submission_requires_reviewed_native_provider";

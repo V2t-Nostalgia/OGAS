@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -41,11 +42,22 @@ class HarnessStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path).resolve()
+        self._reader = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
+        from iag.core.research_ownership import require_current_database
+
+        with self.connect() as connection:
+            require_current_database(connection)
 
     @contextmanager
     def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        snapshot = getattr(self._reader, "connection", None)
+        if snapshot is not None:
+            if immediate:
+                raise HarnessStoreError("Cannot write during a read-only inspection")
+            yield snapshot
+            return
         connection = sqlite3.connect(self.path, timeout=30)
         connection.row_factory = sqlite3.Row
         try:
@@ -59,6 +71,22 @@ class HarnessStore:
             connection.rollback()
             raise
         finally:
+            connection.close()
+
+    @contextmanager
+    def read_snapshot(self):
+        """Inspect one committed WAL snapshot without waiting for model work."""
+        if getattr(self._reader, "connection", None) is not None:
+            raise HarnessStoreError("Nested inspection is not supported")
+        connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("BEGIN")
+            self._reader.connection = connection
+            yield
+        finally:
+            self._reader.connection = None
             connection.close()
 
     def _initialize(self) -> None:
@@ -310,6 +338,27 @@ class HarnessStore:
             ).fetchone()
         return default if row is None else self._loads(row["value_json"])
 
+    def consume_expert_consultation(self, session_id, country_id, expected):
+        """Atomically burn a cycle-scoped leader grant before any expert inference."""
+        key = "expert_consultation.v1"
+        with self.connect(immediate=True) as connection:
+            row = connection.execute(
+                "SELECT value_json FROM harness_state WHERE session_id=? AND country_id=? AND key=?",
+                (session_id, country_id, key),
+            ).fetchone()
+            value = self._loads(row[0]) if row else {}
+            count = value.get("count")
+            if (value.get("status") != "authorized" or value.get("author") != "supreme"
+                    or any(value.get(k) != v for k, v in expected.items())
+                    or type(count) is not int or not 0 <= count <= 2):
+                return 0
+            value.update(status="consumed", consumed_at=utc_now())
+            connection.execute(
+                "UPDATE harness_state SET value_json=?, updated_at=? WHERE session_id=? AND country_id=? AND key=?",
+                (compact_json(value), utc_now(), session_id, country_id, key),
+            )
+            return count
+
     def save_baseline(self, baseline: dict[str, Any]) -> None:
         with self.connect(immediate=True) as connection:
             connection.execute(
@@ -531,7 +580,6 @@ class HarnessStore:
     ) -> list[dict[str, Any]]:
         rows = self.schedule(session_id, country_id)
         by_plan = {(row["plan_id"], row["node_id"]): row for row in rows}
-        complete = {PlanNodeState.ACCEPTED.value, PlanNodeState.VERIFIED.value}
         due: list[dict[str, Any]] = []
         for row in rows:
             if row["state"] != PlanNodeState.PLANNED.value:
@@ -539,12 +587,19 @@ class HarnessStore:
             if row["due_date"] > str(current_date):
                 continue
             if any(
-                by_plan.get((row["plan_id"], dependency), {}).get("state") not in complete
+                not self._dependency_complete(by_plan.get((row["plan_id"], dependency), {}))
                 for dependency in row["depends_on"]
             ):
                 continue
             due.append(row)
         return due
+
+    @staticmethod
+    def _dependency_complete(row: dict[str, Any]) -> bool:
+        # A movement reservation/dispatch cannot satisfy a rendezvous dependency.
+        if row.get('action', {}).get('action_type') in {'move_fleet', 'native_queue_fleet_order_command'}:
+            return row.get('state') == PlanNodeState.VERIFIED.value
+        return row.get('state') in {PlanNodeState.ACCEPTED.value, PlanNodeState.VERIFIED.value}
 
     @staticmethod
     def idempotency_key(
@@ -602,16 +657,16 @@ class HarnessStore:
                 return None
             all_rows = connection.execute(
                 """
-                SELECT plan_id, node_id, state FROM schedule
+                SELECT plan_id, node_id, state, action_json FROM schedule
                 WHERE session_id = ? AND country_id = ?
                 """,
                 (session_id, country_id),
             ).fetchall()
-            states = {(row["plan_id"], row["node_id"]): row["state"] for row in all_rows}
-            complete = {PlanNodeState.ACCEPTED.value, PlanNodeState.VERIFIED.value}
+            states = {(row["plan_id"], row["node_id"]): {
+                'state': row['state'], 'action': json.loads(row['action_json'])} for row in all_rows}
             dependencies = json.loads(selected["depends_json"])
             if any(
-                states.get((selected["plan_id"], dependency)) not in complete
+                not self._dependency_complete(states.get((selected["plan_id"], dependency), {}))
                 for dependency in dependencies
             ):
                 return None
@@ -958,6 +1013,14 @@ class HarnessStore:
             recovered.append(request)
         return recovered
 
+    def uncertain_submissions(self, session_id: str, country_id: str) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT request_json FROM intents WHERE session_id=? AND country_id=? AND state=? ORDER BY created_at",
+                (session_id, country_id, IntentState.UNCERTAIN.value),
+            ).fetchall()
+        return [json.loads(row["request_json"]) for row in rows]
+
     def pending_verification(self, session_id: str, country_id: str) -> list[dict[str, Any]]:
         with self.connect() as connection:
             rows = connection.execute(
@@ -1052,9 +1115,46 @@ class HarnessStore:
             request["session_id"],
             request["country_id"],
             "verification_recorded",
-            {"intent_id": intent_id, "verified": verified, "error": error},
+            {"intent_id": intent_id, "role": request['role'], "verified": verified,
+             "error": error, "evidence": evidence or {}},
         )
         return {"intent_id": intent_id, "verified": verified, "state": task_state.value}
+
+    def movement_feedback(self, session_id: str, country_id: str) -> dict[str, Any]:
+        """Role-scoped semantic projection; original receipts and audit evidence stay intact."""
+        with self.connect() as connection:
+            rows = connection.execute(
+                """SELECT intent_id, node_id, state, request_json, receipt_json, error FROM intents
+                   WHERE session_id=? AND country_id=? AND role='military'
+                   ORDER BY created_at DESC LIMIT 33""", (session_id, country_id)).fetchall()
+            intent_ids = [row['intent_id'] for row in rows[:32]]
+            evidence = connection.execute(
+                """SELECT payload_json FROM audit WHERE audit_id IN (
+                   SELECT MAX(audit_id) FROM audit WHERE session_id=? AND country_id=?
+                   AND event='verification_recorded' AND json_extract(payload_json,'$.intent_id') IN ("""
+                + ','.join('?' for _ in intent_ids)
+                + ") GROUP BY json_extract(payload_json,'$.intent_id'))",
+                (session_id, country_id, *intent_ids)).fetchall() if intent_ids else []
+        verified = {}
+        for row in evidence:
+            payload = json.loads(row['payload_json'])
+            verified.setdefault(payload.get('intent_id'), payload)
+        actions = []
+        for row in rows[:32]:
+            request, receipt = json.loads(row['request_json']), self._loads(row['receipt_json'], {})
+            if request.get('action_type') not in {'move_fleet', 'native_queue_fleet_order_command'}:
+                continue
+            proof = verified.get(row['intent_id'], {}).get('evidence', {})
+            movement = proof.get('movement', {})
+            actions.append({'node_id':row['node_id'], 'action_type':request['action_type'],
+                'state':row['state'], 'outcome_tier':proof.get('outcome_tier', receipt.get('evidence',{}).get('outcome_tier')),
+                'arrival':{key:movement[key] for key in ('fleet_id', 'reason', 'mode', 'actual_system_id',
+                    'requested_destination_system_id', 'requested_destination_reached') if key in movement},
+                'failure_reason':row['error']})
+        return {'source':'durable military intents and execution verification', 'actions':actions,
+                'recent_intent_limit':32, 'older_intents_omitted':len(rows)>32,
+                'semantics':'Historical execution outcomes, not current location or current legality. '
+                    'Accepted/dispatched means arrival remains unverified. Reobserve before a new move.'}
 
     def add_correction(
         self,
@@ -1238,6 +1338,27 @@ class HarnessStore:
             )
         return True
 
+    def revoke_session_autonomy(self, session_id: str, *, reason: str) -> None:
+        """Cancel every empire's unstarted work; preserve ambiguous claimed work."""
+        now = utc_now()
+        with self.connect(immediate=True) as connection:
+            connection.execute(
+                "UPDATE schedule SET state = 'cancelled', updated_at = ? WHERE session_id = ? AND state = 'planned'",
+                (now, session_id),
+            )
+            connection.execute(
+                "UPDATE schedule SET state = 'uncertain', updated_at = ? WHERE session_id = ? AND state = 'claimed'",
+                (now, session_id),
+            )
+            connection.execute(
+                "UPDATE intents SET state = 'uncertain', error = ?, updated_at = ? WHERE session_id = ? AND state = 'submitting'",
+                (reason, now, session_id),
+            )
+            connection.execute(
+                "UPDATE current_plans SET status = 'cancelled', updated_at = ? WHERE session_id = ? AND status = 'active'",
+                (now, session_id),
+            )
+
     def cancel_active_schedule(
         self,
         session_id: str,
@@ -1306,15 +1427,16 @@ class HarnessStore:
         country_id: str,
         event: str,
         payload: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> int:
         with self.connect(immediate=True) as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 INSERT INTO audit(session_id, country_id, event, payload_json, created_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (session_id, country_id, event, compact_json(payload or {}), utc_now()),
             )
+            return int(cursor.lastrowid)
 
     def recent_audit(self, session_id: str, country_id: str, *, limit: int = 40) -> list[dict[str, Any]]:
         with self.connect() as connection:

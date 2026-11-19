@@ -1,0 +1,17 @@
+export default {
+  'overview.points': '{n} pts',
+  'set.scheduler.running': 'Running', 'set.scheduler.manual': 'Manual',
+  'platform.native_authority_unavailable': 'Current native authority unavailable',
+  'builtin.blue-white-star.name': 'Blue-White Star',
+  'builtin.blue-white-star.description': 'A young blue-white star off the upper bow: cold, crisp light, high reflections, short hard shadows.',
+  'builtin.yellow-star.name': 'Yellow Star',
+  'builtin.yellow-star.description': 'A mature yellow sun low off the port quarter: warm golden light, soft sheen, long shadows, dusty amber nebulae.',
+  'builtin.black-hole.name': 'Black Hole',
+  'builtin.black-hole.description': 'A quiet singularity: almost no starlight, an ember accretion ring, deep centered shadows and slow, heavy motion.',
+  'builtin.ogas-official.name': 'OGAS Central Computer',
+  'builtin.ogas-official.description': 'The official startup: silence, one beep, a cursor, the central computer printing real initialization, then the bridge awakens.',
+  'cinematic.computer': 'ОГАС · OGAS CENTRAL COMPUTER',
+  'cinematic.empire': 'OPERATOR EMPIRE: {empire}',
+  'cinematic.save': 'SAVE {save} · GAME DATE {game_date}',
+  'cinematic.awaken': 'COMMAND BRIDGE · AWAKEN',
+};

@@ -549,9 +549,9 @@ def colony_metrics(
         "employed_raw": employed_raw,
         "unemployed_raw": unemployed_raw,
         "free_workforce_raw": free_workforce_raw,
-        "free_jobs_estimate": round(free_workforce_raw / 100.0, 2),
+        "free_jobs_estimate": free_workforce_raw,
         "unemployed_pops_estimate": (
-            round(unemployed_raw / 100.0, 2)
+            unemployed_raw
             if unemployed_raw is not None
             else None
         ),
@@ -737,8 +737,8 @@ def extract_game_state(
                 "country_stockpile": "direct save value",
                 "country_monthly_balance": "direct current-month budget aggregation",
                 "planet_stability_crime_housing_amenities": "direct save values",
-                "free_jobs_estimate": "derived from raw workforce divided by 100",
-                "unemployed_pops_estimate": "derived from raw workforce divided by 100",
+                "free_jobs_estimate": "unfilled workforce capacity in workforce units; not a population count",
+                "unemployed_pops_estimate": "employable population minus recorded employed population, in pops",
             },
             "limitations": [
                 "Values describe the saved simulation state, not unsaved live ticks.",

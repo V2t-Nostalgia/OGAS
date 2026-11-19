@@ -16,7 +16,12 @@
 #include "iag_native_runtime/serialization_probe.h"
 #include "iag_native_runtime/affordance_probe.h"
 #include "iag_native_runtime/native_object_query.h"
+#include "iag_native_runtime/native_navigation.h"
+#if defined(IAG_NATIVE_RUNTIME_GAME_454)
+#include "iag_native_runtime/native_object_profiles_4_5_4.h"
+#else
 #include "iag_native_runtime/native_object_profiles_4_5_2.h"
+#endif
 
 namespace {
 using namespace iag::native_runtime;
@@ -329,6 +334,19 @@ int main(int argc, char** argv) {
     ok &= Expect(ValidNativeObjectQuery({"CFleet", 0x04000001U, "serialize", "-", 8192U}),
                  "generation-bearing native object query rejected");
     ok &= Expect(ValidNativeObjectQuery({"CFleet", 0U, "accessor", "owner_ref", 0U}), "qualified getter rejected");
+    NativeObjectQuery navigation{"CFleet", 0x04000001U, "navigation", "16777218", 0U};
+    ok &= Expect(ValidNativeObjectQuery(navigation) && NativeObjectQueryRequiresResearch(navigation),
+                 "frozen research navigation rejected");
+    for (const auto* invalid : {"-1", "4294967295", "4294967296", "1:2", "01", "0x20", ""}) {
+      navigation.accessor=invalid;
+      ok &= Expect(!ValidNativeObjectQuery(navigation), "invalid navigation reference accepted");
+    }
+    navigation.accessor="16777218";
+    navigation.require_frozen_date=false;
+    ok &= Expect(!ValidNativeObjectQuery(navigation), "running navigation accepted");
+    navigation.require_frozen_date=true;
+    navigation.native_type="CPlanet";
+    ok &= Expect(!ValidNativeObjectQuery(navigation), "wrong navigation receiver accepted");
     NativeObjectQuery selector{"CFleet", 0x02000001U, "accessor", "nearest_shipyard_queue_ref", 0U};
     ok &= Expect(ValidNativeObjectQuery(selector) && NativeObjectQueryRequiresResearch(selector),
                  "selector qualification lost its explicit research gate");
@@ -420,7 +438,12 @@ int main(int argc, char** argv) {
         "v3;CMarket!nearest_shipyard_queue_ref:@", "v2;CFleet!nearest_shipyard_queue_ref:1"})
       ok &= Expect(!ParseNativeObjectBatch(invalid,4096U),"unqualified explicit parameter selector accepted");
     const auto profiles = NativeParameterSelectorProfilesJson();
-    ok &= Expect(profiles.find("\"function_rva\":44059440")!=std::string::npos &&
+#if defined(IAG_NATIVE_RUNTIME_GAME_454)
+    constexpr auto selector_rva = "\"function_rva\":26102752";
+#else
+    constexpr auto selector_rva = "\"function_rva\":44059440";
+#endif
+    ok &= Expect(profiles.find(selector_rva)!=std::string::npos &&
         profiles.find("\"research_only\":false")!=std::string::npos &&
         profiles.find("\"receiver_type\":\"CFleet\"")!=std::string::npos,
         "selector manifest differs from its compiled qualification boundary");
@@ -533,6 +556,14 @@ int main(int argc, char** argv) {
     std::memcpy(image.data()+0x2acbff0U, ship, sizeof(ship));
     constexpr unsigned char planet[] = {0x8b,0x87,0xa8,0x04,0x00,0x00,0xc3};
     std::memcpy(image.data()+0x1a4e830U, planet, sizeof(planet));
+    constexpr unsigned char starbase_prefix[] = {0x48,0x8b,0x0d,0xe9,0xfa,0x70,0x03,0x48,0x85,0xc9,0x74,0x2a,0x8b,0x87,0x98,0x00};
+    p.object_ownership = {
+      {"leader",0x1d088a0U,leader,sizeof(leader)},
+      {"army",0x222d090U,army,sizeof(army)},
+      {"faction",0x1e8e810U,faction,sizeof(faction)},
+      {"ship",0x2acbff0U,ship,sizeof(ship)},
+      {"planet",0x1a4e830U,planet,sizeof(planet)},
+      {"starbase",33697424U,starbase_prefix,sizeof(starbase_prefix)}};
     constexpr std::uint32_t country=0x03000000U, ref=0x04000000U;
     std::array<unsigned char,0x1000> object{},fleet{},colony{},starbase{};
     std::array<unsigned char,0x2800> actor{},other_actor{};
@@ -575,6 +606,23 @@ int main(int argc, char** argv) {
     code(27494128U,"8b87b0000000c3");
     code(27594496U,"488b0d71c1cd034885c9742a8b878009000089c281e2ffffff003b51207317488b491848c1e204488b7c11084885ff74053947307407488b3d43c1cd03e9fe69ec00");
     code(0x2917940U,"8b874c040000c3");
+    std::array<std::vector<unsigned char>,7> binding_bytes;
+    std::size_t binding_index=0;
+    const auto bind=[&](std::uintptr_t rva,std::size_t size) {
+      auto& bytes=binding_bytes[binding_index++];
+      bytes.assign(image.begin()+rva,image.begin()+rva+size);
+      return FunctionAnchor{"fixture",rva,bytes.data(),bytes.size()};
+    };
+    p.colony_carrier.getter=bind(42353264U,23);
+    p.colony_carrier.lookup=bind(42818480U,46);
+    p.colony_carrier.planet_visitor=bind(42840736U,69);
+    p.colony_carrier.ship_visitor=bind(42840816U,69);
+    p.colony_carrier.planet_owner=bind(27494128U,7);
+    p.colony_carrier.ship_owner=bind(27594496U,66);
+    p.navigation.fleet_owner=bind(0x2917940U,7);
+    p.colony_carrier.dispatch_table=86424056U;
+    p.colony_carrier.planet_interface_vtable=86462576U+912U;
+    p.colony_carrier.ship_interface_vtable=86468016U+992U;
     {
       constexpr std::uint32_t owner=0x05000001U;
       Put(other_actor.data(),0x10U,owner);
@@ -692,6 +740,14 @@ int main(int argc, char** argv) {
     image[0x1d088a0U]=0;
     ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CLeader",ref),"Changed object getter accepted");
     ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CArchaeologicalSite",ref),"Historical excavator treated as current actor");
+    p.build_id="d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46";
+    ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CArmy",ref),"Cross-build SDK accepted by ownership projection");
+    actor_sdk.build_id=p.build_id;
+    Put(object.data(),0x16cU,country);
+    ok &= Expect(NativeObjectCountryRef(game,actor_sdk,"CArmy",ref)==std::optional<std::uint32_t>{country},
+        "Exact configured ownership projection still hard-coded to an older build");
+    p.object_ownership.faction={};
+    ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CPopFaction",ref),"Unrecovered ownership binding accepted");
     p.build_id="unreviewed";
     ok &= Expect(!NativeObjectCountryRef(game,actor_sdk,"CArmy",ref),"Unreviewed object query build accepted");
     const auto ids=DecodeRecoveredReferenceIds("16777217,33554434");
@@ -720,11 +776,52 @@ int main(int argc, char** argv) {
     image[8] = 0U;
     ok &= Expect(!fleet_game.FleetControllerRef(fleet.data()), "Changed getter signature accepted");
     image[8] = getter[0];
+    fleet_profile.build_id = "d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46";
+    ok &= Expect(fleet_game.FleetControllerRef(fleet.data()) == std::optional<std::uint32_t>{kCountry},
+                 "Reviewed 4.5.4 controller getter rejected");
     fleet_profile.build_id = "different-build";
     ok &= Expect(!fleet_game.FleetControllerRef(fleet.data()), "Unreviewed build actor projection accepted");
     fleet_profile.build_id = "121ecb516cbc5f1d39917fbcc36620534384e2c2";
     fleet_profile.platform_id = "windows-x64";
     ok &= Expect(!fleet_game.FleetControllerRef(fleet.data()), "Unreviewed platform actor projection accepted");
+  }
+  {
+    // No native call: exercise all active-order byte gates and SDK identity.
+    std::array<unsigned char,32> image{};
+    image[8]=0xc3;
+    const unsigned char prefix[]={0xc3};
+    BuildProfile navigation_profile{};
+    navigation_profile.platform_id="linux-x86_64";
+    navigation_profile.build_id="d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46";
+    navigation_profile.core.text_rva=8;
+    navigation_profile.core.text_size=1;
+    auto& n=navigation_profile.navigation;
+    const FunctionAnchor anchor{"fixture",8,prefix,1};
+    for (auto* binding : {&n.fleet_mobile,&n.jump_construct,&n.jump_ready,&n.jump_possible,
+        &n.jump_clone,&n.jump_destroy,&n.queue_construct,&n.queue_destroy,&n.queue_valid,
+        &n.catapult_find,&n.catapult_construct,&n.catapult_ready,&n.catapult_possible,
+        &n.catapult_destroy,&n.catapult_clone,&n.coordinate_to_galactic}) *binding=anchor;
+    RecoveredSdk navigation_sdk{};
+    navigation_sdk.platform=navigation_profile.platform_id;
+    navigation_sdk.build_id=navigation_profile.build_id;
+    GameApi navigation_game(reinterpret_cast<std::uintptr_t>(image.data()),navigation_profile);
+    ok &= Expect(NativeFleetOrderAvailable(navigation_game,navigation_sdk),"Matched navigation bindings rejected");
+    navigation_sdk.build_id="121ecb516cbc5f1d39917fbcc36620534384e2c2";
+    ok &= Expect(!NativeFleetOrderAvailable(navigation_game,navigation_sdk),"Cross-build navigation SDK accepted");
+    navigation_sdk.build_id=navigation_profile.build_id;
+    n.coordinate_to_galactic={};
+    ok &= Expect(!NativeFleetOrderAvailable(navigation_game,navigation_sdk),"Missing coordinate helper accepted");
+    n.coordinate_to_galactic=anchor;
+    for (auto* binding : {&n.path_construct,&n.path_destroy,&n.path_days,&n.path_extra,
+        &n.path_access,&n.bypass_extra,&n.bypass_usable,&n.calculate_ftl_point,
+        &n.fleet_origin,&n.system_hyperlane_writer,&n.hyperlane_writer,&n.hyperlane_stride}) *binding=anchor;
+    ok &= Expect(NativeNavigationAvailable(navigation_game,navigation_sdk),"Matched path bindings rejected");
+    n.path_access={};
+    ok &= Expect(!NativeNavigationAvailable(navigation_game,navigation_sdk),"Missing path access predicate accepted");
+    n.path_access=anchor;
+    image[8]=0;
+    ok &= Expect(!NativeFleetOrderAvailable(navigation_game,navigation_sdk),"Changed navigation function accepted");
+    ok &= Expect(!NativeNavigationAvailable(navigation_game,navigation_sdk),"Changed path function accepted");
   }
   BuildProfile profile{};
   profile.platform_id = "linux-x86_64"; profile.build_id = "producer-fixture";
@@ -844,11 +941,11 @@ int main(int argc, char** argv) {
   const int before_missing_zones = g_factories;
   zones[1] = kZone ^ 0x01000000U;
   const auto stale_zone = ProbeRecoveredCommand(game, sdk, "building", options);
-  ok &= Expect(stale_zone.payload.find("no_owned_colony_with_bounded_zone_lists") != std::string::npos &&
+  ok &= Expect(stale_zone.payload.find("current_colony_zone_domain_unavailable") != std::string::npos &&
       g_factories == before_missing_zones, "non-null stale zone was silently skipped");
   zones[0] = zones[1] = UINT32_MAX;
   const auto empty_zones = ProbeRecoveredCommand(game, sdk, "building", options);
-  ok &= Expect(empty_zones.payload.find("no_owned_colony_with_bounded_zone_lists") != std::string::npos &&
+  ok &= Expect(empty_zones.payload.find("current_colony_zone_domain_unavailable") != std::string::npos &&
       g_factories == before_missing_zones, "empty zone list reached native building slot query");
   zones[0] = kZone;
   // A generated constraint plan uses the exact same factory/field setters/
@@ -938,7 +1035,22 @@ int main(int argc, char** argv) {
   ok &= Expect(wrong_type.payload.find("constraint_plan_field_or_type_mismatch") != std::string::npos &&
       g_factories == constraint_factory_before + 1, "wrong typed field reached a factory");
   commands[0].lifecycle_probe_safe = false;
+  ok &= Expect(ParseNativeMovementSelector("native_movement.16777220.43")==
+      std::optional{std::array<std::uint32_t,2>{16777220U,43U}}, "full movement references lost");
+  for (const auto value : {"native_movement.1.2;country=0", "native_movement.01.2",
+       "native_movement.1.4294967295", "native_movement.-1.2", "native_movement.1.2.3",
+       "native_movement.1.", "native_domain", "native_movement.4294967296.2"})
+    ok &= Expect(!ParseNativeMovementSelector(value), "invalid semantic movement selector accepted");
   const auto unproven_lifecycle = ProbeRecoveredCommand(game, sdk, "building", constraint_options);
+  ok &= Expect(ParseNativeFleetOrderSelector("native_fleet_order.jump.16777220.43")==
+      std::optional{std::array<std::uint32_t,3>{0U,16777220U,43U}}, "jump order selector lost full references");
+  ok &= Expect(ParseNativeFleetOrderSelector("native_fleet_order.catapult.7.43")==
+      std::optional{std::array<std::uint32_t,3>{1U,7U,43U}}, "catapult order selector changed mode");
+  for (const auto value : {"native_fleet_order.unknown.1.2", "native_fleet_order.jump.01.2",
+       "native_fleet_order.jump.1.4294967295", "native_fleet_order.jump.-1.2",
+       "native_fleet_order.catapult.1.2;country=0", "native_fleet_order.jump.1.2.3",
+       "native_fleet_order.jump.1.", "native_fleet_order.jump.4294967296.2"})
+    ok &= Expect(!ParseNativeFleetOrderSelector(value), "invalid active order selector accepted");
   ok &= Expect(unproven_lifecycle.payload.find("constraint_plan_lifecycle_not_proven_safe") != std::string::npos &&
       g_factories == constraint_factory_before + 1, "unproven lifecycle reached a factory");
   commands[0].lifecycle_probe_safe = true;
@@ -1106,6 +1218,64 @@ int main(int argc, char** argv) {
     commands[0] = original;
     ok &= Expect(g_factories == g_deleting_dtors && g_research_posts == 0,
         "scoped guarded probe leaked a command or submitted gameplay");
+  }
+  {
+    const auto original = commands[0];
+    const auto original_market = profile.market_trade;
+    std::array<unsigned char, 0x42> constructor{};
+    constexpr unsigned char tail[] = {0x0f,0x10,0x46,0x08,0x0f,0x11,0x47,0x28,
+                                     0x89,0x57,0x38,0xc3};
+    std::memcpy(constructor.data()+0x36U, tail, sizeof(tail));
+    profile.market_trade.command_size = 0x40U;
+    profile.market_trade.construct_buy_command = reinterpret_cast<std::uintptr_t>(constructor.data());
+    profile.market_trade.construct_sell_command = profile.market_trade.construct_buy_command;
+    profile.market_trade.validate_buy_command = g_table[9];
+    profile.market_trade.validate_sell_command = g_table[9];
+    const std::array<std::int64_t, 1> default_quantity{1};
+    std::array<RecoveredField, 3> market_fields{{fields[0], fields[1],
+        {"multiplier", "i32", "", 0x38U, 4U, true, "", 0U, 0U, default_quantity}}};
+    commands[0].fields = market_fields;
+    commands[0].size = g_factory_size = 0x40U;
+    auto input = constraint_fields;
+    auto probe_quantity = [&](std::string_view value) {
+      input[4] = constraint_fields[4] + "|multiplier~i32~" + std::string(value);
+      const auto parsed = ParseRecoveredConstraintCandidate(input);
+      RecoveredProbeOptions market_options{};
+      market_options.constraint_candidate = &*parsed;
+      return ProbeRecoveredCommand(game, sdk, commands[0].name, market_options).payload;
+    };
+    for (const bool buy : {true, false}) {
+      commands[0].name = buy ? "market_buy_resource_command" : "market_sell_resource_command";
+      commands[0].class_name = buy ? "CMarketBuyResourceCommand" : "CMarketSellResourceCommand";
+      for (const auto* value : {"1", "2", "5", "2147483647"})
+        ok &= Expect(probe_quantity(value).find("\"native_is_valid\":true") != std::string::npos,
+            "market quantity was treated as a Factory-default enum");
+      for (const auto* value : {"0", "-1"})
+        ok &= Expect(probe_quantity(value).find("constraint_plan_scalar_without_recovered_domain") != std::string::npos,
+            "invalid signed market quantity reached native validation");
+      constructor[0x40U] ^= 1U;
+      ok &= Expect(probe_quantity("2").find("constraint_plan_scalar_without_recovered_domain") != std::string::npos,
+          "changed market constructor store accepted");
+      constructor[0x40U] ^= 1U;
+      market_fields[2].native_type = "EMarketTradeType";
+      ok &= Expect(probe_quantity("2").find("constraint_plan_scalar_without_recovered_domain") != std::string::npos,
+          "market quantity rule widened an enum field");
+      market_fields[2].native_type = "";
+    }
+    input[4] = constraint_fields[4] + "|multiplier~i32~2147483648";
+    ok &= Expect(!ParseRecoveredConstraintCandidate(input), "overflowing market i32 parsed");
+    commands[0].class_name = "OtherCommand";
+    ok &= Expect(probe_quantity("2").find("constraint_plan_scalar_without_recovered_domain") != std::string::npos,
+        "market quantity rule widened a different command");
+    profile.market_trade = {};
+    commands[0].class_name = "CMarketSellResourceCommand";
+    ok &= Expect(probe_quantity("2").find("constraint_plan_scalar_without_recovered_domain") != std::string::npos,
+        "unqualified market ABI accepted");
+    profile.market_trade = original_market;
+    commands[0] = original;
+    g_factory_size = original.size;
+    ok &= Expect(g_factories == g_deleting_dtors && g_research_posts == 0,
+        "market quantity validation leaked a command or submitted gameplay");
   }
   {
     const auto original = commands[0];
@@ -1327,7 +1497,9 @@ int main(int argc, char** argv) {
         transfer_error = "research_candidate_approved_not_posted";
         return false;
       }
-      game.PostCommand(builder.ReleaseForSubmission());
+      void* command = builder.ReleaseForSubmission();
+      ok &= Expect(!game.PostCommand(command), "fake build bypassed multiplayer guard");
+      TestPost(command, false);
       return true;
     };
     const auto approved = ProbeRecoveredCommand(game, sdk, "building", expanded_options);
@@ -1370,7 +1542,7 @@ int main(int argc, char** argv) {
       "foreign native slot reached a factory"); g_bad_zone = false;
   colonies[0] = 4U;  // same slot, wrong generation
   const auto stale = ProbeRecoveredCommand(game, sdk, "building", options);
-  ok &= Expect(stale.payload.find("no_owned_colony_with_bounded_zone_lists") != std::string::npos && g_factories == before,
+  ok &= Expect(stale.payload.find("current_colony_zone_domain_unavailable") != std::string::npos && g_factories == before,
       "stale generation was silently repaired"); colonies[0] = kColony;
   slot_prefix[0] ^= 1U;
   const auto anchor = ProbeRecoveredCommand(game, sdk, "building", options);
@@ -1439,6 +1611,29 @@ int main(int argc, char** argv) {
       "producer tests leaked or double deleted a command outside the explicit quarantine");
   commands[0] = building_metadata;
   sdk.definition_databases = {};
+  // A later selector position is reachable without rescanning/repeating the
+  // first sixteen; null definition slots still consume cursor positions.
+  std::array<const void*, 18> paged_types{};
+  paged_types[16] = &g_building;
+  types.data = paged_types.data(); types.count = 18; types.capacity = 18;
+  const int before_page = g_queries;
+  const auto late_building = ResolveNativeProducerCandidate(game, sdk, commands[0], kCountry, 16U);
+  ok &= Expect(late_building.reason.empty() && late_building.definition == &g_building &&
+      late_building.candidate_count == 18U && !late_building.truncated && g_queries == before_page + 1,
+      "native building page lost a selector position beyond the first sixteen");
+  const auto empty_building_position = ResolveNativeProducerCandidate(game, sdk, commands[0], kCountry, 17U);
+  ok &= Expect(empty_building_position.reason == "building_definition_slot_empty" &&
+      empty_building_position.candidate_count == 18U && g_queries == before_page + 1,
+      "empty definition position wrapped or performed a native query");
+  const auto end_buildings = ResolveNativeProducerCandidate(game, sdk, commands[0], kCountry, 18U);
+  ok &= Expect(end_buildings.reason == "candidate_index_exhausted", "native building page failed to terminate");
+  options.candidate_index = 16U;
+  const auto late_validation = ProbeRecoveredCommand(game, sdk, "building", options);
+  ok &= Expect(late_validation.payload.find("\"native_is_valid\":true") != std::string::npos &&
+      late_validation.payload.find("\"candidate_index\":16") != std::string::npos,
+      "native probe rejected a qualified paged building input");
+  options.candidate_index = 0U;
+  types.data = building_types.data(); types.count = 1; types.capacity = 1;
   profile.core.post_command_to_session = reinterpret_cast<std::uintptr_t>(&TestPost);
   int transfers = 0;
   const int final_posts_before = g_research_posts;
@@ -1446,7 +1641,9 @@ int main(int argc, char** argv) {
                                    std::string_view identity, std::string&) {
     ++transfers;
     if (country != kCountry || identity.empty()) return false;
-    game.PostCommand(builder.ReleaseForSubmission());
+    void* command = builder.ReleaseForSubmission();
+    ok &= Expect(!game.PostCommand(command), "fake build bypassed multiplayer guard");
+    TestPost(command, false);
     return true;
   };
   const auto posted = ProbeRecoveredCommand(game, sdk, "building", options);

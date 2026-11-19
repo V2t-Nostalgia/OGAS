@@ -86,6 +86,8 @@ struct RecoveredProbeOptions {
   bool typed_constructor_probe = false;
   std::uintptr_t typed_constructor_rva = 0U;
   const RecoveredProbeFrame* expected_frame = nullptr;
+  std::optional<std::array<std::uint32_t, 2>> native_movement_target{};
+  std::optional<std::array<std::uint32_t, 3>> native_fleet_order_target{};
 };
 
 // Bounded research mapping, not an Action descriptor. Runs on the existing

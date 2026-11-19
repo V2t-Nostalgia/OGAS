@@ -34,7 +34,7 @@ fleet_operations
   -> SessionProxyController.arm_and_wait()
   -> SessionProxyController.arm_sequence_and_wait()
 
-research_strategy
+economy_governance (including research)
   -> build_execution_broker()                  [通用平台组合入口]
        -> ExecutionBroker                      [本轮已迁移]
        -> NativeRuntimeBackend                 [runtime-owned tool catalog]
@@ -73,7 +73,7 @@ target = ResearchTarget(
 prepared = PreparedAction(
     request_id="research_...:1",
     action_intent_id="research_...",
-    application_id="research_strategy",
+    application_id="economy_governance",
     action_type="start_research",
     action_version=1,
     target=target,
@@ -186,7 +186,7 @@ backend。
 ## 迁移顺序
 
 1. **已完成**：semantic registry、Broker facade、mock/backend contract tests。
-2. **已完成**：`research_strategy` 通过 Broker 调用现有 session proxy。
+2. **已完成**：`economy_governance` 的科研工具通过 Broker 调用现有 session proxy。
 3. **下一步**：逐项给舰队动作补 save-backed semantic resolver，再移除 fleet import
    allowlist。
 4. 迁移 economy 的 manifest/run adapter，同时保持 resource reservation、stale-save

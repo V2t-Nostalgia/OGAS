@@ -1,19 +1,34 @@
 "use strict";
+const { t, initializeLocalization } = require("./localization");
+const { sameAppDocument } = require("./navigation");
 
 const path = require("node:path");
 const fs = require("node:fs");
+const os = require("node:os");
 const crypto = require("node:crypto");
 const { pathToFileURL } = require("node:url");
-const { app, BrowserWindow, Menu, dialog, ipcMain, safeStorage, session } = require("electron");
+const {
+  app, BrowserWindow, Menu, dialog, globalShortcut, ipcMain, powerMonitor, protocol, safeStorage, screen,
+} = require("electron");
 const { BackendController } = require("./backend-controller");
 const { SettingsStore } = require("./settings-store");
+const { PreferencesStore } = require("./preferences-store");
+const { PackManager } = require("./packs");
+const { OverlayController } = require("./overlay-window");
+const { HOST, SCHEME, createProtocolHandler } = require("./app-protocol");
 
 const TEST_MODE = !app.isPackaged && process.env.OGAS_DESKTOP_TEST_MODE === "1";
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
 const PROJECT_ROOT = path.resolve(__dirname, "../../..");
+const BRIDGE_ROOT = path.join(DESKTOP_ROOT, "bridge");
+const APP_ORIGIN = `${SCHEME}://${HOST}`;
+const PRELOAD = path.join(__dirname, "preload.js");
 let mainWindow = null;
 let backend = null;
 let settingsStore = null;
+let preferences = null;
+let packs = null;
+let overlay = null;
 let allowingQuit = false;
 let quitPromise = null;
 
@@ -23,6 +38,12 @@ if (userDataDirectory) {
 } else if (TEST_MODE && process.env.OGAS_DESKTOP_USER_DATA) {
   app.setPath("userData", path.resolve(process.env.OGAS_DESKTOP_USER_DATA));
 }
+
+// The bridge is served from a privileged standard origin so that ES modules,
+// fetch() of pack files and a strict CSP all behave as on the web.
+protocol.registerSchemesAsPrivileged([
+  { scheme: SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, codeCache: true } },
+]);
 
 function findBundledBackend() {
   const resources = process.resourcesPath;
@@ -52,7 +73,7 @@ function backendCommand(dataDir) {
   }
   if (app.isPackaged) {
     const executable = findBundledBackend();
-    if (!executable) throw new Error("安装包中缺少本地平台后端可执行文件");
+    if (!executable) throw new Error(t("desktop.missing_backend"));
     return { command: executable, args: commonArgs, cwd: path.dirname(executable), env: {} };
   }
   return {
@@ -63,18 +84,45 @@ function backendCommand(dataDir) {
   };
 }
 
-function windowOptions() {
+function allWindows() {
+  return BrowserWindow.getAllWindows().filter((window) => !window.isDestroyed());
+}
+
+function broadcast(channel, value) {
+  for (const window of allWindows()) window.webContents.send(channel, value);
+}
+
+function windowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return { focused: false, minimized: false, visible: false, fullscreen: false };
   return {
+    focused: mainWindow.isFocused(),
+    minimized: mainWindow.isMinimized(),
+    visible: mainWindow.isVisible() && !mainWindow.isMinimized(),
+    fullscreen: mainWindow.isFullScreen(),
+  };
+}
+
+function guardNavigation(contents) {
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-navigate", (event, url) => {
+    if (!sameAppDocument(url, contents.getURL())) event.preventDefault();
+  });
+  contents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+  contents.session.setPermissionCheckHandler(() => false);
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
     width: 1480,
     height: 940,
     minWidth: 1000,
-    minHeight: 680,
+    minHeight: 640,
     show: false,
-    backgroundColor: "#071217",
-    title: "OGAS · Unified Platform",
+    backgroundColor: "#03050a",
+    title: "OGAS",
     autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
+      preload: PRELOAD,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -83,35 +131,24 @@ function windowOptions() {
       webviewTag: false,
       spellcheck: false,
     },
-  };
-}
-
-function createWindow() {
-  mainWindow = new BrowserWindow(windowOptions());
-  mainWindow.setMenuBarVisibility(false);
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  mainWindow.webContents.on("will-navigate", (event, url) => {
-    const target = new URL(url);
-    if (target.protocol !== "file:" || target.pathname !== new URL(mainWindow.webContents.getURL()).pathname) {
-      event.preventDefault();
-    }
   });
-  mainWindow.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
-  mainWindow.webContents.session.setPermissionCheckHandler(() => false);
+  mainWindow.setMenuBarVisibility(false);
+  guardNavigation(mainWindow.webContents);
   mainWindow.once("ready-to-show", () => {
     if (process.env.OGAS_DESKTOP_HEADLESS !== "1") mainWindow.show();
   });
   mainWindow.webContents.on("did-finish-load", () => sendBackendState(backend.publicState()));
+  for (const event of ["focus", "blur", "minimize", "restore", "show", "hide", "enter-full-screen", "leave-full-screen"]) {
+    mainWindow.on(event, () => broadcast("app:window-state", windowState()));
+  }
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
-  mainWindow.loadFile(path.join(DESKTOP_ROOT, "renderer", "index.html"));
+  mainWindow.loadURL(`${APP_ORIGIN}/index.html`);
 }
 
 function sendBackendState(state) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("backend:state", state);
-  }
+  broadcast("backend:state", state);
 }
 
 function result(value) {
@@ -159,15 +196,54 @@ function bundledModuleArchives() {
   return found;
 }
 
+function defaultSaveDirectory() {
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, "Documents", "Paradox Interactive", "Stellaris", "save games"),
+    path.join(home, "OneDrive", "Documents", "Paradox Interactive", "Stellaris", "save games"),
+    path.join(home, ".local", "share", "Paradox Interactive", "Stellaris", "save games"),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || home;
+}
+
 function failure(error) {
   return {
     ok: false,
     error: {
-      message: String(error?.message || error || "未知错误"),
+      message: String(error?.message || error || t("desktop.unknown")),
       status: Number.isInteger(error?.status) ? error.status : null,
+      code: error?.code || null,
       payload: error?.payload && typeof error.payload === "object" ? error.payload : null,
     },
   };
+}
+
+// The bridge passes dialog titles in the interface language; otherwise the built-in title stays.
+function rendererTitle(title) {
+  return typeof title === "string" && title.trim() ? { title: title.trim().slice(0, 120) } : {};
+}
+
+function handle(channel, callback) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    try {
+      return result(await callback(event, ...args));
+    } catch (error) {
+      return failure(error);
+    }
+  });
+}
+
+function fromOverlay(event) {
+  return Boolean(overlay?.window && !overlay.window.isDestroyed() && event.sender === overlay.window.webContents);
+}
+
+function focusMain(route) {
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  if (typeof route === "string" && route.length <= 200) mainWindow.webContents.send("app:route", route);
+  return true;
 }
 
 function registerIpc() {
@@ -183,20 +259,20 @@ function registerIpc() {
   ipcMain.handle("backend:request", async (_event, request) => {
     try {
       if (!request || typeof request !== "object" || Array.isArray(request)) {
-        throw new Error("API 请求参数无效");
+        throw new Error(t("desktop.invalid_request"));
       }
       const body = request.body;
       if (request.useSavedModelKey === true || Array.isArray(request.savedKeyRoles)) {
         const match = String(request.path || "").match(/^\/api\/platform\/empires\/\d+\/config(?:\?.*)?$/);
-        const allowedRoles = ["supreme_leader", "supreme", "economy", "diplomacy", "military", "coordinator"];
+        const allowedRoles = ["supreme_leader", "economy", "diplomacy", "military"];
         const roles = Array.isArray(request.savedKeyRoles)
           ? [...new Set(request.savedKeyRoles.map(String))]
           : [String(request.role || "")];
         if (!match || !roles.length || roles.some((role) => !allowedRoles.includes(role))) {
-          throw new Error("保存的模型密钥只可用于帝国角色配置");
+          throw new Error(t("desktop.key_scope"));
         }
         const apiKey = settingsStore.getModelApiKey();
-        if (!apiKey) throw new Error("尚无已保存的模型密钥，请重新输入");
+        if (!apiKey) throw new Error(t("desktop.key_missing"));
         const next = body && typeof body === "object" ? structuredClone(body) : {};
         next.roles = next.roles && typeof next.roles === "object" ? next.roles : {};
         for (const role of roles) {
@@ -221,55 +297,98 @@ function registerIpc() {
     ...settingsStore.publicSettings(),
     loadError: settingsStore.lastError,
   }));
-  ipcMain.handle("settings:set", (_event, value) => {
-    try {
-      return result(settingsStore.save(value));
-    } catch (error) {
-      return failure(error);
-    }
+  handle("settings:set", (_event, value) => settingsStore.save(value));
+  handle("preferences:get", () => preferences.get());
+  handle("preferences:set", (_event, patch) => {
+    const value = preferences.set(patch);
+    if (patch && typeof patch === "object" && Object.hasOwn(patch, "overlay")) overlay.apply();
+    return value;
   });
-  ipcMain.handle("dialog:choose-game", async () => {
+  handle("dialog:choose-game", async () => {
     const picked = await dialog.showOpenDialog(mainWindow, {
-      title: "选择 Stellaris 可执行文件",
+      title: t("desktop.choose_game"),
       properties: ["openFile"],
       filters: process.platform === "win32"
-        ? [{ name: "Stellaris", extensions: ["exe"] }, { name: "所有文件", extensions: ["*"] }]
-        : [{ name: "所有文件", extensions: ["*"] }],
+        ? [{ name: "Stellaris", extensions: ["exe"] }, { name: t("desktop.all_files"), extensions: ["*"] }]
+        : [{ name: t("desktop.all_files"), extensions: ["*"] }],
     });
-    return result(picked.canceled ? "" : picked.filePaths[0] || "");
+    return picked.canceled ? "" : picked.filePaths[0] || "";
   });
-  ipcMain.handle("dialog:choose-directory", async (_event, title) => {
+  handle("dialog:choose-directory", async (_event, title) => {
     const picked = await dialog.showOpenDialog(mainWindow, {
-      title: typeof title === "string" ? title.slice(0, 120) : "选择目录",
+      title: typeof title === "string" ? title.slice(0, 120) : t("desktop.choose_directory"),
       properties: ["openDirectory", "createDirectory"],
     });
-    return result(picked.canceled ? "" : picked.filePaths[0] || "");
+    return picked.canceled ? "" : picked.filePaths[0] || "";
   });
-  ipcMain.handle("dialog:choose-module-archive", async () => {
+  handle("dialog:choose-save", async (_event, title) => {
     const picked = await dialog.showOpenDialog(mainWindow, {
-      title: "选择 OGAS 可选模块 ZIP",
+      title: t("desktop.choose_save"),
+      ...rendererTitle(title),
+      defaultPath: defaultSaveDirectory(),
       properties: ["openFile"],
-      filters: [{ name: "OGAS module archive", extensions: ["zip"] }],
+      filters: [{ name: t("desktop.choose_save"), extensions: ["sav"] }],
     });
-    if (picked.canceled || !picked.filePaths[0]) return result(null);
+    return picked.canceled ? "" : picked.filePaths[0] || "";
+  });
+  handle("dialog:choose-module-archive", async (_event, title) => {
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: t("desktop.choose_module"),
+      ...rendererTitle(title),
+      properties: ["openFile"],
+      filters: [{ name: t("desktop.module_archive"), extensions: ["zip"] }],
+    });
+    if (picked.canceled || !picked.filePaths[0]) return null;
     const file = path.resolve(picked.filePaths[0]);
     const info = fs.statSync(file);
-    if (!info.isFile() || info.size > 64 * 1024 * 1024) throw new Error("模块 ZIP 必须是不超过 64 MiB 的普通文件");
-    return result({
-      filename: path.basename(file),
-      url: pathToFileURL(file).href,
-      sha256: await sha256File(file),
-      size: info.size,
-    });
+    if (!info.isFile() || info.size > 64 * 1024 * 1024) throw new Error(t("desktop.module_size"));
+    return { filename: path.basename(file), url: pathToFileURL(file).href, sha256: await sha256File(file), size: info.size };
   });
-  ipcMain.handle("modules:bundled", async () => result(bundledModuleArchives()));
-  ipcMain.handle("app:info", () => result({
+  handle("modules:bundled", () => bundledModuleArchives());
+  handle("packs:list", () => packs.list());
+  handle("packs:install", async (_event, kind) => {
+    // One picker accepts a pack .zip or the manifest.json of a pack folder.
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: kind === "cinematic" ? t("desktop.install_cinematic") : t("desktop.install_theme"),
+      properties: ["openFile"],
+      filters: [{ name: t("desktop.pack_filter"), extensions: ["zip", "json"] }],
+    });
+    if (picked.canceled || !picked.filePaths[0]) return null;
+    const file = path.resolve(picked.filePaths[0]);
+    const source = path.basename(file).toLowerCase() === "manifest.json" ? path.dirname(file) : file;
+    const pack = packs.install(kind, source);
+    broadcast("packs:changed", packs.list());
+    return pack;
+  });
+  handle("packs:remove", (_event, kind, id) => {
+    const removed = packs.remove(kind, id);
+    broadcast("packs:changed", packs.list());
+    return removed;
+  });
+  handle("overlay:state", () => overlay.state());
+  handle("overlay:configure", (_event, patch) => overlay.configure(patch));
+  handle("overlay:set-expanded", (_event, expanded) => overlay.setExpanded(expanded));
+  handle("overlay:toggle", () => overlay.toggle());
+  handle("overlay:set-interactive", (event, interactive) => (fromOverlay(event) ? overlay.setInteractive(interactive) : overlay.state()));
+  handle("overlay:drag-by", (event, dx, dy) => (fromOverlay(event) ? overlay.dragBy(dx, dy) : overlay.state()));
+  handle("overlay:end-drag", (event) => (fromOverlay(event) ? overlay.endDrag() : overlay.state()));
+  handle("app:focus-main", (_event, route) => focusMain(route));
+  handle("app:info", () => ({
     version: app.getVersion(),
     packaged: app.isPackaged,
     platform: process.platform,
     arch: process.arch,
     userData: app.getPath("userData"),
   }));
+  ipcMain.handle("app:window-state", () => windowState());
+}
+
+function registerPowerEvents() {
+  const publish = (suspended) => broadcast("app:power-state", { suspended, onBattery: powerMonitor.isOnBatteryPower?.() ?? false });
+  powerMonitor.on("suspend", () => publish(true));
+  powerMonitor.on("resume", () => publish(false));
+  powerMonitor.on("on-battery", () => publish(false));
+  powerMonitor.on("on-ac", () => publish(false));
 }
 
 const singleInstance = app.requestSingleInstanceLock();
@@ -281,23 +400,40 @@ if (!singleInstance && !TEST_MODE) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
   });
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    await initializeLocalization(() => preferences?.get().locale || "auto", () => app.getPreferredSystemLanguages());
     Menu.setApplicationMenu(null);
+    const userData = app.getPath("userData");
     settingsStore = new SettingsStore(
       process.env.OGAS_DESKTOP_SETTINGS_PATH
         ? path.resolve(process.env.OGAS_DESKTOP_SETTINGS_PATH)
-        : path.join(app.getPath("userData"), "desktop-settings.json"),
+        : path.join(userData, "desktop-settings.json"),
       { safeStorage },
     );
     settingsStore.load();
+    preferences = new PreferencesStore(path.join(userData, "bridge-preferences.json"));
+    preferences.load();
+    packs = new PackManager({ builtinRoot: path.join(BRIDGE_ROOT, "packs"), userRoot: path.join(userData, "packs") });
+    protocol.handle(SCHEME, createProtocolHandler({ webRoot: BRIDGE_ROOT, packs }));
     backend = new BackendController({
-      commandFactory: async () => backendCommand(path.join(app.getPath("userData"), "platform-data")),
-      startupTimeoutMs: TEST_MODE ? 15_000 : 30_000,
+      commandFactory: async () => backendCommand(path.join(userData, "platform-data")),
+      startupTimeoutMs: TEST_MODE ? 15_000 : 120_000,
       maxRestarts: TEST_MODE ? 1 : 3,
     });
     backend.on("state", sendBackendState);
+    overlay = new OverlayController({
+      BrowserWindow,
+      screen,
+      globalShortcut,
+      preferences,
+      preload: PRELOAD,
+      url: `${APP_ORIGIN}/overlay.html`,
+      onState: (state) => broadcast("overlay:state", state),
+    });
     registerIpc();
+    registerPowerEvents();
     createWindow();
+    if (process.env.OGAS_DESKTOP_OVERLAY !== "0") overlay.apply();
     backend.start().catch((error) => sendBackendState({
       ...backend.publicState(),
       phase: "error",
@@ -306,10 +442,12 @@ if (!singleInstance && !TEST_MODE) {
   });
 
   app.on("window-all-closed", () => app.quit());
+  app.on("will-quit", () => globalShortcut.unregisterAll());
   app.on("before-quit", (event) => {
     if (allowingQuit || !backend) return;
     event.preventDefault();
     if (!quitPromise) {
+      overlay?.dispose();
       quitPromise = backend.dispose().catch(() => {}).finally(() => {
         allowingQuit = true;
         app.quit();

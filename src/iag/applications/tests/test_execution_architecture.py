@@ -113,7 +113,7 @@ class ExecutionArchitectureTests(unittest.TestCase):
         )
 
     def test_migrated_research_application_has_no_wire_target_vocabulary(self) -> None:
-        source = (APPLICATION_ROOT / "research_strategy" / "agent_tools.py").read_text(
+        source = (APPLICATION_ROOT / "economy_governance" / "research_tools.py").read_text(
             encoding="utf-8"
         )
         for private_name in (

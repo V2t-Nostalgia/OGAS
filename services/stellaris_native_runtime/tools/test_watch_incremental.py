@@ -72,6 +72,8 @@ class ObservationTests(unittest.TestCase):
                     raise ValueError("Unstable full generation-bearing reference")
                 return {"reference":a, "enabled":b}
         world = World.__new__(World)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        world.layout = LAYOUT_452
         world._discovery_active, world._observation_epoch = False, None
         world._query_memo, world._checked_dependencies, world._dependency_frames = {}, {}, []
         world.query_metrics = {k:0 for k in ("read_calls","read_bytes","fd_opens","map_refreshes",

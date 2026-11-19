@@ -1068,7 +1068,7 @@ std::unique_ptr<ActionInvocation> ParseStartResearch(
 const ActionDescriptor kStartResearchDescriptor = {
     .action_type = "start_research",
     .action_version = 1U,
-    .application_id = "research_strategy",
+    .application_id = "economy_governance",
     .description = "Capture-backed native start_research command.",
     .risk_class = "state_change",
     .verification_state = "paired_capture",

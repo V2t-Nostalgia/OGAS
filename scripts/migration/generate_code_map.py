@@ -57,7 +57,7 @@ FILE_NOTES = {
     "src/iag/applications/economy_governance/agent_tools.py": "向模型暴露受控工具，并维护准备、执行与事实账本。",
     "src/iag/applications/economy_governance/conversation_agent.py": "运行带工具调用的持续战役会话与自主巡检。",
     "src/iag/applications/fleet_operations/agent_tools.py": "向模型暴露存档候选约束的舰队、民用船、殖民、恒星基地、舰船设计与编制工具。",
-    "src/iag/applications/research_strategy/agent_tools.py": "向模型暴露存档约束的三系科研状态、准备与串行确认工具。",
+    "src/iag/applications/economy_governance/research_tools.py": "向经济模型暴露存档约束的三系科研状态、准备与串行确认工具。",
     "src/iag/applications/save_continuations.py": "在新存档到达后续接已授权的确定性跨存档工作流，不重新调用模型。",
     "src/iag/infrastructure/llm/model_client.py": "保持规划器同步接口，并编排异步模型协议调用与 JSON 解析。",
     "src/iag/infrastructure/llm/chat_stream.py": "重组流式正文、私有推理和工具参数，只向叠加层发布普通正文。",
@@ -111,10 +111,6 @@ PREFIX_NOTES = (
     (
         "src/iag/applications/fleet_operations/",
         "实验性舰队、民用船、扩张、设计与编制工具。",
-    ),
-    (
-        "src/iag/applications/research_strategy/",
-        "实验性科研状态、合法候选与科技选择工具。",
     ),
     ("src/iag/applications/", "平台原生 Application 注册、跨域调度与确定性续接。"),
     ("src/iag/infrastructure/llm/", "模型供应商协议和请求模板适配。"),

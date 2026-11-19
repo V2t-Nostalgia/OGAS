@@ -25,8 +25,10 @@ from pathlib import Path
 from statistics import fmean, median
 from typing import TYPE_CHECKING, Any
 
+from iag.stellaris.game_knowledge import parse_clausewitz
 from iag.stellaris.state.extract_game_state import construction_queues, resource_values
 from iag.stellaris.state.planet_profiles import (
+    STRUCTURAL_TOKEN_RE,
     find_braced_section,
     load_gamestate,
     parse_numeric_map,
@@ -405,6 +407,140 @@ def fleet_owner_map(countries: dict[int, str | None]) -> dict[int, int]:
     return owners
 
 
+def direct_bare_scalar(block: str, key: str) -> str | None:
+    """Read one direct bare scalar, excluding nested objects and strings."""
+    spans = []
+    depth = 0
+    cursor = 0
+    for token in STRUCTURAL_TOKEN_RE.finditer(block):
+        if depth == 0:
+            spans.append(block[cursor:token.start()])
+        if token.group() == "{":
+            depth += 1
+        elif token.group() == "}":
+            depth -= 1
+        cursor = token.end()
+    if depth != 0:
+        return None
+    spans.append(block[cursor:])
+    values = re.findall(
+        rf"(?<![A-Za-z0-9_]){re.escape(key)}\s*=\s*([A-Za-z0-9_.-]+)(?=\s|$)",
+        " \n ".join(spans),
+    )
+    return values[0] if len(values) == 1 else None
+
+
+def _direct_reference(block: str, key: str) -> int | None:
+    value = direct_bare_scalar(block, key)
+    if value is None or not re.fullmatch(r"\d+", value):
+        return None
+    value = int(value)
+    return value if 0 <= value < INVALID_OBJECT_ID else None
+
+
+def owned_colony_planet_ids(country, owner, planets, colonies):
+    """Resolve Country colony refs into Planet IDs without cross-type joins."""
+    owned = set(integer_values(country, "owned_planets"))
+    links = {}
+    for planet_id, block in planets.items():
+        colony = _direct_reference(block or "", "colony")
+        if colony is not None:
+            links.setdefault(colony, []).append(planet_id)
+    if not colonies and not links:
+        # Older saves have no Colony object layout; membership is a Planet ref.
+        return {planet_id for planet_id in owned if planets.get(planet_id)
+            and _direct_reference(planets[planet_id], "owner") in (None, owner)}
+    return {planet_ids[0] for colony, planet_ids in links.items()
+        if colony in owned and (colonies or {}).get(colony) and len(planet_ids) == 1
+        # 4.5.4 saves omit Colony.planet; an explicit reverse ref must agree.
+        and [value for key, value in parse_clausewitz(colonies[colony]) if key == "planet"]
+            in ([], [str(planet_ids[0])])
+        and _direct_reference(planets[planet_ids[0]], "owner") == owner}
+
+
+def starbase_identity_profiles(
+    *,
+    starbases: dict[int, str | None],
+    ships: dict[int, str | None],
+    fleets: dict[int, str | None],
+    countries: dict[int, str | None],
+    systems: dict[int, str | None],
+    queues: dict[int, str | None],
+) -> dict[int, dict[str, Any]]:
+    """Resolve manager index -> station Ship -> Fleet -> current Country owner.
+
+    Ship and fleet handles occupy different namespaces. Queue ownership only
+    corroborates the typed chain; neither it nor original_owner repairs a
+    missing or conflicting identity. Fleet class is not an ownership predicate.
+    """
+    owners = fleet_owner_map(countries)
+    ship_memberships: dict[int, set[int]] = {}
+    for fleet_id, block in fleets.items():
+        if block:
+            for ship_id in integer_values(block, "ships"):
+                ship_memberships.setdefault(ship_id, set()).add(fleet_id)
+    locations: dict[int, set[int]] = {}
+    for system_id, block in systems.items():
+        if block:
+            for index in integer_values(block, "starbases"):
+                if index != INVALID_OBJECT_ID:
+                    locations.setdefault(index, set()).add(system_id)
+
+    output = {}
+    for index, block in starbases.items():
+        if not block:
+            continue
+        station = _direct_reference(block, "station")
+        ship = ships.get(station) or ""
+        fleet_id = _direct_reference(ship, "fleet")
+        fleet = fleets.get(fleet_id) or ""
+        reasons = []
+        evidence = []
+        country_id = None
+        if station in (None, INVALID_OBJECT_ID) or not ship:
+            reasons.append("station_ship_missing")
+        elif fleet_id in (None, INVALID_OBJECT_ID) or not fleet:
+            reasons.append("station_fleet_missing")
+        elif ship_memberships.get(station, set()) != {fleet_id}:
+            reasons.append("station_ship_fleet_membership_conflict")
+        elif fleet_id not in owners:
+            reasons.append("fleet_owner_missing_or_ambiguous")
+        else:
+            country_id = owners[fleet_id]
+            evidence.append("station_ship_fleet_country_owned_fleets")
+            for key in ("build_queue", "shipyard_build_queue"):
+                queue = queues.get(_direct_reference(block, key)) or ""
+                queue_owner = _direct_reference(queue, "owner")
+                if queue_owner not in (None, INVALID_OBJECT_ID):
+                    if queue_owner != country_id:
+                        reasons.append("starbase_queue_owner_conflict")
+                    else:
+                        evidence.append(f"{key}_owner_agrees")
+            if reasons:
+                country_id = None
+
+        # Asset ownership alone cannot grant visibility into an unrelated
+        # system: require the manager link and the station's saved location.
+        linked_systems = sorted(locations.get(index, set()))
+        origin = integer_scalar(optional_section(ship, "coordinate"), "origin")
+        system_id = None
+        if len(linked_systems) == 1 and origin == linked_systems[0]:
+            system_id = origin
+        else:
+            reasons.append("station_system_link_unverified")
+        output[index] = {
+            "starbase_index": index,
+            "station_ship_id": station,
+            "station_fleet_id": fleet_id,
+            "owner_country_id": country_id,
+            "ownership_status": "resolved" if country_id is not None else "unknown",
+            "system_id": system_id,
+            "ownership_evidence": evidence if country_id is not None else [],
+            "identity_limitations": sorted(set(reasons)),
+        }
+    return output
+
+
 def country_relation_profiles(country_block: str) -> dict[int, dict[str, Any]]:
     """Return the route- and hostility-relevant parts of country relations."""
     relations: dict[int, dict[str, Any]] = {}
@@ -572,6 +708,21 @@ def actual_design_counts(
     return dict(sorted(counts.items()))
 
 
+def current_ship_size_evidence(ship_ids, ships, designs):
+    """Resolve actual ships through their recorded design and growth stage."""
+    sizes = []
+    for ship_id in ship_ids:
+        implementation = optional_section(ships.get(ship_id) or "", "ship_design_implementation")
+        design = designs.get(integer_scalar(implementation, "design")) or ""
+        stage = integer_scalar(implementation, "growth_stage")
+        stages = anonymous_sections(optional_section(design, "growth_stages"))
+        size = quoted_value(stages[stage], "ship_size") if stage is not None and 0 <= stage < len(stages) else None
+        sizes.append(size)
+    return {"sizes": sorted({s for s in sizes if s is not None}),
+            "complete": bool(sizes) and all(s is not None for s in sizes),
+            "source": "ships/ship_design_implementation -> ship_design/growth_stages/ship_size"}
+
+
 def ship_durability_summary(
     ship_ids: list[int],
     ships: dict[int, str | None],
@@ -698,8 +849,8 @@ def fleet_availability(
     *,
     ship_class: str | None,
     ship_ids: list[int],
-    mobile: bool,
-    valid_for_combat: bool,
+    mobile: bool | None,
+    valid_for_combat: bool | None,
     movement: dict[str, Any],
     mia_origin: int | None,
     combat_fleet_ids: list[int],
@@ -712,8 +863,12 @@ def fleet_availability(
         return "MIA", ["mia_from_is_valid"]
     if combat_fleet_ids:
         return "BUSY", ["fleet_is_in_combat"]
+    if mobile is None:
+        return "UNKNOWN", ["mobile_not_recorded_in_save"]
     if not mobile:
         return "UNAVAILABLE", ["fleet_is_not_mobile"]
+    if valid_for_combat is None:
+        return "UNKNOWN", ["valid_for_combat_not_recorded_in_save"]
     if not valid_for_combat:
         return "UNAVAILABLE", ["valid_for_combat_is_false"]
     if ship_class != MILITARY_SHIP_CLASS:
@@ -750,10 +905,10 @@ def military_fleet_callability(
         "current_order_active": bool(
             has_current_order or movement_state not in MAINTENANCE_READY_MOVEMENT_STATES
         ),
-        "move_callable_now": redirectable,
-        "attack_callable_now": redirectable,
-        "reinforcement_callable_now": operational,
-        "maintenance_callable_now": maintenance_ready,
+        "move_callable_now": None if availability == "UNKNOWN" else redirectable,
+        "attack_callable_now": None if availability == "UNKNOWN" else redirectable,
+        "reinforcement_callable_now": None if availability == "UNKNOWN" else operational,
+        "maintenance_callable_now": None if availability == "UNKNOWN" else maintenance_ready,
     }
 
 
@@ -761,7 +916,7 @@ def civilian_fleet_availability(
     *,
     ship_class: str | None,
     ship_ids: list[int],
-    mobile: bool,
+    mobile: bool | None,
     movement: dict[str, Any],
     mia_origin: int | None,
     combat_fleet_ids: list[int],
@@ -781,6 +936,8 @@ def civilian_fleet_availability(
         return "MIA", ["mia_from_is_valid"]
     if combat_fleet_ids:
         return "BUSY", ["fleet_is_in_combat"]
+    if mobile is None:
+        return "UNKNOWN", ["mobile_not_recorded_in_save"]
     if not mobile:
         return "UNAVAILABLE", ["fleet_is_not_mobile"]
     if has_current_order:
@@ -799,8 +956,8 @@ def transport_fleet_availability(
     *,
     ship_class: str | None,
     ship_ids: list[int],
-    mobile: bool,
-    valid_for_combat: bool,
+    mobile: bool | None,
+    valid_for_combat: bool | None,
     movement: dict[str, Any],
     mia_origin: int | None,
     combat_fleet_ids: list[int],
@@ -815,8 +972,12 @@ def transport_fleet_availability(
         return "MIA", ["mia_from_is_valid"]
     if combat_fleet_ids:
         return "BUSY", ["fleet_is_in_combat"]
+    if mobile is None:
+        return "UNKNOWN", ["mobile_not_recorded_in_save"]
     if not mobile:
         return "UNAVAILABLE", ["fleet_is_not_mobile"]
+    if valid_for_combat is None:
+        return "UNKNOWN", ["valid_for_combat_not_recorded_in_save"]
     if not valid_for_combat:
         return "UNAVAILABLE", ["valid_for_combat_is_false"]
     if has_current_order:
@@ -892,7 +1053,7 @@ def hostile_fleet_targets(
                 "owner_country_id": fleet_owner,
                 "name_key": name_key(block),
                 "display_name_hint": name_hint(block),
-                "ship_class": bare_scalar(block, "ship_class"),
+                "ship_class": direct_bare_scalar(block, "ship_class"),
                 "ship_count": len(ship_ids),
                 "military_power": float_scalar(block, "military_power"),
                 "coordinate": coordinate,
@@ -1057,7 +1218,7 @@ def _system_controller_country_ids(
     for fleet_id, block in fleets.items():
         if (
             not block
-            or bare_scalar(block, "ship_class") != "shipclass_starbase"
+            or direct_bare_scalar(block, "ship_class") != "shipclass_starbase"
             or fleet_id not in fleet_owners
         ):
             continue
@@ -1406,6 +1567,8 @@ def extract_fleet_profiles(
         if state_index is not None
         else parse_numeric_map(find_braced_section(text, "ships").strip())
     )
+    ship_designs = (state_index.optional_numeric_map("ship_design") if state_index is not None
+                    else parse_numeric_map(optional_section(text, "ship_design").strip()))
     template_blocks = (
         state_index.numeric_map("fleet_template")
         if state_index is not None
@@ -1425,6 +1588,10 @@ def extract_fleet_profiles(
         else parse_numeric_map(find_braced_section(text, "galactic_object").strip())
     )
     planets = planet_map(text, state_index=state_index)
+    colonies = None
+    if re.search(r"(?m)^colony\s*=", text):
+        colonies = (state_index.numeric_map("colony") if state_index is not None
+                    else parse_numeric_map(find_braced_section(text, "colony").strip()))
     starbases = starbase_map(text, state_index=state_index)
     queues = construction_queues(text, state_index=state_index)
     council_leaders = council_leader_ids(text, owner)
@@ -1441,35 +1608,23 @@ def extract_fleet_profiles(
     )
 
     owned_fleet_id_values = owned_fleet_ids(country)
-    owned_fleet_id_set = set(owned_fleet_id_values)
-    owned_planet_ids = set(integer_values(country, "owned_planets"))
+    owned_planet_ids = owned_colony_planet_ids(country, owner, planets, colonies)
 
-    def queue_belongs_to_owner(starbase_block: str, key: str) -> bool:
-        queue_id = integer_scalar(starbase_block, key)
-        if queue_id in (None, INVALID_OBJECT_ID):
-            return False
-        queue_block = queues.get(int(queue_id))
-        return bool(queue_block) and integer_scalar(queue_block, "owner") == owner
-
-    owned_starbase_indices = {
-        starbase_index
-        for starbase_index, starbase_block in starbases.items()
-        if starbase_block
-        and (
-            integer_scalar(starbase_block, "station") in owned_fleet_id_set
-            or queue_belongs_to_owner(starbase_block, "build_queue")
-            or queue_belongs_to_owner(
-                starbase_block,
-                "shipyard_build_queue",
-            )
+    starbase_identities = (
+        state_index.starbase_identities()
+        if state_index is not None
+        else starbase_identity_profiles(
+            starbases=starbases, ships=ships, fleets=fleets, countries=countries,
+            systems=systems, queues=queues,
         )
+    )
+    owned_starbase_indices = {
+        index for index, identity in starbase_identities.items()
+        if identity["owner_country_id"] == owner
     }
     starbase_to_system = {
-        starbase_index: system_id
-        for system_id, system_block in systems.items()
-        if system_block
-        for starbase_index in integer_values(system_block, "starbases")
-        if starbase_index != INVALID_OBJECT_ID
+        index: identity["system_id"]
+        for index, identity in starbase_identities.items()
     }
     shipyard_output: list[dict[str, Any]] = []
     for starbase_index in sorted(owned_starbase_indices):
@@ -1514,9 +1669,9 @@ def extract_fleet_profiles(
         if block is None:
             continue
         settings = optional_section(block, "settings")
-        ship_class = bare_scalar(block, "ship_class")
-        mobile = bare_scalar(settings, "mobile") == "yes"
-        valid_for_combat = bare_scalar(settings, "valid_for_combat") == "yes"
+        ship_class = direct_bare_scalar(block, "ship_class")
+        mobile = {"yes": True, "no": False}.get(bare_scalar(settings, "mobile"))
+        valid_for_combat = {"yes": True, "no": False}.get(bare_scalar(settings, "valid_for_combat"))
         stationary_installation = bare_scalar(settings, "station") == "yes"
         ship_ids = integer_values(block, "ships")
         fleet_template_id = integer_scalar(block, "fleet_template")
@@ -1581,11 +1736,12 @@ def extract_fleet_profiles(
             movement=movement,
             has_current_order=has_current_order,
         )
-        military_callability["reinforcement_callable_now"] = bool(
-            military_callability["reinforcement_callable_now"]
-            and template is not None
-            and not template["queued_item_handles"]
-        )
+        if military_callability["reinforcement_callable_now"] is not None:
+            military_callability["reinforcement_callable_now"] = bool(
+                military_callability["reinforcement_callable_now"]
+                and template is not None
+                and not template["queued_item_handles"]
+            )
         civilian_availability, civilian_availability_reasons = (
             civilian_fleet_availability(
                 ship_class=ship_class,
@@ -1632,6 +1788,7 @@ def extract_fleet_profiles(
                 "display_name_hint": name_hint(block),
                 "fleet_template_id": fleet_template_id,
                 "fleet_composition": composition,
+                "ship_size_evidence": current_ship_size_evidence(ship_ids, ships, ship_designs),
                 "reinforcement_queue_item_handles": (
                     list(template["queued_item_handles"])
                     if template is not None
@@ -1654,6 +1811,13 @@ def extract_fleet_profiles(
                 "valid_for_combat": valid_for_combat,
                 "stationary_installation": stationary_installation,
                 "player_controllable": not stationary_installation,
+                "callability_scope": "legacy_save_projection_not_native_IsValid",
+                "native_availability": {
+                    "status": "not_queried",
+                    "query": "fleet_operations__inspect_native_instances",
+                    "meaning": "Save projections do not establish current native legality. "
+                               "Resolve authorized current offers before planning an operation.",
+                },
                 "d32c_move_verified_family": (
                     mobile and ship_class == MILITARY_SHIP_CLASS
                 ),
@@ -1699,12 +1863,12 @@ def extract_fleet_profiles(
                     "move": military_callability["move_callable_now"],
                     "attack": military_callability["attack_callable_now"],
                     "bombard": military_callability["attack_callable_now"],
-                    "land_armies": transport_availability == "AVAILABLE",
+                    "land_armies": None if transport_availability == "UNKNOWN" else transport_availability == "AVAILABLE",
                     "reinforce": military_callability["reinforcement_callable_now"],
                     "repair": military_callability["maintenance_callable_now"],
                     "upgrade": military_callability["maintenance_callable_now"],
                 },
-                "ai_callable_now": bool(
+                "ai_callable_now": None if availability == "UNKNOWN" else bool(
                     military_callability["move_callable_now"]
                     or military_callability["attack_callable_now"]
                     or military_callability["reinforcement_callable_now"]
@@ -1712,10 +1876,10 @@ def extract_fleet_profiles(
                 ),
                 "civilian_availability": civilian_availability,
                 "civilian_availability_reasons": (civilian_availability_reasons),
-                "civilian_callable_now": (civilian_availability == "AVAILABLE"),
+                "civilian_callable_now": None if civilian_availability == "UNKNOWN" else civilian_availability == "AVAILABLE",
                 "landing_availability": transport_availability,
                 "landing_availability_reasons": transport_availability_reasons,
-                "landing_callable_now": transport_availability == "AVAILABLE",
+                "landing_callable_now": None if transport_availability == "UNKNOWN" else transport_availability == "AVAILABLE",
             }
         )
 
@@ -1741,7 +1905,10 @@ def extract_fleet_profiles(
             if value != INVALID_OBJECT_ID
         ]
         owned_colonies = sorted(owned_planet_ids.intersection(planet_ids))
-        owned_starbases = sorted(owned_starbase_indices.intersection(starbase_indices))
+        owned_starbases = sorted(
+            index for index in owned_starbase_indices.intersection(starbase_indices)
+            if starbase_to_system.get(index) == system_id
+        )
         primary_stellar_planet_id = next(
             (
                 planet_id
@@ -1767,12 +1934,22 @@ def extract_fleet_profiles(
             ownership_evidence.append("owned_colony")
         if owned_starbases:
             ownership_evidence.append("owned_starbase")
+        other_starbases_proven = bool(starbase_indices) and all(
+            (identity := starbase_identities.get(index, {})).get("system_id") == system_id
+            and identity.get("owner_country_id") is not None
+            and identity["owner_country_id"] != owner
+            for index in starbase_indices
+        )
         system_output.append(
             {
                 "system_id": system_id,
                 "name_key": name_key(block),
                 "display_name_hint": name_hint(block),
                 "star_class": quoted_value(block, "star_class"),
+                "galactic_position": {
+                    axis: float_scalar(optional_section(block, "coordinate"), axis)
+                    for axis in ("x", "y")
+                },
                 "planet_ids": planet_ids,
                 "primary_stellar_planet_id": primary_stellar_planet_id,
                 "surveyed_planet_ids": surveyed_planet_ids,
@@ -1781,8 +1958,9 @@ def extract_fleet_profiles(
                 "starbase_indices": starbase_indices,
                 "discovered_by_owner": owner in discovery,
                 "hyperlane_neighbors": hyperlane_neighbors(block),
-                "owned_by_owner": bool(ownership_evidence),
-                "owned_colony_ids": owned_colonies,
+                "owned_by_owner": True if ownership_evidence else False if other_starbases_proven else None,
+                "ownership_status": "owned" if ownership_evidence else "other" if other_starbases_proven else "unknown",
+                "owned_colony_ids": owned_colonies,  # Existing field contains Planet IDs.
                 "owned_starbase_indices": owned_starbases,
                 "ownership_evidence": ownership_evidence,
                 "move_destination": system_destination(block, planets, starbases),
@@ -1868,6 +2046,15 @@ def extract_fleet_profiles(
             "ship_design",
         ),
         "fleets": fleet_output,
+        "owned_starbases": [
+            {
+                **starbase_identities[index],
+                "level": quoted_value(starbases[index], "level"),
+                "modules": re.findall(r"\b\d+=([A-Za-z0-9_]+)", optional_section(starbases[index], "modules")),
+                "buildings": re.findall(r"\b\d+=([A-Za-z0-9_]+)", optional_section(starbases[index], "buildings")),
+            }
+            for index in sorted(owned_starbase_indices)
+        ],
         "hostile_targets": hostile_targets,
         "blocked_hostile_targets": blocked_hostile_targets,
         "attack_target_summary": {

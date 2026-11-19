@@ -29,7 +29,7 @@ JOINT_REVIEW_SYSTEM_PROMPT = """
   "summary":"简短的全局协调结论",
   "directives":[
     {
-      "application_id":"fleet_operations|economy_governance|research_strategy",
+      "application_id":"fleet_operations|economy_governance",
       "reason":"为什么本领域需要复查",
       "affected_node_ids":["受影响的现有节点 ID"],
       "instruction":"该领域模型应局部检查或调整什么",

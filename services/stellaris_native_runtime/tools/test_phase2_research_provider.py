@@ -211,6 +211,193 @@ class Client:
 
 
 class ResearchNativeDomainProviderTests(unittest.TestCase):
+    def test_action_enumerator_requires_current_runtime_declaration(self):
+        from types import SimpleNamespace
+
+        client = Client()
+        contracts = self.store.contracts()
+        provider = ResearchNativeDomainProvider(client, self.store, operator=client.operator, token='b'*64)
+        with patch.object(provider, '_candidate_catalog', return_value=SimpleNamespace(
+            native_candidate_commands=('fleet_fly_to_coordinates',))):
+            self.assertEqual(provider.command_for_action('move_fleet'), 'fleet_fly_to_coordinates')
+            self.assertIsNone(provider.command_for_action('build_building'))
+            self.assertIsNone(provider.command_for_action('attack_fleet'))
+        self.assertEqual(self.store.contracts(), contracts)
+
+    def test_movement_identity_binds_native_coordinate_and_controlled_fleet(self):
+        from iag.stellaris.execution.native_capabilities import native_domain_identity
+        client = Client()
+        provider = ResearchNativeDomainProvider(client, self.store, operator=client.operator, token='b'*64)
+        identity = 'country=0;fleet=16777220;origin=42;destination=43;x=-200;y=300;height=0;randomized=0'
+        value = validation(identity=identity, command_name='fleet_fly_to_coordinates',
+                           class_name='CFleetFlyToCoordinatesCommand')
+        candidate = provider.register(value)
+        self.assertEqual(candidate.phase, CapabilityPhase.NATIVE_VALID)
+        self.assertEqual(candidate.tool.action_type, 'move_fleet')
+        self.assertEqual(candidate.target, {'fleet_id':16777220,'destination_system_id':43})
+        self.assertEqual(native_domain_identity(candidate), identity)
+        self.assertEqual(candidate.actor_country_id, 0)
+        self.assertIsNone(provider.effect_matches(candidate, {}, {}))
+        observed = value.model_copy(update={'decision_frame':NativeValidationFrame(
+            batch_id='c'*64,request_id='movement-1',generation=1,idle_sequence=9,
+            world_identity=20,game_date=42,frame_stable=True)})
+        page = provider._candidate_service_page('fleet_fly_to_coordinates',0,
+            [({'request_id':'movement-1','candidate_index':0},observed)],
+            {'candidates':[candidate],'sources':[{'candidate_index':0}],
+             'candidate_count':1,'next_offset':None,'rejected':[]})
+        self.assertEqual(len(page['candidates']),1)
+        values = page['sources'][0]['candidate_witness']['values']
+        self.assertEqual(values['x'],-200)
+        self.assertIs(values['randomized'],False)
+        for changed in (identity.replace('country=0','country=1'),
+                        identity.replace('destination=43','destination=42'),
+                        identity.replace('fleet=16777220','fleet=4294967295'),
+                        identity.replace('x=-200','x=-9223372036854775809'),
+                        identity.replace('randomized=0','randomized=2')):
+            with self.subTest(identity=changed), self.assertRaises(ValueError):
+                provider.register(value.model_copy(update={'candidate_identity':changed}))
+
+    def test_direct_movement_uses_fresh_semantic_target_not_index_history(self):
+        from types import SimpleNamespace
+        from iag.stellaris.execution.native_capabilities import native_domain_identity
+        client = Client()
+        provider = ResearchNativeDomainProvider(client, self.store, operator=client.operator, token='b'*64)
+        identity = ('native_movement.16777220.300;country=0;fleet=16777220;origin=42;destination=300;'
+                    'x=-200;y=300;height=0;randomized=0')
+        value = validation(identity=identity, command_name='fleet_fly_to_coordinates',
+                           class_name='CFleetFlyToCoordinatesCommand').model_copy(update={
+                               'parameter_source':'controlled_fleet_semantic_target_native_point'})
+        target = {'fleet_id':16777220, 'destination_system_id':300}
+        with (patch.object(provider, '_candidate_catalog', return_value=SimpleNamespace(native_movement_target_version=1)),
+              patch.object(client, 'validate_recovered_command', return_value=value) as call):
+            candidate = provider.prepare(action_type='move_fleet', country_id=0, target=target)
+        self.assertEqual(candidate.scope, 'controlled_fleet_semantic_target')
+        self.assertEqual(native_domain_identity(candidate), identity)
+        self.assertEqual(call.call_args.kwargs['movement_target'], (16777220,300))
+        self.assertEqual(call.call_count, 1)
+        with self.assertRaises(ValueError):
+            provider.register(value.model_copy(update={'candidate_identity':identity.replace('.300;', '.301;')}))
+        with self.assertRaises(ValueError):
+            provider.register(value.model_copy(update={'parameter_source':'unproven'}))
+
+    def test_adjacent_and_semantic_movement_share_one_public_contract(self):
+        old = validation(identity='country=0;fleet=16777220;origin=42;destination=43;x=0;y=0;height=0;randomized=0',
+                         command_name='fleet_fly_to_coordinates', class_name='CFleetFlyToCoordinatesCommand')
+        adjacent = self.provider.register(old)
+        direct = self.provider.register(old.model_copy(update={
+            'candidate_identity':'native_movement.16777220.300;country=0;fleet=16777220;origin=42;destination=300;x=0;y=0;height=0;randomized=0',
+            'parameter_source':'controlled_fleet_semantic_target_native_point'}))
+        original = self.store.contracts()
+        manifest = self.store.manifest(self.client._manifest)
+        rows = [t for t in manifest.tools if t.action_type == 'move_fleet']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].parameters, direct.tool.parameters)
+        self.assertEqual(self.store.contracts(), original)
+        self.assertNotEqual(adjacent.tool.parameters, direct.tool.parameters)
+        for change in ({'maximum':5}, {'parameter_type':'string'}, {'required':False}):
+            altered = direct.tool.parameters[1].model_copy(update=change)
+            wrong = direct.model_copy(update={'tool':direct.tool.model_copy(update={
+                'parameters':(direct.tool.parameters[0],altered)})})
+            with self.subTest(change=change), patch.object(self.store,'contracts',return_value=(
+                    ('native_valid',adjacent),('native_valid',wrong))), self.assertRaisesRegex(ValueError,'Ambiguous'):
+                self.store.manifest(self.client._manifest)
+
+    def test_direct_movement_client_version_gate_and_wire(self):
+        from iag.stellaris.execution.native_runtime import NativeRuntimeClient, NativeRecoveredCommandCatalog, NativeRuntimeError
+        client = NativeRuntimeClient('unused')
+        catalog = NativeRecoveredCommandCatalog(schema_version='iag.recovered_command_catalog.v1',
+            build_id=BUILD_ID, sdk_fingerprint='a'*64, process_id=2, instance_id=30, probe_revision=46,
+            commands=('fleet_fly_to_coordinates',), native_candidate_commands=('fleet_fly_to_coordinates',),
+            native_movement_target_version=1)
+        identity = 'native_movement.7.300;country=0;fleet=7;origin=42;destination=300;x=0;y=0;height=0;randomized=0'
+        payload = validation(identity=identity, command_name='fleet_fly_to_coordinates',
+            class_name='CFleetFlyToCoordinatesCommand').model_copy(update={
+                'parameter_source':'controlled_fleet_semantic_target_native_point'})
+        response = NativeRuntimeResponse(request_id='direct', action='validate_recovered_command',
+            outcome=NativeRuntimeOutcome.CONFIRMED, build_id=BUILD_ID, country_id=0,
+            target_echo=payload.model_dump_json(), detail='fixture')
+        args = dict(request_id='direct',command_name='fleet_fly_to_coordinates',country_id=0,
+                    candidate_source='native_domain', movement_target=(7,300))
+        with (patch.object(client,'describe_recovered_commands',return_value=catalog),
+              patch.object(client,'_request',return_value=response) as request):
+            self.assertEqual(client.validate_recovered_command(**args).candidate_identity,identity)
+            self.assertEqual(request.call_args.kwargs['target_fields'],
+                             ('fleet_fly_to_coordinates','auto','0','native_movement.7.300'))
+        with (patch.object(client,'describe_recovered_commands',return_value=catalog.model_copy(update={'native_movement_target_version':0})),
+              patch.object(client,'_request') as request, self.assertRaises(NativeRuntimeError)):
+            client.validate_recovered_command(**args)
+        request.assert_not_called()
+
+    def test_owned_active_order_registers_semantics_not_borrowed_pointer(self):
+        from iag.stellaris.execution.native_capabilities import native_domain_identity
+        for mode, source in (('jump', 0xFFFFFFFF), ('catapult', 16777220)):
+            with self.subTest(mode=mode):
+                identity = f'native_fleet_order.{mode}.7.300;country=0;origin=42;source={source};queue=2'
+                value = validation(identity=identity,command_name='queue_fleet_order_command',
+                    class_name='CQueueFleetOrderCommand').model_copy(update={
+                        'parameter_source':'controlled_fleet_typed_active_order','native_rule_valid':True})
+                target = {'movement_mode':mode,'fleet_id':7,'destination_system_id':300}
+                with patch.object(self.client,'validate_recovered_command',return_value=value) as call:
+                    candidate = self.provider.prepare(action_type='native_queue_fleet_order_command',country_id=0,target=target)
+                self.assertEqual(call.call_args.kwargs['fleet_order_target'],(mode,7,300))
+                self.assertEqual(call.call_count,1)
+                self.assertEqual(candidate.target,target)
+                self.assertEqual(native_domain_identity(candidate),identity)
+                self.assertEqual(candidate.scope,'controlled_fleet_owned_active_order')
+                self.assertIsNone(self.provider.effect_matches(candidate,{},{}))
+                self.assertEqual(self.client.submit_calls,0)
+                for change in ({'native_rule_valid':False},{'candidate_index':1},{'parameter_source':'borrowed_pointer'},
+                               {'candidate_identity':identity.replace('country=0','country=1')}):
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        self.provider.register(value.model_copy(update=change))
+
+    def test_active_order_cold_discovery_does_not_fabricate_a_valid_candidate(self):
+        from types import SimpleNamespace
+        from iag.stellaris.execution.native_domain import active_order_parameters
+        compiled = self.client._manifest
+        with patch.object(self.provider, '_candidate_catalog', return_value=SimpleNamespace(native_fleet_order_target_version=0)):
+            self.assertEqual(self.provider.add_discovery_tools(compiled), compiled)
+        with patch.object(self.provider, '_candidate_catalog', return_value=SimpleNamespace(native_fleet_order_target_version=1)):
+            manifest = self.provider.add_discovery_tools(compiled)
+            tool = manifest.get('native_queue_fleet_order_command')
+            self.assertFalse(tool.execution_available)
+            self.assertEqual(tool.verification_state, 'build_validation_pending')
+            self.assertEqual(tool.candidate_ids, ())
+            self.assertTrue(tool.candidate_validation_required)
+            self.assertEqual(tool.parameters, active_order_parameters())
+            self.assertEqual(tool.application_id, 'fleet_operations')
+            self.assertEqual(self.provider.add_discovery_tools(manifest), manifest)
+        self.assertEqual(self.client.submit_calls, 0)
+
+    def test_owned_order_client_version_and_target_correlation(self):
+        from iag.stellaris.execution.native_runtime import NativeRuntimeClient, NativeRecoveredCommandCatalog, NativeRuntimeError
+        client = NativeRuntimeClient('unused')
+        catalog = NativeRecoveredCommandCatalog(schema_version='iag.recovered_command_catalog.v1',
+            build_id=BUILD_ID,sdk_fingerprint='a'*64,process_id=2,instance_id=30,probe_revision=46,
+            commands=('queue_fleet_order_command',),native_fleet_order_target_version=1)
+        value = validation(identity='native_fleet_order.jump.7.300;country=0;origin=42;source=4294967295;queue=2',
+            command_name='queue_fleet_order_command',class_name='CQueueFleetOrderCommand').model_copy(update={
+                'parameter_source':'controlled_fleet_typed_active_order','native_rule_valid':True})
+        response = NativeRuntimeResponse(request_id='order',action='validate_recovered_command',
+            outcome=NativeRuntimeOutcome.CONFIRMED,build_id=BUILD_ID,country_id=0,
+            target_echo=value.model_dump_json(),detail='fixture')
+        args = dict(request_id='order',command_name='queue_fleet_order_command',country_id=0,
+                    candidate_source='native_domain',fleet_order_target=('jump',7,300))
+        with (patch.object(client,'describe_recovered_commands',return_value=catalog),
+              patch.object(client,'_request',return_value=response) as call):
+            self.assertEqual(client.validate_recovered_command(**args).candidate_identity,value.candidate_identity)
+            self.assertEqual(call.call_args.kwargs['target_fields'],
+                             ('queue_fleet_order_command','auto','0','native_fleet_order.jump.7.300'))
+        for change in ({'fleet_order_target':('jump',True,300)}, {'fleet_order_target':('warp',7,300)},
+                       {'movement_target':(7,300)}, {'candidate_index':1}):
+            with patch.object(client,'_request') as call, self.subTest(change=change), self.assertRaises(NativeRuntimeError):
+                client.validate_recovered_command(**(args|change))
+            call.assert_not_called()
+        with (patch.object(client,'describe_recovered_commands',return_value=catalog.model_copy(update={'native_fleet_order_target_version':0})),
+              patch.object(client,'_request') as call,self.assertRaises(NativeRuntimeError)):
+            client.validate_recovered_command(**args)
+        call.assert_not_called()
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -263,6 +450,34 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
         self.assertEqual(self.client.validate_calls, 1)
         self.assertEqual(self.client.submit_calls, 1)
 
+    def test_prepost_rejection_preserves_native_cause_through_broker_normalization(self):
+        reason = 'Lacking minerals 370; Scientific Method satisfied'
+        current = validation(status='native_invalid', valid=False).model_copy(update={'native_reason': reason})
+        with patch.object(self.client, 'validate_recovered_command', return_value=current):
+            result = self.execute_candidate()
+        normalized = NativeRuntimeBackend._normalize(result)
+        self.assertEqual(normalized.status, 'rejected')
+        self.assertIn(reason, normalized.error)
+        self.assertEqual(normalized.evidence['native_rejection']['reason'], reason)
+        self.assertFalse(normalized.evidence['post_invoked'])
+        self.assertEqual(self.client.submit_calls, 0)
+
+    def test_unbound_or_unreported_rejection_does_not_invent_a_cause(self):
+        for index, (identity, valid, text) in enumerate((
+            ('different-target', False, 'Lacking minerals 370'),
+            (self.candidate.native_identity, False, ''),
+            (self.candidate.native_identity, None, 'unverified explanation'),
+        )):
+            with self.subTest(identity=identity, valid=valid):
+                current = validation(status='native_invalid' if valid is False else 'not_tested', valid=valid, identity=identity).model_copy(
+                    update={'native_reason': text})
+                with patch.object(self.client, 'validate_recovered_command', return_value=current):
+                    result = self.execute_candidate(request_id=f'no-cause-{index}')
+                self.assertNotIn('Lacking minerals', result.detail)
+                self.assertNotIn('unverified explanation', result.detail)
+                self.assertIsNone(result.evidence.get('native_rejection', {}).get('reason'))
+        self.assertEqual(self.client.submit_calls, 0)
+
     def test_native_page_cursor_passes_invalid_slots_without_losing_later_candidates(self):
         def result(**kwargs):
             index=kwargs['candidate_index']
@@ -307,7 +522,7 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
             rows.append(({'candidate_index':index,'request_id':f'page-{index}'},value))
         rows.append(({'candidate_index':3,'request_id':'page-3'},NativeValidationNotStarted('budget',request_sent=True)))
         with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
-                'phase2_capabilities.native_provider_page',return_value=tuple(rows)) as call:
+                'iag.stellaris.execution.native_domain.native_provider_page',return_value=tuple(rows)) as call:
             result=self.provider.candidate_page(action_type='start_research',country_id=0,
                 offset=0,budget=4,limit=1,output=Path(self.temp.name)/'semantic-pages')
         self.assertEqual(call.call_count,1)
@@ -346,7 +561,7 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
             calls.append((args,kwargs))
             return original(service,*args,**kwargs)
         with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
-                'phase2_capabilities.native_provider_page',return_value=tuple(rows)), patch.object(
+                'iag.stellaris.execution.native_domain.native_provider_page',return_value=tuple(rows)), patch.object(
                 NativeCandidateService,'candidates',observe):
             result=self.provider.candidate_page(action_type='build_building',country_id=0,
                 offset=0,budget=2,limit=2,output=Path(self.temp.name)/'building-page')
@@ -366,10 +581,35 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
                 changed=rows[1][1].model_copy(update={
                     'decision_frame':rows[1][1].decision_frame.model_copy(update={key:value})})
                 with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
-                        'phase2_capabilities.native_provider_page',return_value=(rows[0],(rows[1][0],changed))):
+                        'iag.stellaris.execution.native_domain.native_provider_page',return_value=(rows[0],(rows[1][0],changed))):
                     with self.assertRaisesRegex(ValueError,'crossed their exact invocation frame'):
                         self.provider.candidate_page(action_type='build_building',country_id=0,
                             offset=0,budget=2,limit=2,output=Path(self.temp.name)/('crossed-frame-'+key))
+
+    def test_building_pagination_and_prepare_revalidate_beyond_sixteen(self):
+        from types import SimpleNamespace
+        catalog = SimpleNamespace(semantic_validation_sources=('native_domain',),semantic_validation_batch_limit=16,
+            native_candidate_commands=('add_buildable_to_queue_command',),native_candidate_limit=lambda _:67108864)
+        value = validation(command_name='add_buildable_to_queue_command',class_name='CAddBuildableToQueueCommand',
+            identity='country=0;colony=16777217;zone=33554434;building=building_a;mode=new').model_copy(update={
+                'candidate_index':32,'candidate_count':180,
+                'decision_frame':NativeValidationFrame(batch_id='f'*64,request_id='late-building',
+                    generation=8,idle_sequence=42,world_identity=20,game_date=42,frame_stable=True)})
+        registered = self.provider.register(value)
+        rows = (({'candidate_index':32,'request_id':'late-building'},value),)
+        with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
+                'iag.stellaris.execution.native_domain.native_provider_page',return_value=rows) as call:
+            page = self.provider.candidate_page(action_type='build_building',country_id=0,
+                offset=32,budget=1,limit=1,output=Path(self.temp.name)/'late-page')
+            self.assertEqual(page['next_offset'],33)
+            self.assertEqual(page['candidate_count'],180)
+            self.assertEqual(len(page['candidates']),1)
+            self.assertFalse(page['domain_complete'])
+            self.assertEqual(call.call_args.args[4],(32,))
+            prepared = self.provider.prepare(action_type='build_building',country_id=0,target=registered.target)
+            self.assertEqual(prepared.target,registered.target)
+            self.assertEqual(call.call_args.args[4],(32,))
+        self.assertEqual(self.client.submit_calls,0)
 
     def test_watch_command_page_retains_semantic_gaps_and_processes_later_native_results(self):
         from types import SimpleNamespace
@@ -387,7 +627,7 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
                 raise ValueError('semantic source missing')
             return original(value)
         with patch.object(self.provider,'_candidate_catalog',return_value=catalog), patch(
-                'phase2_capabilities.native_provider_page',return_value=tuple(rows)), patch.object(
+                'iag.stellaris.execution.native_domain.native_provider_page',return_value=tuple(rows)), patch.object(
                 self.provider,'register',side_effect=register):
             output=Path(self.temp.name)/'watch-page'
             result=self.provider.command_candidate_page(command='research_technology_command',country_id=0,
@@ -431,22 +671,41 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
         target = ResearchTarget(area="physics", technology_id=TECH)
         action = PreparedAction(
             request_id="request-3", action_intent_id=self.candidate.candidate_id,
-            application_id="research_strategy", action_type="start_research",
+            application_id="economy_governance", action_type="start_research",
             target=target,
             candidate=CandidateIdentity.for_target(self.candidate.candidate_id, target),
             source_snapshot=SourceSnapshot(campaign_id="test", revision=1, save_sha256="c" * 64),
-            authority=ExecutionAuthority(application_id="research_strategy", execution_authorized=True,
+            authority=ExecutionAuthority(application_id="economy_governance", execution_authorized=True,
                 granted_action_types=("start_research",), allowed_risk_classes=(ActionRisk.STATE_CHANGE,),
                 actor_country_id=0),
         )
         with self.assertRaisesRegex(ValueError, "unresolved execution outcome"):
             self.provider.validate_action(action)
 
+    def test_effect_preflight_failure_is_not_an_uncertain_post(self):
+        with patch.object(self.provider,'_effect_snapshot',side_effect=ValueError('No actor effect query')):
+            result = self.execute_candidate()
+        self.assertEqual(result.outcome,NativeRuntimeOutcome.REJECTED)
+        self.assertIn('before Post',result.detail)
+        self.assertEqual(self.client.submit_calls,0)
+        self.assertFalse(self.store.pending())
+        self.assertEqual(self.store.request_history()[0]['phase'],'rejected_before_post')
+
     def test_missing_dispatch_capture_does_not_promote(self) -> None:
         self.client.operator.capture.complete = False
         result = self.execute_candidate()
         self.assertEqual(result.evidence["capability_phase"], "accepted_unverified")
         self.assertEqual(self.store.get(self.candidate.candidate_id).phase, CapabilityPhase.ACCEPTED_UNVERIFIED)
+
+    def test_unavailable_effect_query_retains_dispatch_without_false_promotion(self) -> None:
+        self.provider.effect_checker = lambda *_: None
+        result = self.execute_candidate()
+        evidence = result.evidence['execution_receipt']
+        self.assertFalse(evidence['effect_query_available'])
+        self.assertIsNone(evidence['effect_query'])
+        self.assertTrue(evidence['execution_dispatch_observed'])
+        self.assertFalse(evidence['postcondition_verified'])
+        self.assertEqual(self.store.get(self.candidate.candidate_id).phase, CapabilityPhase.EXECUTION_OBSERVED)
 
     def test_session_acceptance_without_execute_sync_does_not_promote(self) -> None:
         self.client.operator.capture.phases = ("session_post", "session_accepted")
@@ -499,7 +758,7 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
         self.provider.register(cancel_validation, area="physics")
         compiled = NativeRuntimeTool(
             action_type="stop_research", action_version=1,
-            application_id="research_strategy", description="legacy cancel",
+            application_id="economy_governance", description="legacy cancel",
             risk_class="destructive_state_change",
             verification_state="build_validation_pending",
             parameters=(NativeRuntimeParameter(name="technology_id", parameter_type="string",
@@ -528,7 +787,7 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
             registry=builtin_action_registry(),
             backends=(backend,),
             application_action_types={
-                "research_strategy": frozenset({"start_research", "stop_research"})
+                "economy_governance": frozenset({"start_research", "stop_research"})
             },
             snapshot_validator=lambda _snapshot: None,
             candidate_validator=self.provider.validate_action,
@@ -539,7 +798,7 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
             return PreparedAction(
                 request_id=f"broker-{suffix}",
                 action_intent_id=candidate.candidate_id,
-                application_id="research_strategy",
+                application_id="economy_governance",
                 action_type=candidate.tool.action_type,
                 target=target,
                 candidate=CandidateIdentity.for_target(candidate.candidate_id, target),
@@ -548,7 +807,7 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
                     save_sha256="d" * 64, game_date="42",
                 ),
                 authority=ExecutionAuthority(
-                    application_id="research_strategy", execution_authorized=True,
+                    application_id="economy_governance", execution_authorized=True,
                     granted_action_types=(candidate.tool.action_type,),
                     allowed_risk_classes=(ActionRisk(candidate.tool.risk_class),),
                     actor_country_id=0,
@@ -567,6 +826,50 @@ class ResearchNativeDomainProviderTests(unittest.TestCase):
         self.assertEqual(broker.execute(prepared(cancel, "cancel")).status, "confirmed_by_packet")
         self.assertEqual(self.store.get(self.candidate.candidate_id).phase, CapabilityPhase.LIVE_VERIFIED)
         self.assertEqual(self.store.get(cancel.candidate_id).phase, CapabilityPhase.LIVE_VERIFIED)
+
+    def test_foreign_actor_effect_and_idempotency_preserve_controller_state(self):
+        from unittest.mock import Mock
+
+        proof = validation(identity=f"country=1;technology={TECH}").model_copy(update={"country_id": 1})
+        self.client.validate_result = proof
+        candidate = self.provider.register(proof, area="physics")
+        actor_research = []
+
+        def actor_status(**request):
+            self.assertEqual((request["operation"], request["country_id"]), ("actor_status", 1))
+            frame = {**self.client.operator.state, "schema": "ogas.phase2.actor_state.v1",
+                "country_id": 1, "controller_country_id": 0, "research_state": list(actor_research),
+                "multiplayer_guard": {"schema": "ogas.multiplayer_guard.v1", "process_id": 10,
+                    "process_start_ticks": "100", "installed": True, "write_allowed": True,
+                    "sticky_locked": False, "reason": "single_player"}}
+            return NativeRuntimeResponse(request_id=request["request_id"], action="research_session",
+                outcome=NativeRuntimeOutcome.CONFIRMED, build_id=BUILD_ID, country_id=1,
+                target_echo=json.dumps(frame), detail="read_only_actor_state")
+
+        def submit(**request):
+            self.assertEqual(request["country_id"], 1)
+            actor_research.append({"area": 0, "technology": TECH})
+            self.client.operator.state["post_invocations"] += 1
+            payload = validation(status="post_invoked", post_invoked=True,
+                command_identity=123, identity=proof.candidate_identity).model_copy(update={"country_id": 1})
+            return NativeDomainSubmission(validation=payload, response=NativeRuntimeResponse(
+                request_id=request["request_id"], action="start_research", outcome=NativeRuntimeOutcome.PENDING,
+                build_id=BUILD_ID, country_id=1, target_echo="{}", detail="post_returned"))
+
+        self.client.research_session = Mock(side_effect=actor_status)
+        self.client.submit_native_domain_candidate = Mock(side_effect=submit)
+        arguments = dict(request_id="foreign-research", action_type="start_research", country_id=1,
+            target=candidate.target, candidate_id=candidate.candidate_id)
+        result = self.provider.execute(**arguments)
+        self.assertEqual(result.outcome, NativeRuntimeOutcome.CONFIRMED, result.detail)
+        self.assertEqual(self.store.get(candidate.candidate_id).phase, CapabilityPhase.LIVE_VERIFIED)
+        receipt = result.evidence["execution_receipt"]
+        self.assertEqual(receipt["before"]["country_id"], 1)
+        self.assertEqual(receipt["after"]["controller_country_id"], 0)
+        self.assertEqual(self.client.operator.state["country_id"], 0)
+        self.assertEqual(self.client.operator.state["research_state"], [])
+        self.assertEqual(self.provider.execute(**arguments).model_dump(mode="json"), result.model_dump(mode="json"))
+        self.client.submit_native_domain_candidate.assert_called_once()
 
     def test_ai_instance_registers_the_same_generic_contract_without_live_gate(self):
         original = self.candidate

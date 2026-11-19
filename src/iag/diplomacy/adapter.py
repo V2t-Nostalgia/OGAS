@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+from uuid import UUID
 
 from .contracts import SessionConfig
 
@@ -13,7 +14,7 @@ class DiplomacyUnavailable(RuntimeError):
 
 
 class DiplomacyAdapter:
-    """One stable service surface for coordinator, desktop routes, and schedulers.
+    """One stable service surface for the Harness, desktop routes, and schedulers.
 
     ``transport_mode`` choices:
     - ``offline``: durable business state, no external transport
@@ -30,6 +31,7 @@ class DiplomacyAdapter:
         matrix_access_token: str | None = None,
         matrix_user_id: str | None = None,
         module_entrypoint: str = "ogas_galaxy_meeting",
+        write_allowed=None,
     ):
         if transport_mode not in {"local", "offline", "memory", "matrix_http"}:
             raise ValueError("Only OGAS-owned diplomacy transports are supported")
@@ -39,6 +41,7 @@ class DiplomacyAdapter:
         self.matrix_access_token = matrix_access_token
         self.matrix_user_id = matrix_user_id
         self.module_entrypoint = module_entrypoint
+        self.write_allowed = write_allowed
         self._module = None
         self._service = None
         self._session_id: str | None = None
@@ -72,6 +75,31 @@ class DiplomacyAdapter:
         self._load_module()
         return importlib.import_module(f"{self.module_entrypoint}.{name}")
 
+    def action_contracts(self, action=None):
+        return self._submodule("action_contracts").describe(action)
+
+    def validate_action(self, action, payload):
+        return self._submodule("action_contracts").validate(action, payload)
+
+    def prepare_action(self, country_id, action, payload):
+        """Read-only contract and participant resolution before plan acceptance."""
+        value = self.validate_action(action, payload)
+        service = self._require_service()
+        service._identity(str(country_id))
+        for field in ("recipients", "signatories", "counterparty_ids"):
+            for party in value.get(field, []):
+                if party not in service.identities:
+                    raise ValueError(f"{field} requires current country_id strings, not MXIDs or names. Query $POLITICAL_ACTORS for the identity mapping.")
+        if "to_country_id" in value and value["to_country_id"] not in service.identities:
+            raise ValueError("to_country_id requires a current country_id; query $POLITICAL_ACTORS")
+        if action == "mail_send":
+            actor = service._identity(str(country_id))
+            service.validate_mail(service._build_mail(value, actor), actor)
+        if action == "mail_submit":
+            note = self._submodule("mail.types").mail_adaptor.validate_python(value["mail"])
+            service.validate_mail(note, service._identity(str(country_id)))
+        return value
+
     def _db_path(self) -> Path:
         if self.storage_path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
             path = self.storage_path
@@ -99,7 +127,8 @@ class DiplomacyAdapter:
     def _ensure_service(self):
         module = self._load_module()
         if self._service is None:
-            self._service = module.create_service(self._db_path(), transport=self._transport())
+            self._service = module.create_service(self._db_path(), transport=self._transport(),
+                                                  write_allowed=self.write_allowed)
         return self._service
 
     async def start(self, *, background_poll: bool = False, poll_interval_seconds: float = 2.0) -> dict:
@@ -173,64 +202,31 @@ class DiplomacyAdapter:
 
     async def model_invocations(self, country_id: str | int) -> list[dict]:
         """Scheduler-facing requests. This adapter performs no model call itself."""
+        service = self._require_service()
+        if service.transport is not None:
+            await service.poll_transport_once(timeout_ms=0)
         triggers = await self.pending_triggers(country_id)
         output = []
         for trigger in triggers:
             policy = trigger.get("policy")
+            context = dict(trigger["context"])
+            meeting_id = context.get("meeting_session_id") or context.get("meeting", {}).get("meeting_session_id")
+            meeting = service.meeting_service.get_meeting(UUID(meeting_id)) if meeting_id else None
+            if meeting is not None:
+                context["event_chain_id"] = f"galaxy_meeting:{meeting_id}"
             output.append(
                 {
                     "trigger_id": trigger["id"],
                     "country_id": str(country_id),
                     "kind": trigger["kind"],
                     "model_role": "diplomacy",
-                    "system_prompt": policy["text"] if policy else None,
+                    "political_policy": policy["text"] if policy else None,
                     "policy_revision": policy["revision"] if policy else None,
                     "policy_provenance": policy["provenance"] if policy else None,
-                    "context": trigger["context"],
-                    "output_contract": {
-                        "actions": "list[dict]",
-                        "empty_list_means": "NO_ACTION",
-                        "formal_war_protocol": {
-                            "ultimatum": {
-                                "action": "mail_send",
-                                "recipients": ["<country_id>"],
-                                "msg_type": "ultimatum",
-                                "content": "<formal demands>",
-                                "payload": {
-                                    "demands": ["<demand>", "<demand>"],
-                                    "deadline": {"year": 2300, "month": 2, "day": 1},
-                                    "consequenceSequence": ["<stated consequence>"],
-                                },
-                            },
-                            "response": {
-                                "action": "mail_send",
-                                "recipients": ["<ultimatum sender country_id>"],
-                                "msg_type": "response",
-                                "reply_to": "<existing ultimatum UUID>",
-                                "content": "<formal reply>",
-                                "payload": {"decision": "accept|reject"},
-                            },
-                            "war_declaration": {
-                                "action": "mail_send",
-                                "recipients": ["<ultimatum recipient country_id>"],
-                                "msg_type": "declaration",
-                                "content": "<formal declaration>",
-                                "payload": {
-                                    "declarationType": "war",
-                                    "parameters": {
-                                        "ultimatum_id": "<existing ultimatum UUID>",
-                                        "war_goal_id": "wg_ogas_enforce_demands",
-                                    },
-                                },
-                            },
-                            "rules": [
-                                "The deadline is the last timely response day; an accept on that date prevents escalation.",
-                                "Reject or a later GameDate grants a dispute casus belli for the ultimatum pair.",
-                                "Expiry never declares war automatically; a separate DeclarationNote WAR citing ultimatum_id is required.",
-                                "Use one sender and one recipient and an existing ultimatum UUID for reply_to and ultimatum_id.",
-                            ],
-                        },
-                    },
+                    "context": context,
+                    "requires_leader": bool(meeting is not None and meeting.urgency == 0),
+                    "severity": "high" if meeting is not None and meeting.urgency == 0 else "medium",
+                    "planning_contract": "department PlanBook plan; action_type=diplomacy_action for political operations; Scheduler performs dispatch",
                 }
             )
         return output

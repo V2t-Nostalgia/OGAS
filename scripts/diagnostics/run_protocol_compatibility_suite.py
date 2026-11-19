@@ -54,7 +54,7 @@ PROTOCOL_TEST_MODULES = (
     "src/iag/stellaris/tests/test_game_knowledge_technology.py",
     "src/iag/applications/fleet_operations/tests/test_agent_tools.py",
     "src/iag/applications/fleet_operations/tests/test_save_continuations.py",
-    "src/iag/applications/research_strategy/tests/test_agent_tools.py",
+    "src/iag/applications/economy_governance/tests/test_research_tools.py",
 )
 
 

@@ -519,6 +519,18 @@ bool NativeCommandBuilder::SetReferenceList(
   return true;
 }
 
+std::optional<std::uint32_t> NativeCommandBuilder::ResolvedToken() const {
+  if (command_ == nullptr ||
+      Read<std::uintptr_t>(command_, 0U) != game_.Address(metadata_.vtable_rva) ||
+      !VerifyVtable(game_, metadata_, false)) return std::nullopt;
+  // The verified getter is either mov-immediate/ret or a RIP-relative global load.
+  const auto token = metadata_.token_global_rva
+      ? Read<std::uint32_t>(reinterpret_cast<const void*>(game_.Address(metadata_.token_global_rva)), 0U)
+      : metadata_.token;
+  if (token == 0U || token > UINT16_MAX) return std::nullopt;
+  return token;
+}
+
 bool NativeCommandBuilder::IsValid(std::string* reason) {
   native_validated_ = false;
   NativeReason text(game_, reason != nullptr);

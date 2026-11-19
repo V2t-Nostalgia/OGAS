@@ -42,15 +42,22 @@ plans are invalidated.
 ## Configuration
 
 Each empire has optional model roles for Supreme Leader, economy, diplomacy,
-military, and coordinator. A HIMA planning turn requires all five roles and exactly
-three explicitly configured experts with distinct endpoints and model IDs. Missing
-roles produce setup diagnostics in `inspect_empire()` rather than a startup crash.
+and military. Each department queries and finalizes its own plans. Default expert
+count is zero, with no additional finalization model. Only a Supreme Leader
+grant tied to the current event, department, snapshot and discussion can authorize
+one or two independent expert advisers. The original department synthesizes their
+opinions and produces its own structured plan; the grant is consumed once.
+There is no Coordinator role, configuration, model route or substitute agent.
+Missing department models produce setup diagnostics in `inspect_empire()`.
 Every role and expert accepts an editable `system_prompt`; reasoning defaults to
 `low`.
 
+Frontend-facing role changes, explicit offline migration and outstanding UI work
+are tracked only in [Frontend/Backend Handoff](FRONTEND_BACKEND_HANDOFF.md).
+
 Political commitments and relations are opaque persistent metadata supplied through
 `configure_empire(metadata_patch=...)`. They appear in every leader, department,
-expert, coordinator, and diplomacy-trigger context. Model credentials are owned by
+authorized expert, and diplomacy-trigger context. Model credentials are owned by
 the platform secret store; the harness SQLite database does not persist API keys.
 
 ## Scheduler And Execution
@@ -163,8 +170,12 @@ in module diagnostics instead of aborting platform startup.
 
 Remaining operational limits: the harness has no logical empire-count cap, but the
 platform uses a fixed eight-worker pool, so additional empires queue. Model
-credentials remain in the platform secret store rather than harness SQLite. No live
-model, game-session, or performance benchmark has been run.
+credentials remain in the platform secret store rather than harness SQLite.
+The 2026-10-28 readiness qualification adds real LM Studio protocol checks but
+does not start a real gameplay session or establish a gameplay-performance claim.
+See [Supervised Gameplay Readiness](SUPERVISED_GAMEPLAY_READINESS.md) for the
+original-design comparison, truthful same-checkpoint Qwopus profile, lazy native
+composition, recovery changes, tests, and the explicit user-authorization boundary.
 
 Composition regressions live in
 `src/iag/platform/tests/test_harness_composition.py`.

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <span>
@@ -74,6 +75,7 @@ class NativeCommandBuilder final {
     return reinterpret_cast<std::uintptr_t>(command_);
   }
   [[nodiscard]] bool IsValid(std::string* reason = nullptr);
+  [[nodiscard]] std::optional<std::uint32_t> ResolvedToken() const;
   [[nodiscard]] void* ReleaseForSubmission() noexcept;
   [[nodiscard]] const RecoveredCommand& metadata() const noexcept;
 

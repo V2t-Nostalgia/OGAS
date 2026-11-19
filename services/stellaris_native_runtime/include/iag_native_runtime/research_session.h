@@ -15,6 +15,10 @@ namespace iag::native_runtime {
 class NativeCommandBuilder;
 struct NativeObjectQuery;
 
+// Dedicated Headless clock setup, using the existing qualified pause producer.
+// Caller supplies the engine-thread guard scope; existing research ownership wins.
+bool SetHeadlessPause(const GameApi& game, const RecoveredSdk& sdk, bool paused);
+
 // Research and read-only session grants, not Actions or a second execution
 // queue. All methods run on the existing Idle lane. World changes invalidate grants.
 class ResearchSession final {
@@ -64,7 +68,7 @@ class ResearchSession final {
   [[nodiscard]] bool AuthorizeRead(
       const GameApi& game, std::uint32_t country, std::uint64_t world, std::uint64_t instance,
       std::string_view token, bool read_only, std::string& error) const;
-  struct ReadGrant { std::uint32_t actor, controller; std::uint64_t world, instance; };
+  struct ReadGrant { std::uint32_t actor, controller; std::uint64_t world, instance, generation; };
   std::map<std::string, ReadGrant> read_grants_;
   [[nodiscard]] bool AuthorizeContext(
       const GameApi& game, std::uint32_t country, std::uint64_t world,
@@ -72,6 +76,7 @@ class ResearchSession final {
       std::string& error) const;
   std::uint64_t world_ = 0U;
   std::uint64_t instance_ = 0U;
+  std::uint64_t world_generation_ = 0U;
   std::uint32_t country_ = UINT32_MAX;
   std::uint32_t initial_date_ = 0U;
   std::uint32_t posts_ = 0U;

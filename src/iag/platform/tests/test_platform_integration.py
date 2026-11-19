@@ -20,6 +20,7 @@ from apps.platform_backend.__main__ import make_server
 from iag.platform.execution import PlatformExecutor
 from iag.platform.observation import ObservationSource
 from iag.platform.service import PlatformService
+from iag.platform.tests._guard_fixture import install_guard_provider
 from iag.platform.session_policy import (
     SessionEvidence,
     SessionEvidenceKind,
@@ -204,6 +205,7 @@ class CompositionTests(unittest.TestCase):
             restarted.update({**settings, "observation_epoch": True}, "campaign")
 
     def test_diplomacy_trigger_uses_harness_and_persists_commitment(self):
+        install_guard_provider(self.service)
         module = Path(__file__).resolve().parents[4] / "modules" / "galaxy_meeting"
         sys.path.insert(0, str(module))
         calls = []
@@ -213,15 +215,22 @@ class CompositionTests(unittest.TestCase):
             return {
                 "content": json.dumps(
                     {
-                        "actions": [
+                        "title": "Attend consultation",
+                        "objective": "Record a political commitment, not a game effect",
+                        "strategy_summary": "Consult before escalation",
+                        "evidence_basis": [],
+                        "tasks": [
                             {
-                                "action": "commitment_record",
+                                "node_id": "commit", "title": "Attendance", "due": "immediate", "depends_on": [],
+                                "action": {"action_type": "diplomacy_action", "arguments": {
+                                "action": "commitment_record", "payload": {
                                 "counterparty_ids": ["0"],
                                 "text": "Attend the joint consultation",
                                 "provenance": {
                                     "kind": "diplomatic_decision",
                                     "reference": "fixture-invitation",
                                 },
+                                }}},
                             }
                         ]
                     }
@@ -279,10 +288,19 @@ class CompositionTests(unittest.TestCase):
             "domains": {},
             "errors": {},
         }
+        from iag.platform.session_policy import SessionEvidenceProducer
+        install_guard_provider(self.service)
+        SessionEvidenceProducer(self.service.gate, native_status_provider=lambda: {
+            'single_player':True, 'authorized':True, 'authorized_country_ids':[0,1],
+            'multiplayer_guard':{'schema':'ogas.multiplayer_guard.v1', 'process_id':67891,
+                'process_start_ticks':'67891', 'installed':True, 'sticky_locked':False,
+                'write_allowed':True, 'reason':'synthetic_fixture'},
+        }).poll({})
         harness = self.service.harness(1)
         result = self.service._run_diplomacy_triggers(1, harness, observation)
         self.assertTrue(result, result)
         self.assertEqual(len(calls), 1)
+        self.assertEqual(len(result[0]["planning"]["submitted"]), 1)
         commitments = self.service.political_context(1)["commitments"]
         self.assertEqual(commitments[0]["text"], "Attend the joint consultation")
         self.assertEqual(
@@ -320,6 +338,7 @@ class CompositionTests(unittest.TestCase):
             0, {"execution_authorized": True, "allowed_actions": ["stop_research"]}
         )
         gate = service.gate
+        gate.observe_native_guard(install_guard_provider(service)["multiplayer_guard"])
         gate.observe(
             SessionEvidence(
                 epoch=gate.epoch,
@@ -355,7 +374,7 @@ class CompositionTests(unittest.TestCase):
             registry=registry,
             backends=(backend,),
             application_action_types={
-                "research_strategy": frozenset({"stop_research"})
+                "economy_governance": frozenset({"stop_research"})
             },
             snapshot_validator=service.executor._validate_source,
             candidate_validator=service.executor._validate_snapshot,
@@ -365,13 +384,13 @@ class CompositionTests(unittest.TestCase):
         action = PreparedAction(
             request_id=request_id,
             action_intent_id=request_id,
-            application_id="research_strategy",
+            application_id="economy_governance",
             action_type="stop_research",
             target=target,
             candidate=CandidateIdentity.for_target(request_id, target),
             source_snapshot=source,
             authority=ExecutionAuthority(
-                application_id="research_strategy",
+                application_id="economy_governance",
                 actor_country_id=0,
                 execution_authorized=True,
                 granted_action_types=("stop_research",),

@@ -76,7 +76,7 @@ int main() {
   const auto vptr = reinterpret_cast<std::uintptr_t>(table.data() + 2U);
   std::memcpy(body_command, &vptr, sizeof(vptr));
   const std::array<unsigned char, 4> body{0x01,0x02,0x03,0x04};
-  for (const unsigned int size : {4U, static_cast<unsigned int>(kSerializedBodyCapacity+1U)}) {
+  for (const unsigned int size : {4U, 1U, static_cast<unsigned int>(kSerializedBodyCapacity+1U)}) {
     CaptureEvent(Phase::kSerializedBody,body_command,g_module_base+kDummyServerCreateReturnOffset,nullptr,body.data(),size);
     ProbeEvent captured;
     ok &= Check(::read(pipe[0],&captured,sizeof(captured)) == static_cast<ssize_t>(sizeof(captured)), "body record missing");
@@ -85,10 +85,15 @@ int main() {
     ok &= Check(json.find("\"phase\":\"serialized_body\"") != std::string::npos, "body mislabeled as Execute");
     if (size == 4U) {
       ok &= Check(captured.serialized_body_copied == 4U &&
+          captured.serialized_body_token == 0x0201U &&
           json.find("\"serialized_body_hex\":\"01020304\"") != std::string::npos &&
           json.find("\"serialized_body_complete\":true") != std::string::npos, "body copy is not complete and exact");
+    } else if (size == 1U) {
+      ok &= Check(captured.serialized_body_copied == 1U && captured.serialized_body_token == 0U,
+          "short body supplied a token");
     } else {
       ok &= Check(captured.serialized_body_copied == 0U &&
+          captured.serialized_body_token == 0U &&
           json.find("\"serialized_body_complete\":false") != std::string::npos,
           "oversized body was copied or labelled replayable");
     }

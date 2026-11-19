@@ -220,6 +220,8 @@ def test_full_country_frame_crosses_legacy_response_limit_only_on_read_action():
 def test_world_read_grant_does_not_require_or_replace_research_authorization():
     response, payload, args = modern()
     world = ReadOnlyWorld.__new__(ReadOnlyWorld)
+    from iag.stellaris.execution.native_world_layout import LAYOUT_452
+    world.layout = LAYOUT_452
     world.sdk = {'build_id':args['catalog'].build_id}
     world.context = {'pid':5,'instance_id':6,'world_identity':7,'country_id':9,'sdk_fingerprint':'a'*64}
     frame = {'world_identity':7,'instance_id':6,'game_date':8,'single_player':True,'paused':False,'authorized':False}

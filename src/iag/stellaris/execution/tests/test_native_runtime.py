@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from iag.stellaris.execution.native_runtime import (
+    LINUX_454_NATIVE_RUNTIME_BUILD_ID,
     NATIVE_RUNTIME_BUILD_ID,
     WINDOWS_NATIVE_RUNTIME_BUILD_ID,
     NativeCommandValidation,
@@ -20,6 +21,40 @@ from iag.stellaris.execution.native_runtime import (
 
 
 class NativeRuntimeClientTests(unittest.TestCase):
+    def test_linux_454_transport_identity_is_explicit_not_a_version_bypass(self):
+        for identity in (NATIVE_RUNTIME_BUILD_ID, LINUX_454_NATIVE_RUNTIME_BUILD_ID,
+                         WINDOWS_NATIVE_RUNTIME_BUILD_ID):
+            with self.subTest(identity=identity):
+                response = NativeRuntimeClient._parse_response(
+                    f"IAG1\tr1\tdescribe_tools\tconfirmed\t{identity}\t0\tmanifest\tok",
+                    request_id="r1", action="describe_tools", country_id=0,
+                    target_echo="manifest")
+                self.assertEqual(response.build_id, identity)
+        for identity in ("4.5.4", "0" * 40, LINUX_454_NATIVE_RUNTIME_BUILD_ID[:-1] + "0"):
+            with self.subTest(identity=identity), self.assertRaisesRegex(
+                    NativeRuntimeError, "Invalid native response contract" if identity == "4.5.4"
+                    else "build identity is unsupported"):
+                NativeRuntimeClient._parse_response(
+                    f"IAG1\tr1\tdescribe_tools\tconfirmed\t{identity}\t0\tmanifest\tok",
+                    request_id="r1", action="describe_tools", country_id=0,
+                    target_echo="manifest")
+
+    def test_native_candidate_positions_require_current_advertised_domain(self):
+        from iag.stellaris.execution.native_runtime import NativeRecoveredCommandCatalog
+        command = 'add_buildable_to_queue_command'
+        catalog = NativeRecoveredCommandCatalog(schema_version='iag.recovered_command_catalog.v1',
+            build_id=NATIVE_RUNTIME_BUILD_ID, process_id=5, instance_id=6, probe_revision=46,
+            commands=(command,), native_candidate_commands=(command,),
+            native_candidate_index_limits={command: 16384 * 4096})
+        self.assertEqual(catalog.native_candidate_limit(command), 16384 * 4096)
+        self.assertEqual(catalog.native_candidate_limit('research_technology_command'), 16)
+        for changes in ({'probe_revision':45}, {'native_candidate_commands':()},
+                        {'native_candidate_index_limits':{}},
+                        {'native_candidate_index_limits':{command:0}},
+                        {'native_candidate_index_limits':{command:16384*4096+1}}):
+            with self.subTest(changes=changes):
+                self.assertEqual(catalog.model_copy(update=changes).native_candidate_limit(command),16)
+
     def test_native_domain_attests_current_transport_not_historical_context(self):
         from iag.stellaris.execution.native_runtime import NativeRecoveredCommandCatalog, NativeRuntimeResponse
         catalog = NativeRecoveredCommandCatalog(schema_version="iag.recovered_command_catalog.v1",

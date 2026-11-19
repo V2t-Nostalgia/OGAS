@@ -1,0 +1,10 @@
+{
+  "format": "ogas-pack/1",
+  "kind": "theme",
+  "id": "blue-white-star",
+  "name": "Blue-White Star",
+  "version": "1.0.0",
+  "author": "OGAS",
+  "description": "A young blue-white star off the upper bow: cold, crisp light, high reflections, short hard shadows.",
+  "entry": "theme.json"
+}

@@ -1,0 +1,72 @@
+/* Terminal era: login + startup cinematic. Monochrome phosphor only.
+   This look must never leak into the everyday bridge. */
+
+.term { position: fixed; inset: 0; z-index: 80; display: flex; flex-direction: column; overflow: hidden;
+  --t-bg: #020302; --t-fg: #d4ecd0; --t-dim: #6d8a68; --t-alert: #efe7b8; --t-glow: .35; --t-scan: .1;
+  background: var(--t-bg); color: var(--t-fg); font-family: "Cascadia Mono", "JetBrains Mono", Consolas, "DejaVu Sans Mono", "Liberation Mono", "Microsoft YaHei", monospace;
+  font-size: clamp(13px, .5vw + 7px, 17px); letter-spacing: .02em; text-transform: uppercase; }
+.term.lower { text-transform: none; }
+.term::before { /* scanlines */ content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 3;
+  background: repeating-linear-gradient(180deg, rgba(0, 0, 0, var(--t-scan)) 0 1px, transparent 1px 3px); }
+.term::after { /* tube vignette */ content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 3;
+  background: radial-gradient(130% 110% at 50% 50%, transparent 55%, rgba(0, 0, 0, .75) 100%); }
+.term .glow { text-shadow: 0 0 calc(var(--t-glow) * 10px) color-mix(in srgb, var(--t-fg) 70%, transparent); }
+.term-screen { position: relative; z-index: 2; flex: 1; min-height: 0; overflow: auto; padding: 4vh 6vw 3vh; display: flex; flex-direction: column; gap: .2rem; }
+.term-screen::-webkit-scrollbar-thumb { background: var(--t-dim); }
+.term-head { display: flex; flex-direction: column; gap: .2rem; margin-bottom: 1.6rem; }
+.term-head .big { font-size: 2.4em; letter-spacing: .5em; font-weight: 400; line-height: 1.1; }
+.term-head .rule { height: 1px; background: var(--t-dim); margin: .5rem 0; opacity: .7; max-width: 52rem; }
+.term-dim { color: var(--t-dim); }
+.term-alert { color: var(--t-alert); }
+.term-line { white-space: pre-wrap; word-break: break-word; min-height: 1.35em; line-height: 1.45; }
+.term-line.title { font-size: 1.35em; letter-spacing: .3em; margin-bottom: .4rem; }
+.term-line.dim { color: var(--t-dim); }
+.term-line.alert, .term-line.state-error { color: var(--t-alert); }
+.term-line.state-warning { color: var(--t-alert); }
+.term-line.state-unavailable, .term-line.state-pending { color: var(--t-dim); }
+.term-cursor { display: inline-block; width: .62em; height: 1.1em; background: var(--t-fg); vertical-align: -.15em; margin-left: .1em; box-shadow: 0 0 calc(var(--t-glow) * 12px) var(--t-fg); animation: blink var(--blink, .48s) steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+.term-section { margin: 1rem 0 .4rem; color: var(--t-dim); letter-spacing: .2em; }
+.term-menu { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; max-width: 74rem; }
+.term-opt { display: grid; grid-template-columns: 3ch 1fr; gap: 1ch; width: 100%; padding: .18rem .4rem; text-align: left; background: none; border: 0; color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit; cursor: pointer; }
+.term-opt:hover, .term-opt:focus-visible, .term-opt[aria-selected="true"] { background: var(--t-fg); color: var(--t-bg); outline: none; text-shadow: none; }
+.term-opt:disabled { color: var(--t-dim); cursor: not-allowed; background: none; }
+.term-opt .cols { display: grid; grid-template-columns: 11ch minmax(10ch, 1.4fr) minmax(10ch, 1fr) 9ch; gap: 2ch; min-width: 0; }
+.term-opt .cols > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-tag { padding: 0 .5ch; border: 1px solid currentColor; margin-left: 1ch; font-size: .85em; }
+.term-keys { margin-top: 1.4rem; display: flex; gap: 2.5ch; flex-wrap: wrap; color: var(--t-dim); }
+.term-keys button { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit; cursor: pointer; }
+.term-keys button:hover, .term-keys button:focus-visible { color: var(--t-fg); outline: none; text-decoration: underline; }
+.term-keys b { color: var(--t-fg); font-weight: 400; }
+.term-log { margin-top: .8rem; color: var(--t-dim); font-size: .82em; text-transform: none; max-width: 90ch; }
+.term-log div { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.term-progress { height: 2px; max-width: 52rem; background: color-mix(in srgb, var(--t-dim) 40%, transparent); margin: .6rem 0; }
+.term-progress > i { display: block; height: 100%; background: var(--t-fg); box-shadow: 0 0 8px var(--t-fg); transition: width .3s linear; }
+.term-foot { position: relative; z-index: 4; display: flex; justify-content: space-between; align-items: center; padding: 1rem 6vw 1.4rem; color: var(--t-dim); font-size: .8em; gap: 2rem; }
+.term-foot button { background: none; border: 1px solid var(--t-dim); color: var(--t-dim); font: inherit; letter-spacing: .15em; text-transform: uppercase; padding: .3rem .8rem; cursor: pointer; }
+.term-foot button:hover, .term-foot button:focus-visible { color: var(--t-fg); border-color: var(--t-fg); outline: none; }
+.term-img { max-width: 40vw; max-height: 30vh; image-rendering: auto; filter: grayscale(1) contrast(1.2); margin: 1rem 0; }
+.term input { background: transparent; border: 0; border-bottom: 1px solid var(--t-dim); color: var(--t-fg); font: inherit; text-transform: none; padding: .1rem 0; width: min(60ch, 80vw); outline: none; }
+.term input:focus { border-bottom-color: var(--t-fg); }
+
+/* awakening: the phosphor blooms into light and the bridge arrives from the light */
+.term.awaken { animation: term-awaken var(--awaken-ms, 1400ms) cubic-bezier(.5, 0, .2, 1) forwards; }
+.term.awaken .term-screen { animation: phosphor-bloom var(--awaken-ms, 1400ms) cubic-bezier(.5, 0, .3, 1) forwards; }
+.term.awaken::before { animation: fade-out calc(var(--awaken-ms, 1400ms) * .5) linear forwards; }
+@keyframes phosphor-bloom {
+  0% { filter: none; transform: none; }
+  35% { filter: brightness(2.2) blur(.5px); color: var(--signal-2, #c4f3ff); text-shadow: 0 0 18px var(--signal, #7fd0ff); }
+  100% { filter: brightness(3) blur(14px); transform: scale(1.06) translate(calc(var(--light-x, .6) * 2%), calc(var(--light-y, -.7) * 2%)); opacity: 0; }
+}
+@keyframes term-awaken {
+  0% { background: var(--t-bg); }
+  45% { background: color-mix(in srgb, var(--t-bg) 70%, var(--void-2, #071324)); }
+  100% { background: transparent; opacity: 0; }
+}
+@keyframes fade-out { to { opacity: 0; } }
+.term.fade { animation: fade-out var(--awaken-ms, 800ms) ease forwards; }
+.term .light-sweep { position: absolute; inset: 0; z-index: 5; pointer-events: none; opacity: 0;
+  background: radial-gradient(80% 60% at calc(50% + var(--light-x, .6) * 50%) calc(50% + var(--light-y, -.7) * 50%), var(--light, #e2f1ff), transparent 60%); mix-blend-mode: screen; }
+.term.awaken .light-sweep { animation: sweep var(--awaken-ms, 1400ms) ease-out forwards; }
+@keyframes sweep { 0% { opacity: 0; } 40% { opacity: .55; } 100% { opacity: 0; } }
+.reduced .term.awaken, .reduced .term.awaken .term-screen { animation: fade-out .4s linear forwards !important; }

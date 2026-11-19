@@ -1,4 +1,4 @@
-"""Bounded read-only live-object queries, using recovered 4.5.2 evidence.
+"""Bounded read-only live-object queries with exact-build evidence profiles.
 
 Legacy projections never open process memory for writing. Qualified native
 observations use the existing Runtime's authorized game-thread request lane.
@@ -7,17 +7,18 @@ Unsupported module implementations remain unavailable, not assumed compatible.
 from __future__ import annotations
 
 import hashlib
-import struct
 import secrets
+import struct
 from bisect import bisect_right
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import wraps
 from pathlib import Path
 
-from .native_process import ReadOnlyProcessMemory, SessionChanged, check_process
 from iag.stellaris.execution.native_capabilities import OBJECT_COUNTRY_TYPES
 
+from .native_process import ReadOnlyProcessMemory, SessionChanged, check_process
+from .native_world_layout import live_state_layout
 
 OBJECT_COUNTRY_QUERIES = {
     "CLeader": {"rva":0x1d088a0,"offset":0xd8,
@@ -226,9 +227,7 @@ class ReadOnlyWorld:
     MEMO_MAX_ENTRY_BYTES = 1024**2
 
     def __init__(self, context: dict, sdk: dict):
-        if (sdk["build_id"] != "121ecb516cbc5f1d39917fbcc36620534384e2c2"
-                or context["binary_sha256"] != "1c4c79a0ef8af7b984b797606373eb68b60fe421e4ef54c20e12e4a9398ba86b"):
-            raise ValueError("Unreviewed live-state layout")
+        self.layout = live_state_layout(sdk["build_id"], context["binary_sha256"])
         self.context, self.sdk = context, sdk
         self.process = Path("/proc") / str(context["pid"])
         with (self.process/"exe").open("rb") as stream:
@@ -279,7 +278,7 @@ class ReadOnlyWorld:
             self._parsed_maps_text = raw_maps
             if hasattr(self,"query_metrics"):
                 self.query_metrics["map_parses"] += 1
-        if self.u64(self.base + 0x5733568) != self.context["world_identity"]:
+        if self.u64(self.base + self.layout.address(0x5733568)) != self.context["world_identity"]:
             raise SessionChanged("Loaded world changed")
 
     def read(self, address: int, size: int) -> bytes:
@@ -471,15 +470,19 @@ class ReadOnlyWorld:
     def u32(self, address): return struct.unpack("<I",self.read(address,4))[0]
     def i32(self, address): return struct.unpack("<i",self.read(address,4))[0]
 
+    def _code_matches(self, anchor: int, original: bytes) -> bool:
+        rva, signature = self.layout.signature(anchor, original)
+        return self.read(self.base+rva, len(signature)) == signature
+
     def human_ai_state(self):
         """Exact-build CheatManager state, read-only and not Country identity."""
         self.refresh()
         getter = bytes.fromhex("488d05a905d403c3")
         execute = bytes.fromhex("5553504889fb408a6f1ce831d9d2ff408868798a5b1ce825d9d2ff8858734883c4085b5dc3")
-        if (self.read(self.base+0x19eb310,len(getter)) != getter
-                or self.read(self.base+0x1cbd9d0,len(execute)) != execute):
+        if (not self._code_matches(0x19eb310, getter)
+                or not self._code_matches(0x1cbd9d0, execute)):
             raise ValueError("Human AI native getter/Execute signature changed")
-        manager = self.base+0x19eb317+0x3d405a9
+        manager = self.base+self.layout.address(0x572b8c0)
         first = self.read(manager+0x73,7)
         second = self.read(manager+0x73,7)
         if first != second or first[0] not in (0,1) or first[6] not in (0,1):
@@ -548,7 +551,7 @@ class ReadOnlyWorld:
         """Full Country ref from the exact read-only CFleet getter projection."""
         self.refresh()
         signature = bytes.fromhex("8b8748040000c3")
-        if self.read(self.base+0x2916560, len(signature)) != signature:
+        if not self._code_matches(0x2916560, signature):
             raise ValueError("Fleet controller getter signature changed")
         fleet = self.object("CFleet", identity)
         controller = self.u32(fleet+0x448)
@@ -569,10 +572,11 @@ class ReadOnlyWorld:
         self.refresh()
         query = OBJECT_COUNTRY_QUERIES[native_type]
         signature = bytes.fromhex(query["signature"])
-        if self.read(self.base+query["rva"],len(signature)) != signature:
+        if not self._code_matches(query["rva"], signature):
             raise ValueError("Object Country query signature changed")
         value = self.object(native_type,identity)
-        reference = self.u32(value+query["offset"])
+        offset = self.layout.pop_job_colony_offset if native_type == 'CPopJob' else query['offset']
+        reference = self.u32(value+offset)
         if query.get("through_queue"):
             country = self.object_country("CConstructionQueue", reference)
             if identity not in self.queue_items(reference):
@@ -582,18 +586,18 @@ class ReadOnlyWorld:
             linked = self.object(linked_type, reference)
             if "virtual_slot" in query:
                 vptr = self.u64(linked)
-                if self.u64(vptr+query["virtual_slot"]) != self.base+query["virtual_target"]:
+                if self.u64(vptr+query["virtual_slot"]) != self.base+self.layout.address(query["virtual_target"]):
                     raise ValueError("Object Country virtual query implementation changed")
             country = self.object_country(linked_type, reference)
             if self.object(linked_type, reference) != linked:
                 raise ValueError("Linked Country object changed during query")
             if "virtual_slot" in query and (self.u64(linked) != vptr
-                    or self.u64(vptr+query["virtual_slot"]) != self.base+query["virtual_target"]):
+                    or self.u64(vptr+query["virtual_slot"]) != self.base+self.layout.address(query["virtual_target"])):
                 raise ValueError("Object Country virtual query changed during query")
         else:
             country = self.fleet_controller(reference) if native_type == "CShip" else reference
         self.object("CCountry",country)
-        if self.object(native_type,identity) != value or self.u32(value+query["offset"]) != reference:
+        if self.object(native_type,identity) != value or self.u32(value+offset) != reference:
             raise ValueError("Object Country relationship changed during query")
         return country
 
@@ -603,7 +607,7 @@ class ReadOnlyWorld:
         for key in ("community_lookup", "community_members"):
             query = REFERENCE_ROLE_QUERIES[key]
             signature = bytes.fromhex(query["signature"])
-            if self.read(self.base+query["rva"], len(signature)) != signature:
+            if not self._code_matches(query["rva"], signature):
                 raise ValueError("Community role query signature changed")
         world = self.context["world_identity"]
         address = world+REFERENCE_ROLE_QUERIES["community_lookup"]["world_offset"]
@@ -644,7 +648,7 @@ class ReadOnlyWorld:
         else:
             query = REFERENCE_ROLE_QUERIES["mission_operator"]
             signature = bytes.fromhex(query["signature"])
-            if self.read(self.base+query["rva"], len(signature)) != signature:
+            if not self._code_matches(query["rva"], signature):
                 raise ValueError("Mission role query signature changed")
             raw = self.read(target+query["operator_offset"], 8)
             operator, issuer = struct.unpack("<II", raw)
@@ -697,16 +701,16 @@ class ReadOnlyWorld:
         values, total = set(), 0
         for db in databases:
             signature = bytes.fromhex(db['signature'])
-            if self.read(self.base+db['rva'], len(signature)) != signature:
+            if not self._code_matches(db['rva'], signature):
                 raise ValueError("Membership definition database signature changed")
-            owner = self.u64(self.base+db['database_rva'])
+            owner = self.u64(self.base+self.layout.address(db['database_rva']))
             count, data = self.i32(owner+db['count_offset']), self.u64(owner+db['data_offset'])
             total += count
             if count < 0 or total > 4096:
                 raise ValueError("Membership definition database exceeds query budget")
             raw = self.read(data, count*8) if count else b''
             values.update(value[0] for value in struct.iter_unpack('<Q', raw) if value[0])
-            if (self.u64(self.base+db['database_rva']) != owner
+            if (self.u64(self.base+self.layout.address(db['database_rva'])) != owner
                     or self.i32(owner+db['count_offset']) != count or self.u64(owner+db['data_offset']) != data
                     or count and self.read(data, count*8) != raw):
                 raise ValueError("Membership definition database changed during query")
@@ -721,7 +725,7 @@ class ReadOnlyWorld:
         actor = self.object('CCountry', country)
         for query in REFERENCE_MEMBERSHIP_QUERIES[native_type]:
             signature = bytes.fromhex(query['signature'])
-            if self.read(self.base+query['rva'], len(signature)) != signature:
+            if not self._code_matches(query['rva'], signature):
                 raise ValueError("Reference membership signature changed")
         snapshots, value_snapshots, roles = [], [], {}
         if native_type == 'CShipDesign':
@@ -810,10 +814,10 @@ class ReadOnlyWorld:
         controls = {}
         fields = command.get("population_fields", command.get("fields", ()))
         for query in REFERENCE_PARAMETER_CONTROLS:
-            if command.get("is_valid") != query["validator_rva"]:
+            if command.get("is_valid") != self.layout.address(query["validator_rva"]):
                 continue
             signature = bytes.fromhex(query["signature"])
-            if self.read(self.base+query["rva"], len(signature)) != signature:
+            if not self._code_matches(query["rva"], signature):
                 raise ValueError("Native validation-control branch signature changed")
             matches = [f for f in fields if f.get("linux_off") == query["offset"]
                        and f.get("kind") == query["kind"]]
@@ -821,6 +825,7 @@ class ReadOnlyWorld:
                 raise ValueError("Native validation-control field differs from SDK")
             controls[matches[0]["name"]] = {key: query[key] for key in
                                             ("kind", "value", "source", "rva")}
+            controls[matches[0]["name"]]['rva'] = self.layout.address(query['rva'])
         return controls
 
     @discovery_query
@@ -832,18 +837,19 @@ class ReadOnlyWorld:
         query = DEFINITION_CONTEXT_QUERIES[native_type]
         for evidence in query['signatures']:
             signature = bytes.fromhex(evidence['signature'])
-            if self.read(self.base+evidence['rva'], len(signature)) != signature:
+            if not self._code_matches(evidence['rva'], signature):
                 raise ValueError("Definition context query signature changed")
         definitions = self.definitions(native_type)
         addresses = set(definitions.values())
         refs, snapshot = self._reference_list_snapshot(query['context_type'], identity,
             query['member_type'], query['data_offset'], query['count_offset'], query['limit'])
         values, fields = {}, []
+        backlink_offset = self.layout.pop_job_colony_offset
         for ref in refs:
             member = self.object(query['member_type'], ref)
             raw = self.read(member+query['definition_offset'], 8)
             definition = struct.unpack('<Q', raw)[0]
-            backlink = self.read(member+query['backlink_offset'], 4)
+            backlink = self.read(member+backlink_offset, 4)
             if struct.unpack('<I', backlink)[0] != identity:
                 raise ValueError("Definition member belongs to another context")
             if definition not in addresses:
@@ -851,7 +857,7 @@ class ReadOnlyWorld:
             if definition in values:
                 raise ValueError("Ambiguous definition members in native context")
             values[definition] = ref
-            fields.extend(((member+query['definition_offset'], raw), (member+query['backlink_offset'], backlink)))
+            fields.extend(((member+query['definition_offset'], raw), (member+backlink_offset, backlink)))
         if self.definitions(native_type) != definitions:
             raise ValueError("Definition context changed during query")
         self._check_reference_snapshot(snapshot)
@@ -860,7 +866,7 @@ class ReadOnlyWorld:
         return {key: {'kind': 'current_native_member_definition', 'definition_type': native_type,
             'definition_key': key, 'context_type': query['context_type'], 'context_reference': identity,
             'member_type': query['member_type'], 'member_reference': values[address],
-            'query_rva': query['signatures'][0]['rva']}
+            'query_rva': self.layout.address(query['signatures'][0]['rva'])}
             for key, address in definitions.items() if address in values}
 
     @discovery_query
@@ -871,6 +877,7 @@ class ReadOnlyWorld:
         technologies/other unrecovered sets remain UNKNOWN, never empty sets.
         """
         from collections import Counter
+
         from .script_facts import Fact, ObjectRef, World
 
         self.refresh()
@@ -1027,7 +1034,7 @@ class ReadOnlyWorld:
         for key in ("getter", "lookup"):
             query = COLONY_CARRIER_QUERY[key]
             signature = bytes.fromhex(query["signature"])
-            if self.read(self.base+query["rva"], len(signature)) != signature:
+            if not self._code_matches(query["rva"], signature):
                 raise ValueError("Colony carrier query signature changed")
         colony = self.object("CColony", identity)
         raw = self.read(colony+0xf70, 8)
@@ -1035,16 +1042,16 @@ class ReadOnlyWorld:
         if tag >= len(COLONY_CARRIER_QUERY["variants"]):
             raise ValueError("Colony carrier variant is not recovered")
         variant = COLONY_CARRIER_QUERY["variants"][tag]
-        if self.u64(self.base+86424056+8*tag) != self.base+variant["visitor_rva"]:
+        if self.u64(self.base+self.layout.address(86424056)+8*tag) != self.base+self.layout.address(variant["visitor_rva"]):
             raise ValueError("Colony carrier variant dispatch changed")
         for stem in ("visitor", "owner"):
             signature = bytes.fromhex(variant[stem+"_signature"])
-            if self.read(self.base+variant[stem+"_rva"], len(signature)) != signature:
+            if not self._code_matches(variant[stem+"_rva"], signature):
                 raise ValueError("Colony carrier implementation signature changed")
         carrier = self.object(variant["type"], reference)
         interface = carrier+variant["interface_offset"]
-        vptr = self.base+variant["vptr_rva"]
-        if (self.u64(interface) != vptr or self.u64(vptr+0x60) != self.base+variant["owner_rva"]):
+        vptr = self.base+self.layout.address(variant["vptr_rva"])
+        if (self.u64(interface) != vptr or self.u64(vptr+0x60) != self.base+self.layout.address(variant["owner_rva"])):
             raise ValueError("Colony carrier owner virtual implementation changed")
         if tag == 0:
             owner = self.u32(interface+0xb0)
@@ -1053,7 +1060,7 @@ class ReadOnlyWorld:
             fleet_ref = self.u32(carrier+0x9c0)
             fleet = self.object("CFleet", fleet_ref)
             signature = bytes.fromhex("8b874c040000c3")
-            if self.read(self.base+0x2917940, len(signature)) != signature:
+            if not self._code_matches(0x2917940, signature):
                 raise ValueError("Fleet owner getter signature changed")
             owner_address = fleet+0x44c
             owner = self.u32(owner_address)
@@ -1067,7 +1074,7 @@ class ReadOnlyWorld:
             raise ValueError("Colony carrier Fleet changed during query")
         if (self.object("CColony", identity) != colony or self.read(colony+0xf70, 8) != raw
                 or self.object(variant["type"], reference) != carrier
-                or self.u64(interface) != vptr or self.u64(vptr+0x60) != self.base+variant["owner_rva"]
+                or self.u64(interface) != vptr or self.u64(vptr+0x60) != self.base+self.layout.address(variant["owner_rva"])
                 or self.u32(owner_address) != owner):
             raise ValueError("Colony carrier owner changed during query")
         return owner
@@ -1076,7 +1083,7 @@ class ReadOnlyWorld:
         """Full refs from the typed queue array, not its paying-Country field."""
         self.refresh()
         signature = bytes.fromhex("8b4f2cb8ffffffff85c97e22488b7f208b760831d2662e0f1f84000000000090393497740a4883c2014839d175f2c389d0c3")
-        if self.read(self.base+35093344,len(signature)) != signature:
+        if not self._code_matches(35093344, signature):
             raise ValueError("Construction queue member query signature changed")
         queue = self.object("CConstructionQueue", identity)
         count, data = self.i32(queue+0x2c), self.u64(queue+0x20)
@@ -1117,8 +1124,8 @@ class ReadOnlyWorld:
 
     def cstring(self, address: int) -> str:
         # Exact ELF getters: GetSize @0x4250220, GetTCharPtr @0x424f8b0.
-        if (self.read(self.base+0x4250220,4) != bytes.fromhex("8b4718c3")
-                or self.read(self.base+0x424f8b0,5) != bytes.fromhex("488b4710c3")):
+        if (not self._code_matches(0x4250220, bytes.fromhex("8b4718c3"))
+                or not self._code_matches(0x424f8b0, bytes.fromhex("488b4710c3"))):
             raise ValueError("CString getter signature changed")
         length = self.i32(address+0x18)
         if not 0 <= length <= 512:
@@ -1166,8 +1173,8 @@ class ReadOnlyWorld:
         module = self.u64(owner+0x2a50)
         # Exact ELF CCountry::GetResource and the standard module's
         # BuildResourceTable/SetResources establish this path. No virtual call.
-        if (self.u64(module) != self.base+86313576+16 or self.u64(module+0x10) != owner
-                or self.u64(self.u64(module)+0x98) != self.base+0x24f04c0):
+        if (self.u64(module) != self.base+self.layout.address(86313576+16) or self.u64(module+0x10) != owner
+                or self.u64(self.u64(module)+0x98) != self.base+self.layout.address(0x24f04c0)):
             raise ValueError("Unsupported economy module implementation")
         table = self.u64(module+0x28)
         count, data = self.i32(table+0xc), self.u64(table)
@@ -1187,13 +1194,39 @@ class ReadOnlyWorld:
         # GetCurrency loads the current NDefines CString, then resolves it in
         # the native resource DB. Content Mods can change this key, not the ABI.
         signature = bytes.fromhex("488d056985a003488b38488d35978ea203e9baa93200")
-        if self.read(self.base+0x1d4bd30,len(signature)) != signature:
+        if not self._code_matches(0x1d4bd30, signature):
             raise ValueError("Native market currency getter signature changed")
-        key_rva = 0x1d4bd3a+7+0x3a28e97
+        key_rva = self.layout.address(0x5774bd8)
         key = self.cstring(self.base+key_rva)
         if key not in self.definitions("CStrategicResource"):
             raise ValueError("Native market currency is not a current resource")
         return key
+
+    def market_trade_terms(self, resource, lots):
+        from .market_intent import (
+            AMOUNT_RVA,
+            AMOUNT_SIGNATURE,
+            amount_terms,
+            market_action,
+        )
+
+        market_action('buy', resource, lots)
+        self.refresh()
+        if not self._code_matches(AMOUNT_RVA, AMOUNT_SIGNATURE):
+            raise ValueError('Native immediate-trade amount signature changed')
+        definitions = self.definitions('CStrategicResource')
+        if resource not in definitions:
+            raise ValueError('Resource is absent from the current native definition database')
+        address = definitions[resource]
+        raw = self.read(address+0x158, 8)
+        currency = self.market_currency()
+        if resource == currency:
+            raise ValueError('Market resource equals the current market currency')
+        result = amount_terms(resource, lots, struct.unpack('<q', raw)[0], currency)
+        if (self.definitions('CStrategicResource').get(resource) != address
+                or self.read(address+0x158, 8) != raw):
+            raise ValueError('Native market definition changed during query')
+        return result
 
     @discovery_query
     def country_colonies(self, country: int) -> tuple[int, ...]:
@@ -1201,10 +1234,40 @@ class ReadOnlyWorld:
         # evidence (CCountry::WriteMembers @0x233b8fd), not save slot indices.
         return self._country_references(country, "CColony", 0x2690, 0x269c)
 
+    def construction_positions(self, country):
+        """Exact selector positions used by BuildingCandidate, not legality proofs.
+
+        Reuse its typed database and existing signature-checked read-only access.
+        Null definition slots stay in the index arithmetic.
+        """
+        self.refresh()
+        db = REFERENCE_MEMBERSHIP_DEFINITIONS['CBuildingType']
+        self._definition_addresses('CBuildingType')
+        owner = self.u64(self.base+self.layout.address(db['database_rva']))
+        count, data = self.i32(owner+db['count_offset']), self.u64(owner+db['data_offset'])
+        if not 0 <= count <= 4096:
+            raise ValueError('Construction definition budget exceeded')
+        raw = self.read(data,count*8) if count else b''
+        colonies = self.country_colonies(country)
+        if count * len(colonies) > 65536:
+            raise ValueError('Construction position budget exceeded')
+        result = []
+        for t, (address,) in enumerate(struct.iter_unpack('<Q', raw)):
+            key = self.cstring(address+0x10) if address else ''
+            if not key:
+                continue
+            result.extend({'index':t*len(colonies)+c, 'building':key, 'colony':colony}
+                          for c,colony in enumerate(colonies))
+        if (self.country_colonies(country) != colonies or self.u64(self.base+self.layout.address(db['database_rva'])) != owner
+                or self.i32(owner+db['count_offset']) != count or self.u64(owner+db['data_offset']) != data
+                or (count and self.read(data,count*8) != raw)):
+            raise ValueError('Construction selector domain changed')
+        return result
+
     def restricted_systems(self, country: int) -> tuple[int, ...]:
         # AddRestrictedSystem/RemoveRestrictedSystem both use this ref array.
         signature = bytes.fromhex("504989f08bb72c27000085f67e29488b9720270000")
-        if self.read(self.base+0x23b09b0, len(signature)) != signature:
+        if not self._code_matches(0x23b09b0, signature):
             raise ValueError("Native restricted-system setter signature changed")
         return self._country_references(country, "CGalacticObject", 0x2720, 0x272c)
 
@@ -1230,7 +1293,7 @@ class ReadOnlyWorld:
         # SetManualDesignation stores the manual pointer at +0x108, then
         # copies it into effective +0x100. We only read these proven members.
         signature = bytes.fromhex("4156534883ec384889fb4889b708010000")
-        if self.read(self.base+0x287ad10, len(signature)) != signature:
+        if not self._code_matches(0x287ad10, signature):
             raise ValueError("Native designation setter signature changed")
         colony = self.object("CColony", identity)
         raw = self.read(colony+0x100, 16)
@@ -1248,8 +1311,8 @@ class ReadOnlyWorld:
     def fleet_templates(self, country: int) -> tuple[int, ...]:
         # Command::Execute selects the country's embedded manager at +0x2558;
         # native CreateNewEmptyTemplate inserts refs into manager +0x10/+0x1c.
-        if (self.read(self.base+0x4323f3a, 6) != bytes.fromhex("480558250000")
-                or self.read(self.base+0x2a1b0b0, 8) != bytes.fromhex("55535089f54889fb")):
+        if (not self._code_matches(0x4323f3a, bytes.fromhex("480558250000"))
+                or not self._code_matches(0x2a1b0b0, bytes.fromhex("55535089f54889fb"))):
             raise ValueError("Native fleet-template manager signature changed")
         return self._country_references(country, "CFleetTemplate", 0x2568, 0x2574)
 
@@ -1262,10 +1325,10 @@ class ReadOnlyWorld:
                       (0x2a18510, "4088b798000000c3"))
         for rva, signature in signatures:
             expected = bytes.fromhex(signature)
-            if self.read(self.base+rva, len(expected)) != expected:
+            if not self._code_matches(rva, expected):
                 raise ValueError("Native fleet-template scalar signature changed")
         template = self.object("CFleetTemplate", identity)
-        if self.u64(template) != self.base+86457936+16:
+        if self.u64(template) != self.base+self.layout.address(86457936+16):
             raise ValueError("Fleet-template vtable changed")
         flags = self.read(template+0x18, 1)[0]
         count, human = self.i32(template+0x34), self.read(template+0x98, 1)[0]
@@ -1281,8 +1344,8 @@ class ReadOnlyWorld:
     def country_traditions(self, country: int, *, ascension_perks: bool = False) -> tuple[str, ...]:
         self.refresh()
         # Both paths call ActivateTradition with different embedded arrays.
-        if (self.read(self.base+0x22af946, 7) != bytes.fromhex("498db7c82f0000")
-                or self.read(self.base+0x23b0143, 7) != bytes.fromhex("488db7e02f0000")):
+        if (not self._code_matches(0x22af946, bytes.fromhex("498db7c82f0000"))
+                or not self._code_matches(0x23b0143, bytes.fromhex("488db7e02f0000"))):
             raise ValueError("Native tradition array selector signature changed")
         offset = 0x2fe0 if ascension_perks else 0x2fc8
         owner = self.object("CCountry", country)
@@ -1306,11 +1369,11 @@ class ReadOnlyWorld:
                     (0x22ad90a,"488bb9d81a0000"))
         for rva,signature in signatures:
             expected=bytes.fromhex(signature)
-            if self.read(self.base+rva,len(expected))!=expected:
+            if not self._code_matches(rva, expected):
                 raise ValueError("Native AI station setter signature changed")
         owner=self.object("CCountry",country)
         ai=self.u64(owner+0x1ad8)
-        if self.u64(ai)!=self.base+0x5265338+16:
+        if self.u64(ai)!=self.base+self.layout.address(0x5265338+16):
             raise ValueError("Unsupported Country AI implementation")
         raw=self.read(ai+0x548,4)
         if self.object("CCountry",country)!=owner or self.u64(owner+0x1ad8)!=ai or self.read(ai+0x548,4)!=raw:
@@ -1322,7 +1385,7 @@ class ReadOnlyWorld:
         self.refresh()
         for signature in spec["signatures"]:
             expected = bytes.fromhex(signature["hex"])
-            if self.read(self.base + signature["rva"], len(expected)) != expected:
+            if not self._code_matches(signature["rva"], expected):
                 raise ValueError("Native scalar effect signature changed")
         fields = {binding.field: binding for binding in candidate.bindings}
         identity = fields[spec["object_field"]].value
@@ -1334,7 +1397,7 @@ class ReadOnlyWorld:
             self.check_reference_parameters(candidate.class_name, candidate.bindings,parameter_witness=parameter_witness)
         owner = self.object(spec["object_type"], identity)
         value = self.u64(owner + spec["indirect"]) if "indirect" in spec else owner
-        if "vtable" in spec and self.u64(value) != self.base + spec["vtable"]:
+        if "vtable" in spec and self.u64(value) != self.base + self.layout.address(spec["vtable"]):
             raise ValueError("Unsupported scalar effect object implementation")
         raw = self.read(value + spec["offset"], spec["width"])
         source = fields[spec["source_field"]] if spec["source_field"] else None

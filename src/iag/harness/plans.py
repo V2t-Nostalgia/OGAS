@@ -18,41 +18,50 @@ class PlanBook:
         store: HarnessStore,
         application_resolver: Callable[[str, str, str, Any, dict[str, Any]], str | None]
         | None = None,
+        action_preparer: Callable | None = None,
     ) -> None:
         self.store = store
         self.application_resolver = application_resolver
+        self.action_preparer = action_preparer
 
-    def persist(
+    def prepare(
         self,
         session_id: str,
         country_id: str,
         plan: StructuredPlan,
-        *,
-        current_date: GameDate | str,
-    ) -> dict[str, Any]:
+    ) -> StructuredPlan:
+        """Resolve and check plan inputs without storing or dispatching intent."""
         if self.application_resolver is not None:
             tasks = []
             for task in plan.tasks:
                 application_id = task.action.application_id
-                if not application_id:
-                    application_id = self.application_resolver(
-                        session_id,
-                        country_id,
-                        task.action.action_type,
-                        plan.role,
-                        dict(task.action.arguments),
-                    )
+                resolved = self.application_resolver(
+                    session_id,
+                    country_id,
+                    task.action.action_type,
+                    plan.role,
+                    dict(task.action.arguments),
+                )
+                if application_id and application_id != resolved:
+                    raise ValueError("Plan Application differs from the current compiled owner")
+                application_id = resolved
+                action = task.action.model_copy(update={"application_id": application_id}, deep=True)
+                if self.action_preparer is not None:
+                    action = self.action_preparer(session_id, country_id, action)
                 tasks.append(
                     task.model_copy(
                         update={
-                            "action": task.action.model_copy(
-                                update={"application_id": application_id}
-                            )
+                            "action": action
                         },
                         deep=True,
                     )
                 )
             plan = plan.model_copy(update={"tasks": tasks}, deep=True)
+        return plan
+
+    def persist(self, session_id: str, country_id: str, plan: StructuredPlan,
+                *, current_date: GameDate | str) -> dict[str, Any]:
+        plan = self.prepare(session_id, country_id, plan)
         self.store.replace_plan(
             session_id,
             country_id,

@@ -25,11 +25,11 @@ from iag.stellaris.state.fleet_profiles import (
     name_hint,
     name_key,
     optional_section,
-    owned_fleet_ids,
     planet_map,
     player_countries,
     quoted_value,
     repeated_integer,
+    starbase_identity_profiles,
     starbase_map,
 )
 from iag.stellaris.state.planet_profiles import (
@@ -199,41 +199,24 @@ def _queue_type(block: str) -> str | None:
 def _owned_recruitment_starbases(
     *,
     owner: int,
-    country_block: str,
+    identities: dict[int, dict[str, Any]],
     starbases: dict[int, str | None],
     systems: dict[int, str | None],
-    queues: dict[int, str | None],
 ) -> list[dict[str, Any]]:
-    owned_fleet_id_set = set(owned_fleet_ids(country_block))
-    starbase_to_system = {
-        starbase_index: system_id
-        for system_id, system_block in systems.items()
-        if system_block
-        for starbase_index in integer_values(system_block, "starbases")
-        if starbase_index != INVALID_OBJECT_ID
-    }
-
-    def owned_queue(starbase_block: str, key: str) -> bool:
-        queue_id = integer_scalar(starbase_block, key)
-        queue = queues.get(int(queue_id)) if queue_id is not None else None
-        return bool(queue) and integer_scalar(queue or "", "owner") == owner
-
     output: list[dict[str, Any]] = []
     for starbase_index, block in sorted(starbases.items()):
         if not block:
             continue
-        owned = (
-            integer_scalar(block, "station") in owned_fleet_id_set
-            or owned_queue(block, "build_queue")
-            or owned_queue(block, "shipyard_build_queue")
-        )
+        identity = identities.get(starbase_index, {})
+        owned = identity.get("owner_country_id") == owner
         level = quoted_value(block, "level")
         if not owned or not level or level == "starbase_level_outpost":
             continue
-        system_id = starbase_to_system.get(starbase_index)
+        system_id = identity.get("system_id")
         system_block = systems.get(system_id) or ""
         output.append(
             {
+                **identity,
                 "starbase_index": starbase_index,
                 "station_object": integer_scalar(block, "station"),
                 "starbase_level": level,
@@ -476,10 +459,16 @@ def extract_invasion_profiles(
     stockpile = _country_stockpile(country)
     recruitment_starbases = _owned_recruitment_starbases(
         owner=owner,
-        country_block=country,
+        identities=(
+            state_index.starbase_identities()
+            if state_index is not None
+            else starbase_identity_profiles(
+                starbases=starbases, ships=ships, fleets=fleets_raw,
+                countries=countries, systems=systems, queues=queues,
+            )
+        ),
         starbases=starbases,
         systems=systems,
-        queues=queues,
     )
     recruitment_sources: list[dict[str, Any]] = []
     if species_id is not None and species_block and army_rule["eligible"]:

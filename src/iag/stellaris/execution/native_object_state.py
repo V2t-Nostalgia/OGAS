@@ -158,7 +158,7 @@ class NativeObjectState(FrozenContract):
         if (any(a.accessor == 'nearest_shipyard_queue_ref' for a in self.qualified_accessors)
                 or self.accessor == 'nearest_shipyard_queue_ref' and (
                     self.native_type != 'CFleet' or self.authorization != 'research'
-                    or self.frozen_date_required is not True or self.function_rva != 44059440)):
+                    or self.frozen_date_required is not True)):
             raise ValueError('Native selector requires an explicit frozen research query')
         if self.timing is not None and (not serialized_operation or
                 sum(self.timing.model_dump().values()) > self.elapsed_ns):

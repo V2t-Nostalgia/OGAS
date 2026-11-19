@@ -106,6 +106,8 @@ class NativeObjectQueryTests(unittest.TestCase):
     def test_native_world_consumer_checks_process_and_frozen_frame(self):
         response, _, args = self.fixture()
         world = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        world.layout = LAYOUT_452
         world.sdk = {"build_id": NATIVE_RUNTIME_BUILD_ID}
         world.context = {"pid": 5, "instance_id": 6, "world_identity": 7,
                          "sdk_fingerprint": "a" * 64, "country_id": 9, "token": "b" * 64}
@@ -180,6 +182,8 @@ class NativeObjectQueryTests(unittest.TestCase):
     def test_batch_world_consumer_keeps_current_context_checks(self):
         response, _, args = self.batch_fixture()
         world = ReadOnlyWorld.__new__(ReadOnlyWorld)
+        from iag.stellaris.execution.native_world_layout import LAYOUT_452
+        world.layout = LAYOUT_452
         world.sdk = {"build_id": NATIVE_RUNTIME_BUILD_ID}
         world.context = {"pid": 5, "instance_id": 6, "world_identity": 7,
                          "sdk_fingerprint": "a" * 64, "country_id": 9, "token": "b" * 64}

@@ -1,0 +1,10 @@
+{
+  "format": "ogas-pack/1",
+  "kind": "theme",
+  "id": "yellow-star",
+  "name": "Yellow Star",
+  "version": "1.0.0",
+  "author": "OGAS",
+  "description": "A mature yellow sun low off the port quarter: warm golden light, soft sheen, long shadows, dusty amber nebulae.",
+  "entry": "theme.json"
+}

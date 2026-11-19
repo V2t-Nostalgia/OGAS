@@ -37,11 +37,16 @@ class RequestLane {
   static constexpr std::size_t kReadCacheCapacity = 256, kReadCacheBytes = 16 * 1024 * 1024;
 
   Admission Enqueue(Request request, std::string fingerprint, bool permanent,
-                    std::function<void(const Request&)> enqueued = {}) {
+                    std::function<void(const Request&)> enqueued = {},
+                    std::function<std::string()> rejection = {}) {
     std::lock_guard lock(mutex_);
     if (auto found = records_.find(request.request_id); found != records_.end()) {
       if (found->second->fingerprint != fingerprint) return {{}, "request_id_payload_conflict"};
       return {found->second, {}};
+    }
+    if (rejection) {
+      auto reason = rejection();
+      if (!reason.empty()) return {{}, std::move(reason)};
     }
     if (pending_.size() + (active_ && active_->request.phase != RequestPhase::kDone ? 1U : 0U) >= kPendingCapacity)
       return {{}, "runtime_queue_capacity_reached"};
@@ -59,7 +64,8 @@ class RequestLane {
   // its other members arrive. Existing tickets must all match, never a mixture
   // of cached old results and newly executed requests from another tick.
   BatchAdmission EnqueueBatch(std::vector<BatchEntry> entries,
-                             std::function<void(const Request&)> enqueued = {}) {
+                             std::function<void(const Request&)> enqueued = {},
+                             std::function<std::string()> rejection = {}) {
     std::lock_guard lock(mutex_);
     if (entries.empty() || entries.size() > kPendingCapacity) return {{}, "invalid_validation_batch_size"};
     std::set<std::string> ids;
@@ -74,6 +80,10 @@ class RequestLane {
     if (!existing.empty()) {
       if (existing.size() != entries.size()) return {{}, "partial_validation_batch_cache"};
       return {std::move(existing), {}, false};
+    }
+    if (rejection) {
+      auto reason = rejection();
+      if (!reason.empty()) return {{}, std::move(reason)};
     }
     if (pending_.size() + (active_ && active_->request.phase != RequestPhase::kDone ? 1U : 0U) + entries.size() > kPendingCapacity)
       return {{}, "runtime_queue_capacity_reached"};

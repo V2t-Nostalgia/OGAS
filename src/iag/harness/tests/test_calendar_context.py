@@ -95,7 +95,8 @@ class ContextTests(unittest.TestCase):
                 tools=[],
             )
             self.assertEqual([layer.order for layer in built.layers], list(range(1, 8)))
-            self.assertEqual(built.layers[0].content, "CUSTOM DIPLOMACY PROMPT")
+            self.assertTrue(built.layers[0].content.startswith("CUSTOM DIPLOMACY PROMPT\n\n"))
+            self.assertIn("Human Operator directive is the task", built.layers[0].content)
             self.assertIn("baseline", built.layers[-1].content)
             self.assertIn("changes_since_baseline", built.layers[-1].content)
             current = json.loads(built.layers[-1].content)
