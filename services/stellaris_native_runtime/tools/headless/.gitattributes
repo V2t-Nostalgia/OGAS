@@ -1,2 +1,0 @@
-# Keep the Linux upstream patch usable when this repository is exported on Windows.
-*.patch text eol=lf
