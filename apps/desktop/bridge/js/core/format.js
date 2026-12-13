@@ -16,6 +16,11 @@ function nf(opts) {
 export function setFormatLocale(locale) { if (locale && locale !== LOCALE) { LOCALE = locale; cache.clear(); } }
 export function formatLocale() { return LOCALE; }
 
+// Native resource quotes are fixed-point amounts, including values above 100.
+export function fmtQuoteAmount(value) {
+  return nf({ maximumFractionDigits: 5 }).format(value);
+}
+
 // Compact quantities for dense consoles: 1234.5 → "1,235" · 12345 → "12.3K" · 2.5e6 → "2.5M".
 export function fmtNumber(v, { digits = 1, compact = true, sign = false } = {}) {
   if (v === null || v === undefined || v === '' || Number.isNaN(Number(v))) return '—';

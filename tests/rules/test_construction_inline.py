@@ -59,6 +59,41 @@ def rules(tmp_path):
 RESOURCES = {'minerals', 'alloys', 'energy'}
 
 
+def test_cached_index_keeps_inline_ast_and_invalidates_on_game_identity(rules, tmp_path):
+    exe = tmp_path / "stellaris.exe"
+    manifest = tmp_path / "checksum_manifest.txt"
+    exe.write_bytes(b"game-build1")
+    manifest.write_bytes(b"content-build1")
+
+    class CountingParser(Parser):
+        calls = 0
+
+        def parse(self, text, path=""):
+            self.calls += 1
+            return super().parse(text, path)
+
+    parser = CountingParser()
+    options = {"load_plan": rules._index.load_plan, "parser": parser, "game_executable": exe,
+               "cache_directory": tmp_path / "cache"}
+    cold = RuleIndex(**options)
+    warm = RuleIndex(**options)
+    try:
+        assert not cold.cache_hit and warm.cache_hit and warm.cache_key == cold.cache_key
+        assert parser.calls == len(options["load_plan"].files)
+        assert warm.package == cold.package
+        rules._index.close()
+        rules._index = warm
+        assert classify_building(rules, 'foundry', RESOURCES)['effects'][0]['capacity_operand'] == 200
+        manifest.write_bytes(b"content-build2")
+        with RuleIndex(**options) as changed:
+            assert not changed.cache_hit and changed.cache_key != warm.cache_key
+        exe.write_bytes(b"game-build2")
+        with RuleIndex(**options) as changed_again:
+            assert not changed_again.cache_hit and changed_again.cache_key != changed.cache_key
+    finally:
+        cold.close()
+
+
 def test_inline_preserves_sources_conditions_and_independent_upkeep(rules):
     row = classify_building(rules, 'foundry', RESOURCES)
     assert row['monthly_upkeep'] == {'energy': 2}

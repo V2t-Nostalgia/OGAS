@@ -23,7 +23,6 @@ from iag.harness.contracts import (
 from iag.harness.diplomacy_state import DiplomacyBinding
 from iag.harness.planner import HimaPlanningService, PlanningOutcome
 from iag.harness.plans import PlanBook
-from iag.harness.profiles import ROLE_RESPONSIBILITIES
 from iag.harness.runtime import AgentHarness
 from iag.harness.storage import HarnessStore
 from iag.harness.tools import LazyToolRegistry
@@ -53,7 +52,7 @@ def setup(directory, case):
     for country in (0, 1, 2):
         service.register_empire({"country_id": country, "name": f"Frozen political participant {country}"})
     service.modules.loaded["galaxy_meeting"] = {"version": "isolated-source-test"}
-    service.save_settings({"diplomacy": {"transport_mode": "local", "start_date": "2200.11.08",
+    service.save_settings({"diplomacy": {"start_date": "2200.11.08",
         "countries": [{"country_id": str(i), "display_name": f"Frozen political participant {i}",
                        "mxid": f"@participant{i}:local.test", "control": "llm"} for i in (0, 1, 2)]}})
     for country in (0, 1, 2):
@@ -105,7 +104,6 @@ def run(case, mode, continuation=None, country="0", resume=None, trigger=False):
     if len(keys) != 1:
         raise ValueError("Expected one credential; contents withheld")
     settings = config(profile, "strategic", keys.pop()).model_copy(update={"experts": []})
-    settings.diplomacy.system_prompt = ROLE_RESPONSIBILITIES["diplomacy"]
     stat = SAVE.stat()
     snapshot = WorldSnapshot(SnapshotIdentity(SAVE, stat.st_size, stat.st_mtime_ns, hashlib.sha256(SAVE.read_bytes()).hexdigest(), "default", 1))
     game = diplomacy_profile(snapshot, int(country))
@@ -124,7 +122,7 @@ def run(case, mode, continuation=None, country="0", resume=None, trigger=False):
         political = service.political_context(int(country))
         if not resume:
             write(output / "political-input.json", political)
-        write(output / "protocol.json", {"case": case, "mode": mode, "directive": TASKS[case], "model": "deepseek-flash", "effort": "low",
+        write(output / "protocol.json", {"case": case, "mode": mode, "directive": TASKS[case], "model": settings.diplomacy.endpoint.model, "effort": "low",
             "save_sha256": snapshot.identity.sha256, "native_catalog_sha256": hashlib.sha256(CATALOG.read_bytes()).hexdigest(),
             "political_fixture": "Actual isolated Galaxy Meeting transactions, constructed acceptance scenario, not historical game diplomacy",
             "native_evidence": "Recorded 4.5.2 capability metadata only; no matching positive Native tuple found in local archives",

@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,9 +15,26 @@ from unittest.mock import PropertyMock, patch
 from apps.platform_backend.__main__ import make_server
 from iag.platform.execution import PlatformExecutor
 from iag.platform.service import PlatformService
+from iag.platform.ui_messages import error_message
+from iag.rules.load_order import ContentPathOutsideLayerError
 
 
 class RuleQueryJobTests(unittest.TestCase):
+    def test_linked_rule_path_failure_has_specific_status(self):
+        with TemporaryDirectory() as temporary:
+            service = PlatformService(Path(temporary))
+            try:
+                message = 'Content symlink escapes layer root: linked/common/achievements.txt'
+                with patch.object(service, '_build_rules', side_effect=ContentPathOutsideLayerError(message)):
+                    with self.assertRaises(ContentPathOutsideLayerError):
+                        service.rules()
+                self.assertEqual(service.status()['rules_index'], {
+                    'stage': 'failed', 'error': message, 'error_code': 'content_path_outside_layer',
+                })
+                self.assertEqual(error_message(message)['key'], 'rules.index.recovery_linked')
+            finally:
+                service.close()
+
     def exercise_slow_index(self, *, change_configuration):
         with TemporaryDirectory() as temporary:
             service = PlatformService(Path(temporary))
@@ -27,8 +45,8 @@ class RuleQueryJobTests(unittest.TestCase):
             closed = []
 
             class Index:
-                def __init__(self):
-                    self.package = {"status": "ready"}
+                package = {"status": "ready", "files": 1}
+                index_source = "built"
 
                 def search(self, *args, **kwargs):
                     return [{"key": "slow_rule", "source": "fixture.txt"}]
@@ -70,6 +88,15 @@ class RuleQueryJobTests(unittest.TestCase):
                     ),
                     patch.object(service, "_ensure_rule_native_validators"),
                 ):
+                    for body in ({"query": " \t ", "background": True},
+                                 {"key": "\n", "query": "", "background": True}):
+                        with self.assertRaises(urllib.error.HTTPError) as rejected:
+                            request("rules/query", body)
+                        self.assertEqual(rejected.exception.code, 400)
+                        with rejected.exception as response:
+                            self.assertEqual(json.load(response)["error_message"]["key"], "platform.error.rules_query")
+                    self.assertFalse(started.is_set())
+                    self.assertEqual(service.jobs, {})
                     job = request(
                         "rules/query", {"query": "slow_rule", "background": True}
                     )["job"]

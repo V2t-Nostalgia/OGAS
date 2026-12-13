@@ -80,7 +80,7 @@ test('create group: whole fleets, flagship kept out of members (backend rule), n
   assert.deepEqual(r.payload.member_fleet_ids, [12], 'the backend refuses a flagship that is also an ordinary member');
   assert.deepEqual(buildCreateGroup({ groupId: 'ag-2', role: 'FOLLOW_ON', flagshipFleetId: '11' }).errors, [], 'a lone flagship is a valid group');
   assert.ok(buildCreateGroup({ groupId: 'ag-3', role: 'ASSAULT', flagshipFleetId: '11' }, new Set(['11'])).errors.includes('mil.err.fleet_in_use'));
-  assert.equal(r.payload.anchor_system_id, 0);
+  assert.equal(r.payload.anchor_system_id, null, 'an unspecified anchor is automatic; zero is a real system');
   const clash = buildCreateGroup({ groupId: 'ag-1', role: 'ASSAULT', flagshipFleetId: '11', memberFleetIds: ['12'] }, new Set(['12']));
   assert.ok(clash.errors.includes('mil.err.fleet_in_use'));
   assert.deepEqual([...fleetsInUse({ groups: [{ member_fleet_ids: [1, 2], flagship_fleet_id: 1 }] })], ['1', '2']);

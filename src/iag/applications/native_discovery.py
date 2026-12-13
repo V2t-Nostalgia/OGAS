@@ -25,8 +25,12 @@ BATCH_SIZE = 16
 SCHEMA = 'native_action_query.v1'
 
 
+class PauseRequired(ValueError):
+    """A quote reader cannot change the pause state."""
+
+
 @contextmanager
-def _window(service):
+def _window(service, *, allow_pause=True):
     provider = service.provider
     owns = provider._operator is None
     op = provider._operator or provider.operator_factory(service.client, provider.context,
@@ -34,16 +38,21 @@ def _window(service):
     try:
         with provider.using_operator(op) if owns else nullcontext(provider):
             frame = service._frame()
-            if not frame['paused'] and not op.pause():
-                raise ValueError('Unable to freeze authorized action query')
+            if not frame['paused']:
+                if not allow_pause:
+                    raise PauseRequired('game_not_paused')
+                if not op.pause():
+                    raise ValueError('Unable to freeze authorized action query')
             frame = service._frame()
+            if not allow_pause and not frame['paused']:
+                raise PauseRequired('game_not_paused')
             provider.world.invalidate_observations()
             provider.world.context['game_date'] = frame['game_date']
             yield op, frame
     finally:
         if owns:
             try:
-                if not provider.native_suspended:
+                if allow_pause and not provider.native_suspended:
                     op.resume()
             finally:
                 op.close()
@@ -123,10 +132,13 @@ def _query(parameters, target, filters, order_by, limit, caller_values):
     if target is not None:
         if filters or order_by or caller_values:
             raise ValueError('Exact target cannot be combined with discovery constraints')
-        if not isinstance(target, dict) or set(target) != set(parameters):
+        required = {name for name, parameter in parameters.items() if parameter.required}
+        if not isinstance(target, dict) or not required <= set(target) <= set(parameters):
             raise ValueError('Provide the complete semantic target from the authorized capability schema')
         for name, value in target.items():
-            parameters[name].encode(value)
+            parameter = parameters[name]
+            if value is not None or parameter.required:
+                parameter.encode(value)
         return
     if not isinstance(filters, dict) or not isinstance(caller_values, dict) or not isinstance(order_by, list):
         raise ValueError('filters/caller_values must be objects and order_by must be an array')  # noqa: TRY004 - tool feedback contract
@@ -140,7 +152,7 @@ def _query(parameters, target, filters, order_by, limit, caller_values):
                 raise ValueError('Supported filters: eq, in, gte, lte')
             if operator == 'in' and (not isinstance(value, list) or not 1 <= len(value) <= 16):
                 raise ValueError('in requires 1 to 16 typed values')
-            if operator in {'gte', 'lte'} and parameters[name].parameter_type not in {'uint32', 'int32', 'uint64', 'int64'}:
+            if operator in {'gte', 'lte'} and parameters[name].parameter_type not in {'uint32', 'int32', 'uint64', 'int64', 'number'}:
                 raise ValueError('Range filtering requires a numeric semantic parameter')
             for item in value if operator == 'in' else [value]:
                 parameters[name].encode(item)
@@ -178,7 +190,7 @@ def _rank(rows, order_by):
 
 
 def query_native_actions(service, *, action_type, target=None, filters=None,
-                         order_by=None, limit=8, caller_values=None):
+                         order_by=None, limit=8, caller_values=None, allow_pause=True):
     """Resolve one target or search a bounded domain inside ONE tool invocation."""
     filters = {} if filters is None else filters
     order_by = [] if order_by is None else order_by
@@ -189,6 +201,9 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
             raise ValueError('Action outside Application assignment/risk/authority')
         tool = tools[action_type]
         parameters = _parameters(tool)
+        policy_member = action_type == 'set_empire_policy' and 'policy_option_index' in parameters
+        if policy_member and target is None:
+            raise ValueError('Select an exact policy group and option key from the scoped save candidates.')
         if (action_type in {'move_fleet', 'native_queue_fleet_order_command'} and target is None and not caller_values and not order_by
                 and set(filters) == set(parameters)
                 and all(isinstance(v, dict) and set(v) == {'eq'} for v in filters.values())):
@@ -200,11 +215,18 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
             # optional expected-current value) without inventing native fields.
             target = service.broker.registry.get(action_type).validate_target(target).model_dump(mode='json')
             parameter_target = {k: v for k, v in target.items() if k in parameters}
-        _query(parameters, parameter_target, filters, order_by, limit, caller_values)
-        # Retain the already-qualified dedicated market path even for semantic plans.
-        if target is not None and action_type in {'market_buy_resource', 'market_sell_resource'}:
+        if not policy_member:
+            _query(parameters, parameter_target, filters, order_by, limit, caller_values)
+        from iag.stellaris.execution.windows_department import COMMANDS, supported
+        windows_department = supported(service.provider) and action_type in COMMANDS
+        from iag.stellaris.execution.windows_player_events import supported as event_supported
+        windows_event = action_type == "select_event_option" and event_supported(service.provider)
+        from iag.stellaris.execution.managed_pending_product import descriptions as pending_descriptions, supported as pending_supported
+        windows_pending = action_type in pending_descriptions() and pending_supported(service.provider)
+        # Retain the dedicated market path on its original platforms.
+        if target is not None and action_type in {'market_buy_resource', 'market_sell_resource'} and not windows_department:
             return service.inspect_market_trade(direction='buy' if action_type == 'market_buy_resource' else 'sell',
-                resource=target['resource_key'], lots=target['lots'])
+                resource=target['resource_key'], lots=target['lots'], **({} if allow_pause else {"allow_pause": False}))
         result = {'schema': SCHEMA, 'action_type': action_type, 'mode': 'exact' if target is not None else 'discover',
             'instances': [], 'rejected': [], 'coverage': {'enumerated': 0, 'validated': 0,
                 'validation_attempts': 0,
@@ -216,19 +238,53 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
             and tool.get('verification_scope') == 'controlled_fleet_owned_active_order'
             and service.provider.native_domain_provider is not None
             and service.provider.native_domain_provider._candidate_catalog().native_fleet_order_target_version == 1)
-        if not tool.get('execution_ready', False) and not queryable_active_order:
+        domain = service.provider.native_domain_provider
+        command = domain.command_for_action(action_type) if domain is not None else None
+        # The Windows compiled move has a prepare-only, candidate-bound quote.
+        # A new build's pending execution grade must not prevent that read.
+        from iag.stellaris.execution.native_windows import is_windows_session
+        queryable_windows_move = action_type == 'move_fleet' and is_windows_session(service.provider.context)
+        # A trusted Runtime enumerator can produce fresh native-valid offers before
+        # any contract exists in this process; registration still follows IsValid.
+        if not tool.get('execution_ready', False) and not queryable_active_order and not queryable_windows_move and command is None and not windows_department and not windows_event and not windows_pending:
             return {**result, 'status': 'capability_gap', 'reason': 'invocation_path_unavailable'}
         if action_type == 'native_queue_fleet_order_command' and target is None:
             return {**result,'status':'capability_gap',
                 'reason':'Active movement requires an explicit mode, controlled fleet and target; no order enumeration is exposed'}
-        with _window(service) as (op, frame):
+        with _window(service, allow_pause=allow_pause) as (op, frame):
             provider = service.provider
             prototypes = [c for _, c in service.store.contracts() if c.tool.action_type == action_type]
-            domain = provider.native_domain_provider
-            command = domain.command_for_action(action_type) if domain is not None else None
             native_only = command is not None or bool(prototypes) and all(c.construction_source == 'native_domain' for c in prototypes)
             try:
-                if target is not None:
+                from iag.stellaris.execution.native_windows import is_windows_session
+                if windows_event:
+                    from iag.stellaris.execution.windows_player_events import query
+                    result = query(service, frame, tool, target, filters, caller_values, limit, result)
+                elif windows_pending:
+                    from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS, hook
+                    result = hook(PRODUCT_ACTIONS[action_type].quote)(
+                        service, frame, tool, target, filters, caller_values, limit, result)
+                elif windows_department:
+                    from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS, hook
+                    entry = PRODUCT_ACTIONS[action_type]
+                    if entry.route == "native_domain":
+                        from iag.stellaris.execution.windows_department import query as exact_query
+                        result = exact_query(service, frame, tool, target, filters, caller_values, limit, result)
+                    else:
+                        result = hook(entry.quote)(
+                            service, frame, tool, target, filters, caller_values, limit, result)
+                elif policy_member:
+                    target = service.current_policy_target(target)
+                    _query(parameters, {k: v for k, v in target.items() if k in parameters},
+                           filters, order_by, limit, caller_values)
+                    result = _exact(service, op, frame, tool, target, result)
+                elif action_type == 'move_fleet' and is_windows_session(provider.context):
+                    from iag.stellaris.execution.windows_fleet import query_moves
+
+                    result = query_moves(service, frame, tool, target, filters, caller_values, limit, result)
+                elif target is not None and action_type in {'start_research', 'build_building'} and is_windows_session(provider.context):
+                    result = _windows_exact(service, frame, action_type, target, result)
+                elif target is not None:
                     result = _exact(service, op, frame, tool, target, result)
                 elif native_only:
                     result = _native_search(service, frame, action_type, filters, limit, order_by, result)
@@ -245,9 +301,94 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
             return service._instance_result(action_type, result)
 
 
+def quote_automatic_construction(service, target):
+    """Resolve a saved colony/building choice inside an existing Windows pause."""
+    from iag.stellaris.execution.native_windows import is_windows_session
+
+    action = 'build_building'
+    with service._lock:
+        tool = next((row for row in service.capabilities() if row['action_type'] == action), None)
+        if tool is None or not is_windows_session(service.provider.context):
+            raise ValueError('Automatic construction outside Windows Application authority')
+        fields = {'colony_id', 'building_id'}
+        parameters = {key: value for key, value in _parameters(tool).items() if key in fields}
+        _query(parameters, target, {}, [], 1, {})
+        with _window(service, allow_pause=False) as (_, frame):
+            return _windows_exact(service, frame, action, target, {'coverage': {}, 'instances': []},
+                                  resolve_zone=True)
+
+
+def _windows_exact(service, frame, action, target, result, *, resolve_zone=False):
+    """Use Windows' live selectors and expose only the exact validated tuple."""
+    if action == 'start_research':
+        area = ('physics', 'society', 'engineering').index(target['area'])
+        rows = frame.get('research_state')
+        if not isinstance(rows, (list, tuple)):
+            return {**result, 'status': 'capability_gap', 'reason': 'current_research_state_unavailable'}
+        current = [row.get('technology') for row in rows if row.get('area') == area]
+        expected = target['expected_current_technology_id']
+        if current != ([] if expected is None else [expected]):
+            return {**result, 'status': 'rule_not_satisfied', 'reason': 'current_research_project_changed'}
+        # The Runtime publishes at most 16 research alternatives per page. The
+        # Windows SDK has no qualified key-to-index map for the game producer.
+        page = service.available_instances(action, limit=16, budget=16)
+    else:
+        positions = service.provider.world.construction_positions(service.authority.actor_country_id)
+        indices = [row['index'] for row in positions
+                   if (row['colony'], row['building']) == (target['colony_id'], target['building_id'])]
+        if not indices:
+            return {**result, 'status': 'capability_gap', 'reason': 'current_construction_position_unavailable'}
+        page = service.available_instances(action, indices=indices, limit=len(indices), budget=len(indices),
+                                           **({'allow_pause': False} if resolve_zone else {}))
+    _same_frame(service, frame)
+    result['coverage'].update(validated=page.get('evaluated', 0), scope='requested_tuple_only')
+    if resolve_zone:
+        def matches(row):
+            parameters = row['parameters']
+            return (type(parameters.get('zone_id')) is int and parameters['zone_id'] >= 0
+                    and {key: value for key, value in parameters.items() if key != 'zone_id'} == target)
+
+        offers = [row for row in page['instances'] if matches(row)]
+    else:
+        offers = [row for row in page['instances'] if row['parameters'] == target]
+    if len(offers) == 1:
+        return {**result, 'status': 'native_valid', 'instances': offers}
+    country = service.authority.actor_country_id
+    if action == 'start_research':
+        identity = f"country={country};technology={target['technology_id']}"
+    elif resolve_zone:
+        prefix = f"country={country};colony={target['colony_id']};zone="
+        suffix = f";building={target['building_id']};mode=new"
+        rejected = [row for row in page.get('rejected', ())
+                    if row.get('native_rule_false') is True
+                    and (key := row.get('candidate_identity', '')).startswith(prefix) and key.endswith(suffix)
+                    and key.removeprefix(prefix).removesuffix(suffix).isdigit()]
+        if len(rejected) == 1 and not offers:
+            return {**result, 'status': 'rule_not_satisfied', 'reason': rejected[0]['reason'],
+                    'rejected': [{**rejected[0], 'target': target}]}
+        return {**result, 'status': 'capability_gap',
+                'reason': page.get('reason') or 'current_native_selector_did_not_validate_requested_target'}
+    else:
+        identity = (f"country={country};colony={target['colony_id']};zone={target['zone_id']};"
+                    f"building={target['building_id']};mode=new")
+    rejected = [row for row in page.get('rejected', ())
+                if row.get('candidate_identity') == identity and row.get('native_rule_false') is True]
+    if rejected:
+        return {**result, 'status': 'rule_not_satisfied', 'reason': rejected[0]['reason'],
+                'rejected': [{**rejected[0], 'target': target}]}
+    return {**result, 'status': 'capability_gap',
+            'reason': page.get('reason') or 'current_native_selector_did_not_validate_requested_target'}
+
+
 def _exact(service, op, frame, tool, target, result):
     provider = service.provider
-    candidate = provider._bind_target(action_type=tool['action_type'], country_id=service.authority.actor_country_id, target=target)
+    domain = provider.native_domain_provider
+    # Before any contract exists, a native-domain action resolves exact targets through its
+    # selector path; _bind_target needs a recorded contract and would only report a gap.
+    cold_native = (domain is not None and domain.command_for_action(tool['action_type']) is not None
+                   and not any(c.tool.action_type == tool['action_type'] for _, c in service.store.contracts()))
+    candidate = None if cold_native else provider._bind_target(
+        action_type=tool['action_type'], country_id=service.authority.actor_country_id, target=target)
     if candidate is None:
         return _indexed_exact(service, op, frame, tool, target, result)
     recipe = service.store.recipe(candidate.command_name)

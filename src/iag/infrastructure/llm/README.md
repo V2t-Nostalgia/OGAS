@@ -9,6 +9,7 @@
 - `model_pool_runtime.py` 按玩家设置的 `priority` 从小到大选择端点，记录本进程健康与冷却状态，并只对明确可安全换源的错误执行回退。
 - `endpoint_probe.py` 使用端点配置的 Models 路径做无聊天费用的可达性检查，兼容 `data[]`、`models[]` 与顶层数组响应，并把实际探测 URL、HTTP 状态和模型匹配结果返回控制台。
 - `providers.py` 实现传输层。`openai_sdk` 使用官方 `AsyncOpenAI`，`anthropic_sdk` 使用官方 `AsyncAnthropic`；`raw_http` 保留精确 URL 行为，只用于兼容特殊服务或诊断。
+- `deployment_endpoints.json` 记录验收实验的端点、路由和请求参数。`deployment_endpoints.py` 解析端点和地址覆盖。实验入口另行选定 OGAS 治理、观察和预算策略。
 - `model_templates.py` 与 `model_templates.json` 提供玩家可切换的模型模板，不保存密钥。
 
 `model_transport` 必须由玩家为每个端点显式选择。一个端点不会在 SDK 与原始 HTTP 之间偷偷切换。模型池只会在 401/403、404、429 或尚未取得 HTTP 响应的连接错误后尝试下一端点；5xx、超时及未知错误可能已经被服务端处理，因此不会自动重放。

@@ -16,8 +16,11 @@ DEFINITIONS = {
     "crime": ("Colony crime", "crime_points", "metrics.crime", 1),
     "free_housing": ("Available housing capacity", "saved_housing_units", "metrics.free_housing_raw", 1),
     "free_amenities": ("Available amenity capacity", "saved_amenity_units", "metrics.free_amenities_raw", 1),
-    "unemployed_pops": ("Employable population minus recorded employed population, floored at zero", "pops", "metrics.unemployed_raw", 1),
+    "unemployed_pops": ("Legacy estimate from the saved employable counter minus recorded employed pops; unknown when the counter is absent", "pops", "metrics.unemployed_raw", 1),
     "population_raw": ("Recorded sapient population count in current game units", "pops", "metrics.sapient_pops_raw", 1),
+    "total_population_raw": ("Saved colony total population, including non-sapient pops", "pops", "metrics.num_pops_raw", 1),
+    "population_by_category": ("Population group sizes summed by saved category; civilian populations are distinct from unemployment", "pops_by_category", "metrics.population_by_category", 1),
+    "potential_ideology_followers_raw": ("Saved pops eligible to follow an ideology", "pops", "metrics.potential_ideology_followers_raw", 1),
     "employable_population_raw": ("Recorded employable population count", "pops", "metrics.employable_pops_raw", 1),
     "employed_population_raw": ("Sum of recorded population assigned to jobs", "pops", "metrics.employed_raw", 1),
     "free_jobs": ("Unfilled workforce capacity: max workforce minus assigned workforce, floored at zero", "workforce_units", "metrics.free_workforce_raw", 1),
@@ -44,7 +47,7 @@ def read_metric(planet, key):
         value = mapping(value).get(part)
     if key in {"construction", "active_jobs", "zones", "districts"}:
         valid = isinstance(value, dict if key == "construction" else list)
-    elif key.startswith('resource_'):
+    elif key.startswith('resource_') or key == 'population_by_category':
         valid = isinstance(value, dict)
         if valid:
             value = {k: v if number(v) else None for k, v in value.items()}
@@ -78,13 +81,13 @@ class EconomicDetailProvider:
             existing.append(ToolDefinition(
                 name=DETAIL_NAME, domain='economy', application_id='economy_governance', read_only=True,
                 tags=['observation_detail'],
-                description='Read selected economic fields for a planet in the SAME frozen observation. Choose planet_id and fields yourself from the summary. Returns original evidence and units; no live refresh, writes or Native legality claims.',
+                description='Read selected economic fields for a planet in the frozen observation pinned by the backend. Choose planet_id and fields from the summary. Returns original evidence and units; no live refresh, writes or Native legality claims.',
                 parameters={'type':'object','additionalProperties':False,
                             'properties':{'snapshot_id':{'type':'string','enum':[self.observation.snapshot_id]},
                                           'planet_id':{'type':'integer'},
                                           'fields':{'type':'array','items':{'type':'string','enum':list(DEFINITIONS)},
                                                     'minItems':1,'maxItems':8,'uniqueItems':True}},
-                            'required':['snapshot_id','planet_id','fields']}))
+                            'required':['planet_id','fields']}))
         return existing
 
     def invoke(self, *, session_id, country_id, name, arguments):
@@ -93,9 +96,9 @@ class EconomicDetailProvider:
                                                  name=name, arguments=arguments)
         if not self._authorized(session_id, country_id):
             raise ValueError('Economic observation is outside Application authority')
-        if set(arguments) != {'snapshot_id','planet_id','fields'}:
-            raise ValueError('Required arguments: snapshot_id, planet_id, fields')
-        if arguments['snapshot_id'] != self.observation.snapshot_id:
+        if set(arguments) - {'snapshot_id'} != {'planet_id','fields'}:
+            raise ValueError('Required arguments: planet_id, fields')
+        if arguments.get('snapshot_id', self.observation.snapshot_id) != self.observation.snapshot_id:
             raise ValueError('Snapshot mismatch; use this observation snapshot_id')
         keys = arguments['fields']
         if (not isinstance(keys,list) or not 1 <= len(keys) <= 8

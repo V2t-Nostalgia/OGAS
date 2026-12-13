@@ -5,10 +5,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from iag.version import semver  # noqa: E402 - the release version comes from iag.__version__
+
+VERSION = semver()
 FILES = (
     "common/casus_belli/00_ogas_diplomatic_dispute.txt",
     "common/war_goals/00_ogas_diplomatic_dispute.txt",
@@ -19,8 +25,8 @@ FILES = (
     "localisation/simp_chinese/ogas_diplomatic_dispute_l_simp_chinese.yml",
     "docs/DIPLOMACY_DISPUTE.md",
 )
-DESCRIPTOR = '''version="0.7.0-alpha.1"
-tags={ "Gameplay" "Utilities" }
+DESCRIPTOR = f'''version="{VERSION}"
+tags={{ "Gameplay" "Utilities" }}
 name="OGAS Diplomacy Runtime / OGAS 外交运行时"
 supported_version="4.5.*"
 '''
@@ -28,7 +34,7 @@ supported_version="4.5.*"
 
 def build(output: Path) -> dict:
     output.mkdir(parents=True, exist_ok=True)
-    destination = output / "OGAS-Diplomacy-Runtime-0.7.0-alpha.1.zip"
+    destination = output / f"OGAS-Diplomacy-Runtime-{VERSION}.zip"
     hashes = {name: hashlib.sha256((ROOT / "stellaris_mod" / name).read_bytes()).hexdigest()
               for name in FILES}
     # Stable member order/timestamps make identical source produce identical ZIPs.

@@ -49,6 +49,7 @@ class FrozenService:
         self.frame = {'world_identity':snap['world_identity'], 'instance_id':snap['runtime_instance_id'],
                       'game_date':int(snap['game_date']), 'paused':True, 'post_invocations':0}
         self.provider = SimpleNamespace(_operator=SimpleNamespace(status=lambda: self.frame), native_suspended=False,
+            context={'platform': 'linux-x64'},
             world=SimpleNamespace(context={}, invalidate_observations=lambda: None),
             native_domain_provider=SimpleNamespace(command_for_action=lambda _a: 'frozen_index_only'),
             _bind_target=lambda **_kw: None)

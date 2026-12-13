@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from iag.stellaris.execution.construction_search import DEFAULT_OFFER_LIMIT
 from iag.stellaris.execution.native_play import build_native_play_service
 
 
@@ -44,10 +45,12 @@ CONSTRUCTION = _schema('search_construction_candidates',
     'Choose a current priority from inherited strategy and observed constraints before searching. '
     'Objectives reorder the same evidence, not new resource facts: do not scan a resource-by-objective grid. '
     'Change focus only when an observed shortfall or a decision-relevant evidence gap justifies it. '
+    'Each offer may carry target_colony_queue: items already queued on that colony and how many are the same building, '
+    'from the synchronized save at its observed_game_date. '
     'Copy the returned instance_id into a build_building plan.',
     {'resource':{'type':'string','description':'A current game resource key; an unknown key returns the available resource domain.'},
      'objective':{'type':'string','enum':['max_output','balanced','min_input'],'default':'balanced'},
-     'limit':{'type':'integer','minimum':1,'maximum':16,'default':8}}, ('resource',))
+     'limit':{'type':'integer','minimum':1,'maximum':16,'default':DEFAULT_OFFER_LIMIT}}, ('resource',))
 INSTANCES = _schema('inspect_native_instances',
     'Resolve a complete semantic target directly, or discover actions with semantic parameter filters. '
     'Use the current authorized capability parameter names/types. Supply target for exact resolution; '
@@ -83,7 +86,18 @@ def native_instance_schema(capabilities):
                                for p in tool['parameters'])
             signatures.append(tool['action_type']+'('+fields+')')
     if signatures:
-        schema['function']['description'] += ' Current semantic fields: '+ '; '.join(sorted(set(signatures)))+'.'
+        # Keep per-action fields with the argument they describe. The shared
+        # ToolDefinition description has a fixed limit independent of catalog size.
+        target = schema['function']['parameters']['properties']['target']
+        target['description'] += ' Current semantic fields: '+ '; '.join(sorted(set(signatures)))+'.'
+    if 'select_event_option' in action_types:
+        schema['function']['description'] += (
+            ' For select_event_option, inspect the returned player_event_choices and copy only one current '
+            'instance_id per open event. Read option conditions and effects from the choice evidence. '
+            'Separate Runtime availability from delegation and from the scripted, unevaluated effects. '
+            'Name each player-only event and one relevant choice in the player-facing summary, using the supplied '
+            'labels when present, and leave it open. Put that notice in the final objective the player sees. '
+            'Keep instance handles in structured arguments. Saved or scheduled entries have no offer.')
     if 'move_fleet' in action_types:
         schema['function']['description'] += (
             ' For move_fleet, use target={fleet_id, destination_system_id} for a known destination; '
@@ -121,6 +135,9 @@ def market_schema(capabilities):
 
 
 def instance_query_name(action_type):
+    from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
+    if action_type in PRODUCT_ACTIONS:
+        return PRODUCT_ACTIONS[action_type].inspection_tool
     if action_type == 'build_building':
         return 'search_construction_candidates'
     if action_type in {'market_buy_resource', 'market_sell_resource'}:

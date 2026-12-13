@@ -135,6 +135,7 @@ ExecutionStatus: TypeAlias = Literal[
     "execution_observed",
     "confirmed_by_packet",
     "confirmed_by_save",
+    "consumed_by_save",
     "provisional_pending_save",
     "rejected",
     "failed",
@@ -142,7 +143,7 @@ ExecutionStatus: TypeAlias = Literal[
 ]
 
 NativeOutcomeTier: TypeAlias = Literal[
-    "rejected_before_post", "indeterminate", "accepted_unverified", "dispatched", "effect_verified",
+    "rejected_before_post", "indeterminate", "accepted_unverified", "dispatched", "consumption_verified", "effect_verified",
 ]
 
 

@@ -62,6 +62,17 @@ def exact(f, **kwargs):
         return query_native_actions(f.service, action_type='move_fleet', **(kwargs or {'target': f.target}))
 
 
+def test_cold_exact_target_uses_selector_when_no_contract_exists(fleet, monkeypatch):
+    """T-036: real _bind_target raises with no recorded contract; exact movement must not stop there."""
+    f = fleet
+    monkeypatch.setattr(f.provider, '_bind_target', Mock(side_effect=ValueError('No recovered contract with native evidence')))
+    monkeypatch.setattr(f.service.store, 'contracts', lambda: [])
+    result = exact(f)
+    assert result['status'] == 'native_valid', result
+    assert result['instances'][0]['parameters'] == f.target
+    assert not f.provider._bind_target.called
+
+
 def test_tail_without_history_uses_logarithmic_lookup(fleet):
     result = exact(fleet)
     assert result['status'] == 'native_valid', result

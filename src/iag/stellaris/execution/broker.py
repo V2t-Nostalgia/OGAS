@@ -22,6 +22,7 @@ from pydantic import (
     create_model,
     field_validator,
     model_validator,
+    model_serializer,
 )
 
 from iag.core.contracts import (
@@ -66,6 +67,15 @@ _COMPLETED_SEQUENCES: OrderedDict[str, tuple[str, ExecutionSequenceResult]] = (
 
 class ExecutionBrokerError(RuntimeError):
     """A public execution contract or dispatch invariant was violated."""
+
+
+class ReadOnlyPlanningDenied(ExecutionBrokerError):
+    """The session may plan from saves but cannot use live game services."""
+
+    code = "read_only_planning"
+
+    def __init__(self):
+        super().__init__("Read-only planning mode: live game access and execution are disabled.")
 
 
 class IdempotencyConflict(ExecutionBrokerError):
@@ -254,13 +264,21 @@ class ExecutionToolParameter(FrozenContract):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     name: str
-    parameter_type: Literal["uint32", "uint64", "int32", "int64", "string", "boolean", "native_text", "uint32_array"]
+    parameter_type: Literal["uint32", "uint64", "int32", "int64", "string", "boolean", "native_text", "uint32_array", "string_array", "definition_keys", "number", "object"]
     required: bool
     description: str
     minimum: int | None = None
     maximum: int | None = None
     maximum_length: int | None = None
     maximum_items: int | None = None
+    object_schema: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_scalar_descriptor_encoding(self, handler):
+        result = handler(self)
+        if self.object_schema is None:
+            result.pop("object_schema", None)
+        return result
 
 
 class ExecutionToolDescriptor(FrozenContract):
@@ -282,6 +300,7 @@ class ExecutionToolDescriptor(FrozenContract):
     verification_scope: str = "implementation"
     candidate_validation_required: bool = False
     execution_observed: bool = False
+    limitations: tuple[str, ...] = ()
 
 
 class BrokerCapabilities(FrozenContract):
@@ -458,21 +477,24 @@ class NativeRuntimeBackend:
     ) -> None:
         self._enabled = bool(config.get("native_runtime_enabled", False))
         self.durable_store = getattr(capabilities, "store", None)
+        self._execute_compiled_candidate = getattr(capabilities, "execute_compiled_candidate", None)
         endpoint = config.get("native_runtime_endpoint") or config.get(
             "native_runtime_socket_path"
         )
         timeout = float(config.get("native_runtime_timeout_seconds") or 20.0)
-        self._client = client_factory(
-            endpoint,
-            timeout_seconds=timeout,
-            loader_path=config.get("native_runtime_loader_path"),
-            library_path=config.get("native_runtime_library_path"),
-        )
+        # The runtime is only ever loaded by the loader's `launch` (early load, before the
+        # main menu); OGAS never loads it into a running game.
+        self._client = client_factory(endpoint, timeout_seconds=timeout)
         if capabilities is not None:
             self._client.configure_capabilities(capabilities)
 
+    def _available(self) -> bool:
+        if not self._enabled:
+            return False
+        return self._client.available()
+
     def manifest(self, *, refresh: bool = False) -> NativeRuntimeManifest:
-        if not self._enabled or not self._client.ensure_available():
+        if not self._available():
             raise NativeRuntimeError("Native runtime is unavailable.")
         return self._client.describe_tools(refresh=refresh)
 
@@ -495,6 +517,13 @@ class NativeRuntimeBackend:
         field = spec.target_model.model_fields.get(parameter.name)
         if field is None:
             return False
+        if parameter.parameter_type == "object":
+            from .ship_design_integration_t378_targets import (
+                CompleteBlueprintT378, object_schema, CREATE, UPDATE,
+            )
+            return (spec.action_type in {CREATE, UPDATE} and parameter.name == "blueprint"
+                    and field.annotation is CompleteBlueprintT378
+                    and parameter.object_schema == object_schema())
         expected = {
             "uint32": int,
             "uint64": int,
@@ -504,16 +533,36 @@ class NativeRuntimeBackend:
             "native_text": str,
             "boolean": bool,
             "uint32_array": list,
+            "string_array": list,
+            "definition_keys": list,
+            "number": float,
         }[parameter.parameter_type]
         annotation = field.annotation
+        while get_origin(annotation) is Annotated:
+            annotation = get_args(annotation)[0]
+        # Legacy semantic models keep optional guard fields. A transport may
+        # require their concrete value; compatibility uses the non-null type.
+        # Target validation and the exact server-issued candidate remain binding.
+        arguments = get_args(annotation)
+        if type(None) in arguments:
+            present = tuple(value for value in arguments if value is not type(None))
+            if len(present) == 1:
+                annotation = present[0]
+        while get_origin(annotation) is Annotated:
+            annotation = get_args(annotation)[0]
         if annotation is expected:
             return True
-        if expected is list and get_origin(annotation) is list:
+        if expected is list and get_origin(annotation) in {list, tuple}:
             arguments = get_args(annotation)
+            if get_origin(annotation) is tuple:
+                if len(arguments) != 2 or arguments[1] is not Ellipsis:
+                    return False
+                arguments = arguments[:1]
             if len(arguments) != 1:
                 return False
             item = arguments[0]
-            return item is int or (get_origin(item) is Annotated and get_args(item)[0] is int)
+            item_type = str if parameter.parameter_type in ("string_array", "definition_keys") else int
+            return item is item_type or (get_origin(item) is Annotated and get_args(item)[0] is item_type)
         if get_origin(annotation) is Literal:
             values = get_args(annotation)
             return bool(values) and all(type(value) is expected for value in values)
@@ -538,9 +587,8 @@ class NativeRuntimeBackend:
 
     def supports(self, spec: ActionSpec, *, manifest: NativeRuntimeManifest | None = None) -> bool:
         return (
-            self._enabled
-            and self.backend_id in spec.broker_enabled_backends
-            and self._client.ensure_available()
+            self.backend_id in spec.broker_enabled_backends
+            and self._available()
             and self._tool_for(spec, manifest=manifest) is not None
         )
 
@@ -584,6 +632,7 @@ class NativeRuntimeBackend:
                             maximum=parameter.maximum,
                             maximum_length=parameter.maximum_length,
                             maximum_items=parameter.maximum_items,
+                            object_schema=parameter.object_schema,
                         )
                         for parameter in tool.parameters
                     ),
@@ -592,6 +641,7 @@ class NativeRuntimeBackend:
                     verification_scope=tool.verification_scope,
                     candidate_validation_required=tool.candidate_validation_required,
                     execution_observed=tool.execution_observed,
+                    limitations=tool.limitations,
                 )
             )
         return tuple(result)
@@ -599,11 +649,18 @@ class NativeRuntimeBackend:
     @staticmethod
     def _normalize(response: Any) -> BackendExecutionResult:
         phase = getattr(response, 'evidence', {}).get('capability_phase')
+        by_save = getattr(response, 'evidence', {}).get('effect_observation_source') == 'save'
         if response.outcome == NativeRuntimeOutcome.CONFIRMED:
-            status: ExecutionStatus = "execution_observed" if phase == 'execution_observed' else "confirmed_by_packet"
+            status: ExecutionStatus = ("consumed_by_save" if phase == 'consumption_verified' and by_save else
+                                       "execution_observed" if phase == 'execution_observed' else
+                                       "confirmed_by_save" if by_save else "confirmed_by_packet")
             error = None
         elif response.outcome == NativeRuntimeOutcome.PENDING:
             status = "provisional_pending_save"
+            error = response.detail
+        elif response.outcome == NativeRuntimeOutcome.FAILED and by_save:
+            # A save written after the Post shows a different state: the effect did not happen.
+            status = "failed"
             error = response.detail
         elif response.outcome == NativeRuntimeOutcome.FAILED:
             # A generic native failure does not prove that Post was not reached.
@@ -624,14 +681,16 @@ class NativeRuntimeBackend:
             evidence={
                 "native_runtime_result": response.model_dump(mode="json"),
                 "outcome_tier": (
+                    'consumption_verified' if phase == 'consumption_verified' and by_save else
                     'dispatched' if phase == 'execution_observed' else
                     'effect_verified' if response.outcome == NativeRuntimeOutcome.CONFIRMED else
                     'rejected_before_post' if status == 'rejected' else
                     'accepted_unverified' if phase == 'accepted_unverified' else 'indeterminate'),
                 "confirmation_kind": ('native_execution_dispatch'
                     if getattr(response, 'evidence', {}).get('capability_phase') == 'execution_observed'
-                    else 'native_runtime_postcondition'),
-                **({"execution_outcome":"indeterminate","automatic_retry_permitted":False}
+                    else 'save_reconciliation' if by_save else 'native_runtime_postcondition'),
+                **({"execution_outcome":"effect_refuted_by_save" if status == "failed" else "indeterminate",
+                    "automatic_retry_permitted":False}
                    if response.outcome==NativeRuntimeOutcome.FAILED else {}),
                 **getattr(response, "evidence", {}),
             },
@@ -651,13 +710,15 @@ class NativeRuntimeBackend:
                     request_id=action.request_id,action_type=action.action_type,country_id=country_id,
                     target=action.target.model_dump(mode="python"),candidate_id=action.candidate.candidate_id)
             else:
-                response = self._client.execute(
-                request_id=action.request_id,
-                action_type=action.action_type,
-                action_version=action.action_version,
-                country_id=country_id,
-                target=action.target.model_dump(mode="python"),
-                )
+                response = self._execute_compiled_candidate(action) if self._execute_compiled_candidate else None
+                if response is None:
+                    response = self._client.execute(
+                        request_id=action.request_id,
+                        action_type=action.action_type,
+                        action_version=action.action_version,
+                        country_id=country_id,
+                        target=action.target.model_dump(mode="python"),
+                    )
         except NativeRuntimeError as error:
             return BackendExecutionResult(
                 backend_id=self.backend_id,
@@ -699,9 +760,11 @@ class ExecutionBroker:
         snapshot_validator: SnapshotValidator,
         candidate_validator: CandidateValidator,
         audit_sink: AuditSink | None = None,
+        read_only_planning: bool = False,
     ) -> None:
         self.registry = registry or builtin_action_registry()
-        self.backends = backends
+        self._read_only_planning = read_only_planning
+        self.backends = () if read_only_planning else backends
         self.application_action_types = {
             key: frozenset(value) for key, value in application_action_types.items()
         }
@@ -790,6 +853,22 @@ class ExecutionBroker:
             separators=(",", ":"),
         ).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
+
+    def _execution_fingerprint(self, action):
+        scope = getattr(self, "execution_scope", None)
+        if scope is None or scope.kind == "local_player":
+            return self._fingerprint(action)
+        if (scope.identity.country_id != action.authority.actor_country_id
+                or scope.campaign_id != action.source_snapshot.campaign_id
+                or scope.identity.world_identity != action.source_snapshot.world_identity):
+            raise ValueError("Execution scope and action identity differ")
+        from .execution_scope import MANAGED_ACTIONS
+        if action.action_type not in MANAGED_ACTIONS:
+            raise ValueError("Managed action is not migrated")
+        envelope = {"schema_version": "ogas.scoped_action.v1",
+            "execution_scope": scope.model_dump(mode="json"), "action": action.model_dump(mode="json")}
+        return hashlib.sha256(json.dumps(envelope, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()
 
     @staticmethod
     def _sequence_fingerprint(sequence: OrderedActionSequence) -> str:
@@ -912,7 +991,11 @@ class ExecutionBroker:
     def execute(self, action: PreparedAction) -> ExecutionResult:
         """Execute once; repeating an identical request id returns cached truth."""
 
-        fingerprint = self._fingerprint(action)
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
+        fingerprint = self._execution_fingerprint(action)
+        scope = getattr(self, "execution_scope", None)
+        cache_key = scope.request_key(action.request_id) if scope is not None else action.request_id
         with _SIDE_EFFECT_LOCK:
             for backend in self.backends:
                 store = getattr(backend, 'durable_store', None)
@@ -924,19 +1007,19 @@ class ExecutionBroker:
                     raise IdempotencyConflict(str(error)) from error
                 if found:
                     return self._native_receipt(action, store, saved)
-            if action.request_id in _COMPLETED_SEQUENCES:
+            if cache_key in _COMPLETED_SEQUENCES:
                 raise IdempotencyConflict(
                     f"request_id {action.request_id!r} was already used by an "
                     "ordered sequence."
                 )
-            cached = _COMPLETED_REQUESTS.get(action.request_id)
+            cached = _COMPLETED_REQUESTS.get(cache_key)
             if cached is not None:
                 if cached[0] != fingerprint:
                     raise IdempotencyConflict(
                         f"request_id {action.request_id!r} was reused with a "
                         "different semantic payload."
                     )
-                _COMPLETED_REQUESTS.move_to_end(action.request_id)
+                _COMPLETED_REQUESTS.move_to_end(cache_key)
                 return cached[1]
             try:
                 _specification, backend = self._validate(action)
@@ -975,8 +1058,8 @@ class ExecutionBroker:
                     durable.finish_broker(action.request_id, fingerprint, result.model_dump(mode='json'))
                     # The saved Broker result is a dispatch-time snapshot only.
                     result = self._native_receipt(action, durable, result.model_dump(mode='json'))
-            _COMPLETED_REQUESTS[action.request_id] = (fingerprint, result)
-            _COMPLETED_REQUESTS.move_to_end(action.request_id)
+            _COMPLETED_REQUESTS[cache_key] = (fingerprint, result)
+            _COMPLETED_REQUESTS.move_to_end(cache_key)
             while len(_COMPLETED_REQUESTS) > _IDEMPOTENCY_LIMIT:
                 _COMPLETED_REQUESTS.popitem(last=False)
             return result
@@ -1020,6 +1103,8 @@ class ExecutionBroker:
     ) -> ExecutionSequenceResult:
         """Execute an ordered prefix under one lock, without rollback semantics."""
 
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
         fingerprint = self._sequence_fingerprint(sequence)
         with _SIDE_EFFECT_LOCK:
             if sequence.request_id in _COMPLETED_REQUESTS:
@@ -1146,9 +1231,18 @@ def _runtime_target_model(tool: NativeRuntimeTool) -> type[SemanticTarget]:
         "native_text": str,
         "boolean": bool,
         "uint32_array": list[Annotated[int, Field(strict=True, ge=0, lt=0xFFFFFFFF)]],
+        "string_array": list[Annotated[str, Field(strict=True, min_length=1, max_length=160, pattern=r"^[A-Za-z0-9_.-]+$")]],
+        "definition_keys": list[Annotated[str, Field(strict=True, min_length=1, max_length=160, pattern=r"^[A-Za-z0-9_.-]+$")]],
+        "number": Annotated[float, Field(allow_inf_nan=False)],
     }
     for parameter in tool.parameters:
-        annotation = python_types[parameter.parameter_type]
+        if parameter.parameter_type == "object":
+            from .ship_design_integration_t378_targets import CompleteBlueprintT378, object_schema
+            if parameter.object_schema != object_schema():
+                raise ValueError("Unsupported runtime object schema")
+            annotation = CompleteBlueprintT378
+        else:
+            annotation = python_types[parameter.parameter_type]
         constraints: dict[str, Any] = {"description": parameter.description}
         if parameter.parameter_type in {"uint32", "uint64", "int32", "int64"}:
             constraints.update(
@@ -1162,6 +1256,8 @@ def _runtime_target_model(tool: NativeRuntimeTool) -> type[SemanticTarget]:
             )
         elif parameter.parameter_type == "native_text":
             constraints.update(min_length=0, max_length=parameter.maximum_length)
+        elif parameter.parameter_type in ("string_array", "definition_keys"):
+            constraints.update(min_length=0, max_length=parameter.maximum_items)
         elif parameter.parameter_type == "uint32_array":
             constraints.update(min_length=1, max_length=parameter.maximum_items)
         if parameter.required:

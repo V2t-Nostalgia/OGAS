@@ -6,9 +6,12 @@ from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
 
 from iag.infrastructure.llm.model_pool import ModelEndpoint
+
+from .context_policy import PRODUCT_CONTEXT_DEFAULTS
+from .governance import PRODUCT_GOVERNANCE_DEFAULTS, expert_qualification
 
 
 class StrictModel(BaseModel):
@@ -23,10 +26,13 @@ class AgentRole(StrEnum):
 
 
 class PlanNodeState(StrEnum):
+    SUGGESTED = "suggested"
+    UNGROUNDED = "ungrounded"
     PLANNED = "planned"
     CLAIMED = "claimed"
     ACCEPTED = "accepted"
     VERIFIED = "verified"
+    CONSUMED = "consumed"
     REJECTED = "rejected"
     FAILED = "failed"
     UNCERTAIN = "uncertain"
@@ -39,6 +45,7 @@ class IntentState(StrEnum):
     SUBMITTING = "submitting"
     ACCEPTED = "accepted"
     VERIFIED = "verified"
+    CONSUMED = "consumed"
     REJECTED = "rejected"
     FAILED = "failed"
     UNCERTAIN = "uncertain"
@@ -91,24 +98,27 @@ class HarnessConfig(StrictModel):
     diplomacy: ModelRoleConfig | None = None
     military: ModelRoleConfig | None = None
     experts: list[ExpertModelConfig] = Field(default_factory=list, max_length=3)
-    expert_mode: Literal["independently_addressed", "shared_checkpoint", "shared_model", "distinct_checkpoints"] = "independently_addressed"
-    leader_review_interval_years: int = Field(default=4, ge=3, le=5)
-    diplomacy_interval_years: int = Field(default=1, ge=1, le=5)
-    department_review_interval_years: int = Field(default=1, ge=1, le=5)
-    leader_review_interval_months: int | None = Field(default=None, ge=1, le=60)
-    diplomacy_interval_months: int | None = Field(default=None, ge=1, le=60)
-    department_review_interval_months: int | None = Field(default=None, ge=1, le=60)
-    max_department_reviews_per_tick: int = Field(default=1, ge=1, le=3)
-    max_construction_tasks_per_plan: int = Field(default=3, ge=0, le=16)
-    economic_observation_mode: Literal["full", "summary", "summary_detail", "summary_query", "evidence_summary"] = "full"
-    military_observation_mode: Literal["full", "strategic"] = "strategic"
-    compact_semantic_evidence: bool = False
-    max_experts_in_prompt: int = Field(default=12, ge=1, le=32)
-    max_tool_schemas: int = Field(default=8, ge=1, le=32)
-    query_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
-    query_memory_bytes: int = Field(default=32_000_000, ge=1_000_000)
-    query_max_suspensions: int = Field(default=32, ge=1, le=256)
-    query_max_output_chars: int = Field(default=16_000, ge=256, le=100_000)
+    expert_mode: Literal["independently_addressed", "shared_checkpoint", "shared_model", "distinct_checkpoints"] = PRODUCT_GOVERNANCE_DEFAULTS["expert_mode"]
+    leader_review_interval_years: int = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["leader_review_interval_years"], ge=3, le=5)
+    diplomacy_interval_years: int = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["diplomacy_interval_years"], ge=1, le=5)
+    department_review_interval_years: int = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["department_review_interval_years"], ge=1, le=5)
+    leader_review_interval_months: int | None = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["leader_review_interval_months"], ge=1, le=60)
+    diplomacy_interval_months: int | None = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["diplomacy_interval_months"], ge=1, le=60)
+    department_review_interval_months: int | None = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["department_review_interval_months"], ge=1, le=60)
+    max_department_reviews_per_tick: int = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["max_department_reviews_per_tick"], ge=1, le=3)
+    max_construction_tasks_per_plan: int = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["max_construction_tasks_per_plan"], ge=0, le=16)
+    department_max_model_requests: int = Field(default=PRODUCT_CONTEXT_DEFAULTS["department_max_model_requests"], ge=4, le=16)
+    department_max_model_tokens: int = Field(default=PRODUCT_CONTEXT_DEFAULTS["department_max_model_tokens"], gt=0)
+    context_rebase_max_delta_chars: int = Field(default=PRODUCT_CONTEXT_DEFAULTS["context_rebase_max_delta_chars"], ge=1_000)
+    economic_observation_mode: Literal["full", "summary", "summary_detail", "summary_query", "evidence_summary"] = PRODUCT_CONTEXT_DEFAULTS["economic_observation_mode"]
+    military_observation_mode: Literal["full", "strategic"] = PRODUCT_CONTEXT_DEFAULTS["military_observation_mode"]
+    compact_semantic_evidence: bool = PRODUCT_CONTEXT_DEFAULTS["compact_semantic_evidence"]
+    max_experts_in_prompt: int = Field(default=PRODUCT_GOVERNANCE_DEFAULTS["max_experts_in_prompt"], ge=1, le=32)
+    max_tool_schemas: int = Field(default=PRODUCT_CONTEXT_DEFAULTS["max_tool_schemas"], ge=1, le=32)
+    query_timeout_seconds: float = Field(default=PRODUCT_CONTEXT_DEFAULTS["query_timeout_seconds"], gt=0, le=10)
+    query_memory_bytes: int = Field(default=PRODUCT_CONTEXT_DEFAULTS["query_memory_bytes"], ge=1_000_000)
+    query_max_suspensions: int = Field(default=PRODUCT_CONTEXT_DEFAULTS["query_max_suspensions"], ge=1, le=256)
+    query_max_output_chars: int = Field(default=PRODUCT_CONTEXT_DEFAULTS["query_max_output_chars"], ge=256, le=100_000)
 
     @model_validator(mode="after")
     def validate_independent_experts(self) -> HarnessConfig:
@@ -145,13 +155,7 @@ class HarnessConfig(StrictModel):
             "checkpoints": [item.checkpoint_id for item in self.experts],
             "api_models": [item.endpoint.model for item in self.experts],
             "original_hima_training_reproduced": False,
-            "qualification": (
-                "One hosted model, separate analytical conversations; no independent model or instance claim."
-                if self.expert_mode == "shared_model" else
-                "Shared weights, independent inference instances; an engineering adaptation, not trained expert diversity."
-                if self.expert_mode == "shared_checkpoint" else
-                "Endpoint/checkpoint configuration is not evidence of HIMA imitation-learning reproduction."
-            ),
+            "qualification": expert_qualification(self.expert_mode),
         }
 
     def role(self, role: AgentRole) -> ModelRoleConfig | None:
@@ -234,6 +238,8 @@ class ToolDefinition(StrictModel):
     application_id: str | None = Field(default=None, max_length=96)
     tags: list[str] = Field(default_factory=list)
     read_only: bool = True
+    # Target fields for discovery, never arguments for a callable write.
+    native_target_fields: dict[str, str] | None = Field(default=None, exclude=True)
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -291,7 +297,10 @@ class SubmissionReceipt(StrictModel):
 
 class VerificationResult(StrictModel):
     verified: bool = False
-    state: Literal["pending", "verified", "failed"] | None = None
+    # "consumed" is terminal without effect verification: the game consumed the
+    # command, but the intended effect is unproven. It is neither verified nor
+    # failed, and never grounds a corrective retry.
+    state: Literal["pending", "verified", "failed", "consumed"] | None = None
     error: str | None = None
     evidence: dict[str, Any] = Field(default_factory=dict)
 
@@ -320,6 +329,19 @@ class HarnessAction(StrictModel):
         return self
 
 
+class PlanReference(StrictModel):
+    kind: Literal["technology", "building", "district", "zone", "district_id", "zone_id",
+                  "colony", "planet", "fleet", "system", "hyperlane"]
+    value: StrictInt | str | tuple[StrictInt, StrictInt]
+
+
+class ObservationClaim(StrictModel):
+    kind: Literal["full_employment", "neighboring_country", "agreement_presence"]
+    subject_id: StrictInt | None = None
+    value: StrictBool | None
+    source: str | None = Field(default=None, min_length=1, max_length=240)
+
+
 class PlanTask(StrictModel):
     node_id: str = Field(min_length=1, max_length=120)
     title: str = Field(min_length=1, max_length=240)
@@ -327,10 +349,27 @@ class PlanTask(StrictModel):
     action: HarnessAction
     due: str | None = None
     depends_on: list[str] = Field(default_factory=list, max_length=32)
+    references: list[PlanReference] = Field(default_factory=list, max_length=32)
+    claims: list[ObservationClaim] = Field(default_factory=list, max_length=16)
     state: PlanNodeState = PlanNodeState.PLANNED
+    grounding_errors: list[str] = Field(default_factory=list)
     accepted_at: str | None = None
     verified_at: str | None = None
     failure: str | None = None
+
+
+class ReadyPlanTask(StrictModel):
+    """A department decision ready for Platform's current-state revalidation."""
+
+    state: Literal["ready_for_revalidation"] = "ready_for_revalidation"
+    session_id: str
+    country_id: str
+    snapshot_id: str
+    game_date: str
+    role: AgentRole
+    plan_id: str
+    task: PlanTask
+    offer_parameters: dict[str, Any]
 
 
 class StructuredPlan(StrictModel):
@@ -377,10 +416,16 @@ class TickResult(StrictModel):
     game_date: str
     submitted: list[dict[str, Any]] = Field(default_factory=list)
     verified: list[dict[str, Any]] = Field(default_factory=list)
+    consumed: list[dict[str, Any]] = Field(default_factory=list)
     corrections: list[dict[str, Any]] = Field(default_factory=list)
     deferred: list[dict[str, Any]] = Field(default_factory=list)
     planned_roles: list[AgentRole] = Field(default_factory=list)
     role_responses: list[dict[str, Any]] = Field(default_factory=list)
+    department_review_limits: dict[AgentRole, str] = Field(default_factory=dict)
+    department_observations: list[dict[str, Any]] = Field(default_factory=list)
+    query_results: list[dict[str, Any]] = Field(default_factory=list)
+    context_pruning: list[dict[str, Any]] = Field(default_factory=list)
+    tool_timings: list[dict[str, Any]] = Field(default_factory=list)
     model_calls: int = 0
     errors: list[str] = Field(default_factory=list)
 

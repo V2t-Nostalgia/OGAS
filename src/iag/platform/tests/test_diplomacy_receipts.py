@@ -19,7 +19,7 @@ def test_uncertain_political_receipt_uses_delivery_reconciliation_not_native(tmp
         for country in (0, 1):
             service.register_empire({"country_id": country, "name": str(country)})
         service.modules.loaded["galaxy_meeting"] = {"version": "fixture"}
-        service.save_settings({"diplomacy": {"transport_mode": "local", "start_date": "2200.01.01",
+        service.save_settings({"diplomacy": {"start_date": "2200.01.01",
             "countries": [{"country_id": str(i), "display_name": str(i), "mxid": f"@c{i}:test", "control": "llm"} for i in (0, 1)]}})
         service.save_empire_config(0, {"execution_authorized": True, "allowed_actions": ["diplomacy_action"]})
         service.observations.game_date = "2200.01.01"

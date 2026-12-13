@@ -6,6 +6,8 @@ Unsupported module implementations remain unavailable, not assumed compatible.
 """
 from __future__ import annotations
 
+from iag.stellaris.execution.session_admission import player_session
+
 import hashlib
 import secrets
 import struct
@@ -374,7 +376,7 @@ class ReadOnlyWorld:
                 or catalog.sdk_fingerprint != self.context["sdk_fingerprint"]
                 or frame.get("world_identity") != self.context["world_identity"]
                 or frame.get("instance_id") != self.context["instance_id"]
-                or frozen and frame.get("paused") is not True or frame.get("single_player") is not True
+                or frozen and frame.get("paused") is not True or not player_session(frame)
                 or not authorizing and authorization=='research' and frame.get("authorized") is not True):
             raise ValueError("Native state query requires the current authorized world and date policy")
         if not authorizing:

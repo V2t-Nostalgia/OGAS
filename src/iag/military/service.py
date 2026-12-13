@@ -17,6 +17,7 @@ from .adapter import SaveWorldAdapter
 from .allocation import OperationAllocator
 from .broker import (
     ControlHandoffRequest,
+    MovementPort,
     NativeBrokerAdapter,
 )
 from .control import (
@@ -77,6 +78,7 @@ class MilitaryService:
         capabilities: Any | None = None,
         empire_kind: str = "llm",
         allocator: OperationAllocator | None = None,
+        movement_port: MovementPort | None = None,
     ) -> None:
         self.store = (
             store
@@ -91,6 +93,7 @@ class MilitaryService:
         self.empire_kind = empire_kind
         self.planner = OperationPlanner()
         self.allocator = allocator or OperationAllocator()
+        self.movement_port = movement_port
 
     def _coerce_world(
         self,
@@ -184,6 +187,7 @@ class MilitaryService:
                     formation_level=runtime.formation_level,
                     anchor_system_id=runtime.anchor_system_id,
                     allow_emergency_reserve=original.allow_emergency_reserve,
+                    reserve_flagship=original.reserve_flagship,
                 )
             )
         return replace(record.plan, groups=tuple(specs))
@@ -259,6 +263,7 @@ class MilitaryService:
         }
         return {
             **runtime.to_dict(),
+            "reserve_flagship": record.plan.group(runtime.group_id).reserve_flagship,
             "controls": controls,
         }
 
@@ -269,9 +274,11 @@ class MilitaryService:
         *,
         executor: Callable[[Any], Any] | None = None,
         authority: ExecutionAuthority | None = None,
+        movement_port: MovementPort | None = None,
     ) -> dict[str, Any]:
         active_executor = self.executor if executor is None else executor
         active_authority = self.authority if authority is None else authority
+        active_movement = self.movement_port if movement_port is None else movement_port
         accepted = [
             command.to_dict()
             for command in record.commands
@@ -307,13 +314,23 @@ class MilitaryService:
                 commands=[command.to_dict() for command in record.commands],
             )
         warnings = list(record.warnings)
-        if not active_executor:
+        if not active_executor and active_movement is None:
             warnings.append(
                 "native executor is not configured; desired and reserved assignments are planning-only"
             )
         if not active_authority:
             warnings.append(
                 "ExecutionAuthority is not configured; no native command will be prepared"
+            )
+        if active_movement is None:
+            warnings.append(
+                "current_move_offer_provider_unavailable; movement is planning-only"
+            )
+        if record.plan.player_directed and any(
+            group.reserve_flagship is not True for group in record.plan.groups
+        ):
+            warnings.append(
+                "player-directed movement includes the selected flagship unless a reserve was explicitly requested"
             )
         if record.progress.operation_done and record.status is ControlState.ACTIVE_TASK:
             warnings.append(
@@ -375,6 +392,7 @@ class MilitaryService:
             "handoff": record.handoff,
             "execution": {
                 "executor_configured": active_executor is not None,
+                "movement_port_configured": active_movement is not None,
                 "authority_configured": active_authority is not None,
                 "capabilities_supplied": self.capabilities is not None,
             },
@@ -526,6 +544,7 @@ class MilitaryService:
         world: Any | None = None,
         executor: Callable[[Any], Any] | None = None,
         authority: ExecutionAuthority | None = None,
+        movement_port: MovementPort | None = None,
     ) -> dict[str, Any]:
         state = self.store.load(session_id, country_id)
         view = None
@@ -534,22 +553,36 @@ class MilitaryService:
                 view = self._resolve_world(session_id, country_id, world, state)
             except MilitaryError:
                 view = None
+        fleets = (
+            None
+            if view is None
+            else [fleet.to_dict() for _, fleet in sorted(view.fleets.items())]
+        )
         if operation_id is not None:
-            return self._operation_payload(
-                state.operation(operation_id),
-                view,
-                executor=executor,
-                authority=authority,
-            )
+            return {
+                **self._operation_payload(
+                    state.operation(operation_id),
+                    view,
+                    executor=executor,
+                    authority=authority,
+                    movement_port=movement_port,
+                ),
+                "fleets": fleets,
+            }
         return {
             "schema": "iag.military_status_summary.v1",
             "session_id": session_id,
             "country_id": int(country_id),
+            "fleets": fleets,
             "groups": self._all_group_payloads(state, view),
             "army_groups": self._all_group_payloads(state, view),
             "operations": [
                 self._operation_payload(
-                    record, view, executor=executor, authority=authority
+                    record,
+                    view,
+                    executor=executor,
+                    authority=authority,
+                    movement_port=movement_port,
                 )
                 for record in state.operations.values()
             ],
@@ -576,17 +609,6 @@ class MilitaryService:
         spec = ArmyGroupSpec.from_mapping(group)
         with self.store.transaction(session_id, country_id) as state:
             view = self._resolve_world(session_id, country_id, world, state)
-            if spec.anchor_system_id == 0:
-                if not view.graph.nodes:
-                    raise MilitaryError(
-                        "group anchor cannot be derived from an empty observed map"
-                    )
-                default_anchor = (
-                    min(view.controlled_systems)
-                    if view.controlled_systems
-                    else min(view.graph.nodes)
-                )
-                spec = replace(spec, anchor_system_id=default_anchor)
             owners = self._fleet_owners(state)
             collisions = sorted(
                 fleet_id
@@ -598,7 +620,7 @@ class MilitaryService:
                     "whole fleets already belong to another operation: "
                     + ", ".join(str(value) for value in collisions)
                 )
-            self.planner._validate_groups((spec,), view)
+            (spec,) = self.planner._validate_groups((spec,), view)
             if operation_id is None:
                 if spec.group_id in state.group_templates:
                     raise MilitaryError(f"group draft {spec.group_id!r} already exists")
@@ -631,7 +653,7 @@ class MilitaryService:
                     f"group {spec.group_id!r} already exists in this operation"
                 )
             all_groups = (*record.plan.groups, spec)
-            self.planner._validate_groups(all_groups, view)
+            all_groups = self.planner._validate_groups(all_groups, view)
             record.plan = replace(
                 record.plan, groups=all_groups, revision=record.plan.revision + 1
             )
@@ -668,6 +690,7 @@ class MilitaryService:
         *,
         authority: ExecutionAuthority | None = None,
         executor: Callable[[Any], Any] | None = None,
+        movement_port: MovementPort | None = None,
     ) -> dict[str, Any]:
         raw = None if isinstance(intent, StrategicIntent) else dict(intent)
         if (
@@ -728,6 +751,7 @@ class MilitaryService:
                 view,
                 executor=executor,
                 authority=authority,
+                movement_port=movement_port,
             )
 
     def edit(
@@ -1120,7 +1144,9 @@ class MilitaryService:
                 if command.anchor_move and command.group_id in record.groups:
                     runtime = record.groups[command.group_id]
                     runtime.anchor_system_id = int(
-                        command.destination_system_id or runtime.anchor_system_id
+                        runtime.anchor_system_id
+                        if command.destination_system_id is None
+                        else command.destination_system_id
                     )
                     runtime.anchor_target_system_id = None
                     if runtime.operational_state is GroupOperationalState.MANEUVERING:
@@ -1250,15 +1276,18 @@ class MilitaryService:
         executor: Callable[[Any], Any] | None,
         now: float,
         capabilities: Any | None = None,
+        movement_port: MovementPort | None = None,
     ) -> None:
         effective = self._effective_plan(record)
         active_executor = self.executor if executor is None else executor
         active_authority = self.authority if authority is None else authority
-        if active_executor is None or active_authority is None:
+        active_movement = self.movement_port if movement_port is None else movement_port
+        if active_authority is None:
             return
         adapter = NativeBrokerAdapter(
             active_executor,
             capabilities=self.capabilities if capabilities is None else capabilities,
+            movement_port=active_movement,
         )
         for runtime in record.groups.values():
             if runtime.operational_state in {
@@ -1311,6 +1340,11 @@ class MilitaryService:
                     if task.target_fleet_id is not None
                     else CommandKind.MOVE
                 )
+                if kind is CommandKind.ATTACK and active_executor is None:
+                    record.warnings.append(
+                        f"fleet {fleet_id}: attack_executor_unavailable"
+                    )
+                    continue
                 request_id = _request_id(
                     record.plan.operation_id,
                     runtime.group_id,
@@ -1493,6 +1527,7 @@ class MilitaryService:
         now: float | None = None,
         operation_id: str | None = None,
         capabilities: Any | None = None,
+        movement_port: MovementPort | None = None,
     ) -> dict[str, Any]:
         with self.store.transaction(session_id, country_id) as state:
             view = self._resolve_world(session_id, country_id, world, state)
@@ -1574,6 +1609,7 @@ class MilitaryService:
                         executor=executor,
                         now=timeline,
                         capabilities=capabilities,
+                        movement_port=movement_port,
                     )
                 record.revision += 1
                 record.updated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1587,6 +1623,7 @@ class MilitaryService:
                         view,
                         executor=executor,
                         authority=authority,
+                        movement_port=movement_port,
                     )
                     for record in selected
                 ],

@@ -1,7 +1,7 @@
 """Drain formal diplomatic decisions through the shared Execution Broker.
 
 Galaxy Meeting owns the decisions. This coordinator binds each decision to one
-observed timeline and one immutable execution ID; it never sends Matrix mail or
+observed timeline and one immutable execution ID; it never sends diplomatic mail or
 replays an ambiguous game write. CB grant and declaration are separate actions.
 """
 

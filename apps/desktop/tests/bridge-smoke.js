@@ -10,6 +10,22 @@ const { execFileSync } = require("node:child_process");
 const { _electron: electron } = require("playwright-core");
 const { verifyBackendHandoff, settleView } = require('./verify-backend-handoff');
 
+// page.waitForFunction does not await an async predicate: the pending Promise counts as truthy
+// and it returns at once (observed with the packaged app while the backend was still "starting").
+async function backendReady(page, timeout = 120000) {
+  const deadline = Date.now() + timeout;
+  for (let phase; (phase = await page.evaluate(async () => (await window.ogasDesktop?.backend.state())?.phase)) !== "ready";) {
+    assert.ok(Date.now() < deadline, `backend not ready after ${timeout} ms (phase ${phase})`);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+async function assertPlayerLanguage(page, locale) {
+  const settings = await page.evaluate(() => window.ogasDesktop.backend.request({ path: "/api/platform/settings" }));
+  assert.equal(settings.ok, true);
+  assert.equal(settings.data.player_language, locale);
+}
+
 async function run({ executablePath, locale = "en", verifyLocaleSwitch = false } = {}) {
   const desktop = path.resolve(__dirname, "..");
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "ogas-bridge-smoke-"));
@@ -19,11 +35,18 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
   const saves = path.join(temporary, "saves");
   execFileSync(python, [path.join(desktop, "tools/make_fixture_save.py"), saves, "--war"], { encoding: "utf8" });
   const project = path.resolve(desktop, '../..');
-  execFileSync(python, [path.join(desktop, 'tests/fixtures/seed_bridge_state.py'), path.join(temporary, 'platform-data'), saves], {
-    cwd: project, encoding: 'utf8', env: { ...process.env, PYTHONPATH: [project, path.join(project, 'src'), path.join(project, 'modules/galaxy_meeting')].join(path.delimiter) },
+  // A synthetic installation: the seeded settings point here, and Steam discovery falls back to
+  // the profile and ProgramFiles, which are temporary too, so the real Steam / game / Stellaris
+  // user directories are never detected or read by the seed or the backend under test.
+  const world = path.join(temporary, "world");
+  for (const dir of ["game", "steam", "user", "runtime", "ProgramFiles", "ProgramFiles(x86)"]) fs.mkdirSync(path.join(world, dir), { recursive: true });
+  fs.writeFileSync(path.join(world, "game", "launcher-settings.json"), JSON.stringify({ version: "Synthetic Fixture v4.5.4", rawVersion: "v4.5.4", distPlatform: "synthetic" }));
+  const isolated = { HOME: temporary, USERPROFILE: temporary, ProgramFiles: path.join(world, "ProgramFiles"), "ProgramFiles(x86)": path.join(world, "ProgramFiles(x86)") };
+  execFileSync(python, [path.join(desktop, 'tests/fixtures/seed_bridge_state.py'), path.join(temporary, 'platform-data'), saves, world], {
+    cwd: project, encoding: 'utf8', env: { ...process.env, ...isolated, PYTHONPATH: [project, path.join(project, 'src'), path.join(project, 'modules/galaxy_meeting')].join(path.delimiter) },
   });
   fs.writeFileSync(path.join(temporary, "bridge-preferences.json"), JSON.stringify({ locale, cinematic: { skip: !verifyLocaleSwitch }, overlay: { enabled: false } }));
-  const env = { ...process.env, OGAS_PYTHON: python, OGAS_SAVE_ROOTS: saves, HOME: temporary, USERPROFILE: temporary };
+  const env = { ...process.env, OGAS_PYTHON: python, OGAS_SAVE_ROOTS: saves, ...isolated };
   for (const key of ["ELECTRON_RUN_AS_NODE", "OGAS_DESKTOP_TEST_MODE", "OGAS_DESKTOP_TEST_BACKEND", "OGAS_DESKTOP_USER_DATA", "OGAS_DESKTOP_SETTINGS_PATH", "OGAS_DESKTOP_OVERLAY", "OGAS_DESKTOP_HEADLESS"]) delete env[key];
   const report = { packaged: Boolean(executablePath), locale, temporary, output, errors: [], checks: [] };
   const app = await electron.launch({ executablePath, cwd: desktop,
@@ -35,7 +58,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
     page.setDefaultTimeout(45000);
     page.on("pageerror", (error) => report.errors.push(error.message));
     page.on("console", (message) => { if (message.type() === "error") report.errors.push(message.text()); });
-    await page.waitForFunction(async () => (await window.ogasDesktop?.backend.state())?.phase === "ready", null, { timeout: 120000 });
+    await backendReady(page);
     assert.equal(page.url(), "ogas://app/index.html");
     assert.equal(await page.evaluate(() => typeof require), "undefined");
     assert.equal(await page.evaluate(() => typeof process), "undefined");
@@ -68,6 +91,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
       report.checks.push("Chinese startup animation and real subsystem labels");
     }
     assert.equal(await page.evaluate(() => window.__ogasBridge.identity.country_id), 0);
+    await assertPlayerLanguage(page, locale);
     report.checks.push("UI save discovery, inspection, human identity confirmation, observing-only link");
     const overview = await page.evaluate(() => window.ogasDesktop.backend.request({ path: "/api/platform/bridge/overview" }));
     assert.equal(overview.ok, true);
@@ -94,6 +118,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
       report.checks.push(`route:${route}`);
     }
     await verifyBackendHandoff(page, report);
+    report.display = await app.evaluate(({ screen }) => { const d = screen.getPrimaryDisplay(); return { workArea: d.workAreaSize, size: d.size, scale: d.scaleFactor }; });
     for (const [width, height] of [[1366, 768], [1920, 1080]]) {
       await app.evaluate(({ BrowserWindow }, size) => {
         BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w.webContents.getURL().includes('index.html')).setContentSize(...size);
@@ -154,6 +179,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
       await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord" }).first().click();
       await page.waitForSelector("#app .rail");
       assert.equal((await page.locator('.rail [data-page="overview"]').textContent()).trim(), 'Overview');
+      await assertPlayerLanguage(page, 'en');
       assert.equal(await page.locator('.term-progress').count(), 0, 'language reload does not replay startup');
       await page.waitForFunction(() => document.querySelector('.set-content h2')?.textContent === 'Language');
       assert.equal(await page.getByLabel('English', { exact: true }).isChecked(), true);
@@ -171,6 +197,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
       await page.evaluate(() => window.ogasDesktop.overlay.setExpanded(true));
       await overlay.waitForFunction(() => document.documentElement.lang === 'zh-CN');
       assert.equal((await page.locator('.rail [data-page="overview"]').innerText()).trim(), '总览');
+      await assertPlayerLanguage(page, 'zh-CN');
       await page.waitForFunction(() => document.querySelector('.set-content h2')?.textContent === '语言');
       assert.equal(await page.getByLabel('简体中文', { exact: true }).isChecked(), true);
       await page.waitForFunction(() => getComputedStyle(document.querySelector('#page-settings')).opacity === '1');
@@ -186,10 +213,18 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
     const restarted = await page.evaluate(() => window.ogasDesktop.backend.restart());
     assert.equal(restarted.ok, true);
     await page.reload();
+    await page.waitForSelector("button.term-opt");
+    report.resumeDiagnostics = await page.evaluate(async () => ({
+      body: document.body.innerText.slice(0, 600),
+      identity: await window.ogasDesktop.backend.request({ path: "/api/platform/identity" }),
+      status: (await window.ogasDesktop.backend.request({ path: "/api/platform/status" }))?.data?.errors,
+    }));
     await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord" }).first().click();
     await page.waitForSelector("#app .rail");
     assert.equal(await page.evaluate(() => window.__ogasBridge.identity.country_id), 0);
+    await page.waitForFunction(() => window.__ogasBridge?.store.get("link")?.state === "observing");
     const state = await page.evaluate(() => window.ogasDesktop.backend.request({ path: "/api/platform/status" }));
+    assert.equal(state.ok, true, JSON.stringify(state));
     assert.equal(state.data.session.write_allowed, false);
     report.checks.push("backend restart, persisted identity resume, no native write authority");
     assert.deepEqual(report.errors, []);

@@ -8,6 +8,7 @@ import json
 import threading
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
+from contextvars import copy_context
 from typing import Any, TypeVar
 
 from iag.applications.economy_governance.planner import SYSTEM_PROMPT
@@ -16,6 +17,7 @@ from iag.infrastructure.llm.anthropic_adapter import (
     anthropic_message_to_assistant,
 )
 from iag.infrastructure.llm.model_pool import ModelEndpoint
+from iag.infrastructure.llm.request_session import current_role_session, role_request_session
 from iag.infrastructure.llm.responses_adapter import (
     responses_message_body,
     responses_message_to_assistant,
@@ -39,6 +41,7 @@ __all__ = [
     "chat_completion_message",
     "post_json",
     "request_body_overrides",
+    "role_request_session",
 ]
 
 
@@ -109,6 +112,53 @@ def response_output_text(raw: dict[str, Any]) -> str:
     return "".join(chunks)
 
 
+def request_input_tokens(body: dict[str, Any]) -> int:
+    from iag.core.context_window import estimate_text_tokens
+
+    # Measure the provider-specific input envelope, including the tool definitions.
+    input_fields = {key: body[key] for key in ("messages", "input", "instructions", "system", "tools", "response_format", "text")
+                    if key in body}
+    return estimate_text_tokens(json.dumps(input_fields, ensure_ascii=False, separators=(",", ":")))
+
+
+def planning_input_tokens(endpoint, messages, options, tools):
+    """Measure the same input envelope used by the transport before sending."""
+    overrides = request_body_overrides(options)
+    if endpoint.provider == "responses_compatible":
+        body = responses_message_body(endpoint, messages, options=options, overrides=overrides, tools=tools)
+    elif endpoint.provider == "anthropic_messages_compatible":
+        body = anthropic_message_body(endpoint, messages, request_options=options, overrides=overrides, tools=tools)
+    else:
+        body = _chat_input(messages, overrides, tools)
+    return request_input_tokens(body)
+
+
+def _chat_input(messages, overrides, tools):
+    body = {"messages": [
+        {k: v for k, v in message.items()
+         if k not in {"anthropic_content", "responses_output", "usage", "finish_reason"}}
+        for message in messages
+    ], **overrides}
+    if tools:
+        body.update(tools=tools, tool_choice="auto")
+    return body
+
+
+def check_request_budget(endpoint: ModelEndpoint, body: dict[str, Any], output_key: str) -> None:
+    from iag.core.context_window import ContextBudgetExceeded
+
+    output = body[output_key]
+    if type(output) is not int or not 0 < output <= endpoint.max_output_tokens:
+        raise ValueError("Output token limit must be a positive integer within the endpoint ceiling.")
+    estimated = request_input_tokens(body)
+    limit = endpoint.input_token_limit(output)
+    if estimated > limit:
+        raise ContextBudgetExceeded(
+            f"Estimated input requires {estimated} tokens but this endpoint allows {limit}. "
+            "Increase its context or input budget, or shorten the request."
+        )
+
+
 def chat_completion_body(
     endpoint: ModelEndpoint,
     messages: list[dict[str, Any]],
@@ -119,19 +169,8 @@ def chat_completion_body(
 ) -> dict[str, Any]:
     """Build one OpenAI-compatible chat request without leaking provider quirks."""
     options = request_options or {}
-    body: dict[str, Any] = {
-        "model": endpoint.model,
-        "messages": [
-            {
-                key: value
-                for key, value in message.items()
-                if key not in {"anthropic_content", "responses_output", "usage", "finish_reason"}
-            }
-            for message in messages
-        ],
-    }
     overrides = request_body_overrides(options)
-    body.update(overrides)
+    body = {"model": endpoint.model, **_chat_input(messages, overrides, tools)}
     # Reserve accounting uses the endpoint ceiling. Do not silently drop that
     # ceiling on Chat requests, or allow a provider override to exceed it.
     limits = {key: options[key] for key in ("max_tokens", "max_completion_tokens") if key in options}
@@ -157,12 +196,24 @@ def chat_completion_body(
         and options.get("temperature") is not None
     ):
         body["temperature"] = float(options["temperature"])
-    if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "auto"
     if response_format:
         body["response_format"] = response_format
+    check_request_budget(endpoint, body, limit_key)
     return body
+
+
+def _with_cache_usage(message: dict[str, Any]) -> dict[str, Any]:
+    usage = message.get("usage")
+    if isinstance(usage, dict):
+        cached = usage.get("cache_read_input_tokens")
+        for field in ("prompt_tokens_details", "input_tokens_details"):
+            details = usage.get(field)
+            if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
+                cached = details["cached_tokens"]
+                break
+        if type(cached) is int:
+            message["usage"] = {**usage, "cached_input_tokens": cached}
+    return message
 
 
 async def async_chat_completion_message(
@@ -174,7 +225,10 @@ async def async_chat_completion_message(
     transport: LLMTransport | None = None,
     visible_delta_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Return one normalized assistant message for a persistent tool loop."""
+    """Count stable leading messages with request_options['stable_prefix_messages']."""
+    prefix = (request_options or {}).get("stable_prefix_messages", 0)
+    if type(prefix) is not int or not 0 <= prefix <= len(messages):
+        raise ValueError("stable_prefix_messages must count leading messages in this request.")
     selected = transport or transport_from_endpoint(endpoint)
     if endpoint.provider == "responses_compatible":
         body = responses_message_body(
@@ -184,6 +238,7 @@ async def async_chat_completion_message(
             overrides=request_body_overrides(request_options),
             tools=tools,
         )
+        check_request_budget(endpoint, body, "max_output_tokens")
         method = getattr(selected, "create_response", None)
         if not callable(method):
             raise NotImplementedError(
@@ -192,7 +247,7 @@ async def async_chat_completion_message(
         message = responses_message_to_assistant(await method(endpoint, body))
         if visible_delta_callback is not None and message["content"]:
             visible_delta_callback(message["content"])
-        return message
+        return _with_cache_usage(message)
     if endpoint.provider == "anthropic_messages_compatible":
         body = anthropic_message_body(
             endpoint,
@@ -201,6 +256,7 @@ async def async_chat_completion_message(
             tools=tools,
             overrides=request_body_overrides(request_options),
         )
+        check_request_budget(endpoint, body, "max_tokens")
         if visible_delta_callback is not None:
             emitted = False
 
@@ -227,7 +283,7 @@ async def async_chat_completion_message(
                             "endpoint."
                         ) from error
                     raise
-                return anthropic_message_to_assistant(raw)
+                return _with_cache_usage(anthropic_message_to_assistant(raw))
         method = getattr(selected, "create_anthropic_message", None)
         if not callable(method):
             raise RuntimeError(
@@ -237,7 +293,7 @@ async def async_chat_completion_message(
         message = anthropic_message_to_assistant(raw)
         if visible_delta_callback is not None and message["content"]:
             visible_delta_callback(str(message["content"]))
-        return message
+        return _with_cache_usage(message)
     if endpoint.provider != "chat_completions_compatible":
         raise ValueError(
             f"Provider {endpoint.provider!r} cannot run the persistent tool loop."
@@ -273,7 +329,7 @@ async def async_chat_completion_message(
                 raise RuntimeError(
                     "Chat Completions stream returned no assistant message."
                 )
-            return message
+            return _with_cache_usage(message)
 
     method = getattr(selected, "create_chat_completion", None)
     if not callable(method):
@@ -296,7 +352,7 @@ async def async_chat_completion_message(
         content = str(message.get("content") or "")
         if content:
             visible_delta_callback(content)
-    return message
+    return _with_cache_usage(message)
 
 
 async def async_call_model(
@@ -322,7 +378,9 @@ async def async_call_model(
             "input": user_text,
             "text": {"format": {"type": "json_object"}},
         }
+        body["max_output_tokens"] = endpoint.max_output_tokens
         body.update(request_body_overrides(request_options))
+        check_request_budget(endpoint, body, "max_output_tokens")
         method = getattr(selected, "create_response", None)
         if not callable(method):
             raise NotImplementedError(
@@ -380,6 +438,8 @@ def _run_async_from_sync(awaitable: Coroutine[Any, Any, _ResultT]) -> _ResultT:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
+        if session := current_role_session():
+            return session.runner.run(awaitable, context=copy_context())
         return asyncio.run(awaitable)
 
     # A synchronous compatibility call made from an async host cannot nest its

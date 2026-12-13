@@ -23,7 +23,7 @@ from ogas_galaxy_meeting.mail.diplomacy.DiplomaticNote import (
 )
 from ogas_galaxy_meeting.service import SessionConfig, create_service
 from ogas_galaxy_meeting.system.gameDate import GameDate
-from ogas_galaxy_meeting.transport import MemoryMatrixTransport
+from ogas_galaxy_meeting.transport import MemoryRoomTransport
 
 COUNTRIES = [
     CountryIdentity(country_id="1", display_name="Alpha", mxid="@a:test", control=IdentityControl.LLM),
@@ -36,7 +36,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp.name) / "meeting.sqlite3"
-        self.transport = MemoryMatrixTransport()
+        self.transport = MemoryRoomTransport()
         self.service = create_service(self.db_path, transport=self.transport)
         self.service.configure_session(
             SessionConfig(
@@ -134,13 +134,13 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_casual_chat_does_not_create_commitment_or_outbound_reply(self):
         lobby = self.service.lobby_room_id
         sent_before = len(self.transport.sent)
-        await self.service.record_matrix_message(
+        await self.service.record_room_event(
             {
                 "room_id": lobby,
                 "event_id": "$chat-1",
                 "sender": "@b:test",
-                "type": "m.room.message",
-                "content": {"msgtype": "m.text", "body": "Perhaps one day we should consider a promise."},
+                "type": "message",
+                "content": {"msgtype": "text", "body": "Perhaps one day we should consider a promise."},
             }
         )
         self.assertEqual(self.service.list_commitments("1"), [])
@@ -167,7 +167,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             {
                 "commitment_id": commitment["commitment_id"],
                 "state": "fulfilled",
-                "evidence": {"kind": "archived_matrix_event", "reference": "$receipt"},
+                "evidence": {"kind": "archived_room_event", "reference": "$receipt"},
             },
         )
         self.assertEqual(updated["state"], "fulfilled")
@@ -177,13 +177,13 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_delivered_trigger_is_frozen_and_later_message_is_new_work(self):
         _, room_id = await self.active_meeting()
         for event_id, body in (("$one", "First complete statement"), ("$two", "A later amendment")):
-            await self.service.record_matrix_message(
+            await self.service.record_room_event(
                 {
                     "room_id": room_id,
                     "event_id": event_id,
                     "sender": "@a:test",
-                    "type": "m.room.message",
-                    "content": {"msgtype": "m.text", "body": body},
+                    "type": "message",
+                    "content": {"msgtype": "text", "body": body},
                 }
             )
         pending = self.service.pending_triggers("2")
@@ -211,11 +211,11 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.service.close()
-        reopened = create_service(self.db_path, transport=MemoryMatrixTransport())
+        reopened = create_service(self.db_path, transport=MemoryRoomTransport())
         self.assertEqual(reopened.session_id, "campaign-1")
         self.assertEqual(reopened.list_commitments("1")[0]["commitment_id"], created["commitment_id"])
         reopened.close()
-        self.service = create_service(self.db_path, transport=MemoryMatrixTransport())
+        self.service = create_service(self.db_path, transport=MemoryRoomTransport())
 
     async def test_signed_metadata_is_scoped_and_not_a_commitment(self):
         result = self.service.ingest_signed_documents(
@@ -252,23 +252,23 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_human_speech_waits_for_silence_and_counts_one_turn(self):
         meeting_id, room_id = await self.active_meeting()
         with patch("ogas_galaxy_meeting.service.time.time", return_value=1000):
-            await self.service.record_matrix_message(
+            await self.service.record_room_event(
                 {
                     "room_id": room_id,
                     "event_id": "$human-1",
                     "sender": "@c:test",
-                    "type": "m.room.message",
-                    "content": {"msgtype": "m.text", "body": "First segment"},
+                    "type": "message",
+                    "content": {"msgtype": "text", "body": "First segment"},
                 }
             )
         with patch("ogas_galaxy_meeting.service.time.time", return_value=1100):
-            await self.service.record_matrix_message(
+            await self.service.record_room_event(
                 {
                     "room_id": room_id,
                     "event_id": "$human-2",
                     "sender": "@c:test",
-                    "type": "m.room.message",
-                    "content": {"msgtype": "m.text", "body": " second segment"},
+                    "type": "message",
+                    "content": {"msgtype": "text", "body": " second segment"},
                 }
             )
         self.service.flush_batches(now=1120)
@@ -285,7 +285,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meeting.speech_count, 1)
 
     async def test_uncertain_send_is_not_blindly_repeated(self):
-        class UncertainTransport(MemoryMatrixTransport):
+        class UncertainTransport(MemoryRoomTransport):
             async def send_message(self, room_id, content, txn_id):
                 raise ConnectionError("response lost after acceptance")
 
@@ -318,14 +318,14 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             visibility=VisibilityRange.PRIVATE,
             payload=MessagePayload(subject="Eyes only"),
         )
-        await self.service.record_matrix_message(
+        await self.service.record_room_event(
             {
                 "room_id": lobby,
                 "event_id": "$private-note-1",
                 "sender": "@a:test",
-                "type": "m.room.message",
+                "type": "message",
                 "content": {
-                    "msgtype": "m.notice",
+                    "msgtype": "notice",
                     "body": "Private observation",
                     "org.galaxymeeting.mail": mail.model_dump(mode="json"),
                 },
@@ -348,12 +348,12 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meeting.meeting_status.value, "convening")
         for identity in COUNTRIES:
             self.transport.join(meeting.room_id, identity.mxid)
-            await self.service.record_matrix_message(
+            await self.service.record_room_event(
                 {
                     "room_id": meeting.room_id,
                     "event_id": f"$join-{identity.country_id}",
                     "sender": identity.mxid,
-                    "type": "m.room.member",
+                    "type": "membership",
                     "state_key": identity.mxid,
                     "content": {"membership": "join"},
                 }

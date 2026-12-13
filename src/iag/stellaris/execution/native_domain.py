@@ -1,6 +1,8 @@
 """Shared native-domain enumeration and execution; no research-tool imports."""
 from __future__ import annotations
 
+from iag.stellaris.execution.session_admission import player_session
+
 import hashlib
 import json
 import re
@@ -43,6 +45,26 @@ def active_order_parameters():
             maximum_length=8, description='Explicit active movement: jump or catapult. Replaces current orders; native readiness, target and queue validity are rechecked.'),)
 
 
+def building_parameters():
+    return (
+        NativeRuntimeParameter(name="colony_id", parameter_type="uint32", required=True,
+            description="Owned colony id.", minimum=0, maximum=0xFFFFFFFF),
+        NativeRuntimeParameter(name="zone_id", parameter_type="uint32", required=True,
+            description="Native legal zone id.", minimum=0, maximum=0xFFFFFFFF),
+        NativeRuntimeParameter(name="building_id", parameter_type="string", required=True,
+            description="Native building definition key.", maximum_length=160),
+    )
+
+
+def research_parameters():
+    return (
+        NativeRuntimeParameter(name="area", parameter_type="string", required=True,
+            description="Research area.", maximum_length=16),
+        NativeRuntimeParameter(name="technology_id", parameter_type="string", required=True,
+            description="Current native research technology key.", maximum_length=160),
+    )
+
+
 class NativeDomainProvider:
     """Bridge native-domain research candidates to the common capability store.
 
@@ -70,24 +92,40 @@ class NativeDomainProvider:
         self.effect_checker = effect_checker or self.effect_matches
         self.effect_timeout_seconds = max(0.0, min(float(effect_timeout_seconds), 10.0))
         self.native_suspended = False
+        self.windows_save_basis = None
 
     def manifest(self, compiled):
         return self.store.manifest(compiled)
 
     def add_discovery_tools(self, manifest):
-        """Advertise the qualified target query without inventing a positive tuple."""
-        if any(t.action_type == 'native_queue_fleet_order_command' for t in manifest.tools):
-            return manifest
+        """Advertise reviewed queries independently of transient legal instances."""
+        present = {t.action_type for t in manifest.tools}
         catalog = self._candidate_catalog()
-        if catalog.native_fleet_order_target_version != 1:
-            return manifest
-        tool = NativeRuntimeTool(action_type='native_queue_fleet_order_command', action_version=1,
-            application_id='fleet_operations', risk_class='state_change',
-            description='Query an explicit jump or catapult target. Current native validation is required before execution.',
-            verification_state='build_validation_pending', parameters=active_order_parameters(),
-            source='sdk_recovered', execution_available=False,
-            verification_scope='controlled_fleet_owned_active_order', candidate_validation_required=True)
-        return manifest.model_copy(update={'tools': (*manifest.tools, tool)})
+        tools = list(manifest.tools)
+        if ('build_building' not in present and
+                'add_buildable_to_queue_command' in catalog.native_candidate_commands):
+            tools.append(NativeRuntimeTool(action_type='build_building', action_version=1,
+                application_id='economy_governance', risk_class='state_change',
+                description='Search for an ordinary building. An executable offer requires a fresh native-valid target.',
+                verification_state='build_validation_pending', parameters=building_parameters(),
+                source='sdk_recovered', execution_available=False,
+                verification_scope='ordinary_new_building', candidate_validation_required=True))
+        if ('start_research' not in present and
+                'research_technology_command' in catalog.native_candidate_commands):
+            tools.append(NativeRuntimeTool(action_type='start_research', action_version=1,
+                application_id='economy_governance', risk_class='state_change',
+                description='Search for a technology to research. An executable offer requires a fresh native-valid target.',
+                verification_state='build_validation_pending', parameters=research_parameters(),
+                source='sdk_recovered', execution_available=False,
+                verification_scope='research_state', candidate_validation_required=True))
+        if 'native_queue_fleet_order_command' not in present and catalog.native_fleet_order_target_version == 1:
+            tools.append(NativeRuntimeTool(action_type='native_queue_fleet_order_command', action_version=1,
+                application_id='fleet_operations', risk_class='state_change',
+                description='Query an explicit jump or catapult target. Current native validation is required before execution.',
+                verification_state='build_validation_pending', parameters=active_order_parameters(),
+                source='sdk_recovered', execution_available=False,
+                verification_scope='controlled_fleet_owned_active_order', candidate_validation_required=True))
+        return manifest.model_copy(update={'tools':tuple(tools)})
 
     def validate_action(self, action):
         candidate = self.store.get(action.candidate.candidate_id)
@@ -111,6 +149,16 @@ class NativeDomainProvider:
             validation = self.validate_movement_target(country_id=country_id, target=target)
             if validation.native_is_valid is not True:
                 raise ValueError(validation.native_reason or validation.reason or 'Native movement not validated')
+            return self.register(validation)
+        if (action_type == 'build_building'
+                and getattr(self._candidate_catalog(), 'native_building_target_version', 0) == 1
+                and set(target) == {'colony_id', 'zone_id', 'building_id'}):
+            # A plan carrying an exact zone is validated in that zone. The engine's
+            # auto placement remains the fallback only when this exact entry is
+            # unavailable, and its zone can then differ from the requested one.
+            validation = self.validate_building_target(country_id=country_id, target=target)
+            if validation.native_is_valid is not True:
+                raise ValueError(validation.native_reason or validation.reason or 'Native building not validated')
             return self.register(validation)
         prototypes = [c for _, c in self.store.contracts()
                       if c.tool.action_type == action_type and c.construction_source == "native_domain"]
@@ -189,6 +237,36 @@ class NativeDomainProvider:
             raise UncertainEffect('Native movement validation raised; isolate this engine')
         return result
 
+    def validate_building_target(self, *, country_id, target, request_id=None):
+        """Read-only current-time validation of a player-selected exact zone.
+
+        The zone is never replaced by the engine's FindBestBuildingSlot choice;
+        owned colony/district/zone generation relationships are resolved natively
+        and native IsValid decides legality on the same shared producer lane.
+        """
+        if self.native_suspended:
+            raise ValueError('Native operations isolated')
+        if set(target) != {'colony_id', 'zone_id', 'building_id'}:
+            raise ValueError('Exact native building needs colony, zone and building references')
+        result = self.client.validate_recovered_command(
+            request_id=request_id or 'building-target-'+uuid.uuid4().hex,
+            command_name='add_buildable_to_queue_command', country_id=country_id,
+            candidate_index=0, candidate_source='native_domain',
+            building_target=(target['colony_id'], target['zone_id'], target['building_id']))
+        if result.status == 'call_exception':
+            self.native_suspended = True
+            raise UncertainEffect('Native building validation raised; isolate this engine')
+        return result
+
+    def _uses_exact_building_revalidation(self, candidate) -> bool:
+        """Exact-zone registered candidates revalidate through the same exact entry.
+
+        Unprefixed enumeration candidates keep their legacy index-based revalidation;
+        the submission then re-checks the identical current identity either way.
+        """
+        return (candidate.scope == 'ordinary_new_building'
+                and candidate.native_identity.startswith('native_building.')
+                and getattr(self._candidate_catalog(), 'native_building_target_version', 0) == 1)
     def command_for_action(self, action_type):
         """Select an implemented semantic decoder only if this Runtime advertises it.
 
@@ -229,22 +307,35 @@ class NativeDomainProvider:
         return self.command_candidate_page(command=next(iter(commands)), country_id=country_id,
             offset=offset, budget=budget, limit=limit, output=output)
 
-    def command_candidate_page(self, *, command, country_id, offset, budget, limit, output):
-        """Watch and discovery can query the same source before a contract exists."""
+    def command_candidate_page(self, *, command, country_id, offset, budget, limit, output, indices=None):
+        """Watch and discovery can query the same source before a contract exists.
+
+        ``indices`` (optional) names an explicit, non-adjacent set of up to 16 positions
+        validated in one Provider frame, instead of the contiguous offset/budget range.
+        """
         from iag.stellaris.execution.native_process import write_new
 
         if type(offset) is not int or offset < 0 or not 1 <= budget <= 256 or not 1 <= limit <= 16:
             raise ValueError("Invalid native-domain page bounds")
+        if indices is not None and (type(indices) is not tuple or not 1 <= len(indices) <= 16
+                or len(set(indices)) != len(indices) or any(type(i) is not int or i < 0 for i in indices)):
+            raise ValueError("Explicit native-domain indices must be 1-16 unique non-negative integers")
         if self.native_suspended:
             raise ValueError("Native operations isolated")
         catalog = self._candidate_catalog()
         if command not in catalog.native_candidate_commands:
             raise ValueError('Loaded runtime has no native enumerator for this command')
         if 'native_domain' in catalog.semantic_validation_sources:
-            return self._semantic_candidate_page(catalog, command, country_id, offset, budget, limit, output)
+            return self._semantic_candidate_page(catalog, command, country_id, offset, budget, limit, output, indices)
+        # Explicit positions (construction search) are validated one by one here;
+        # runtimes with the semantic Provider page batch them in one frame instead.
+        positions = list(indices) if indices is not None else None
         candidates, sources, rejected = [], [], []
-        index, total = offset, None
-        while index < offset + budget and len(candidates) < limit:
+        index, total, cursor = offset, None, 0
+        while (cursor < len(positions) if positions is not None
+               else index < offset + budget and len(candidates) < limit):
+            if positions is not None:
+                index, cursor = positions[cursor], cursor + 1
             request_id = "instances-domain-" + uuid.uuid4().hex
             directory = Path(output)/request_id
             directory.mkdir(parents=True, exist_ok=False)
@@ -272,7 +363,7 @@ class NativeDomainProvider:
                     write_new(directory/'registration-gap.json', gap)
                     rejected.append(gap)
                     index += 1
-                    if index >= total:
+                    if positions is None and index >= total:
                         break
                     continue
                 candidates.append(candidate)
@@ -282,21 +373,29 @@ class NativeDomainProvider:
                     'validation_evidence':str(directory/'completed.json')})
             else:
                 rejected.append({'candidate_index':index, 'status':result.status,
-                    'native_rule_false':result.native_is_valid is False,
+                    'candidate_identity':result.candidate_identity, 'native_rule_false':result.native_is_valid is False,
                     'reason':result.native_reason or result.reason})
             index += 1
-            if index >= total:
+            if positions is None and index >= total:
                 break
+        if positions is not None:
+            return {'candidates':candidates, 'sources':sources, 'rejected':rejected,
+                'evaluated':cursor, 'next_offset':None, 'candidate_count':total}
         return {'candidates':candidates, 'sources':sources, 'rejected':rejected,
             'evaluated':index-offset, 'next_offset':index if total is not None and index < total else None,
             'candidate_count':total}
 
-    def _semantic_candidate_page(self, catalog, command, country_id, offset, budget, limit, output):
+    def _semantic_candidate_page(self, catalog, command, country_id, offset, budget, limit, output, explicit=None):
         state = self._state(country_id)
         if state.get('country_id') != country_id:
             raise ValueError('Provider page actor differs from the invocation')
         index_limit = getattr(catalog, 'native_candidate_limit', lambda _: 16)(command)
-        indices = tuple(range(offset, min(index_limit, offset+budget, offset+catalog.semantic_validation_batch_limit)))
+        if explicit is not None:
+            if len(explicit) > catalog.semantic_validation_batch_limit or max(explicit) >= index_limit:
+                raise ValueError('Explicit indices exceed the Provider batch or candidate domain')
+            indices = tuple(sorted(explicit))
+        else:
+            indices = tuple(range(offset, min(index_limit, offset+budget, offset+catalog.semantic_validation_batch_limit)))
         if not indices:
             return {"candidates": [], "sources": [], "rejected": [], "evaluated": 0, "next_offset": None, "candidate_count": index_limit}
         Path(output).mkdir(parents=True, exist_ok=True)
@@ -340,6 +439,8 @@ class NativeDomainProvider:
                     "native_rule_false": result.native_is_valid is False, "reason": result.native_reason or result.reason})
         if next_offset is None and total is not None and indices[-1]+1 < total:
             next_offset = indices[-1]+1
+        if explicit is not None:
+            next_offset = None  # an explicit set has no continuation; not_started rows are reported as such
         result = {"candidates": candidates, "sources": sources, "rejected": rejected, "evaluated": evaluated,
                       "next_offset": next_offset, "candidate_count": total}
         return self._candidate_service_page(command, country_id, page, result)
@@ -468,6 +569,13 @@ class NativeDomainProvider:
 
     @staticmethod
     def _native_building(identity: str) -> tuple[int, int, int, str]:
+        selector = None
+        if identity.startswith('native_building.'):
+            prefix, separator, identity = identity.partition(';')
+            selector = re.fullmatch(
+                r'native_building\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.([A-Za-z0-9_]{1,160})', prefix)
+            if not separator or selector is None:
+                raise ValueError('Invalid native building semantic selector')
         match = re.fullmatch(
             r"country=(\d+);colony=(\d+);zone=(\d+);building=([A-Za-z0-9_.-]+);mode=new",
             identity,
@@ -477,6 +585,8 @@ class NativeDomainProvider:
         country, colony, zone = (int(match.group(i)) for i in (1, 2, 3))
         if any(value > 0xFFFFFFFF for value in (country, colony, zone)):
             raise ValueError("Native building candidate id exceeds uint32")
+        if selector and (int(selector[1]), int(selector[2]), selector[3]) != (colony, zone, match.group(4)):
+            raise ValueError('Native building selector differs from resolved target')
         return country, colony, zone, match.group(4)
 
     @staticmethod
@@ -540,7 +650,7 @@ class NativeDomainProvider:
                 or actor.get("controller_country_id") != state["country_id"]
                 or any(actor.get(key) != state.get(key) for key in
                     ("world_identity", "instance_id", "game_date", "paused", "post_invocations"))
-                or actor.get("single_player") is not True or actor.get("authorized") is not True
+                or not player_session(actor) or actor.get("authorized") is not True
                 or actor.get("submitted") is not False
                 or guard.get("schema") != "ogas.multiplayer_guard.v1"
                 or guard.get("process_id") != context.process_id
@@ -637,16 +747,15 @@ class NativeDomainProvider:
             )
             target = {"area": area, "technology_id": technology,
                       "expected_current_technology_id": None}
-            parameters = (
-                NativeRuntimeParameter(name="area", parameter_type="string", required=True,
-                    description="Research area.", maximum_length=16),
-                NativeRuntimeParameter(name="technology_id", parameter_type="string", required=True,
-                    description="Current native research technology key.", maximum_length=160),
-            )
+            parameters = research_parameters()
             scope = "research_state"
         elif validation.command_name == "add_buildable_to_queue_command":
             action_type, risk, application = "build_building", "state_change", "economy_governance"
             country, colony, zone, building = self._native_building(validation.candidate_identity)
+            direct = validation.parameter_source == 'player_selected_exact_building_zone'
+            if (direct != validation.candidate_identity.startswith('native_building.')
+                    or direct and validation.candidate_index != 0):
+                raise ValueError('Native building construction source mismatch')
             # Identity-only semantic refs. These are not claims that the native
             # command has a complete flattened owning-payload representation.
             bindings = (
@@ -660,14 +769,7 @@ class NativeDomainProvider:
                     reference_type="CBuildingType", value=0, text_value=building),
             )
             target = {"colony_id": colony, "zone_id": zone, "building_id": building}
-            parameters = (
-                NativeRuntimeParameter(name="colony_id", parameter_type="uint32", required=True,
-                    description="Owned colony id.", minimum=0, maximum=0xFFFFFFFF),
-                NativeRuntimeParameter(name="zone_id", parameter_type="uint32", required=True,
-                    description="Native legal zone id.", minimum=0, maximum=0xFFFFFFFF),
-                NativeRuntimeParameter(name="building_id", parameter_type="string", required=True,
-                    description="Native building definition key.", maximum_length=160),
-            )
+            parameters = building_parameters()
             scope = "ordinary_new_building"
         elif validation.command_name == 'fleet_fly_to_coordinates':
             country, fleet, origin, destination, x, y, height, randomized = self._native_movement(validation.candidate_identity)
@@ -869,6 +971,8 @@ class NativeDomainProvider:
                 if candidate.scope == 'controlled_fleet_owned_active_order' else
                 self.validate_movement_target(country_id=country_id, target=target, request_id=validation_request)
                 if candidate.scope == 'controlled_fleet_semantic_target' else
+                self.validate_building_target(country_id=country_id, target=target, request_id=validation_request)
+                if self._uses_exact_building_revalidation(candidate) else
                 self.client.validate_recovered_command(request_id=validation_request,
                     command_name=candidate.command_name, country_id=country_id,
                     candidate_index=candidate.candidate_index, candidate_source="native_domain"))
@@ -894,6 +998,7 @@ class NativeDomainProvider:
                 return self.store.reject_before_post(request_id, candidate,
                     "Research state changed during native validation")
             before_effect = self._effect_snapshot(candidate, after_validation)
+            save_basis = self.windows_save_basis(candidate) if self.windows_save_basis else {}
             window = self._capture_window(before["world_identity"])
             submission_started = True
             submission = self.client.submit_native_domain_candidate(request_id=request_id,
@@ -926,6 +1031,8 @@ class NativeDomainProvider:
             after_effect = self._effect_snapshot(candidate, after)
             effect = self.effect_checker(candidate, before_effect, after_effect)
         payload = submission.validation.model_dump(mode="json")
+        if (basis := payload.get("construction_baseline")) is not None:
+            save_basis["construction_baseline"] = basis
         events = []
         capture_complete = False
         correlation = {}
@@ -954,7 +1061,10 @@ class NativeDomainProvider:
             except Exception as error:  # noqa: BLE001 - retain dispatch, never retry Post
                 after_effect = {'kind': 'movement_observation_unavailable', 'reason': str(error)}
         levels = evidence_levels(events, effect=effect, complete=capture_complete)
-        receipt = {"command": candidate.command_name, **levels,
+        # The validated Windows transfer is accepted even without Linux capture.
+        if self._platform() == "windows-x64":
+            levels["submitted"] = True
+        receipt = {"command": candidate.command_name, **levels, **save_basis,
             "effect_query_available": effect is not None,
             "session_accepted": "session_accepted" in {e.get("phase") for e in events},
             "execute_sync": "execute_sync" in {e.get("phase") for e in events},

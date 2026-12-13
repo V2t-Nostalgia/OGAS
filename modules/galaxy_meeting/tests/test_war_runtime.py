@@ -1,4 +1,4 @@
-"""Durable formal-war protocol tests; no Matrix or game writes are performed."""
+"""Durable formal-war protocol tests; no game writes are performed."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ from ogas_galaxy_meeting.system.systemAction import (
     GameActionConflict,
     NoteDeliveryState,
 )
-from ogas_galaxy_meeting.transport import MemoryMatrixTransport, TransportAuthError
+from ogas_galaxy_meeting.transport import MemoryRoomTransport
 from iag.diplomacy import DiplomacyAdapter
 
 
@@ -99,7 +99,7 @@ class LocalWarTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp.name) / "war.sqlite3"
-        self.transport = MemoryMatrixTransport()
+        self.transport = MemoryRoomTransport()
         self.service = create_service(self.db_path, transport=self.transport)
         self.service.configure_session(
             SessionConfig(
@@ -244,7 +244,7 @@ class LocalWarTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.service.close()
-        self.service = create_service(self.db_path, transport=MemoryMatrixTransport())
+        self.service = create_service(self.db_path, transport=MemoryRoomTransport())
         self.assertEqual(self.service.pending_game_actions("1"), [])
         self.assertEqual(
             self.service.game_actions._action(grant["id"])["status"],
@@ -284,7 +284,7 @@ class LocalWarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["id"] for item in actions], [grant["id"]])
 
         self.service.close()
-        self.service = create_service(self.db_path, transport=MemoryMatrixTransport())
+        self.service = create_service(self.db_path, transport=MemoryRoomTransport())
         restored = self.service.pending_game_actions("1")
         self.assertEqual(restored[0]["id"], grant["id"])
         self.assertEqual(restored[0]["effectiveAfter"], grant["effectiveAfter"])

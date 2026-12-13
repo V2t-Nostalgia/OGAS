@@ -12,6 +12,8 @@ from iag.platform.session_policy import SessionWriteDenied
 from iag.stellaris.execution.action_registry import ActionRisk
 from iag.stellaris.execution.broker import (
     CandidateIdentity,
+    ExecutionBroker,
+    ReadOnlyPlanningDenied,
     ExecutionAuthority,
     PreparedAction,
     SourceSnapshot,
@@ -33,15 +35,23 @@ class PlatformExecutor:
         empire_config: Callable[[int], dict],
         *,
         native_capability_provider: Any = None,
+        read_only_planning: bool = False,
+        edition_actions: Callable[[], frozenset[str] | None] | None = None,
     ):
         self.store, self.observations, self.gate = store, observations, gate
         self.settings, self.empire_config = settings, empire_config
         self._lock = threading.RLock()
-        self._broker = None
+        self._read_only_planning = read_only_planning
+        self._broker = (ExecutionBroker(
+            backends=(), application_action_types={},
+            snapshot_validator=self._validate_source, candidate_validator=self._validate_snapshot,
+            read_only_planning=True,
+        ) if read_only_planning else None)
         self._config_key = None
         self._native_capability_key = None
         self._native_capabilities = None
         self._trusted_native_provider = native_capability_provider
+        self._edition_actions = edition_actions
 
     def _capability_provider(self, config: Mapping[str, Any]):
         if self._trusted_native_provider is not None:
@@ -72,6 +82,8 @@ class PlatformExecutor:
 
     @property
     def broker(self):
+        if self._read_only_planning:
+            return self._broker
         config = self.settings()
         capability_provider = self._capability_provider(config)
         native = {
@@ -80,7 +92,6 @@ class PlatformExecutor:
             "native_runtime_endpoint": config.get("native_endpoint"),
             "native_runtime_socket": config.get("native_endpoint"),
             "native_runtime_pipe": config.get("native_endpoint"),
-            "native_runtime_auto_load": False,
         }
         native = {k: v for k, v in native.items() if v is not None}
         key = json.dumps(
@@ -166,6 +177,8 @@ class PlatformExecutor:
         return payload
 
     def native_client(self):
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
         from iag.stellaris.execution.native_runtime import NativeRuntimeClient
 
         return NativeRuntimeClient(
@@ -174,6 +187,8 @@ class PlatformExecutor:
         )
 
     def native_status(self):
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
         client = self.native_client()
         guard = client.inspect_multiplayer_guard()
         describe = getattr(client, "describe_session", None)
@@ -183,8 +198,10 @@ class PlatformExecutor:
         return values
 
     def connect(self):
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
         client = self.native_client()
-        if not client.ensure_available():
+        if not client.available():
             raise RuntimeError(
                 "Native runtime could not connect. Check the installed runtime and game build."
             )
@@ -213,15 +230,23 @@ class PlatformExecutor:
     def capabilities(self) -> dict:
         with self._lock:
             self.broker.refresh_native_capabilities()
-            return self.broker.capabilities().model_dump(mode="json")
+            manifest = self.broker.capabilities().model_dump(mode="json")
+            actions = self._edition_actions() if self._edition_actions is not None else None
+            if actions is not None:
+                manifest["tools"] = [tool for tool in manifest["tools"] if tool["action_type"] in actions]
+            return manifest
 
     def validate_native_action(self, **arguments):
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
         validator = getattr(self.broker, "validate_native_action", None)
         if not callable(validator):
             raise NotImplementedError("Use the mainline NativePlay candidate provider for native validation")
         return validator(**arguments)
 
     def submit(self, request: Any) -> dict:
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
         if hasattr(request, "model_dump"):
             request = request.model_dump(mode="json")
         request = dict(request)
@@ -268,6 +293,8 @@ class PlatformExecutor:
             return self.submit_prepared(action)
 
     def submit_prepared(self, action: PreparedAction) -> dict:
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
         with self._lock:
             existing = self.store.execution(action.request_id)
             if existing:
@@ -298,6 +325,9 @@ class PlatformExecutor:
                     "run_id": action.request_id,
                     "error": "Dispatch outcome is unknown; this action will not be resent.",
                 }
+            edition_actions = self._edition_actions() if self._edition_actions is not None else None
+            if edition_actions is not None and action.action_type not in edition_actions:
+                raise SessionWriteDenied("edition_action_unavailable: action is outside the selected adapter's support.")
             current_authority = self.authority(
                 int(action.authority.actor_country_id), action.application_id
             )
@@ -342,6 +372,13 @@ class PlatformExecutor:
                     "run_id": action.request_id,
                     "evidence": raw.get("evidence", {}),
                 }
+                from iag.stellaris.execution.live_receipts import receipt_fields
+                live = receipt_fields(receipt["evidence"])
+                if live and accepted:
+                    receipt.update(live, verified=True, status="confirmed_by_live_read")
+                    status = "confirmed_by_live_read"
+                elif status == "confirmed_by_save":
+                    receipt["verification_tier"] = "save"
                 if action.action_type in WAR_ACTIONS and accepted:
                     # Native acceptance/dispatch alone does not prove CB/war state.
                     receipt.update(verified=False, status="provisional_pending_save")
@@ -364,6 +401,8 @@ class PlatformExecutor:
 
     def verify(self, request, receipt):
         """Poll only a recorded attempt; a missing or still pending result is not failure."""
+        if self._read_only_planning:
+            raise ReadOnlyPlanningDenied()
         request_id = str(receipt.run_id or request.idempotency_key)
         row = self.store.execution(request_id)
         if row is None:
@@ -373,6 +412,9 @@ class PlatformExecutor:
         ):
             raise PermissionError("Verification scope mismatch.")
         stored = row.get("result") or {}
+        if stored.get("verified") and stored.get("status") == "confirmed_by_live_read":
+            return {"verified": True, "evidence": stored.get("evidence") or {}, "error": None,
+                    "phase": "verified", "raw_state": "confirmed_by_live_read", "verification_tier": "live_read"}
         if stored.get("verified") and stored.get("status") == "confirmed_by_save":
             return {
                 "verified": True,
@@ -404,7 +446,7 @@ class PlatformExecutor:
                 # never resend it or report success merely from a transport ack.
                 return None
             value = {"accepted": True, "verified": True, "status": "confirmed_by_save",
-                     "run_id": request_id, "evidence": reconciled}
+                     "run_id": request_id, "evidence": reconciled, "verification_tier": "save"}
             self.store.finish_execution(request_id, value, "confirmed_by_save")
             return {"verified": True, "evidence": reconciled, "error": None}
         try:
@@ -436,6 +478,7 @@ class PlatformExecutor:
                 "status": "confirmed_by_save",
                 "run_id": request_id,
                 "evidence": reconciled,
+                "verification_tier": "save",
             }
             self.store.finish_execution(request_id, value, "confirmed_by_save")
             return {"verified": True, "evidence": reconciled, "error": None}
@@ -447,13 +490,20 @@ class PlatformExecutor:
             "run_id": request_id,
             "evidence": result.evidence,
         }
+        from iag.stellaris.execution.live_receipts import receipt_fields
+        live = receipt_fields(result.evidence)
+        if verified and live:
+            value.update(live, status="confirmed_by_live_read")
+        elif result.status == "confirmed_by_save":
+            value["verification_tier"] = "save"
         if not verified:
             value["error"] = str(result.error or result.status)
-        self.store.finish_execution(request_id, value, result.status)
+        self.store.finish_execution(request_id, value, value["status"])
         return {
             "verified": verified,
             "evidence": result.evidence,
             "error": value.get("error"),
+            **live,
         }
 
     def _reconcile_later_save(self, row: dict) -> dict | None:

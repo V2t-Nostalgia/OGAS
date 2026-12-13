@@ -2,9 +2,14 @@
 // bridge/galaxy (cached in ctx.galaxy). Renders on demand — no idle frames.
 
 import { h } from '../core/dom.js';
-import { fitTransform, worldToScreen, screenToWorld, zoomAt, panBy, zoomLimits, aggregateFleets, mapBounds } from '../logic/galaxy.js';
+import { fitTransform, worldToScreen, screenToWorld, centeredTransform, zoomAt, panBy, zoomLimits, splitForces, aggregateFleets, fleetTracks, mapBounds } from '../logic/galaxy.js';
+import { territoryFields, mapDetailLevel, labelPriority, labelBox } from '../logic/territory.js';
 import { icon } from './icons.js';
 import { stateBox, errorState } from './ui.js';
+
+// Overview and Military draw the same normalized geometry in independent views.
+// Only world-space paths are shared. A new geometry releases the old entry.
+const pathsByGeometry = new WeakMap();
 
 const STAR_TINT = {
   sc_b: '#b9d4ff', sc_a: '#dfe8ff', sc_f: '#fff6e0', sc_g: '#ffe9a8', sc_k: '#ffc07a', sc_m: '#ff8f6b',
@@ -17,9 +22,14 @@ function cssVar(name, fallback) {
 }
 function hueFor(id) { let x = (Number(id) + 7) * 2654435761 >>> 0; return x % 360; }
 
+export function surveyLabel(t, status) {
+  if (status === 'surveyed') return t('map.surveyed');
+  return t(status === 'partial' ? 'map.survey_partial' : 'map.survey_unknown');
+}
+
 export function createGalaxyMap(ctx, opts = {}) {
   const { t } = ctx;
-  const g = ctx.galaxy;
+  let g = ctx.galaxy;
   const staticCv = h('canvas', { 'aria-hidden': 'true' });
   const dynCv = h('canvas', { 'aria-hidden': 'true' });
   const tip = h('div', { class: 'map-tip', hidden: true });
@@ -30,7 +40,8 @@ export function createGalaxyMap(ctx, opts = {}) {
     h('button', { class: 'icon-btn', type: 'button', title: t('map.zoom_in'), 'aria-label': t('map.zoom_in'), on: { click: () => zoomBy(1.4) } }, icon('plus')),
     h('button', { class: 'icon-btn', type: 'button', title: t('map.zoom_out'), 'aria-label': t('map.zoom_out'), on: { click: () => zoomBy(1 / 1.4) } }, icon('minus')),
     h('button', { class: 'icon-btn', type: 'button', title: t('map.fit'), 'aria-label': t('map.fit'), on: { click: () => fit(true) } }, icon('fit')),
-    h('button', { class: 'icon-btn', type: 'button', title: t('map.labels'), 'aria-label': t('map.labels'), 'aria-pressed': 'true', on: { click: (e) => { labels = !labels; e.currentTarget.setAttribute('aria-pressed', String(labels)); draw(); } } }, icon('layers')));
+    h('button', { class: 'icon-btn', type: 'button', title: t('map.labels'), 'aria-label': t('map.labels'), 'aria-pressed': 'true', on: { click: (e) => { labels = !labels; e.currentTarget.setAttribute('aria-pressed', String(labels)); draw(); } } }, icon('layers')),
+    opts.expansionButton, opts.chartButton);
   const wrap = h('div', { class: 'map-wrap grab', tabindex: 0, role: 'application', 'aria-label': opts.ariaLabel || t('map.aria') }, staticCv, dynCv, empty, note, tools, legend, tip);
 
   let W = 0, H = 0, dpr = 1;
@@ -38,8 +49,12 @@ export function createGalaxyMap(ctx, opts = {}) {
   let fitted = null;
   let userMoved = false;
   let lastRevision = -1;
+  let lastEmptySig = null;
+  let lastLegendLocale = null;
   let labels = true;
   let hover = null;
+  let hoverAt = null;
+  let tipSig = null;
   let selected = null;
   let pickMode = false;
   let overlay = opts.overlay || null;
@@ -60,17 +75,18 @@ export function createGalaxyMap(ctx, opts = {}) {
 
   function resize() {
     const r = wrap.getBoundingClientRect();
+    if (!r.width || !r.height) return;
     const nw = Math.max(1, Math.round(r.width)), nh = Math.max(1, Math.round(r.height));
     const ndpr = Math.min(2, window.devicePixelRatio || 1);
     if (nw === W && nh === H && ndpr === dpr) return;
+    const center = userMoved && view && fitted ? screenToWorld(view, W / 2, H / 2) : null;
+    const zoom = center ? view.scale / fitted.scale : 1;
     W = nw; H = nh; dpr = ndpr;
     for (const c of [staticCv, dynCv]) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
     const geo = g.geometry;
     if (geo) {
-      const prevFit = fitted;
       fitted = fitTransform(geo.bounds, W, H, 28);
-      if (!userMoved || !view) view = fitted;
-      else if (prevFit) { /* keep user transform */ }
+      view = center ? centeredTransform(center, fitted.scale * zoom, W, H) : fitted;
     }
     staticDirty = true;
     draw();
@@ -85,6 +101,8 @@ export function createGalaxyMap(ctx, opts = {}) {
   }
 
   function focusSystems(ids) {
+    // A route can focus the theatre before ResizeObserver delivers its first frame.
+    resize();
     const pts = ids.map((id) => g.system(id)).filter(Boolean);
     if (!pts.length) return;
     const b = { min_x: Infinity, max_x: -Infinity, min_y: Infinity, max_y: -Infinity };
@@ -116,9 +134,10 @@ export function createGalaxyMap(ctx, opts = {}) {
   //   territory fields → hyperlane threads → glowing system points.
   // Dynamic layer (cheap, every data change): colonies/starbases, fleets, overlay,
   //   labels, hover/selection rings.
-  const terrCv = document.createElement('canvas');
   const sprites = new Map();
   let spacingWorld = 20;
+  let fleetCache;
+  let labelCache;
 
   function ownerKey(dyn) {
     if (!dyn || dyn.owner_country_id === null || dyn.owner_country_id === undefined) return null;
@@ -152,53 +171,74 @@ export function createGalaxyMap(ctx, opts = {}) {
     return s;
   }
 
-  function spacingPx() { return view ? view.scale * spacingWorld : 20; }
+  function detailLevel() {
+    return view && fitted ? mapDetailLevel(view.scale * spacingWorld, view.scale / fitted.scale) : 'panorama';
+  }
 
-  // Territory: the union of discs around a country's systems, blurred into one
-  // soft luminous field (rendered at half resolution to stay cheap).
-  function renderTerritory(c, geo) {
-    const k = 0.5;
-    const tw = Math.max(1, Math.round(W * k)), th = Math.max(1, Math.round(H * k));
-    if (terrCv.width !== tw || terrCv.height !== th) { terrCv.width = tw; terrCv.height = th; }
-    const tc = terrCv.getContext('2d');
-    const R = Math.max(7, Math.min(90, spacingPx() * 0.66));
-    const groups = new Map();
-    for (const s of geo.systems) {
-      const key = ownerKey(g.dyn(s.id));
-      if (!key) continue;
-      const p = worldToScreen(view, s.mx, s.my);
-      if (p.x < -R * 2 || p.y < -R * 2 || p.x > W + R * 2 || p.y > H + R * 2) continue;
-      if (!groups.has(key)) groups.set(key, { pts: [], dyn: g.dyn(s.id) });
-      groups.get(key).pts.push(p);
+  function preparePaths(geo) {
+    let cached = pathsByGeometry.get(geo);
+    if (cached && cached.dynamic === g.dynamic && cached.playerId === playerId) return cached;
+    const owners = new Map(geo.systems.map(s => [s.id, ownerKey(g.dyn(s.id))]));
+    const signature = [...owners.values()].join(',');
+    if (cached?.signature !== signature) {
+      const { fields, step } = territoryFields(geo.systems, geo.hyperlanes, id => owners.get(id), spacingWorld);
+      const own = new Path2D(), other = new Path2D();
+      for (const [a, b] of geo.hyperlanes) {
+        const sa = g.system(a), sb = g.system(b);
+        if (!sa || !sb) continue;
+        const lane = owners.get(a) === 'self' && owners.get(b) === 'self' ? own : other;
+        lane.moveTo(sa.mx, sa.my);
+        lane.lineTo(sb.mx, sb.my);
+      }
+      cached = { signature, paths: new Map(), own, other };
+      for (const [key, { cells, edges }] of fields) {
+        const field = new Path2D(), border = new Path2D();
+        for (const [x, y] of cells) field.rect(x, y, step, step);
+        for (const [ax, ay, bx, by] of edges) {
+          border.moveTo(ax, ay);
+          border.lineTo(bx, by);
+        }
+        cached.paths.set(key, { field, border });
+      }
+      pathsByGeometry.set(geo, cached);
     }
-    // others first, the player's own field on top
-    const order = [...groups.keys()].sort((a, b) => (a === 'self') - (b === 'self'));
-    for (const key of order) {
-      const grp = groups.get(key);
+    cached.dynamic = g.dynamic;
+    cached.playerId = playerId;
+    return cached;
+  }
+
+  function renderTerritory(c, geo, level) {
+    const territoryCache = preparePaths(geo);
+    c.save();
+    c.translate(view.tx, view.ty);
+    c.scale(view.scale, view.scale);
+    c.lineCap = 'square';
+    c.lineWidth = 0.85 / view.scale;
+    for (const [key, { field, border }] of territoryCache.paths) {
       const self = key === 'self';
-      const color = self ? colors.signal : ownerColor(grp.dyn, 1);
-      tc.setTransform(1, 0, 0, 1, 0, 0);
-      tc.globalCompositeOperation = 'source-over';
-      tc.clearRect(0, 0, tw, th);
-      tc.fillStyle = '#fff';
-      tc.beginPath();
-      for (const p of grp.pts) { tc.moveTo(p.x * k + R * k, p.y * k); tc.arc(p.x * k, p.y * k, R * k, 0, Math.PI * 2); }
-      tc.fill();
-      tc.globalCompositeOperation = 'source-in';
-      tc.fillStyle = color;
-      tc.fillRect(0, 0, tw, th);
-      c.save();
-      // soft field
-      c.filter = `blur(${Math.round(R * 0.5)}px)`;
-      c.globalAlpha = self ? 0.30 : 0.13;
-      c.drawImage(terrCv, 0, 0, W, H);
-      // faint plateau that reads as a border edge
-      c.filter = `blur(${Math.max(1, Math.round(R * 0.08))}px)`;
-      c.globalAlpha = self ? 0.07 : 0.035;
-      c.drawImage(terrCv, 0, 0, W, H);
-      c.restore();
+      c.fillStyle = c.strokeStyle = self ? colors.signal : ownerColor({ owner_country_id: Number(key) });
+      c.globalAlpha = self ? 0.17 : 0.09;
+      c.fill(field);
+      c.globalAlpha = self ? 0.74 : 0.66;
+      c.stroke(border);
     }
-    tc.globalCompositeOperation = 'source-over';
+    // Lane paths use the same world transform. Widths stay in screen pixels.
+    c.lineCap = 'round';
+    const stroke = (path, color, width, alpha) => {
+      c.strokeStyle = color; c.lineWidth = width / view.scale; c.globalAlpha = alpha;
+      c.stroke(path);
+    };
+    const { own, other } = territoryCache;
+    if (level === 'panorama') {
+      stroke(other, colors.ink2, 0.8, 0.14);
+      stroke(own, colors.signal2, 1, 0.34);
+    } else {
+      stroke(other, colors.ink2, 3, 0.05);
+      stroke(other, colors.ink2, 0.8, 0.26);
+      stroke(own, colors.signal, 4, 0.09);
+      stroke(own, colors.signal2, 1, 0.5);
+    }
+    c.restore();
   }
 
   function renderStatic() {
@@ -207,27 +247,7 @@ export function createGalaxyMap(ctx, opts = {}) {
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, W, H);
     if (!geo || !view) return;
-    renderTerritory(c, geo);
-    // hyperlanes as faint luminous threads; brighter inside the player's territory
-    const own = [], other = [];
-    for (const [a, b] of geo.hyperlanes) {
-      const sa = g.system(a), sb = g.system(b);
-      if (!sa || !sb) continue;
-      const da = g.dyn(a), db = g.dyn(b);
-      (ownerKey(da) === 'self' && ownerKey(db) === 'self' ? own : other).push([worldToScreen(view, sa.mx, sa.my), worldToScreen(view, sb.mx, sb.my)]);
-    }
-    c.lineCap = 'round';
-    const stroke = (list, color, width, alpha) => {
-      if (!list.length) return;
-      c.strokeStyle = color; c.lineWidth = width; c.globalAlpha = alpha;
-      c.beginPath();
-      for (const [pa, pb] of list) { c.moveTo(pa.x, pa.y); c.lineTo(pb.x, pb.y); }
-      c.stroke();
-    };
-    stroke(other, colors.ink2, 3, 0.05);
-    stroke(other, colors.ink2, 0.8, 0.26);
-    stroke(own, colors.signal, 4, 0.09);
-    stroke(own, colors.signal2, 1, 0.5);
+    renderTerritory(c, geo, detailLevel());
     c.globalAlpha = 1;
     // systems: glowing points tinted by star class with a brighter core
     const dot = Math.max(1.1, Math.min(3, view.scale * 1.2));
@@ -236,7 +256,7 @@ export function createGalaxyMap(ctx, opts = {}) {
       if (p.x < -12 || p.y < -12 || p.x > W + 12 || p.y > H + 12) continue;
       const d = g.dyn(s.id);
       const tint = STAR_TINT[s.star_class] || (s.star_class && s.star_class.startsWith('sc_binary') ? '#fff0d0' : colors.ink2);
-      const dim = d && d.surveyed === false ? 0.45 : 1;
+      const dim = s.charted_only ? 0.32 : d && !d.owned_by_player && d.survey_status !== 'surveyed' ? 0.45 : 1;
       const size = dot * 8;
       c.globalAlpha = 0.75 * dim;
       c.drawImage(glowSprite(tint), p.x - size / 2, p.y - size / 2, size, size);
@@ -268,8 +288,10 @@ export function createGalaxyMap(ctx, opts = {}) {
     if (!geo || !view) return;
     const dyn = g.dynamic;
     const dot = Math.max(1.1, Math.min(3, view.scale * 1.2));
+    const level = detailLevel();
     // colonies & starbases: light marks, never heavier than the star itself
     for (const s of (dyn && dyn.systems) || []) {
+      if (level === 'panorama' && s.id !== selected) continue;
       if (!s.colonies && !s.starbase) continue;
       const p = screenOf(s.id);
       if (!p) continue;
@@ -290,31 +312,57 @@ export function createGalaxyMap(ctx, opts = {}) {
       c.beginPath(); c.arc(p.x, p.y, dot + 7, 0, Math.PI * 2); c.stroke();
     }
     // fleets
+    if (fleetCache?.geometry !== geo || fleetCache.dynamic !== dyn) {
+      const groups = aggregateFleets(opts.showFleets !== false ? dyn?.fleets : [], playerId);
+      fleetCache = { geometry: geo, dynamic: dyn, groups };
+    }
+    const agg = fleetCache.groups;
+    const markers = [];
     if (opts.showFleets !== false && dyn) {
-      const agg = aggregateFleets(dyn.fleets || [], playerId);
-      for (const f of dyn.fleets || []) {
-        if (!f.in_transit || f.target_system_id === null || f.target_system_id === undefined) continue;
-        const a = screenOf(f.system_id), b = screenOf(f.target_system_id);
-        if (!a || !b) continue;
-        c.setLineDash([3, 4]);
-        c.strokeStyle = f.hostile ? colors.alert : colors.signal2;
-        c.globalAlpha = 0.7; c.lineWidth = 1;
-        c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
-        c.setLineDash([]); c.globalAlpha = 1;
+      c.save();
+      c.lineWidth = 1;
+      c.globalAlpha = selected == null ? 0.55 : 0.95;
+      if (fleetCache.selected !== selected || fleetCache.level !== level) {
+        fleetCache.tracks = fleetTracks(dyn.fleets || [], g.adjacency, selected, level);
+        fleetCache.selected = selected;
+        fleetCache.level = level;
       }
+      for (const track of fleetCache.tracks) {
+        const a = screenOf(track.from), b = screenOf(track.to);
+        if (!a || !b) continue;
+        c.strokeStyle = track.hostile ? colors.alert : colors.signal2;
+        if (track.directionOnly) {
+          c.setLineDash([]);
+          directionMark(c, a, b, dot);
+        } else {
+          c.setLineDash([3, 4]);
+          c.beginPath();
+          c.moveTo(a.x, a.y); c.lineTo(b.x, b.y);
+          c.stroke();
+        }
+      }
+      c.restore();
+      const markerWidth = n => 13 + (n > 1 ? String(n).length * 8 : 0);
       for (const [sid, a] of agg) {
         const p = screenOf(sid);
         if (!p) continue;
-        const ownMil = a.own.filter((f) => f.kind !== 'civilian');
-        if (ownMil.length) chevron(c, p.x + dot + 5, p.y - dot - 5, colors.signal2, ownMil.length, opts.emphasizeMilitary);
+        if (level === 'panorama' && sid !== selected && !a.major && !a.hostile.length) continue;
+        if (a.militaryCount) {
+          markers.push({ x: p.x + dot, y: p.y - dot - 13, w: markerWidth(a.militaryCount), h: 15 });
+          chevron(c, p.x + dot + 5, p.y - dot - 5, colors.signal2, a.militaryCount, opts.emphasizeMilitary);
+        }
         else if (a.own.length) { c.fillStyle = colors.ink3; c.beginPath(); c.arc(p.x + dot + 4, p.y - dot - 3, 1.6, 0, Math.PI * 2); c.fill(); }
-        if (a.hostile.length) triangle(c, p.x - dot - 6, p.y - dot - 5, colors.alert, a.hostile.length, opts.emphasizeMilitary);
+        if (a.hostile.length) {
+          const w = markerWidth(a.hostile.length);
+          markers.push({ x: p.x - dot - w, y: p.y - dot - 13, w, h: 15 });
+          triangle(c, p.x - dot - 6, p.y - dot - 5, colors.alert, a.hostile.length, opts.emphasizeMilitary);
+        }
         if (a.other.length && !a.hostile.length) { c.fillStyle = colors.ink2; c.globalAlpha = 0.7; c.beginPath(); c.arc(p.x - dot - 4, p.y - dot - 3, 1.6, 0, Math.PI * 2); c.fill(); c.globalAlpha = 1; }
       }
     }
     if (overlay) { c.save(); overlay(c, screenOf, { view, W, H, colors, dot, withAlpha }); c.restore(); }
     // labels
-    if (labels) drawLabels(c, geo, dot);
+    if (labels) drawLabels(c, geo, dot, level, agg, markers);
     // hover/selected rings
     for (const [id, col, w] of [[selected, colors.signal2, 1.6], [hover, colors.ink, 1]]) {
       if (id === null || id === undefined) continue;
@@ -323,6 +371,20 @@ export function createGalaxyMap(ctx, opts = {}) {
       c.strokeStyle = col; c.lineWidth = w;
       c.beginPath(); c.arc(p.x, p.y, dot + 5, 0, Math.PI * 2); c.stroke();
     }
+  }
+
+  function directionMark(c, a, b, dot) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 1) return;
+    const ux = dx / length, uy = dy / length;
+    const distance = dot + 10;
+    const x = a.x + ux * distance, y = a.y + uy * distance;
+    c.beginPath();
+    c.moveTo(x - ux * 4 - uy * 2.5, y - uy * 4 + ux * 2.5);
+    c.lineTo(x, y);
+    c.lineTo(x - ux * 4 + uy * 2.5, y - uy * 4 - ux * 2.5);
+    c.stroke();
   }
 
   function chevron(c, x, y, col, n, big) {
@@ -338,45 +400,69 @@ export function createGalaxyMap(ctx, opts = {}) {
     if (n > 1) { c.font = `600 ${big ? 10 : 9}px ${cssVar('--font-mono', 'monospace')}`; c.textAlign = 'right'; c.fillText(String(n), x - s - 1.5, y + 3); c.textAlign = 'left'; }
   }
 
-  // Labels: small spaced capitals; placement rejects any label whose measured
-  // box would overlap an already placed one (owned/important systems first).
-  function drawLabels(c, geo, dot) {
+  function drawLabels(c, geo, dot, level, fleets, occupied) {
     const font = cssVar('--font-display', 'sans-serif');
-    const sp = spacingPx();
-    const zoomedIn = sp > 30;
-    c.font = `600 9.5px ${font}`;
-    c.textBaseline = 'middle';
-    if ('letterSpacing' in c) c.letterSpacing = '1.4px';
-    const placed = [];
-    const overlaps = (r) => placed.some((q) => r.x < q.x + q.w && r.x + r.w > q.x && r.y < q.y + q.h && r.y + r.h > q.y);
-    const rank = (s) => (s.id === selected ? 4 : 0) + (highlight.has(s.id) ? 3 : 0) + (g.dyn(s.id)?.owned_by_player ? 2 : 0);
-    const ordered = [...geo.systems].sort((a, b) => rank(b) - rank(a));
-    for (const s of ordered) {
-      if (!s.name) continue;
-      const d = g.dyn(s.id);
-      const own = d && d.owned_by_player;
-      const important = rank(s) > 0;
-      if (!zoomedIn && !(important && sp > 12)) continue;
+    if (labelCache?.geometry !== geo || labelCache.dynamic !== g.dynamic ||
+        labelCache.selected !== selected || labelCache.highlight !== highlight || labelCache.font !== font) {
+      const ordered = geo.systems.filter(s => s.name).map(s => {
+        const d = g.dyn(s.id);
+        const group = fleets.get(s.id);
+        const war = d?.owner_country_id != null && g.country(d.owner_country_id)?.relation === 'at_war';
+        const threat = war || !!group?.hostile.length;
+        const own = d?.owned_by_player;
+        const rank = labelPriority({ selected: s.id === selected, highlighted: highlight.has(s.id),
+          owned: own, colonies: d?.colonies, starbase: d?.starbase, threat, major: group?.major, chartedOnly: s.charted_only });
+        return { s, rank, own, threat, widths: {} };
+      }).sort((a, b) => b.rank - a.rank);
+      labelCache = { geometry: geo, dynamic: g.dynamic, selected, highlight, font, ordered };
+    }
+    const stars = [];
+    for (const el of [tools, note, legend]) {
+      occupied.push({ x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight });
+    }
+    // Ordinary labels avoid all visible stars, including those without room for text.
+    const candidates = [];
+    for (const label of labelCache.ordered) {
+      const { s, rank } = label;
       const p = worldToScreen(view, s.mx, s.my);
       if (p.x < 0 || p.y < 0 || p.x > W || p.y > H) continue;
-      const text = String(s.name).toUpperCase();
-      const w = c.measureText(text).width;
-      const r = { x: p.x + dot + 4, y: p.y - 6, w: w + 2, h: 12 };
-      if (r.x + r.w > W - 4) { r.x = p.x - dot - 4 - r.w; }
-      if (overlaps(r)) continue;
-      placed.push(r);
-      c.fillStyle = own ? colors.signal2 : colors.ink3;
-      c.globalAlpha = own ? 0.92 : 0.7;
-      c.shadowColor = 'rgba(0,0,0,.85)'; c.shadowBlur = 4;
-      c.fillText(text, r.x, p.y + 0.5);
-      c.shadowBlur = 0;
+      stars.push({ x: p.x - 3, y: p.y - 3, w: 6, h: 6 });
+      if (level === 'panorama' && rank < 4) continue;
+      if (level === 'region' && rank < 3 && (s.charted_only || view.scale * spacingWorld < 38)) continue;
+      candidates.push({ label, p });
     }
-    if ('letterSpacing' in c) c.letterSpacing = '0px';
-    c.globalAlpha = 1;
+    c.save();
+    c.textBaseline = 'middle';
+    c.strokeStyle = colors.void;
+    c.lineWidth = 3;
+    c.lineJoin = 'round';
+    const bounds = { w: W, h: H };
+    let ordinary = false;
+    for (const { label, p } of candidates) {
+      const { s, rank, own, threat, widths } = label;
+      if (!ordinary && rank < 3) {
+        occupied.push(...stars);
+        ordinary = true;
+      }
+      const active = s.id === selected;
+      const size = active ? 14 : level === 'local' ? 13 : 12;
+      c.font = (rank >= 3 ? '600 ' : '500 ') + size + 'px ' + font;
+      const width = widths[size] ??= c.measureText(s.name).width;
+      const box = labelBox(p, width, dot + (active ? 7 : 4), bounds, occupied, active);
+      if (!box) continue;
+      const margin = level === 'region' ? 6 : 2;
+      occupied.push({ x: box.x - margin, y: box.y - margin, w: box.w + 2 * margin, h: box.h + 2 * margin });
+      const x = box.x + 4, y = box.y + box.h / 2;
+      c.fillStyle = active ? colors.ink : threat ? colors.alert : own || rank >= 4 ? colors.signal2 : colors.ink2;
+      c.strokeText(s.name, x, y);
+      c.fillText(s.name, x, y);
+    }
+    c.restore();
   }
 
   function render() {
     raf = 0;
+    wrap.dataset.detailLevel = detailLevel();
     if (!colors) readColors();
     if (staticDirty) { renderStatic(); staticDirty = false; }
     renderDynamic();
@@ -396,14 +482,16 @@ export function createGalaxyMap(ctx, opts = {}) {
     if (drag) {
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
-      if (drag.moved && view) { view = panBy(view, dx, dy); drag.x = e.clientX; drag.y = e.clientY; userMoved = true; staticDirty = true; tip.hidden = true; draw(); return; }
+      if (drag.moved && view) { view = panBy(view, dx, dy); drag.x = e.clientX; drag.y = e.clientY; userMoved = true; staticDirty = true; hover = null; tip.hidden = true; draw(); return; }
     }
     const s = nearestAt(sx, sy);
     const id = s ? s.id : null;
     if (id !== hover) { hover = id; draw(); showTip(s, sx, sy); }
     else if (s) positionTip(sx, sy);
+    if (s) hoverAt = [sx, sy];
   });
   wrap.addEventListener('pointerleave', () => { hover = null; tip.hidden = true; draw(); });
+  wrap.addEventListener('pointercancel', () => { drag = null; wrap.classList.remove('grabbing'); });
   wrap.addEventListener('pointerup', (e) => {
     wrap.classList.remove('grabbing');
     const d = drag; drag = null;
@@ -411,9 +499,20 @@ export function createGalaxyMap(ctx, opts = {}) {
     const r = wrap.getBoundingClientRect();
     const s = nearestAt(e.clientX - r.left, e.clientY - r.top);
     if (pickMode && opts.onPick) { if (s) opts.onPick(s.id, e); return; }
+    if (!s && opts.keepSelection) return;
     selected = s ? s.id : null;
     draw();
     if (opts.onSelect) opts.onSelect(selected, e);
+  });
+  wrap.addEventListener('dblclick', (e) => {
+    if (!opts.doubleClickZoom || pickMode || e.target.closest('.map-tools') || !view) return;
+    const r = wrap.getBoundingClientRect();
+    const system = nearestAt(e.clientX - r.left, e.clientY - r.top);
+    if (!system) return;
+    const scale = zoomAt(view, 1.8, W / 2, H / 2, zoomLimits(fitted)).scale;
+    view = centeredTransform({ x: system.mx, y: system.my }, scale, W, H);
+    tip.hidden = true; hover = null;
+    userMoved = true; staticDirty = true; draw();
   });
   wrap.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -438,20 +537,30 @@ export function createGalaxyMap(ctx, opts = {}) {
 
   function showTip(s, sx, sy) {
     if (!s) { tip.hidden = true; return; }
+    hoverAt = [sx, sy];
     const d = g.dyn(s.id) || {};
-    const owner = d.owner_country_id !== null && d.owner_country_id !== undefined ? (g.country(d.owner_country_id) || { name: `#${d.owner_country_id}` }) : null;
-    const fleets = ((g.dynamic && g.dynamic.fleets) || []).filter((f) => Number(f.system_id) === s.id);
-    const own = fleets.filter((f) => !f.hostile && Number(f.owner_country_id) === Number(playerId));
+    const owner = d.owner_country_id == null ? null : g.country(d.owner_country_id);
+    const fleets = ((g.dynamic && g.dynamic.fleets) || []).filter((f) => f.system_id != null && Number(f.system_id) === s.id);
+    const { fleets: own, stations } = splitForces(fleets.filter((f) =>
+      !f.hostile && f.owner_country_id != null && Number(f.owner_country_id) === Number(playerId)));
     const hostile = fleets.filter((f) => f.hostile);
-    tip.replaceChildren(
-      h('div', { class: 't' }, s.name || `#${s.id}`),
-      h('div', { class: 'dim tiny' }, s.star_class ? s.star_class.replace(/^sc_/, '').replace(/_/g, ' ') : t('map.star_unknown')),
-      h('div', { class: 'tiny' }, owner ? `${t('map.owner')}: ${owner.name}${d.owned_by_player ? ` (${t('map.you')})` : ''}` : t('map.unclaimed')),
-      d.surveyed === false ? h('div', { class: 'tiny dim' }, t('map.unsurveyed')) : null,
+    const sig = JSON.stringify([ctx.i18n.locale, s, d, owner?.name, own.map(f => f.name), stations.length, hostile.length]);
+    if (sig === tipSig) { tip.hidden = false; positionTip(sx, sy); return; }
+    tipSig = sig;
+    const lines = s.charted_only ? [
+      s.name ? h('div', { class: 't' }, s.name) : null,
+      h('div', { class: 'tiny dim' }, t('map.charted_only')),
+    ] : [
+      h('div', { class: 't' }, s.name || t('map.unnamed_system')),
+      h('div', { class: 'dim tiny' }, s.star_class_name || t('map.star_unknown')),
+      h('div', { class: 'tiny' }, `${t('map.owner')}: ${owner?.name || t('map.owner_unknown')}${d.owned_by_player ? ` (${t('map.you')})` : ''}`),
+      h('div', { class: 'tiny dim' }, surveyLabel(t, d.survey_status)),
       d.colonies ? h('div', { class: 'tiny' }, `${t('map.colonies')}: ${d.colonies}`) : null,
       d.starbase ? h('div', { class: 'tiny' }, t('map.starbase')) : null,
-      own.length ? h('div', { class: 'tiny', style: { color: 'var(--signal-2)' } }, `${t('map.own_fleets')}: ${own.map((f) => f.name || f.fleet_id).join(', ')}`) : null,
-      hostile.length ? h('div', { class: 'tiny', style: { color: 'var(--alert)' } }, `${t('map.hostile_fleets')}: ${hostile.length}`) : null);
+      own.length ? h('div', { class: 'tiny', style: { color: 'var(--signal-2)' } }, `${t('map.own_fleets')}: ${opts.summaryHover ? own.length : own.map((f) => f.name || t('map.unnamed_fleet')).join(', ')}`) : null,
+      stations.length ? h('div', { class: 'tiny' }, t('map.station_count', { n: stations.length })) : null,
+      hostile.length ? h('div', { class: 'tiny', style: { color: 'var(--alert)' } }, `${t('map.hostile_fleets')}: ${hostile.length}`) : null];
+    tip.replaceChildren(...lines.filter(Boolean));
     tip.hidden = false;
     positionTip(sx, sy);
   }
@@ -467,14 +576,20 @@ export function createGalaxyMap(ctx, opts = {}) {
     const geo = g.geometry;
     if (!geo) {
       empty.hidden = false;
-      empty.replaceChildren(gs && gs.error ? errorState(t, gs.error, t('map.galaxy_unavailable')) : stateBox('loading', t('state.loading'), t('map.loading')));
+      // The empty-state box is static content; churning it on every galaxy
+      // sync restarts the state lamp's pulse for no visible reason.
+      const emptySig = JSON.stringify([ctx.i18n.locale, gs?.error?.kind, gs?.error?.message]);
+      if (emptySig !== lastEmptySig) {
+        lastEmptySig = emptySig;
+        empty.replaceChildren(gs && gs.error ? errorState(t, gs.error, t('map.galaxy_unavailable')) : stateBox('loading', t('state.loading'), t('map.loading')));
+      }
       note.textContent = '';
       staticDirty = true; draw();
       return;
     }
     if (!geo.systems.length) {
       empty.hidden = false;
-      empty.replaceChildren(stateBox('empty', null, t('map.no_systems')));
+      if (lastEmptySig !== 'empty') { lastEmptySig = 'empty'; empty.replaceChildren(stateBox('empty', null, t('map.no_systems'))); }
     } else empty.hidden = true;
     if (g.revision !== lastRevision) {
       lastRevision = g.revision;
@@ -483,16 +598,21 @@ export function createGalaxyMap(ctx, opts = {}) {
       fitted = W ? fitTransform(geo.bounds, W, H, 28) : null;
       if (!userMoved || !view) view = fitted;
       staticDirty = true;
-    } else if (gs && gs.changes && gs.changes.systems && gs.changes.systems.size) {
-      staticDirty = true; // ownership halos live on the static layer
+    } else if (gs?.changes && (gs.changes.full || gs.changes.countries || gs.changes.systems?.size)) {
+      staticDirty = true; // ownership and country relationships color the static layer
     }
+    if (!tip.hidden && hover != null && hoverAt) showTip(g.system(hover), ...hoverAt);
     const known = geo.systems.length;
-    note.textContent = `${t('map.known_only', { n: known })}${g.meta.game_date ? ` · ${g.meta.game_date}` : ''}${gs && gs.error ? ` · ${t('state.stale')}` : ''}`;
+    note.textContent = `${t(g === ctx.galaxy ? 'map.known_only' : 'map.charted_count', { n: known })}${g.meta.game_date ? ` · ${g.meta.game_date}` : ''}${gs && gs.error ? ` · ${t('state.stale')}` : ''}`;
     renderLegend();
     draw();
   }
 
   function renderLegend() {
+    // Static labels: build once per language, never per sync.
+    const locale = (ctx.i18n && ctx.i18n.locale) || 'unknown';
+    if (lastLegendLocale === locale) return;
+    lastLegendLocale = locale;
     legend.replaceChildren(
       h('span', null, h('i', { style: { background: 'var(--signal)' } }), t('map.l_own')),
       h('span', null, h('i', { style: { background: 'hsl(200 45% 62%)' } }), t('map.l_other')),
@@ -502,7 +622,7 @@ export function createGalaxyMap(ctx, opts = {}) {
   }
 
   const unsub = ctx.store.on('galaxy', sync);
-  const unsubTheme = ctx.onTheme ? ctx.onTheme(() => { colors = null; sprites.clear(); staticDirty = true; draw(); }) : null;
+  const unsubTheme = ctx.onTheme ? ctx.onTheme(() => { colors = labelCache = null; sprites.clear(); staticDirty = true; draw(); }) : null;
   const ro = new ResizeObserver(() => resize());
   ro.observe(wrap);
   sync();
@@ -510,10 +630,19 @@ export function createGalaxyMap(ctx, opts = {}) {
   return {
     el: wrap,
     redraw: () => draw(),
+    useProjection(value) {
+      if (value === g) return;
+      g = value;
+      lastRevision = -1;
+      hover = null;
+      tip.hidden = true;
+      userMoved = false;
+      sync();
+    },
     setOverlay(fn) { overlay = fn; draw(); },
     setPickMode(v) { pickMode = !!v; wrap.classList.toggle('pick', pickMode); wrap.classList.toggle('grab', !pickMode); },
     setSelected(id) { selected = id; draw(); },
-    setHighlight(ids) { highlight = new Set((ids || []).map(Number)); staticDirty = true; draw(); },
+    setHighlight(ids) { highlight = new Set((ids || []).map(Number)); draw(); },
     setEmphasis(mil) { opts.emphasizeMilitary = !!mil; draw(); },
     focusSystems,
     fit,

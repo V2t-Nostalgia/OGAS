@@ -75,7 +75,6 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             {
                 "session_id": "default",
                 "diplomacy": {
-                    "transport_mode": "offline",
                     "start_date": "2200.01.01",
                     "countries": [{"country_id": "0"}],
                 },
@@ -513,7 +512,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             async def close(self):
                 return None
 
-        self.service.save_settings({"diplomacy": {"transport_mode": "offline"}})
+        self.service.save_settings({"diplomacy": {}})
         adapter = Adapter()
         self.service._diplomacy = adapter
         self.service.observations.game_date = "2200.02.02"
@@ -543,7 +542,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
                 return None
 
         self.service.observations.game_date = "2200.01.01"
-        self.service.save_settings({"diplomacy": {"transport_mode": "offline"}})
+        self.service.save_settings({"diplomacy": {}})
         self.service._diplomacy = SyncAdapter()
         with patch.object(self.service.diplomacy_war, "tick", return_value=[]) as tick:
             self.assertEqual(
@@ -558,7 +557,7 @@ class HarnessCompositionReviewTests(unittest.TestCase):
             tick.assert_not_called()
 
             self.service.save_settings(
-                {"diplomacy": {"transport_mode": "offline"}}
+                {"diplomacy": {}}
             )
             self.service._diplomacy = SyncAdapter()
             self.assertTrue(self.service._sync_diplomacy_date())
@@ -755,7 +754,6 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         self.service.save_settings(
             {
                 "diplomacy": {
-                    "transport_mode": "local",
                     "start_date": "2200.01.01",
                     "countries": [
                         {
@@ -846,6 +844,9 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         captured = []
 
         class FakeRuleService:
+            package = {"status": "ready", "files": 0}
+            index_source = "built"
+
             def __init__(self, **kwargs):
                 captured.append(kwargs)
 
@@ -854,7 +855,8 @@ class HarnessCompositionReviewTests(unittest.TestCase):
 
         game_root = Path(self.temporary.name) / "game"
         dlc_path = Path(self.temporary.name) / "dlc_load.json"
-        with patch("iag.rules.RuleService", FakeRuleService):
+        with (patch("iag.rules.RuleService", FakeRuleService),
+              patch.object(self.service.executor, "capabilities", return_value={"tools": []})):
             self.service.save_settings({"game_root": str(game_root)})
             self.service.rules()
             self.assertEqual(captured[-1]["enabled_mods"], [])

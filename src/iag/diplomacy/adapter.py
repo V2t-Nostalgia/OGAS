@@ -16,10 +16,7 @@ class DiplomacyUnavailable(RuntimeError):
 class DiplomacyAdapter:
     """One stable service surface for the Harness, desktop routes, and schedulers.
 
-    ``transport_mode`` choices:
-    - ``offline``: durable business state, no external transport
-    - ``memory``: deterministic local transport for previews/tests
-    - ``matrix_http``: lightweight direct Matrix Client-Server API
+    The platform uses persistent local rooms. Tests can use memory or offline mode.
     """
 
     def __init__(
@@ -27,21 +24,19 @@ class DiplomacyAdapter:
         storage_path: str | Path,
         *,
         transport_mode: str = "local",
-        matrix_homeserver: str | None = None,
-        matrix_access_token: str | None = None,
-        matrix_user_id: str | None = None,
         module_entrypoint: str = "ogas_galaxy_meeting",
         write_allowed=None,
+        participant_allowed=None,
+        game_effects=True,
     ):
-        if transport_mode not in {"local", "offline", "memory", "matrix_http"}:
+        if transport_mode not in {"local", "offline", "memory"}:
             raise ValueError("Only OGAS-owned diplomacy transports are supported")
         self.storage_path = Path(storage_path)
         self.transport_mode = transport_mode
-        self.matrix_homeserver = matrix_homeserver
-        self.matrix_access_token = matrix_access_token
-        self.matrix_user_id = matrix_user_id
         self.module_entrypoint = module_entrypoint
         self.write_allowed = write_allowed
+        self.participant_allowed = participant_allowed
+        self.game_effects = game_effects
         self._module = None
         self._service = None
         self._session_id: str | None = None
@@ -78,18 +73,21 @@ class DiplomacyAdapter:
     def action_contracts(self, action=None):
         return self._submodule("action_contracts").describe(action)
 
+    def dialogue_mail_contract(self):
+        return self._submodule("action_contracts").describe_dialogue_mail()
+
     def validate_action(self, action, payload):
         return self._submodule("action_contracts").validate(action, payload)
 
     def prepare_action(self, country_id, action, payload):
         """Read-only contract and participant resolution before plan acceptance."""
         value = self.validate_action(action, payload)
-        service = self._require_service()
+        service = self._ensure_service()
         service._identity(str(country_id))
         for field in ("recipients", "signatories", "counterparty_ids"):
             for party in value.get(field, []):
                 if party not in service.identities:
-                    raise ValueError(f"{field} requires current country_id strings, not MXIDs or names. Query $POLITICAL_ACTORS for the identity mapping.")
+                    raise ValueError(f"{field} requires current country_id strings. Query $POLITICAL_ACTORS for the identity mapping.")
         if "to_country_id" in value and value["to_country_id"] not in service.identities:
             raise ValueError("to_country_id requires a current country_id; query $POLITICAL_ACTORS")
         if action == "mail_send":
@@ -115,20 +113,16 @@ class DiplomacyAdapter:
         if self.transport_mode == "offline":
             return None
         if self.transport_mode == "memory":
-            return self._submodule("transport").MemoryMatrixTransport()
-        if self.transport_mode == "matrix_http":
-            return self._submodule("transport").DirectMatrixTransport(
-                self.matrix_homeserver or "",
-                self.matrix_access_token or "",
-                self.matrix_user_id or "",
-            )
+            return self._submodule("transport").MemoryRoomTransport()
         raise ValueError(f"unsupported transport mode: {self.transport_mode}")
 
     def _ensure_service(self):
         module = self._load_module()
         if self._service is None:
             self._service = module.create_service(self._db_path(), transport=self._transport(),
-                                                  write_allowed=self.write_allowed)
+                                                  write_allowed=self.write_allowed,
+                                                  participant_allowed=self.participant_allowed,
+                                                  game_effects=self.game_effects)
         return self._service
 
     async def start(self, *, background_poll: bool = False, poll_interval_seconds: float = 2.0) -> dict:
@@ -137,7 +131,7 @@ class DiplomacyAdapter:
         if service is None:
             raise DiplomacyUnavailable("optional module did not provide create_service")
         await service.recover()
-        if background_poll or self.transport_mode == "matrix_http":
+        if background_poll:
             await service.start_polling(interval_seconds=poll_interval_seconds)
         return {
             "available": True,
@@ -156,6 +150,14 @@ class DiplomacyAdapter:
         self._session_id = config.session_id
         return result
 
+    async def add_countries(self, countries: list[dict]) -> None:
+        module = self._submodule("service")
+        self._ensure_service().add_countries([module.CountryIdentity.model_validate(row) for row in countries])
+
+    @property
+    def session_configured(self) -> bool:
+        return self._session_id is not None
+
     async def update_game_date(self, game_date: str | dict, *, paused: bool = False) -> dict:
         value = _game_date_dict(game_date)
         service = self._ensure_service()
@@ -165,10 +167,10 @@ class DiplomacyAdapter:
         return service.session_summary()
 
     def view(self, country_id: str | int) -> dict:
-        return self._require_service().view(str(country_id))
+        return self._ensure_service().view(str(country_id))
 
     async def view_async(self, country_id: str | int) -> dict:
-        return self._require_service().view(str(country_id))
+        return self._ensure_service().view(str(country_id))
 
     async def execute(self, country_id: str | int, payload: dict) -> dict:
         if not isinstance(payload, dict):
@@ -186,13 +188,8 @@ class DiplomacyAdapter:
         service = self._ensure_service()
         return await service.finish_trigger(trigger_id, str(country_id), actions)
 
-    async def record_matrix_message(self, event: dict, *, text: str | None = None) -> dict:
-        service = self._ensure_service()
-        await service.record_matrix_message(event, text=text)
-        return {"ok": True}
-
     async def poll_transport_once(self, *, timeout_ms: int = 0) -> dict:
-        """Called from one scheduler/UI tick; no outbound Matrix event is produced."""
+        """Called from one scheduler/UI tick; no outbound transport event is produced."""
         service = self._ensure_service()
         return await service.poll_transport_once(timeout_ms=timeout_ms)
 
@@ -202,7 +199,7 @@ class DiplomacyAdapter:
 
     async def model_invocations(self, country_id: str | int) -> list[dict]:
         """Scheduler-facing requests. This adapter performs no model call itself."""
-        service = self._require_service()
+        service = self._ensure_service()
         if service.transport is not None:
             await service.poll_transport_once(timeout_ms=0)
         triggers = await self.pending_triggers(country_id)
@@ -325,7 +322,7 @@ class DiplomacyAdapter:
         if payload.get("action") in {"settings_update", "game_session_end"}:
             if not operator:
                 raise PermissionError("session administration requires the authenticated desktop operator")
-            service = self._require_service()
+            service = self._ensure_service()
             if payload["action"] == "game_session_end":
                 return await service.end_session()
             changes = payload["settings"]
@@ -337,12 +334,6 @@ class DiplomacyAdapter:
     async def desktop_get(self, country_id: str | int) -> dict:
         """HTTP route helper: GET /diplomacy/{country_id}."""
         return await self.view_async(country_id)
-
-    def _require_service(self):
-        service = self._ensure_service()
-        if service is None:
-            raise DiplomacyUnavailable("remote diplomacy service requires an async operation")
-        return service
 
     async def close(self) -> None:
         if self._service is not None:

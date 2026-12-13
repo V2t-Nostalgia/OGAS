@@ -1,4 +1,4 @@
-"""AstrBot-free diplomacy service with durable meetings, notes, and triggers."""
+"""Embedded diplomacy service with durable meetings, notes, and triggers."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .context import (
     Commitment,
@@ -24,6 +24,7 @@ from .context import (
     RelationState,
     SourceRef,
 )
+from .system.agreementExecution import ConfirmedAgreementEffect, ExecutionTerms
 from .mail.base import PoliticalEntityRef, RoomSession, entity_refs
 from .mail.diplomacy.DiplomaticNote import (
     DeclarationNote,
@@ -52,8 +53,7 @@ from .system.systemAction import (
     WarActionOutbox,
 )
 from .transport import (
-    MatrixTransport,
-    MemoryMatrixTransport,
+    RoomTransport,
     TransportError,
     TransportUnsupported,
 )
@@ -88,10 +88,14 @@ class GalaxyMeetingService:
     def __init__(
         self,
         storage_path: str | Path | None = None,
-        transport: MatrixTransport | None = None,
+        transport: RoomTransport | None = None,
         write_allowed=None,
+        participant_allowed=None,
+        game_effects=True,
     ):
         self._write_allowed = write_allowed
+        self._participant_allowed = participant_allowed
+        self.game_effects = game_effects
         self.storage_path = str(storage_path) if storage_path else ":memory:"
         self.transport = transport
         self.db = sqlite3.connect(self.storage_path, check_same_thread=False, timeout=30)
@@ -110,6 +114,8 @@ class GalaxyMeetingService:
             CREATE TABLE IF NOT EXISTS commitments (
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL, country_id TEXT NOT NULL,
                 data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS agreement_acceptances (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS relations (
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL, from_country_id TEXT NOT NULL,
                 to_country_id TEXT NOT NULL, data TEXT NOT NULL);
@@ -149,9 +155,7 @@ class GalaxyMeetingService:
             return "local"
         if self.transport is None:
             return "local-offline"
-        if isinstance(self.transport, MemoryMatrixTransport):
-            return "local-memory"
-        return "lightweight-matrix"
+        return "local-memory"
 
     def _load_current(self) -> None:
         row = self.db.execute("SELECT value FROM meta WHERE key='current_session'").fetchone()
@@ -197,7 +201,7 @@ class GalaxyMeetingService:
         ids = [country.country_id for country in config.countries]
         mxids = [country.mxid for country in config.countries if country.mxid]
         if len(ids) != len(set(ids)) or len(mxids) != len(set(mxids)):
-            raise DiplomacyError("country and Matrix identities must be unique")
+            raise DiplomacyError("country and identity handles must be unique")
         if self.session_id and self.session_id != config.session_id:
             if self.status != "ended":
                 raise DiplomacyError("end the current Game Session before configuring another")
@@ -231,6 +235,14 @@ class GalaxyMeetingService:
                 )
         self.save()
         return self.session_summary()
+
+    def add_countries(self, countries: list[CountryIdentity]) -> None:
+        new = [row for row in countries if row.country_id not in self.identities]
+        if new:
+            self._require_active()
+            self._check_write()
+            self.identities.update((row.country_id, row) for row in new)
+            self.save()
 
     def save(self) -> None:
         if not self.session_id or not self.start_date or not self.current_date:
@@ -290,7 +302,7 @@ class GalaxyMeetingService:
 
     def _check_write(self) -> None:
         # The platform supplies a fresh native check. Standalone users retain
-        # their own policy. This is not an atomic lease across external sends.
+        # their own policy.
         if self._write_allowed is not None:
             try:
                 allowed = self._write_allowed()
@@ -309,19 +321,19 @@ class GalaxyMeetingService:
         for identity in self.identities.values():
             if identity.mxid == mxid:
                 return identity
-        raise DiplomacyPermissionError("Matrix account is not bound to a country")
+        raise DiplomacyPermissionError("identity handle is not bound to a country")
 
-    def _require_transport(self) -> MatrixTransport:
+    def _require_transport(self) -> RoomTransport:
         self._check_write()
         if self.transport is None:
-            raise TransportError("no Matrix transport is configured")
+            raise TransportError("no diplomacy transport is configured")
         return self.transport
 
     async def ensure_lobby(self, name: str = "Galaxy Hall") -> str:
         self._require_active()
         self._check_write()
         transport = self._require_transport()
-        members = sorted(item.mxid for item in self.identities.values() if item.mxid)
+        members = sorted(item.mxid for item in self.identities.values() if item.mxid and self._participating(item))
         room_id = await transport.ensure_lobby(self.session_id or "", name, members)
         self._check_write()
         self.lobby_room_id = room_id
@@ -388,7 +400,7 @@ class GalaxyMeetingService:
                 with self.db:
                     self.db.execute("INSERT INTO archives VALUES (?,?,?)", (
                         archive_id, self.session_id,
-                        json.dumps({"room": {"room_id": room_id, **record}, "raw_matrix": raw}, ensure_ascii=False),
+                        json.dumps({"room": {"room_id": room_id, **record}, "room_events": raw}, ensure_ascii=False),
                     ))
             self.status = "ended"
             self.save()
@@ -431,11 +443,6 @@ class GalaxyMeetingService:
         ]
         return max(active, key=lambda item: (item.effective_from, item.revision), default=None)
 
-    async def configure_transport(self, transport: MatrixTransport) -> None:
-        self._check_write()
-        self.transport = transport
-        self.save()
-
     async def update_game_date(self, current_date: GameDate, *, paused: bool = False) -> None:
         async with self._lock:
             self._check_write()
@@ -445,7 +452,7 @@ class GalaxyMeetingService:
             self.current_date = current_date
             self.paused = paused
             self.meeting_service.game_date = current_date
-            if self.session_id:
+            if self.session_id and self.game_effects:
                 self.game_actions.sync_due(self.session_id, current_date)
             await self.schedule_meetings()
             self.schedule_annual_reviews()
@@ -591,6 +598,8 @@ class GalaxyMeetingService:
         return int(row[0])
 
     def _add_trigger(self, key: str, country_id: str, kind: str, context: dict) -> None:
+        if not self._participating(self._identity(country_id)):
+            return
         if key in self.triggers:
             return
         self.triggers[key] = {
@@ -606,6 +615,8 @@ class GalaxyMeetingService:
     def pending_triggers(self, country_id: str) -> list[dict]:
         self._require_active()
         identity = self._identity(country_id)
+        if not self._participating(identity):
+            return []
         pending: list[dict] = []
         for trigger in self.triggers.values():
             if trigger["country_id"] != country_id or trigger["status"] != "pending":
@@ -680,24 +691,32 @@ class GalaxyMeetingService:
             self._check_write()
             result = await self._execute_action(country_id, payload)
         if payload.get("action") == "send_text" and result.get("status") == "sent":
-            await self.record_matrix_message({
-                "type": "m.room.message", "room_id": payload["room_id"],
+            await self.record_room_event({
+                "type": "message", "room_id": payload["room_id"],
                 "event_id": result["event_id"], "sender": self._identity(country_id).mxid,
-                "content": {"msgtype": "m.text", "body": payload["content"]},
+                "content": {"msgtype": "text", "body": payload["content"]},
             })
         elif result.get("status") == "sent" and result.get("mail_id") in self.outbox:
             entry = self.outbox[result["mail_id"]]
             note = mail_adaptor.validate_python(entry["mail"])
-            await self.record_matrix_message({
-                "type": "m.room.message", "room_id": entry["room_id"],
+            await self.record_room_event({
+                "type": "message", "room_id": entry["room_id"],
                 "event_id": entry["event_id"], "sender": entity_refs(note.fromPoliticalEntityRef)[0].mxid,
                 "content": entry["content"],
             })
         return result
 
+    def _participating(self, identity: CountryIdentity) -> bool:
+        return self._participant_allowed is None or self._participant_allowed(identity.country_id)
+
+    def _require_participant(self, identity: CountryIdentity) -> None:
+        if not self._participating(identity):
+            raise DiplomacyPermissionError("This empire is not connected to Galaxy Meeting.")
+
     async def _execute_action(self, country_id: str, payload: dict) -> dict:
         self._check_write()
         identity = self._identity(country_id)
+        self._require_participant(identity)
         action = payload.get("action")
         if not action:
             raise DiplomacyError("action is required")
@@ -724,6 +743,8 @@ class GalaxyMeetingService:
             return meeting.model_dump(mode="json")
         if action == "ad_hoc_communique":
             room_id = payload["room_id"]
+            for item in payload["signatories"]:
+                self._require_participant(self._identity(item))
             members = {self._identity(item).mxid for item in payload["signatories"]}
             record = self.room_records.get(room_id, {})
             if (identity.mxid not in members or len(members) != 2
@@ -815,12 +836,22 @@ class GalaxyMeetingService:
         if isinstance(mail, JointPublicationNote):
             raise DiplomacyPermissionError("joint publications use the signature workflow")
         recipients = entity_refs(mail.toPoliticalEntityRef)
+        self._require_participant(actor)
+        if not self.game_effects and isinstance(mail, DeclarationNote):
+            raise DiplomacyPermissionError("In-game execution is not supported yet.")
         if any(recipient not in [item.political_ref() for item in self.identities.values()] for recipient in recipients):
             raise DiplomacyPermissionError("recipient is not a configured diplomacy identity")
+        for recipient in recipients:
+            self._require_participant(self._identity_by_mxid(recipient.mxid))
         if getattr(mail, "visibility", None) == VisibilityRange.PRIVATE and len(recipients) != 1:
             raise DiplomacyError("private notes require exactly one bilateral recipient; public notes can address multiple recipients")
         if isinstance(mail, ResponseNote):
-            self.response_target(mail)
+            target = self.response_target(mail)
+            if (isinstance(target, ProposalNote) and self._agreement_terms(target) is not None
+                    and mail.payload.decision.value == 'accept' and mail.payload.counterTerms is not None):
+                raise DiplomacyError('acceptance cannot replace the original execution terms')
+        if isinstance(mail, ProposalNote):
+            self._agreement_terms(mail)
 
     async def _submit_mail(self, mail: DiplomaticNote | MeetingRequest, actor: CountryIdentity) -> dict:
         self._check_write()
@@ -843,6 +874,7 @@ class GalaxyMeetingService:
             meeting = None
         room_id = await self._destination_room(mail, actor, recipients)
         self._check_write()
+        self.validate_mail(mail, actor)
         mail.selectedRoom = RoomSession(room=room_id)
         content = self._mail_content(mail)
         game_action = None
@@ -935,14 +967,12 @@ class GalaxyMeetingService:
         return room_id
 
     def _mail_content(self, mail: DiplomaticNote | MeetingRequest) -> dict:
-        recipients = [item.mxid for item in entity_refs(mail.toPoliticalEntityRef)]
         body = mail.content
         if isinstance(mail, JointPublicationNote):
             body = f"{mail.payload.title}\n\n{mail.content}"
         return {
-            "msgtype": "m.notice",
+            "msgtype": "notice",
             "body": body,
-            "m.mentions": {"user_ids": recipients},
             "org.galaxymeeting.mail": mail.model_dump(mode="json"),
             "org.galaxymeeting.delivery_id": str(mail.id),
         }
@@ -962,6 +992,7 @@ class GalaxyMeetingService:
         if self.transport is None:
             entry["status"] = "local"
             entry["error"] = None
+            self._record_accepted_agreement(mail_adaptor.validate_python(entry["mail"]))
             self.save()
             return {"mail_id": key, "status": "local", "event_id": None}
         entry["status"] = "sending"
@@ -973,14 +1004,14 @@ class GalaxyMeetingService:
         except TransportUnsupported as exc:
             entry["status"] = "failed"
             entry["error"] = str(exc)
-            if self.session_id:
+            if self.game_effects and self.session_id:
                 self.game_actions.mark_uncertain(self.session_id, key)
             self.save()
             return {"mail_id": key, "status": "failed", "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - an uncertain send must stop here.
             entry["status"] = "uncertain"
             entry["error"] = str(exc)
-            if self.session_id:
+            if self.game_effects and self.session_id:
                 self.game_actions.mark_uncertain(self.session_id, key)
             self.save()
             return {"mail_id": key, "status": "uncertain", "error": str(exc)}
@@ -994,8 +1025,9 @@ class GalaxyMeetingService:
             return {"mail_id": key, "status": "uncertain", "event_id": event_id, "error": str(exc)}
         entry.update(status="sent", event_id=event_id, error=None)
         mail = mail_adaptor.validate_python(entry["mail"])
+        self._record_accepted_agreement(mail)
         delivered_action = None
-        if self.session_id and self.current_date is not None:
+        if self.game_effects and self.session_id and self.current_date is not None:
             delivered_action = self.game_actions.mark_delivered(
                 self.session_id, str(mail.id), self.current_date
             )
@@ -1021,7 +1053,8 @@ class GalaxyMeetingService:
         if event_id:
             entry.update(status="sent", event_id=event_id, error=None)
             mail = mail_adaptor.validate_python(entry["mail"])
-            if self.session_id and self.current_date is not None:
+            self._record_accepted_agreement(mail)
+            if self.game_effects and self.session_id and self.current_date is not None:
                 self.game_actions.mark_delivered(
                     self.session_id, str(mail.id), self.current_date
                 )
@@ -1039,11 +1072,14 @@ class GalaxyMeetingService:
         record = self.room_records[room_id]
         if actor.mxid not in record.get("members", []):
             raise DiplomacyPermissionError("sender is not a member of this diplomacy room")
+        if self._participant_allowed is not None and record["kind"] in {"private", "formal"}:
+            for member in record.get("members", []):
+                self._require_participant(self._identity_by_mxid(member))
         text = payload.get("content", "").strip()
         if not text:
             raise DiplomacyError("message content is empty")
         request_id = str(self._request_uuid(payload))
-        content = {"msgtype": "m.text", "body": text, "org.galaxymeeting.delivery_id": request_id}
+        content = {"msgtype": "text", "body": text, "org.galaxymeeting.delivery_id": request_id}
         try:
             event_id = await self._require_transport().send_message(
                 room_id, content, f"ogas-text-{request_id}"
@@ -1101,6 +1137,8 @@ class GalaxyMeetingService:
                 if meeting.room_id != payload.get("room_id"):
                     raise DiplomacyPermissionError("draft must be created in the meeting room")
             signatory_ids = payload.get("signatories") or [country_id]
+            for item in signatory_ids:
+                self._require_participant(self._identity(item))
             signatories = [self._identity(item).political_ref() for item in signatory_ids]
             if self.lobby_room_id is None:
                 await self.ensure_lobby()
@@ -1201,7 +1239,7 @@ class GalaxyMeetingService:
         archive_id = str(uuid4())
         document = {
             "meeting": meeting.model_dump(mode="json"),
-            "raw_matrix": raw,
+            "room_events": raw,
             "chain": self.meeting_service.chains[meeting_id].model_dump(mode="json"),
             "drafts": [
                 draft.model_dump(mode="json")
@@ -1220,7 +1258,7 @@ class GalaxyMeetingService:
         return archive_id
 
     async def poll_transport_once(self, *, timeout_ms: int = 0) -> dict:
-        """Consume one persisted Matrix /sync batch without sending anything."""
+        """Consume one persisted transport sync batch without sending anything."""
         self._require_active()
         transport = self._require_transport()
         async with self._poll_lock:
@@ -1229,7 +1267,7 @@ class GalaxyMeetingService:
             self._check_write()
             processed = 0
             for event in batch.get("events", []):
-                await self.record_matrix_message(event, text=event.get("plaintext"))
+                await self.record_room_event(event, text=event.get("plaintext"))
                 processed += 1
             next_batch = batch.get("next_batch")
             self._check_write()
@@ -1275,7 +1313,7 @@ class GalaxyMeetingService:
             except asyncio.CancelledError:
                 pass
 
-    async def record_matrix_message(self, event: dict, *, text: str | None = None) -> None:
+    async def record_room_event(self, event: dict, *, text: str | None = None) -> None:
         self._require_active()
         async with self._lock:
             self._check_write()
@@ -1285,7 +1323,7 @@ class GalaxyMeetingService:
             record = self.room_records.get(room_id or "")
             if not record or record.get("game_session_id") != self.session_id:
                 return
-            if event.get("type", event.get("event_type")) == "m.room.member":
+            if event.get("type") == "membership":
                 member = event.get("state_key")
                 membership = event.get("content", {}).get("membership")
                 members = set(record.get("members", []))
@@ -1328,7 +1366,7 @@ class GalaxyMeetingService:
                 mail = mail_adaptor.validate_python(embedded)
                 issuers = entity_refs(mail.fromPoliticalEntityRef)
                 if identity.political_ref() not in issuers:
-                    raise DiplomacyPermissionError("embedded diplomacy sender does not match Matrix sender")
+                    raise DiplomacyPermissionError("embedded diplomacy sender does not match transport sender")
                 if not any(note.get("mail", {}).get("id") == str(mail.id) for note in self.notes):
                     self.notes.append(
                         {
@@ -1342,9 +1380,11 @@ class GalaxyMeetingService:
                 self._ingest_game_note(
                     mail, delivery_state=NoteDeliveryState.DELIVERED, strict=False
                 )
+                self._record_accepted_agreement(mail)
                 for recipient in entity_refs(mail.toPoliticalEntityRef):
                     target = self._identity_by_mxid(recipient.mxid)
-                    if target.control == IdentityControl.LLM and not isinstance(mail, MeetingRequest):
+                    if (target.control == IdentityControl.LLM and self._participating(target)
+                            and not isinstance(mail, MeetingRequest)):
                         self._add_trigger(
                             f"mail:{mail.id}:{target.country_id}",
                             target.country_id,
@@ -1523,7 +1563,8 @@ class GalaxyMeetingService:
             "game_date": self.current_date.model_dump() if self.current_date else None,
             "country": identity.model_dump(mode="json"),
             "policy": policy.model_dump(mode="json") if policy else None,
-            "identities": [item.model_dump(mode="json") for item in self.identities.values()],
+            "identities": [item.model_dump(mode="json") for item in self.identities.values()
+                           if self._participating(item)],
             "rooms": [{"room_id": key, **self.room_records[key]} for key in sorted(visible_rooms)],
             "drafts": [
                 {**draft.model_dump(mode="json"), "document_hash": draft.document_hash}
@@ -1561,12 +1602,20 @@ class GalaxyMeetingService:
             due_game_date=GameDate.model_validate(payload["due_game_date"]) if payload.get("due_game_date") else None,
             provenance=provenance,
             created_game_date=self.current_date,
+            execution=payload.get('execution'),
         )
         existing = self.db.execute(
-            "SELECT 1 FROM commitments WHERE id=?", (str(commitment.commitment_id),)
+            "SELECT session_id,data FROM commitments WHERE id=?", (str(commitment.commitment_id),)
         ).fetchone()
         if existing:
-            return commitment.model_dump(mode="json")
+            stored = Commitment.model_validate_json(existing['data'])
+            def content(value):
+                row = value.model_dump(mode='json')
+                return {k: row.get(k) for k in ('country_id','counterparty_ids','text','due_game_date','execution')} | {
+                    'provenance': {k: row['provenance'].get(k) for k in ('kind','reference','detail')}}
+            if existing['session_id'] != self.session_id or content(stored) != content(commitment):
+                raise DiplomacyError('commitment request ID already belongs to different immutable content')
+            return stored.model_dump(mode='json')
         with self.db:
             self.db.execute(
                 "INSERT INTO commitments VALUES (?,?,?,?)",
@@ -1583,6 +1632,8 @@ class GalaxyMeetingService:
         self._check_write()
         commitment = self._commitment(country_id, payload["commitment_id"])
         state = CommitmentState(payload["state"])
+        if commitment.execution is not None and state == CommitmentState.FULFILLED:
+            raise DiplomacyError('executable commitments require a platform save-confirmed effect')
         if commitment.state != CommitmentState.ACTIVE:
             raise DiplomacyError("only active commitments can change state")
         commitment.state = state
@@ -1597,6 +1648,31 @@ class GalaxyMeetingService:
                 (json.dumps(commitment.model_dump(mode="json"), ensure_ascii=False), str(commitment.commitment_id)),
             )
         return commitment.model_dump(mode="json")
+
+    def _confirm_commitment_effect(self, confirmation: ConfirmedAgreementEffect) -> dict:
+        """Only called by the platform after its Broker/save verifier succeeds."""
+        self._check_write()
+        effect = ConfirmedAgreementEffect.model_validate(confirmation)
+        if effect.session_id != self.session_id:
+            raise DiplomacyPermissionError('execution receipt belongs to another session')
+        commitment = self._commitment(str(effect.execution.actor_country_id), str(effect.commitment_id))
+        if commitment.execution != effect.execution:
+            raise DiplomacyPermissionError('execution receipt does not match the immutable commitment terms')
+        evidence = SourceRef(kind='game_save', reference=effect.save_sha256, detail=effect.request_id)
+        if commitment.state == CommitmentState.FULFILLED:
+            if any(r.kind == evidence.kind and r.reference == evidence.reference and r.detail == evidence.detail
+                   for r in commitment.fulfillment):
+                return commitment.model_dump(mode='json')
+            raise DiplomacyError('commitment already has a different fulfillment receipt')
+        if commitment.state != CommitmentState.ACTIVE:
+            raise DiplomacyError('only active commitments can be fulfilled')
+        commitment.state = CommitmentState.FULFILLED
+        commitment.fulfillment.append(evidence)
+        commitment.updated_at = datetime.now(UTC)
+        with self.db:
+            self.db.execute('UPDATE commitments SET data=? WHERE id=?',
+                            (commitment.model_dump_json(), str(commitment.commitment_id)))
+        return commitment.model_dump(mode='json')
 
     def _commitment(self, country_id: str, commitment_id: str) -> Commitment:
         row = self.db.execute(
@@ -1683,7 +1759,6 @@ class GalaxyMeetingService:
         )
         return {
             "mode": self.mode,
-            "transport_identity": getattr(self.transport, "identity", None),
             "status": self.status,
             "session_id": self.session_id,
             "settings": self.settings.model_dump(mode="json"),
@@ -1755,6 +1830,74 @@ class GalaxyMeetingService:
             raise DiplomacyError("response parties do not match the referenced note")
         return note
 
+    def _agreement_terms(self, proposal: ProposalNote):
+        """Interpret only the fixed schema, never prose or arbitrary effect names."""
+        raw = proposal.payload.terms.get('ogas_execution')
+        if raw is None:
+            return None
+        terms = TypeAdapter(ExecutionTerms).validate_python(raw)
+        parties = [self._identity(str(country)).political_ref() for country in
+                   (terms.actor_country_id, terms.target_country_id)]
+        if (entity_refs(proposal.fromPoliticalEntityRef) != parties[:1]
+                or entity_refs(proposal.toPoliticalEntityRef) != parties[1:]):
+            raise DiplomacyPermissionError('execution proposal must name its exact bilateral countries')
+        return terms
+
+    def _record_accepted_agreement(self, response):
+        """Trusted delivery hook. Political consent creates no game authority."""
+        if not isinstance(response, ResponseNote) or response.payload.decision.value != 'accept':
+            return None
+        proposal = self.response_target(response)
+        if not isinstance(proposal, ProposalNote):
+            return None
+        terms = self._agreement_terms(proposal)
+        if terms is None:
+            return None
+        commitment_id = str(uuid5(NAMESPACE_URL,
+            f'ogas-accepted-agreement:{self.session_id}:{proposal.id}'))
+        # A later delivery reconciliation must recover the same accepted record,
+        # even after the offer's expiry. An unaccepted expired offer cannot enter.
+        proof = self.db.execute('SELECT data FROM agreement_acceptances WHERE id=? AND session_id=?',
+                                (commitment_id, self.session_id)).fetchone()
+        if proof:
+            return self._commitment(str(terms.actor_country_id), commitment_id).model_dump(mode='json')
+        if self.current_date is None or self.current_date > proposal.payload.expiresAfter:
+            return None
+        if response.payload.counterTerms is not None:
+            raise DiplomacyError('acceptance cannot replace the original execution terms')
+        for country in (terms.actor_country_id, terms.target_country_id):
+            self._require_participant(self._identity(str(country)))
+        record = self.record_commitment(str(terms.actor_country_id), {
+            'request_id': commitment_id, 'counterparty_ids': [str(terms.target_country_id)],
+            'text': proposal.content, 'execution': terms.model_dump(mode='json'),
+            'provenance': {'kind': 'accepted_formal_proposal', 'reference': str(proposal.id),
+                           'detail': f'acceptance:{response.id}'},
+        })
+        with self.db:
+            self.db.execute('INSERT INTO agreement_acceptances VALUES (?,?,?)',
+                (commitment_id, self.session_id, json.dumps({
+                    'proposal_id': str(proposal.id), 'acceptance_id': str(response.id),
+                    'execution_digest': terms.digest(),
+                    'accepted_game_date': self.current_date.model_dump(mode='json')})))
+        return record
+
+    def _accepted_execution_commitments(self, country_id: str) -> list[dict]:
+        """Platform-only intents with delivery-proven bilateral acceptance."""
+        self._identity(country_id)
+        result = []
+        visible = {item['commitment_id']: item for item in
+                   self.list_commitments(country_id, include_counterparties=True)}
+        for row in self.db.execute('SELECT id,data FROM agreement_acceptances WHERE session_id=?',
+                                   (self.session_id,)):
+            commitment = Commitment.model_validate(visible[row['id']]) if row['id'] in visible else None
+            if commitment is None or commitment.state != CommitmentState.ACTIVE:
+                continue
+            proof = json.loads(row['data'])
+            if commitment.execution is None or commitment.execution.digest() != proof['execution_digest']:
+                raise DiplomacyError('accepted execution terms no longer match their delivery proof')
+            result.append({'commitment': commitment.model_dump(mode='json'), 'acceptance': proof})
+        return result
+
     def _ingest_game_note(
         self,
         mail: DiplomaticNote,
@@ -1762,8 +1905,10 @@ class GalaxyMeetingService:
         delivery_state: NoteDeliveryState,
         strict: bool,
     ) -> dict | None:
-        if not self.session_id or self.current_date is None:
+        if not self.game_effects or not self.session_id or self.current_date is None:
             return None
+        if isinstance(mail, ProposalNote):
+            self._agreement_terms(mail)
         if isinstance(mail, ResponseNote):
             try:
                 target = self.response_target(mail)
@@ -1785,7 +1930,7 @@ class GalaxyMeetingService:
     def pending_game_actions(self, country_id: str) -> list[dict]:
         self._require_active()
         self._identity(country_id)
-        if self.session_id and self.current_date is not None:
+        if self.game_effects and self.session_id and self.current_date is not None:
             self._check_write()
             self.game_actions.sync_due(self.session_id, self.current_date)
         if not self.session_id:
@@ -1908,8 +2053,11 @@ class GalaxyMeetingService:
 def create_service(
     storage_path: str | Path | None = None,
     *,
-    transport: MatrixTransport | None = None,
+    transport: RoomTransport | None = None,
     write_allowed=None,
+    participant_allowed=None,
+    game_effects=True,
 ) -> GalaxyMeetingService:
     return GalaxyMeetingService(storage_path=storage_path, transport=transport,
-                                write_allowed=write_allowed)
+                                write_allowed=write_allowed, participant_allowed=participant_allowed,
+                                game_effects=game_effects)

@@ -21,6 +21,7 @@ from iag.rules import (
     World,
     build_rule_toolbox,
 )
+from iag.rules.load_order import PlaysetOrder, build_load_plan
 from iag.rules.parser import Node, default_cwtools_bridge
 from iag.stellaris.execution.action_registry import builtin_action_registry
 
@@ -535,6 +536,39 @@ class RuleServiceFixtureTests(unittest.TestCase):
         )
         self.assertEqual(service.lookup("alpha")[0].source.layer_name, "mod_two")
 
+    def playset(self, *entries: str) -> PlaysetOrder:
+        return PlaysetOrder(playset_id="p1", revision=3, dlc_load_sha256="ab" * 32,
+                            user_data_dir=self.root, entries=entries)
+
+    def test_ogas_playset_is_the_load_order_authority_over_dlc_load(self) -> None:
+        (self.root / "dlc_load.json").write_text(
+            '{"enabled_mods": ["mod_two.mod", "mod_one.mod"]}', encoding="utf-8")
+        for order, winner in ((("mod_one.mod", "mod_two.mod"), "mod_two"),
+                              (("mod_two.mod", "mod_one.mod"), "mod_one")):
+            service = RuleService(game_root=self.game, game_version="4.5.4",
+                                  parser=StructuredFixtureParser(), playset=self.playset(*order))
+            self.addCleanup(service.close)
+            plan = service.load_plan
+            self.assertEqual(plan.order_source, "ogas_playset:p1@r3#dlc_load_sha256=" + "ab" * 32)
+            self.assertEqual([layer.name for layer in plan.layers[1:]], [Path(e).stem for e in order])
+            self.assertEqual(service.lookup("alpha")[0].source.layer_name, winner)
+
+    def test_configured_mods_must_agree_with_the_session_playset(self) -> None:
+        with self.assertRaises(LoadOrderError):
+            build_load_plan(self.game, StructuredFixtureParser(), enabled_mods=[self.mod2],
+                            playset=self.playset("mod_one.mod"))
+
+    def test_same_relative_path_later_playset_entry_wins_as_measured_on_454(self) -> None:
+        # T-033 Headless 4.5.4: enabled_mods [A, B] loaded B's file, [B, A] loaded A's file.
+        write_mod(self.root, "same_a", "alpha={always=no}", file_name="same.txt")
+        write_mod(self.root, "same_b", "alpha={always=yes}", file_name="same.txt")
+        for order in (("same_a.mod", "same_b.mod"), ("same_b.mod", "same_a.mod")):
+            plan = build_load_plan(self.game, StructuredFixtureParser(), playset=self.playset(*order))
+            effective = {f.relative_path: f.layer_name for f in plan.files}
+            self.assertEqual(effective["common/game_rules/same.txt"], Path(order[-1]).stem)
+            self.assertEqual([s.by_layer_name for s in plan.shadows
+                              if s.shadowed.relative_path == "common/game_rules/same.txt"], [Path(order[-1]).stem])
+
     def test_launcher_order_rejects_dependency_inversion(self) -> None:
         descriptor = self.mod2.read_text(encoding="utf-8")
         self.mod2.write_text(descriptor + "dependencies=mod_one\n", encoding="utf-8")
@@ -598,6 +632,47 @@ class RuleServiceFixtureTests(unittest.TestCase):
 
 @unittest.skipUnless(default_cwtools_bridge(), "Optional CWTools bridge unavailable")
 class CwtoolsRuleServiceTests(unittest.TestCase):
+    def test_spaced_inline_arithmetic_preserves_opaque_expression_and_range(self):
+        from iag.rules.parser import make_parser
+
+        expression = "@[( first - second ) * 0.3 + first ]"
+        line = f"\tsituation_progress >= {expression} next=yes"
+        text = 'rule={\n' + line + '\n\tlabel="[ first " # @[ ignored ]\n}\n'
+        with make_parser() as parser:
+            rule, = parser.parse(text, "situation.txt")
+        progress, following, label = rule.children
+        self.assertEqual((progress.key, progress.operator, progress.value, progress.quoted),
+                         ("situation_progress", ">=", expression, False))
+        self.assertEqual((progress.line, progress.column, progress.end_column),
+                         (2, 1, line.index(" next")))
+        self.assertEqual((following.key, following.column), ("next", line.index("next")))
+        self.assertEqual((label.value, label.quoted), ("[ first ", True))
+
+    def test_vanilla_prose_is_not_indexed_and_mod_filename_remains_usable(self):
+        import hashlib
+        from unittest.mock import patch
+
+        from iag.rules.load_order import VANILLA_SCRIPT_DOCUMENTATION
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game, mod = root / "game", root / "mod"
+            relative = "common/edicts/99_README_EDICTS.txt"
+            (game / relative).parent.mkdir(parents=True)
+            prose = b"Special variables for Edicts (Country and Empire):\n"
+            (game / relative).write_bytes(prose)
+            (mod / relative).parent.mkdir(parents=True)
+            (mod / relative).write_text("edict_fixture={ cost=100 }\n")
+            with patch.dict(VANILLA_SCRIPT_DOCUMENTATION, {relative: hashlib.sha256(prose).hexdigest()}):
+                with RuleService(
+                    game_root=game, parser=default_cwtools_bridge(), read_launcher_order=False
+                ) as service:
+                    self.assertEqual(service.package.parse_errors, ())
+                    self.assertEqual(service.package.files, 0)
+                with RuleService(game_root=game, enabled_mods=[mod], parser=default_cwtools_bridge()) as service:
+                    hit, = service.lookup("edict_fixture", family="edicts")
+                    self.assertEqual(hit.source.layer_name, "mod")
+
     def test_project_build_diagnostics_are_not_protocol_messages(self):
         import shutil
 

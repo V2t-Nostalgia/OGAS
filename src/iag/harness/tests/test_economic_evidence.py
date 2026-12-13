@@ -10,6 +10,8 @@ from iag.harness.context import (
     ContextAssembler,
     ObservationContextEngine,
     normalize_observation,
+    population_projection,
+    research_projection,
 )
 from iag.harness.contracts import AgentRole, HarnessConfig
 from iag.harness.economic_evidence import evidence_projection, expand_facts
@@ -33,6 +35,9 @@ def fixture(count=3):
             resource_production={"minerals": 20 + i, "energy": 0},
             resource_upkeep={"minerals": 5, "energy": -2},
             sapient_pops_raw=1200,
+            num_pops_raw=1250,
+            potential_ideology_followers_raw=1000,
+            population_by_category={"worker": 700, "civilian": 300, "specialist": 200, "pre_sapients": 50},
             employable_pops_raw=1000,
             employed_raw=700,
             free_workforce_raw=200,
@@ -93,6 +98,9 @@ def test_complete_values_sources_and_lossless_compact_contract():
         assert row["resource_upkeep"] == {"minerals": 5, "energy": -2}
         assert row["resource_profit"] == {"minerals": -4}
         assert row["population_raw"] == 1200
+        assert row["total_population_raw"] == 1250
+        assert row["potential_ideology_followers_raw"] == 1000
+        assert row["population_by_category"]["civilian"] == 300
         assert row["employed_population_raw"] == 700
         assert row["unemployed_pops"] == 300
         assert row["free_jobs"] == 200
@@ -120,12 +128,81 @@ def test_complete_values_sources_and_lossless_compact_contract():
     assert "MILITARY_SECRET" not in json.dumps(output)
 
 
+def test_owned_leaders_market_and_ideology_survive_compact_projection():
+    obs = fixture(1)
+    economy = obs.state["domains"]["economy"]
+    economy.update(leader_roster={"leaders": [{"leader_id": 12}]},
+                   market={"internal_fluctuations": {"minerals": 7.4778}},
+                   ideology={"coverage": "eligibility_only", "potential_followers_raw": 1000})
+    scoped = project(obs)["economy"]
+    for key in ("leader_roster", "market", "ideology"):
+        assert scoped[key] == economy[key]
+
+
+def test_default_economy_packet_reuses_colony_facts_without_changing_raw_evidence(tmp_path):
+    obs = fixture(30)
+    economy = obs.state["domains"]["economy"]
+    economy.update(
+        leader_roster={"leaders": [{"leader_id": 12, "name": "Scientist",
+                                   "saved_name": {"key": "RAW_NAME"}, "class": "scientist"}]},
+        ideology={"advocate_roster": [{"leader_id": 12, "class": "scientist", "assignment": None,
+                                      "listed_as_advocate": False}]},
+        employment_evidence={"10": {"unemployed_raw": 300, "unfilled_workforce_capacity_raw": 200,
+                                    "full_employment": False, "source": "/domains/economy/employment_evidence/10"}},
+    )
+    baseline = ObservationContextEngine(HarnessStore(tmp_path / "harness.sqlite")).observe(obs)
+    scoped = ContextAssembler.responsibility_state(obs.state, AgentRole.ECONOMY)
+    raw = evidence_projection(research_projection(population_projection(scoped)), observation=obs,
+                              baseline=baseline.baseline)["domains"]["economy"]
+    assembly = ContextAssembler().build(
+        role=AgentRole.ECONOMY, system_prompt="test", observation=obs, baseline=baseline, directive="",
+        compressed_history="", tools=[], economic_observation_mode=HarnessConfig().economic_observation_mode,
+    )
+    compact = json.loads(assembly.layers[-1].content)["current_state"]["domains"]["economy"]
+    assert compact["binding"] == raw["binding"]
+    assert compact["leader_roster"]["leaders"][0] == {
+        "leader_id": 12, "name": "Scientist", "class": "scientist",
+    }
+    assert compact["ideology"]["advocate_roster"] == [{"leader_id": 12, "listed_as_advocate": False}]
+    assert "unemployed_raw" not in compact["employment_evidence"]["10"]
+    assert compact["employment_evidence"]["10"]["full_employment"] is False
+    assert compact["colonies"]["on_demand"]
+    assert "resource_production" not in compact["colonies"]["columns"]
+    assert "resource_production" in raw["colonies"]["columns"]
+    assert "colony_profit:minerals" in compact["anomalies"][0]["signals"]
+    raw_facts = {fact.fact_id: fact for fact in expand_facts(raw["colonies"], raw["binding"])}
+    for fact in expand_facts(compact["colonies"], compact["binding"]):
+        assert raw_facts[fact.fact_id] == fact
+    assert len(json.dumps(compact)) < 0.8 * len(json.dumps(raw))
+    assert obs.state["domains"]["economy"]["leader_roster"]["leaders"][0]["saved_name"]
+
+
 @pytest.mark.parametrize("value", [None, True, "5", float("nan"), float("inf")])
 def test_invalid_numeric_values_are_explicit_unknown(value):
     obs = fixture(1)
     obs.state["domains"]["economy"]["planets"][0]["metrics"]["stability"] = value
     row = project(obs)["economy"]["colonies"]["rows"][0]
     assert row["quality"]["stability"] == "unknown"
+
+
+def test_research_summary_retains_saved_candidates_and_distinguishes_absent_lists():
+    obs = fixture(1)
+    raw = obs.state["domains"]["research"]
+    raw["candidate_authority"] = "synchronized_save_tech_status"
+    raw["fields"]["physics"].update(
+        alternatives=["tech_shields_2"],
+        always_available=[],
+        legal_candidate_ids=["tech_shields_2"],
+    )
+    options = project(obs)["research"]["saved_options"]
+    assert options["authority"] == "synchronized_save_tech_status"
+    assert options["fields"]["physics"] == {
+        "source_path": "/domains/research/fields/physics",
+        "alternatives": ["tech_shields_2"],
+        "always_available": [],
+        "legal_candidate_ids": ["tech_shields_2"],
+    }
+    assert options["fields"]["engineering"]["legal_candidate_ids"] is None
 
 
 def test_sparse_maps_partial_queue_and_empty_research():
@@ -237,7 +314,7 @@ def test_assembly_mode_scope_raw_retention_and_no_extra_tools(tmp_path, role):
     if role in (AgentRole.MILITARY, AgentRole.DIPLOMACY):
         assert "resource_production" not in result.layers[-1].content
     assert store.get_state("s", "c", engine.LAST_KEY)["state"] == obs.state
-    assert HarnessConfig().economic_observation_mode == "full"
+    assert HarnessConfig().economic_observation_mode == "evidence_summary"
 
 
 def test_query_retained_for_economy_only():

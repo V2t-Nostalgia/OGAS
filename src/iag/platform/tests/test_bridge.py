@@ -19,10 +19,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from apps.platform_backend.__main__ import make_server
-from iag.platform.bridge import scan_saves
+from iag.platform.bridge import BridgeService, scan_saves
+from iag.platform.observation import _map_survey_status
 from iag.platform.service import PlatformService
 from iag.platform.tests._guard_fixture import install_guard_provider
 
@@ -45,6 +47,31 @@ def write_fixture(directory: Path, date="2231.04.12", war=True) -> Path:
         archive.writestr("meta", meta)
         archive.writestr("gamestate", gamestate)
     return path
+
+
+class SaveStageTests(unittest.TestCase):
+    def test_only_orders_with_an_outstanding_declared_effect_are_pending(self):
+        stage = {"verified": True, "effect_stage": "order_recorded"}
+        for action in ("build_district", "build_zone", "colonize_with_existing_ship", "survey_system"):
+            with self.subTest(action=action):
+                self.assertEqual(BridgeService._save_state("accepted", stage, action), "provisional_pending_save")
+        self.assertEqual(BridgeService._save_state("accepted", stage, "repair_fleet"), "confirmed_by_save")
+        for progress, expected in (("construction_in_progress", "provisional_pending_save"),
+                                   ("construction_completed", "confirmed_by_save")):
+            self.assertEqual(BridgeService._save_state("accepted", {**stage, "effect_stage": progress},
+                                                       "build_zone"), expected)
+        self.assertEqual(BridgeService._save_state("accepted", {**stage, "verified": False},
+                                                   "build_zone"), "effect_refuted_by_save")
+
+
+class MapSurveyTests(unittest.TestCase):
+    def test_country_ledger_and_full_surveyor_references(self):
+        planets = {1: "surveyed_by=0", 2: "surveyed_by=16777221", 3: ""}
+        self.assertEqual(_map_survey_status([1, 2, 3], {2, 3}, planets, 0), "surveyed")
+        self.assertEqual(_map_survey_status([1, 2], set(), planets, 0), "partial")
+        self.assertEqual(_map_survey_status([2], set(), planets, 0), "unknown")
+        self.assertEqual(_map_survey_status([2], set(), planets, 16777221), "surveyed")
+        self.assertEqual(_map_survey_status([], set(), planets, 0), "unknown")
 
 
 class BridgeRouteTests(unittest.TestCase):
@@ -100,11 +127,107 @@ class BridgeRouteTests(unittest.TestCase):
         self.assertEqual(job["state"], "completed", job)
         return job["result"]
 
+    def test_switch_waits_for_prior_work_and_resumes_the_same_job(self):
+        previous = self.service.session_id
+        release = threading.Event()
+        self.service.queue_job("department", None, lambda: release.wait(10))
+        try:
+            job = self.call("identity/inspect", {"save_path": str(self.save)})["job"]
+            end = time.monotonic() + 5
+            while "switch_wait" not in job and time.monotonic() < end:
+                job = self.call("jobs/" + job["job_id"])
+                time.sleep(.02)
+            self.assertEqual(job["switch_wait"]["active_jobs"], 1)
+            self.assertTrue(0 < job["switch_wait"]["remaining_seconds"] <= 45)
+            self.assertEqual(previous, self.service.session_id)
+            self.assertTrue(self.service._lock.acquire(timeout=1))
+            self.service._lock.release()
+        finally:
+            release.set()
+        done = self.wait_job(job)
+        self.assertEqual(done["state"], "completed", done)
+        self.assertNotIn("switch_wait", done)
+        self.assertNotEqual(previous, self.service.session_id)
+        self.assertEqual(done["result"]["save"]["path"], str(self.save))
+        self.assertEqual(sum(j["kind"] == "identity_inspect" for j in self.service.jobs.values()), 1)
+
+    def test_switch_timeout_keeps_previous_campaign_and_never_retries_later(self):
+        previous = self.service.session_id
+        self.service.SWITCH_WAIT_SECONDS = .05
+        release = threading.Event()
+        work = self.service.queue_job("department", None, lambda: release.wait(10))
+        try:
+            job = self.wait_job(self.call("identity/inspect", {"save_path": str(self.save)})["job"])
+            self.assertEqual(job["error"], "session_switch_timeout")
+            self.assertEqual(job["switch_wait"]["remaining_seconds"], 0)
+        finally:
+            release.set()
+        self.wait_job(work)
+        self.assertEqual(previous, self.service.session_id)
+
+    def test_model_budget_round_trip_and_per_role_endpoint_defaults(self):
+        self.establish()
+        self.call("identity/confirm", {"country_id": 0})
+        model = {"model": "same-model", "base_url": "https://example.invalid"}
+        explicit = {**model, "model_context_window_tokens": 16384, "max_input_tokens": 14000,
+                    "max_output_tokens": 1024}
+        defaults = {"model_context_window_tokens": 32768, "max_input_tokens": 28672,
+                    "max_output_tokens": 4096}
+        self.call("empires/0/config", {"roles": {
+            "economy": {"model": explicit}, "military": {"model": model},
+        }, "max_tool_schemas": 4})
+        config = self.call("empires/0/config")
+        self.assertEqual(config["roles"]["economy"]["model"]["model_context_window_tokens"], 16384)
+        self.assertEqual(config["max_tool_schemas"], 4)
+        health = self.call("empires/0/health")
+        self.assertEqual(health["roles"]["economy"]["model_budget"],
+                         {k: v for k, v in explicit.items() if k in defaults})
+        self.assertEqual(health["roles"]["military"]["model_budget"], defaults)
+        self.assertEqual(health["max_tool_schemas"], 4)
+        oversized = {"model": {**model, "model_context_window_tokens": 1024, "max_output_tokens": 1024}}
+        self.call("empires/0/config", {"roles": {"economy": oversized}}, expect=400)
+        self.assertEqual(self.call("empires/0/health")["roles"]["economy"]["model_budget"],
+                         health["roles"]["economy"]["model_budget"])
+        self.call("empires/0/config", {"roles": {"economy": {"model": {
+            **model, **dict.fromkeys(defaults),
+        }}}, "max_tool_schemas": None})
+        health = self.call("empires/0/health")
+        self.assertEqual(health["roles"]["economy"]["model_budget"], defaults)
+        self.assertEqual(health["max_tool_schemas"], 8)
+
+    def test_in_game_diplomacy_keeps_edition_gates_and_works_without_galaxy_meeting(self):
+        self.call("bridge/game-diplomacy", expect=400)
+        self.establish()
+        self.call("identity/confirm", {"country_id": 0})
+        view = self.call("bridge/game-diplomacy?locale=zh-CN")
+        self.assertEqual(view["schema"], "ogas.desktop.game_diplomacy.v1")
+        self.assertEqual(view["country_id"], 0)
+        self.assertFalse(view["write_allowed"])
+        self.assertFalse(view["pending"]["available"])
+        self.assertEqual(len(view["actions"]), 14)
+        self.assertTrue(all(row["authorization"] == "unavailable" for row in view["actions"]))
+        scope = {"session_id": view["session_id"], "country_id": 0, "operation_id": "embassy"}
+        self.call("bridge/game-diplomacy/quote", {**scope, "country_id": 1, "target": {}}, expect=400)
+        self.call("bridge/game-diplomacy/quote", {**scope,
+                  "target": {"proposal": "embassy", "target_country_id": 1}}, expect=403)
+        self.call("bridge/game-diplomacy/submit", {**scope, "instance_id": "missing",
+                  "request_id": "without-quote"}, expect=400)
+        self.assertEqual(self.service.store.executions(view["session_id"], 0, limit=10), [])
+
     def test_error_localization_metadata_preserves_http_validation_and_raw_text(self):
         reply = self.call("identity/confirm", {"country_id": 0}, expect=400)
         self.assertEqual(reply["error"], "Inspect a save before confirming the player's empire.")
         self.assertEqual(reply["error_message"], {"key": "platform.error.inspect_first", "params": {}})
         self.assertIsNone(self.call("identity")["identity"])
+
+    def test_player_language_uses_existing_settings_channel(self):
+        self.assertNotIn("player_language", self.call("settings"))
+        for language in ("zh-CN", "en", None):
+            self.call("settings", {"player_language": language})
+            self.assertEqual(self.call("settings")["player_language"], language)
+        self.assertEqual(self.service._harness_player_context(0, {})["player_language"], language)
+        self.call("settings", {"player_language": "fr"}, expect=400)
+        self.assertIsNone(self.call("settings")["player_language"])
 
     def test_save_discovery_reads_real_metadata(self):
         saves = self.call("saves")["saves"]
@@ -120,6 +243,24 @@ class BridgeRouteTests(unittest.TestCase):
         fixture = [s for s in found["saves"] if s["empire_name"] == "Synthetic Fixture Concord"]
         self.assertEqual(len(fixture), 1)
 
+    def test_save_discovery_after_return_from_presets_does_not_repeat_campaign(self):
+        self.establish()
+        campaign = self.save.parent
+        self.assertEqual(Path(self.service.settings()["save_directory"]), campaign)
+        for n in range(4):
+            (campaign / f"month-{n}.sav").write_bytes(self.save.read_bytes())
+        refreshed = self.call("saves")
+        self.assertEqual(len(refreshed["saves"]), 5)
+        self.assertEqual([root["path"] for root in refreshed["roots"]], [str(self.saves)])
+        # A sibling with a matching base name is a distinct file. A parent may be selected last.
+        sibling = self.saves / "another"
+        sibling.mkdir()
+        (sibling / self.save.name).write_bytes(self.save.read_bytes())
+        with patch("iag.platform.bridge.default_save_roots", return_value=[campaign]):
+            refreshed = scan_saves([self.saves, sibling, campaign / ".."], limit=6)
+        self.assertEqual([root["path"] for root in refreshed["roots"]], [str(self.saves)])
+        self.assertEqual(len({s["path"] for s in refreshed["saves"]}), 6)
+
     def test_identity_requires_the_human_player_and_reverifies(self):
         self.assertIsNone(self.call("identity")["identity"])
         result = self.establish()
@@ -134,6 +275,94 @@ class BridgeRouteTests(unittest.TestCase):
         self.service.tick(run_models=False)
         self.assertEqual(self.service.observations.game_date, "2231.05.01")
         self.assertTrue(self.call("identity")["identity"]["verified"])
+        overview = self.call("bridge/overview")
+        self.assertEqual(overview["observation"]["save_name"], "autosave_2231.05.01.sav")
+        self.assertTrue(overview["observation"]["source"].endswith("autosave_2231.05.01.sav"))
+        status = self.call("status")
+        self.assertEqual(status["session"]["save_name"], "autosave_2231.05.01.sav")
+        self.assertTrue(status["session"]["save_path"].endswith("autosave_2231.05.01.sav"))
+
+    def test_overview_lists_only_scoped_saved_events_and_localizes_on_each_request(self):
+        import zipfile
+
+        meta, game = fixture.build("2231.04.12", True)
+        records = ('\nplayer_event={ id=51 event=first_contact.5 date="2231.05.01" country=0 }\n'
+                   'player_event={ id=52 event=unlocalized.3 country=0 }\n'
+                   'player_event={ id=53 event=secret.3 date="2231.05.01" country=1 }\n')
+        with zipfile.ZipFile(self.save, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("meta", meta.replace("Fixture v0.0.0", "4.6.0"))
+            archive.writestr("gamestate", game.replace("Fixture v0.0.0", "4.6.0") + records)
+        self.establish()
+        self.call("identity/confirm", {"country_id": 0})
+        fallback = self.call("bridge/overview?locale=en")["player_events"]
+        assert [row["title"] for row in fallback["items"]] == ["first_contact.5", "unlocalized.3"]
+
+        def labels(key, locale):
+            if key == "first_contact.5":
+                return "first_contact_event", f"{locale}-title", [
+                    {"definition_ordinal": 0, "labels": [{"key": "accept", "text": f"{locale}-accept"}],
+                     "available": None},
+                ]
+            return None, None, []
+
+        rules = SimpleNamespace(package=SimpleNamespace(status="ready", game_version="4.6.0"),
+                                event_choices=SimpleNamespace(event_labels=labels))
+        with patch.object(self.service, "_rules", rules):
+            for locale in ("en", "zh-CN"):
+                inbox = self.call(f"bridge/overview?locale={locale}")["player_events"]
+                assert inbox["game_date"] == "2231.04.12"
+                dated, uncertain = inbox["items"]
+                assert (dated["title"], dated["source"], dated["status"], dated["date"]) == (
+                    f"{locale}-title", "save", "readiness_unknown", "2231.05.01",
+                )
+                assert dated["options"][0]["labels"][0]["text"] == f"{locale}-accept"
+                assert dated["options"][0]["available"] is None
+                assert uncertain["status"] == "readiness_unknown"
+                assert uncertain["title"] == uncertain["event_key"] == "unlocalized.3"
+
+    def test_restarted_backend_verifies_the_persisted_identity_before_its_first_tick(self):
+        self.establish()
+        self.call("identity/confirm", {"country_id": 0})
+        self.service.close()
+        # A backend restart: same data directory, no scheduler tick has run yet.
+        self.service = PlatformService(self.root / "data")
+        self.assertFalse(self.service.bridge.identity()["verified"])  # nothing observed yet
+        self.assertEqual(self.service.observe_at_startup()["state"], "observed")
+        identity = self.service.bridge.identity()
+        self.assertTrue(identity["verified"])
+        self.assertEqual(identity["country_id"], 0)
+
+    def test_startup_observation_failure_is_reported_not_raised(self):
+        self.establish()
+        self.call("identity/confirm", {"country_id": 0})
+        self.service.close()
+        self.save.unlink()
+        self.service = PlatformService(self.root / "data")
+        self.assertEqual(self.service.observe_at_startup()["state"], "observation_unavailable")
+        self.assertIn("observation", self.service.errors)
+        self.assertFalse(self.service.bridge.identity()["verified"])
+
+    def test_action_denied_by_native_authority_reports_forbidden(self):
+        self.establish()
+        self.call("identity/confirm", {"country_id": 0})
+        with patch.object(self.service.executor, "native_status", side_effect=RuntimeError("No native")):
+            reply = self.call("military/0", {"operation": "create_operation"}, expect=403)
+        self.assertEqual(reply["type"], "SessionWriteDenied")
+        self.assertIn("multiplayer_autonomy_unavailable", reply["error"])
+        self.assertEqual(self.call("execution?country_id=0")["executions"], [])
+
+    def test_department_cards_read_window_state_without_building_the_full_catalog(self):
+        service = self.service
+        config = {"roles": {"economy": {"model": {"base_url": "fixture", "model": "test"}}}}
+        with (patch.object(service, "_desktop_native", True),
+              patch.object(service, "desktop_execution") as catalog,
+              patch.object(service, "_desktop_execution_reason") as reason,
+              patch.object(service, "_desktop_window", (time.monotonic(), False))):
+            for value, expected in [(None, "waiting_pause"), ("multiplayer_locked", "write_locked")]:
+                reason.return_value = value
+                cards = service.bridge._departments(0, config, True)
+                self.assertEqual(next(c["state"] for c in cards if c["role"] == "economy"), expected)
+            catalog.assert_not_called()
 
     def test_overview_and_galaxy_are_viewpoint_projections(self):
         self.establish()
@@ -159,14 +388,23 @@ class BridgeRouteTests(unittest.TestCase):
 
         galaxy = self.call("bridge/galaxy")
         systems = galaxy["geometry"]["systems"]
+        surveys = {row["id"]: row["surveyed"] for row in galaxy["dynamic"]["systems"]}
+        self.assertEqual(overview["territory"]["systems_surveyed"], sum(surveys.values()))
+        self.assertEqual(surveys, {row["id"]: row["survey_status"] == "surveyed"
+                                   for row in self.service.observations.galaxy_map(0)["systems"]})
         known = {s["system_id"] for s in self.service.visible(0)["domains"]["military"]["systems"]}
         self.assertEqual({s["id"] for s in systems}, known)
         self.assertLess(len(systems), 140)  # undiscovered systems never leave the backend
         lanes = galaxy["geometry"]["hyperlanes"]
         self.assertTrue(all(a in known and b in known for a, b in lanes))
-        owners = {s["owner_country_id"] for s in galaxy["dynamic"]["systems"]}
-        self.assertIn(0, owners)
-        self.assertTrue(owners - {0, None}, "neighbouring empires' borders resolve from starbases")
+        observed = {s["system_id"]: s for s in raw["domains"]["military"]["systems"]}
+        owners = {s["id"]: s["owner_country_id"] for s in galaxy["dynamic"]["systems"]}
+        self.assertIn(0, owners.values())
+        self.assertEqual(owners, {system: 0 if row.get("owned_by_owner") else row.get("owner_country_id")
+                                 for system, row in observed.items()})
+        # The fixture has legacy station/Fleet handles. Its raw queues cannot
+        # supply foreign ownership absent from the typed, scoped observation.
+        self.assertEqual(set(owners.values()), {0, None})
         again = self.call("bridge/galaxy?since=" + galaxy["geometry_key"])
         self.assertIsNone(again["geometry"])
 
@@ -249,6 +487,32 @@ class BridgeRouteTests(unittest.TestCase):
         self.assertTrue(refreshed[seq]["read"])
         self.assertFalse(refreshed[seq]["acknowledged"])
 
+    def test_legacy_diplomacy_settings_use_local_without_blocking_other_preferences(self):
+        install_guard_provider(self.service)
+        self.establish()
+        self.call("empire_selection", {"manage_player": False, "ai_country_ids": [1]})
+        self.call("identity/confirm", {"country_id": 0})
+        persisted = self.service.settings()
+        persisted.pop("read_only_planning")
+        kept = {"start_date": "2200.01.01", "policies": {"1": "Keep the peace"}}
+        for mode in ("matrix_http", "lightweight-matrix", "astrbot_service", "astrbot_bridge", "offline", "memory"):
+            with self.subTest(mode=mode):
+                persisted["diplomacy"] = {
+                    **kept, "transport_mode": mode, "matrix_homeserver": "https://matrix.invalid",
+                    "matrix_user_id": "@legacy:example.invalid", "matrix_access_token": "test-only",
+                    "astrbot_url": "https://legacy.invalid",
+                }
+                self.service.store.put("settings", "global", persisted)
+                self.assertEqual(self.call("settings")["diplomacy"], kept)
+                self.call("settings", {"diplomacy": {"transport_mode": mode}}, expect=400)
+        view = self.call("diplomacy/0")
+        self.assertEqual(view["mode"], "local")
+        self.assertNotIn("transport_identity", view)
+        self.call("settings", {"player_language": "zh-CN"})
+        self.assertEqual(self.call("settings")["player_language"], "zh-CN")
+        self.assertEqual(self.service.store.get("settings", "global")["diplomacy"], kept)
+        self.call("settings", {"diplomacy": {"matrix_homeserver": "https://matrix.invalid"}}, expect=400)
+
     def test_execution_phases_and_startup(self):
         self.establish()
         self.call("identity/confirm", {"country_id": 0})
@@ -262,7 +526,8 @@ class BridgeRouteTests(unittest.TestCase):
         self.assertEqual(phases["domain-c"], ("verified", "domain_state"))
         events = [e for e in self.call("events")["events"] if e["category"] == "execution"]
         self.assertTrue(any(e["kind"] == "execution_uncertain" and e["requires_attention"] for e in events))
-        startup = self.call("bridge/startup")
+        with patch.object(self.service.executor, "native_status", side_effect=RuntimeError("No native fixture")):
+            startup = self.call("bridge/startup")
         states = {s["id"]: s["state"] for s in startup["steps"]}
         self.assertTrue(startup["ready"])
         self.assertEqual(states["identity"], "ok")

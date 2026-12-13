@@ -50,6 +50,23 @@ def context():
         country_id=0,
     )
 
+def test_science_site_actor_is_bound_to_its_exact_build_and_command():
+    import pytest
+    current = context().model_copy(update={
+        "build_id": "sha256:acacab222b23eac42b350ce6f0eb951b036cde3c6f282625dee33b2b3e710f38"})
+    bindings = (B(field="archaeological_site", storage_kind="ref",
+                  reference_type="CArchaeologicalSite", value=0x02000003),)
+    cap = generated_capability(
+        current, "leave_archaeological_site_command", "CLeaveArchaeologicalSiteCommand",
+        bindings, "object_country.archaeological_site", actor_country_id=0)
+    assert cap.actor_country_id == 0
+    with pytest.raises(ValueError, match="Derived actor"):
+        generated_capability(context(), cap.command_name, cap.class_name, bindings,
+                             cap.actor_field, actor_country_id=0)
+    with pytest.raises(ValueError, match="Derived actor"):
+        generated_capability(current, "other_site_command", cap.class_name, bindings,
+                             cap.actor_field, actor_country_id=0)
+
 
 def candidate(command="example_command", bindings=None, cls="CExampleCommand"):
     return generated_capability(
@@ -612,6 +629,7 @@ class NativeCapabilityTests(unittest.TestCase):
         client = NativeRuntimeClient("unused")
         client._manifest = manifest()
         client.ensure_available = lambda: True
+        client.available = lambda: True
         backend = NativeRuntimeBackend(
             {"native_runtime_enabled": True},
             client_factory=lambda *a, **k: client,

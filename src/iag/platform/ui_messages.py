@@ -51,6 +51,8 @@ ERROR_KEYS = {
     "Empire is not registered in this session.": "empire_missing",
     "Choose a valid role and a message of 1–12000 characters.": "chat_input",
     "Rules query requires a non-empty key or query.": "rules_query",
+    "Configure the game installation path before indexing rules.": "rules_game_installation",
+    "Rules configuration changed during indexing; retry the query.": "rules_index_changed",
     "Military status is disabled for this empire.": "military_disabled",
     "Military operations are disabled for this empire.": "military_disabled",
     "Unknown military operation.": "military_operation",
@@ -63,7 +65,42 @@ ERROR_KEYS = {
 }
 
 
+def is_decision_window_hold(reason: str | None) -> bool:
+    # The old Harness generic denial had no evidence of multiplayer.
+    return reason in {"game_not_paused", "decision_window_unavailable", "multiplayer_autonomy_unavailable"}
+
+
+def multiplayer_revocation_text(reason: str, language: str) -> str:
+    """Plain-text counterpart of Bridge's execution.revoked.* for stored chat replies."""
+    zh = language == "zh-CN"
+    if reason == "multiplayer_host_attempt":
+        detail = "尝试主持多人游戏" if zh else "attempted to host a multiplayer game"
+    elif reason in {"multiplayer_join_attempt", "multiplayer_connect_attempt", "multiplayer_matchmaking_connect"}:
+        detail = "尝试加入多人游戏" if zh else "attempted to join a multiplayer game"
+    else:
+        detail = "检测到多人活动或无法确认单人状态" if zh else "multiplayer activity detected or single-player status unconfirmed"
+    if zh:
+        return f"多人保护已锁定（{detail}）。本次运行期间不会恢复。请关闭并重新启动 OGAS。"
+    return f"Multiplayer protection is locked ({detail}). It will stay locked for this run. Close and restart OGAS."
+
+
 def error_message(text: str) -> dict | None:
+    code = text.split(":", 1)[0]
+    if code in {"multiplayer_locked", "multiplayer_autonomy_revoked"}:
+        return message("execution.grant.multiplayer_locked")
+    if code in {"adapter_required", "read_only", "campaign_identity_required",
+                "single_player_required", "governance_required"}:
+        return message("execution.grant." + code)
+    if code == "campaign_mismatch":
+        return message("execution.grant.campaign_identity_required")
+    if code == "game_not_paused":
+        return message("dept.state.waiting_pause")
+    if code in {"decision_window_unavailable", "multiplayer_autonomy_unavailable"}:
+        return message("platform.error.decision_window")
+    if code == "Content symlink escapes layer root":
+        return message("rules.index.recovery_linked")
+    if code == "chat_interrupted":
+        return message("chat.delivery.interrupted")
     key = ERROR_KEYS.get(text)
     if key:
         return message("platform.error." + key)
@@ -102,21 +139,48 @@ def attention_messages(item: dict) -> dict:
 
 def event_messages(event: dict, payload: dict, original_kind: str) -> dict:
     fields = {}
-    if original_kind == "department_reply":
+    if original_kind == "automatic_turn":
+        fields["title"] = message("pause.event.generic")
+    elif original_kind == "department_reply":
         fields["title"] = message("platform.event.reply", role=message("role." + str(payload.get("role"))))
     elif original_kind == "harness_tick":
         fields["title"] = message("platform.event.progress")
         # Counts are presentation only; native receipts and raw errors are retained.
         fields["detail"] = message("platform.event.progress_detail", roles=[message("role." + ("supreme_leader" if role == "supreme" else role)) for role in payload.get("planned_roles") or []],
                                   submitted=len(payload.get("submitted") or []), verified=len(payload.get("verified") or []),
-                                  corrections=len(payload.get("corrections") or []), errors="; ".join(map(str, (payload.get("errors") or [])[:3])))
+                                  corrections=len(payload.get("corrections") or []), errors=[error_message(str(error)) or message("platform.api.job_failed")
+                                          for error in (payload.get("errors") or [])[:3]])
     elif original_kind == "execution_finished":
         tier = "recorded" if event.get("verification_tier") == "domain_state" else event["phase"]
-        fields["title"] = message("platform.event.execution", action=payload.get("action_type") or message("platform.action"), state=message("tier." + tier))
+        action = payload.get("action_type")
+        label = message("execution.action." + action) if action in {"start_research", "move_fleet", "build_building"} else (action or message("platform.action"))
+        fields["title"] = message("platform.event.execution", action=label, state=message("tier." + tier))
+        if payload.get("error"):
+            fields["detail"] = error_message(str(payload["error"])) or message("tier." + tier)
     elif original_kind == "job_failed":
-        fields["title"] = message("platform.event.job_failed", job=payload.get("job_kind") or message("platform.background"))
+        job = payload.get("job_kind")
+        title = message("platform.job." + job) if job in {"governance", "chat"} else message("platform.background")
+        fields["title"] = message("platform.event.job_failed", job=title)
+        fields["detail"] = error_message(str(payload.get("error") or "")) or message("platform.api.job_failed")
     elif original_kind == "observation_changed":
         fields = {"title": message("platform.event.observation"), "detail": message("platform.event.observed_date", date=payload.get("game_date"))}
+    elif original_kind in {"campaign_mismatch", "campaign_binding_restored"}:
+        bound = (payload.get("bound") or {}).get("campaign")
+        actual = payload.get("actual") or {}
+        name = actual.get("campaign_name") or actual.get("campaign") or bound or "—"
+        if original_kind == "campaign_mismatch":
+            fields["title"] = message("platform.event.campaign_mismatch")
+            source = "save" if payload.get("source") == "save" else "runtime"
+            key = "uuid" if payload.get("reason") == "galaxy_uuid_mismatch" else "mismatch_" + source
+            fields["detail"] = message("platform.event.campaign_" + key, actual=name, bound=bound or "—")
+        else:
+            fields["title"] = message("platform.event.campaign_verified")
+            previous = (payload.get("previous_bound") or {}).get("campaign")
+            source = "save" if payload.get("source") == "save" else "runtime"
+            evidence = message("launch.campaign.source_" + source)
+            key = "campaign_switched" if previous and previous != bound else "campaign_restored"
+            fields["detail"] = message("platform.event." + key, previous=previous, bound=bound or name,
+                                       actual=name, evidence=evidence)
     elif original_kind == "identity_confirmed":
         fields["title"] = message("platform.event.identity")
     elif original_kind.startswith("diplomacy_"):

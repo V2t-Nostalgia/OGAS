@@ -16,6 +16,7 @@ from iag.harness.context import (
     ObservationContextEngine,
     normalize_observation,
 )
+from iag.harness.context_policy import leader_department_reports
 from iag.harness.contracts import (
     APPLICATION_BY_ROLE,
     AgentRole,
@@ -77,10 +78,15 @@ class AgentHarness:
         recover_inflight_on_start: bool = True,
         scientific_executor=None,
         autonomy_allowed=None,
+        read_only_planning: bool = False,
+        rules_provider=None,
+        department_delegate=None,
     ) -> None:
         self.store = HarnessStore(db_path)
         self.application_resolver = application_resolver
-        self.plan_book = PlanBook(self.store, self._resolve_application, action_preparer)
+        self.read_only_planning = read_only_planning
+        self.plan_book = PlanBook(self.store, self._resolve_application, action_preparer,
+                                  read_only_planning=read_only_planning)
         self.scheduler = GameDateScheduler(self.store)
         self.base_config = config or HarnessConfig()
         self._configs: dict[tuple[str, str], HarnessConfig] = {}
@@ -89,6 +95,8 @@ class AgentHarness:
         self._empire_locks: dict[tuple[str, str], threading.RLock] = {}
         self._completion_fn = completion_fn
         self._scientific_executor = scientific_executor
+        self._rules_provider = rules_provider
+        self._department_delegate = department_delegate
         self.registry = LazyToolRegistry(tool_provider)
         self.submit_callback = submit_callback
         self.reconcile_callback = reconcile_callback
@@ -99,7 +107,7 @@ class AgentHarness:
         self._autonomy_reason = ""
         self.contexts = ObservationContextEngine(self.store)
         self.context_assembler = ContextAssembler()
-        if recover_inflight_on_start:
+        if recover_inflight_on_start and not self.read_only_planning:
             self.store.recover_inflight()
 
     def revoke_autonomy(self, session_id, reason):
@@ -107,6 +115,11 @@ class AgentHarness:
             self._autonomy_reason = str(reason)
             self._autonomy_revoked.set()
             self.store.revoke_session_autonomy(session_id, reason=str(reason))
+
+    @property
+    def autonomy_revocation_reason(self) -> str | None:
+        """Presentation only. The harness latch outlives the bound game process."""
+        return self._autonomy_reason if self._autonomy_revoked.is_set() else None
 
     def _check_autonomy(self):
         if self._autonomy_revoked.is_set():
@@ -161,6 +174,8 @@ class AgentHarness:
                     plan_preparer=self.plan_book.prepare,
                     evidence_store=self.store,
                     scientific_executor=self._scientific_executor,
+                    read_only_planning=self.read_only_planning,
+                    rules_provider=self._rules_provider,
                 )
                 self._planners[key] = planner
             return planner
@@ -272,6 +287,34 @@ class AgentHarness:
     ) -> None:
         self.store.set_state(session_id, country_id, self.CADENCE_KEY, cadence)
 
+    def _save_review_date(self, session_id, country_id, cadence, key, *, parallel=False):
+        with self._state_lock:
+            if parallel:
+                current = self.store.get_state(session_id, country_id, self.CADENCE_KEY, {})
+                cadence = {**current, key: cadence[key]}
+            self._save_cadence(session_id, country_id, cadence)
+
+    @staticmethod
+    def _due_department_reviews(cadence, current):
+        return [role for role in (AgentRole.DIPLOMACY, AgentRole.ECONOMY, AgentRole.MILITARY)
+                if current >= GameDate.parse(cadence[f"{role.value}_next"])]
+
+    def due_department_reviews(self, session_id, country_id, current, roles, *, delegates=()):
+        current = GameDate.parse(current)
+        config = self._config(session_id, country_id)
+        cadence = self._cadence(session_id, country_id, current, config)
+        return frozenset(role for role in self._due_department_reviews(cadence, current)
+                         if role in roles and (config.role(role) is not None or role in delegates))
+
+    def skip_department_reviews(self, session_id, country_id, current, roles):
+        current = GameDate.parse(current)
+        config = self._config(session_id, country_id)
+        cadence = self._cadence(session_id, country_id, current, config)
+        for role in self._due_department_reviews(cadence, current):
+            if role in roles:
+                cadence[f"{role.value}_next"] = str(current.add_months(config.review_months(role)))
+        self._save_cadence(session_id, country_id, cadence)
+
     def _compressed_history(
         self, session_id: str, country_id: str, role: AgentRole | None = None,
     ) -> str:
@@ -309,7 +352,6 @@ class AgentHarness:
             return
         if observation is None:
             raise ValueError("A model summary requires observation provenance")
-        summaries = dict(self.store.get_state(session_id, country_id, self.ROLE_HISTORY_KEY, {}))
         record = {
             "author_role": role.value, "game_date": observation.game_date,
             "world_id": observation.world_id, "session_epoch": observation.session_epoch,
@@ -317,11 +359,13 @@ class AgentHarness:
             "evidence_kind": "model_opinion", "text": text[-3000:],
             "summary_truncated": len(text) > 3000,
         }
-        self.store.audit(session_id, country_id, "role_summary_recorded", {
-            "previous": summaries.get(role.value), "summary": record, "original_text": text,
-        })
-        summaries[role.value] = record
-        self.store.set_state(session_id, country_id, self.ROLE_HISTORY_KEY, summaries)
+        with self._state_lock:
+            summaries = dict(self.store.get_state(session_id, country_id, self.ROLE_HISTORY_KEY, {}))
+            self.store.audit(session_id, country_id, "role_summary_recorded", {
+                "previous": summaries.get(role.value), "summary": record, "original_text": text,
+            })
+            summaries[role.value] = record
+            self.store.set_state(session_id, country_id, self.ROLE_HISTORY_KEY, summaries)
 
     def _record_planning_failure(
         self,
@@ -329,6 +373,7 @@ class AgentHarness:
         outcome: PlanningOutcome,
     ) -> None:
         result.model_calls += outcome.model_calls
+        result.context_pruning.extend(outcome.context_pruning)
         result.errors.extend(outcome.errors)
 
     @staticmethod
@@ -365,8 +410,11 @@ class AgentHarness:
         result: TickResult,
         event_payload: dict[str, Any] | None,
         consultation_cycle: str | None = None,
+        parallel=False,
     ) -> bool:
         empire = self.store.empire(session_id, country_id) or {}
+        prior = self.store.get_state(session_id, country_id, self.LEADER_CONTEXT_KEY, {})
+        directions = prior.get("operator_directions", [])
         planner = self._planner(config)
         tools = self._tools(
             session_id,
@@ -374,6 +422,10 @@ class AgentHarness:
             AgentRole.SUPREME,
             config,
             empire.get("directive", ""),
+        )
+        previous_plans = self.store.current_plans(session_id, country_id)
+        reports = leader_department_reports(
+            previous_plans, self.store.intents(session_id, country_id) if previous_plans else (),
         )
         self._check_autonomy()
         outcome = planner.plan_leader(
@@ -383,10 +435,31 @@ class AgentHarness:
             self._compressed_history(session_id, country_id, AgentRole.SUPREME),
             tools,
             event_payload=event_payload,
-            metadata=dict(empire.get("metadata") or {}),
+            department_reports=reports,
+            metadata={**(empire.get("metadata") or {}), "operator_directions": directions,
+                      "previous_strategy": prior.get("strategy_summary", "")},
         )
         self._check_autonomy()
         self._record_planning_failure(result, outcome)
+        if outcome.player_text_audit.get("mode") == "free_text":
+            if outcome.operator_direction:
+                item = {**outcome.operator_direction, "source": "player_chat",
+                        "event_id": event_payload["event_id"], "game_date": str(current)}
+                directions = [*directions, item]
+                self.store.set_state(session_id, country_id, self.LEADER_CONTEXT_KEY,
+                                     {**prior, "operator_directions": directions})
+            message = outcome.player_message
+            self._set_compressed_history(session_id, country_id,
+                f"Player: {event_payload['payload']['message']}\nLeader: {message}",
+                role=AgentRole.SUPREME, observation=observation)
+            result.planned_roles.append(AgentRole.SUPREME)
+            result.role_responses.append({"role": AgentRole.SUPREME.value, "message": message,
+                                          "ungrounded_claims": [], "player_text_audit": outcome.player_text_audit})
+            self.store.audit(session_id, country_id, "leader_chat_completed", {
+                "event_id": event_payload["event_id"], "operator_direction": outcome.operator_direction,
+                "player_text_audit": outcome.player_text_audit,
+            })
+            return True
         if outcome.leader_directive is None:
             return False
         consultation = outcome.leader_directive.pop("expert_consultation", None)
@@ -408,6 +481,8 @@ class AgentHarness:
                 **outcome.leader_directive,
                 "game_date": str(current),
                 "event_chain_id": (event_payload or {}).get("event_chain_id"),
+                **({"operator_directions": directions} if directions else {}),
+                **({"player_text_audit": outcome.player_text_audit} if outcome.player_text_audit else {}),
             },
         )
         summary = str(outcome.leader_directive.get("strategy_summary", ""))
@@ -416,16 +491,22 @@ class AgentHarness:
         cadence["leader_next"] = str(
             current.add_months(config.review_months(AgentRole.SUPREME))
         )
-        self._save_cadence(session_id, country_id, cadence)
+        self._save_review_date(session_id, country_id, cadence, "leader_next", parallel=parallel)
         result.planned_roles.append(AgentRole.SUPREME)
+        rejected = outcome.leader_directive.get("ungrounded_claims", [])
+        message = outcome.player_message or summary
+        if rejected and not outcome.player_text_audit:
+            message += "\n\n未落地 · " + " | ".join(error for claim in rejected for error in claim["errors"])
         result.role_responses.append(
-            {"role": AgentRole.SUPREME.value, "message": summary}
+            {"role": AgentRole.SUPREME.value, "message": message, "ungrounded_claims": rejected,
+             **({"player_text_audit": outcome.player_text_audit} if outcome.player_text_audit else {})}
         )
         self.store.audit(
             session_id,
             country_id,
             "leader_review_completed",
-            {"summary": summary, "event_chain_id": (event_payload or {}).get("event_chain_id")},
+            {"summary": summary, "event_chain_id": (event_payload or {}).get("event_chain_id"),
+             **({"player_text_audit": outcome.player_text_audit} if outcome.player_text_audit else {})},
         )
         return True
 
@@ -441,15 +522,25 @@ class AgentHarness:
         current: GameDate,
         cadence: dict[str, str],
         result: TickResult,
-        user_message: str = "",
+        user_message: str | None = None,
+        planning_instruction: str | None = None,
         event_payload: dict[str, Any] | None = None,
         consultation_cycle: str | None = None,
+        persist_plan=None,
+        on_task_ready=None,
+        advance_periodic_review=True,
     ) -> bool:
         empire = self.store.empire(session_id, country_id) or {}
         leader = self.store.get_state(session_id, country_id, self.LEADER_CONTEXT_KEY, {})
         directive = str(empire.get("directive", ""))
-        model_guidance = {**leader, "author_role": AgentRole.SUPREME.value,
-                          "evidence_kind": "model_recommendation"} if isinstance(leader, dict) else {}
+        instructions = [item["text"] for item in leader.get("operator_directions", [])
+                        if role.value in item["departments"]]
+        if instructions:
+            directive += "\nStanding player instructions, verbatim from Supreme Leader chat:\n" + "\n".join(instructions)
+        model_guidance = ({**{k: v for k, v in leader.items() if k not in {"operator_directions", "player_text_audit"}},
+                           "author_role": AgentRole.SUPREME.value,
+                           "evidence_kind": "model_recommendation"}
+                          if isinstance(leader, dict) and not leader.get("ungrounded_claims") else {})
         planner = self._planner(config)
         tools = self._tools(
             session_id,
@@ -461,7 +552,12 @@ class AgentHarness:
         corrections = self.store.corrections(session_id, country_id, pending_only=True)
         corrections = [item for item in corrections if item["role"] == role.value]
         self._check_autonomy()
-        outcome = planner.plan_department(
+        external = self._department_delegate(
+            role=role, observation=observation, config=config, directive=directive,
+            guidance=model_guidance, user_message=user_message if user_message is not None else "",
+            event_payload=event_payload, harness=self,
+        ) if self._department_delegate else None
+        outcome = external.outcome if external else planner.plan_department(
             role=role,
             observation=observation,
             baseline=baseline,
@@ -472,46 +568,92 @@ class AgentHarness:
             corrections=corrections,
             movement_feedback=self.store.movement_feedback(session_id, country_id)
                 if role == AgentRole.MILITARY else None,
+            system_instruction=planning_instruction,
             user_message=user_message,
             event_payload=event_payload,
             metadata=dict(empire.get("metadata") or {}),
             consultation_cycle=consultation_cycle,
+            **({"on_task_ready": on_task_ready} if on_task_ready is not None else {}),
         )
-        self._check_autonomy()
+        try:
+            self._check_autonomy()
+        except RuntimeError:
+            if external and external.fail:
+                external.fail()
+            raise
         self._record_planning_failure(result, outcome)
+        result.tool_timings.extend(outcome.tool_timings)
+        result.department_observations.extend(outcome.department_observations)
+        if outcome.no_action_reason in {"department_model_request_budget_exhausted",
+                                        "department_model_token_budget_exhausted"}:
+            result.department_review_limits[role] = outcome.no_action_reason
+        result.query_results.extend({"role": role.value, "action_type": row["action_type"],
+                                     "plan_id": outcome.plan.plan_id if outcome.plan else None,
+                                     "status": row.get("status"), "reason": row.get("reason"),
+                                     **({"cost_assessment": row["cost_assessment"]} if "cost_assessment" in row else {}),
+                                     "instances": [
+                                         {**{k: offer[k] for k in (
+                                             "parameters", "parameter_sources", "building", "colony", "zone",
+                                             "construction_cost", "target_colony_queue") if k in offer},
+                                          **({"construction_cost": offer["cost_assessment"]["definition_cost"],
+                                              "cost_assessment": offer["cost_assessment"]}
+                                             if "cost_assessment" in offer else {})}
+                                         for offer in row.get("instances", [])[:8]]}
+                                    for row in outcome.query_evidence)
         if outcome.plan is None and outcome.no_action_reason is None:
             return False
         try:
             if outcome.plan is not None:
                 with self._state_lock:
                     self._check_autonomy()
-                    self.plan_book.persist(
-                        session_id,
-                        country_id,
-                        outcome.plan,
-                        current_date=current,
-                    )
+
+                    def persist():
+                        (persist_plan or self.plan_book.persist)(
+                            session_id, country_id, outcome.plan, current_date=current,
+                        )
+
+                    if external:
+                        external.persist(persist)
+                    else:
+                        persist()
         except Exception as error:  # noqa: BLE001 - invalid plan is surfaced
+            if external and external.fail:
+                external.fail()
             result.errors.append(
                 f"plan_persist_failed:{type(error).__name__}: {error}"
             )
             return False
-        if corrections:
+        conversational_reply = outcome.reply_kind in {"query", "status", "clarification"}
+        if corrections and not conversational_reply:
             self.store.consume_corrections(
                 [str(item["correction_id"]) for item in corrections]
             )
-        key = f"{role.value}_next"
-        cadence[key] = str(current.add_months(config.review_months(role)))
-        self._save_cadence(session_id, country_id, cadence)
-        result.planned_roles.append(role)
-        message = ""
-        if outcome.department_brief is not None:
+        if advance_periodic_review and not conversational_reply:
+            key = f"{role.value}_next"
+            cadence[key] = str(current.add_months(config.review_months(role)))
+            self._save_review_date(session_id, country_id, cadence, key, parallel=persist_plan is not None)
+        if not conversational_reply:
+            result.planned_roles.append(role)
+        message = outcome.player_message
+        if message is None and outcome.department_brief is not None:
             message = str(outcome.department_brief.get("brief") or "")
         summary = (outcome.no_action_reason if outcome.plan is None else
                    outcome.plan.strategy_summary or outcome.plan.objective)
         if not message:
             message = summary
-        result.role_responses.append({"role": role.value, "message": message})
+        ungrounded = [
+            {"node_id": task.node_id, "title": task.title, "errors": task.grounding_errors}
+            for task in (outcome.plan.tasks if outcome.plan else [])
+            if task.state == PlanNodeState.UNGROUNDED
+        ]
+        if ungrounded and not outcome.player_text_audit:
+            message += "\n\n" + "\n".join(
+                f"未落地 · {item['title']} — {' | '.join(item['errors'])}" for item in ungrounded
+            )
+        result.role_responses.append({"role": role.value, "message": message, "ungrounded_tasks": ungrounded,
+                                      **({"reply_kind": outcome.reply_kind} if outcome.reply_kind else {}),
+                                      **({"intent_audit": outcome.intent_audit} if outcome.intent_audit else {}),
+                                      **({"player_text_audit": outcome.player_text_audit} if outcome.player_text_audit else {})})
         self._set_compressed_history(
             session_id,
             country_id,
@@ -522,11 +664,14 @@ class AgentHarness:
         self.store.audit(
             session_id,
             country_id,
-            "department_plan_completed",
+            "department_reply_completed" if conversational_reply else "department_plan_completed",
             {
                 "role": role.value,
                 "plan_id": outcome.plan.plan_id if outcome.plan else None,
+                **({"reply_kind": outcome.reply_kind} if outcome.reply_kind else {}),
                 "no_action_reason": outcome.no_action_reason,
+                **({"intent_audit": outcome.intent_audit} if outcome.intent_audit else {}),
+                **({"player_text_audit": outcome.player_text_audit} if outcome.player_text_audit else {}),
                 "expert_ids": [
                     item.get("expert_id") for item in outcome.expert_proposals
                 ],
@@ -572,6 +717,15 @@ class AgentHarness:
                     if isinstance(raw, VerificationResult)
                     else VerificationResult.model_validate(raw)
                 )
+                if verification.state == "consumed":
+                    # Consumption closes the request without an effect claim:
+                    # terminal, never verified/failed, never corrective.
+                    consumed = self.store.record_consumption(
+                        request.intent_id,
+                        evidence=verification.evidence,
+                    )
+                    result.consumed.append(consumed)
+                    continue
                 if verification.state == "pending":
                     continue
                 if (
@@ -608,6 +762,9 @@ class AgentHarness:
         country_id: str,
         current: GameDate,
         result: TickResult,
+        *,
+        include=None,
+        refill_plan_id=None,
     ) -> None:
         self._check_autonomy()
         if self.submit_callback is None:
@@ -623,8 +780,9 @@ class AgentHarness:
                         session_id,
                         country_id,
                         current,
+                        refill_plan_id=refill_plan_id,
                     )
-                    if item["schedule_key"] not in attempted
+                    if item["schedule_key"] not in attempted and (include is None or include(item))
                 ),
                 None,
             )
@@ -661,6 +819,7 @@ class AgentHarness:
                 country_id,
                 schedule_key,
                 current,
+                refill_plan_id=refill_plan_id,
             )
             if claim is None:
                 continue
@@ -768,6 +927,8 @@ class AgentHarness:
         game_date: str | None,
         event: HarnessEvent | dict[str, Any] | None,
         run_models: bool,
+        scheduled_roles: frozenset[AgentRole] | None = None,
+        all_scheduled_departments: bool = False,
     ) -> TickResult:
         with self._empire_lock(session_id, country_id):
             return self._tick_locked(
@@ -777,6 +938,8 @@ class AgentHarness:
                 game_date=game_date,
                 event=event,
                 run_models=run_models,
+                scheduled_roles=scheduled_roles,
+                all_scheduled_departments=all_scheduled_departments,
             )
 
     def _tick_locked(
@@ -789,6 +952,8 @@ class AgentHarness:
         event: HarnessEvent | dict[str, Any] | None,
         run_models: bool,
         review_cadence: bool = True,
+        scheduled_roles: frozenset[AgentRole] | None = None,
+        all_scheduled_departments: bool = False,
     ) -> TickResult:
         # A broker capability installed between turns must be discoverable now.
         self.registry.invalidate_catalog(session_id, str(country_id))
@@ -807,7 +972,10 @@ class AgentHarness:
             country_id=country_id,
             game_date=str(current),
         )
-        baseline = self.contexts.observe(normalized)
+        baseline = self.contexts.observe(
+            normalized,
+            rebase_max_delta_chars=config.context_rebase_max_delta_chars,
+        )
         if baseline.stale_context_invalidated:
             self.plan_book.cancel(
                 session_id,
@@ -818,7 +986,8 @@ class AgentHarness:
             result.errors.append(
                 f"context_invalidated:{baseline.invalidation_reason}"
             )
-        self._poll_verifications(session_id, country_id, result)
+        if not self.read_only_planning:
+            self._poll_verifications(session_id, country_id, result)
 
         event_model: HarnessEvent | None = None
         event_inserted = False
@@ -849,7 +1018,7 @@ class AgentHarness:
             )
 
         message_role: AgentRole | None = None
-        user_message = ""
+        user_message = None
         if event_model is not None and event_model.kind == "player_message":
             raw_role = str(event_model.payload.get("role") or "").strip().lower()
             raw_role = {
@@ -889,7 +1058,9 @@ class AgentHarness:
         if (
             leader_event
             or message_role == AgentRole.SUPREME
-            or (review_cadence and message_role is None and leader_due and not (event_model and event_model.requires_leader))
+            or (review_cadence and message_role is None and leader_due
+                and (scheduled_roles is None or AgentRole.SUPREME in scheduled_roles)
+                and not (event_model and event_model.requires_leader))
         ) and run_models:
             cadence = self._cadence(session_id, country_id, current, config)
             self._run_leader(
@@ -943,13 +1114,11 @@ class AgentHarness:
                 )
         elif message_role is None and run_models:
             cadence = self._cadence(session_id, country_id, current, config)
-            due_departments: list[AgentRole] = []
-            if current >= GameDate.parse(cadence["diplomacy_next"]):
-                due_departments.append(AgentRole.DIPLOMACY)
-            for role in (AgentRole.ECONOMY, AgentRole.MILITARY):
-                if current >= GameDate.parse(cadence[f"{role.value}_next"]):
-                    due_departments.append(role)
-            for role in due_departments[:config.max_department_reviews_per_tick]:
+            due_departments = self._due_department_reviews(cadence, current)
+            if scheduled_roles is not None:
+                due_departments = [role for role in due_departments if role in scheduled_roles]
+            limit = len(due_departments) if all_scheduled_departments else config.max_department_reviews_per_tick
+            for role in due_departments[:limit]:
                 if result.errors:
                     break
                 self._run_department(
@@ -978,7 +1147,7 @@ class AgentHarness:
                 AgentRole.MILITARY,
                 AgentRole.DIPLOMACY,
             ):
-                if role.value in correction_roles:
+                if role.value in correction_roles and (scheduled_roles is None or role in scheduled_roles):
                     self._run_department(
                         role=role,
                         session_id=session_id,
@@ -992,7 +1161,8 @@ class AgentHarness:
                     )
                     break
 
-        self._dispatch_due(session_id, country_id, current, result)
+        if not self.read_only_planning:
+            self._dispatch_due(session_id, country_id, current, result)
         grant = self.store.get_state(session_id, country_id, "expert_consultation.v1", {})
         if grant.get("status") == "authorized":
             grant["status"] = "expired"
@@ -1028,6 +1198,8 @@ class AgentHarness:
         *,
         event: HarnessEvent | dict[str, Any] | None = None,
         run_models: bool = True,
+        scheduled_roles: frozenset[AgentRole] | None = None,
+        all_scheduled_departments: bool = False,
     ) -> TickResult:
         return self._tick(
             session_id,
@@ -1036,6 +1208,8 @@ class AgentHarness:
             game_date=None,
             event=event,
             run_models=run_models,
+            scheduled_roles=scheduled_roles,
+            all_scheduled_departments=all_scheduled_departments,
         )
 
     def tick_game_date(
@@ -1247,16 +1421,25 @@ class AgentHarness:
         if "messages" in political_trigger:
             political_trigger["message_count"] = len(political_trigger.pop("messages"))
             political_trigger["messages_source"] = "$DIPLOMATIC_MESSAGES; query the indicated room and through_seq"
+        dialogue_only = trigger.get("dialogue_only") is True
+        if dialogue_only:
+            political_trigger["authority"] = (
+                "You may correspond and participate in Galaxy Meeting as your own empire. "
+                "No game writes or formal in-game effects are permitted."
+            )
+            if political_trigger.get("mail_id"):
+                political_trigger["reply_reference"] = "When replying to this note, set reply_to to mail_id."
         event = HarnessEvent(
             event_id=event_id, event_chain_id=chain_id,
             kind=str(trigger.get("event_kind") or "diplomacy_trigger"),
             severity=str(trigger.get("severity") or "medium"),
-            requires_leader=bool(trigger.get("requires_leader", False)),
+            requires_leader=not dialogue_only and bool(trigger.get("requires_leader", False)),
             payload={"role": "diplomacy", "message": str(trigger.get("message") or ""),
                      "political_trigger": political_trigger},
         )
         result = self._tick_locked(session_id, country_id, observation, game_date=None,
-                                   event=event, run_models=True, review_cadence=False)
+                                   event=event, run_models=True, review_cadence=False,
+                                   scheduled_roles=frozenset({AgentRole.DIPLOMACY}) if dialogue_only else None)
         value = {"ok": not result.errors, "event_id": event_id, "event_chain_id": chain_id,
                  "planning": result.model_dump(mode="json"), "model_calls": result.model_calls,
                  "retryable": False, "already_processed": False}
@@ -1318,6 +1501,7 @@ class AgentHarness:
         config = self._config(session_id, country_id)
         return {
             "schema": "iag.harness.empire.v1",
+            "read_only_planning": self.read_only_planning,
             "empire": empire,
             "config_setup_errors": config.setup_errors(),
             "config": {

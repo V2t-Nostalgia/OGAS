@@ -29,7 +29,7 @@ TECHNOLOGY_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 RESEARCH_STATE_CONTRACT = {
     "decision_owner": "Economy Department owns physics, society and engineering research, for every technology purpose. Beneficiary departments supply strategic goals; Economy selects the technology.",
-    "slot_status": "selected = a technology key is recorded in the research queue; empty = an explicitly observed empty queue; unknown = insufficient queue evidence. Selection is independent of progress.",
+    "slot_status": "selected = a technology key is recorded in the research queue; empty = an explicitly observed empty queue, or no queue block for the area inside the observed tech_status (4.5.4 omits empty queues); unknown = insufficient queue evidence. Selection is independent of progress.",
     "progress": "The numeric scalar saved on the same queue item as the selected technology, in raw saved research-progress units. Numeric 0 establishes zero amount, independently of elapsed research duration; null is an unknown amount. Completion fraction, rate, retained investment after switching and ETA require additional evidence.",
     "queue_date_raw": "The date field on the same queue item as the selected technology, with unverified temporal meaning; it supplies neither progress nor completion time.",
     "selection_started_at": "Verified game date when the currently selected research began. Unknown: the available save queue date has no established start-time semantics.",
@@ -42,11 +42,16 @@ def research_slot_semantics(field: dict[str, Any]) -> dict[str, str | None]:
     current = field.get("current")
     current = current if isinstance(current, dict) else {}
     progress = current.get("progress")
+    observed = type(progress) in (int, float) and math.isfinite(progress)
     return {
         "selection_started_at": None,
         "slot_status": "selected" if current.get("technology_id") else
             "empty" if field.get("queue_observation") == "empty" else "unknown",
-        "progress_quality": "observed" if type(progress) in (int, float) and math.isfinite(progress) else "unknown",
+        "progress_quality": "observed" if observed else "unknown",
+        "progress_unknown_reason": None if observed else (
+            "missing_or_invalid_progress_in_selected_item" if current.get("technology_id")
+            else field.get("queue_reason") or "no_selected_technology_in_saved_queue"
+        ),
     }
 
 
@@ -137,16 +142,13 @@ def _queue_records(queue: str) -> Iterator[dict[str, str]]:
                 }
 
 
-def _queue_profile(status: str, area: str) -> dict[str, Any] | None:
-    record = next((
-        item for item in _queue_records(optional_section(status, f"{area}_queue"))
-        if TECHNOLOGY_ID_RE.fullmatch(item.get("technology", ""))
-    ), None)
-    if record is None:
-        return None
+def _queue_item(record: dict[str, str]) -> dict[str, Any]:
+    technology_id = record.get("technology", "")
+    project = record.get("special_project", "")
     progress = re.fullmatch(r"-?\d+(?:\.\d+)?", record.get("progress", ""))
     return {
-        "technology_id": record["technology"],
+        "technology_id": technology_id if TECHNOLOGY_ID_RE.fullmatch(technology_id) else None,
+        "special_project_id": int(project) if project.isdecimal() else None,
         "progress": float(progress.group()) if progress else None,
         "progress_unit": "raw_saved_progress_not_percentage",
         "completion_percentage": None,
@@ -263,15 +265,25 @@ def extract_research_profile(
     for area in RESEARCH_AREAS:
         alternatives_for_area = alternative_by_area[area]
         always_for_area = always_by_area[area]
-        current = _queue_profile(status, area)
+        queue_items = None
+        current = None
         try:
             queue = find_braced_section(status, f"{area}_queue", allow_indent=True)
+            queue_items = [_queue_item(record) for record in _queue_records(queue)]
+            current = next((item for item in queue_items if item["technology_id"] is not None), None)
             queue_observation = "technology_record" if current else "empty" if not queue.strip() else "unparsed"
+            queue_reason = (None if current else "explicitly_empty_queue" if queue_observation == "empty"
+                            else "no_technology_in_saved_queue")
         except ValueError:
-            queue_observation = "missing"
+            # 4.5.4 writes no <area>_queue block for an empty slot; tech_status itself is present.
+            queue_items = []
+            queue_observation = "empty"
+            queue_reason = "queue_block_absent"
         fields[area] = {
             "current": current,
             "queue_observation": queue_observation,
+            "queue_reason": queue_reason,
+            "queue": queue_items,
             "alternatives": alternatives_for_area,
             "always_available": always_for_area,
             "legal_candidate_ids": list(

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from iag.core.application_plan import ApplicationPlanBook, _execution_is_provisional
 from iag.core.context_window import build_context_messages, ContextBudgetExceeded
 from iag.core.conversation_store import ConversationStore
+from iag.infrastructure.llm.model_pool import ModelEndpoint
 
 
 class AuditRegressionTests(unittest.TestCase):
@@ -116,8 +117,19 @@ class AuditRegressionTests(unittest.TestCase):
             store.append("user", "Build a mining district on planet 7.")
             store.append("assistant", "I will prepare it.")
             store.append("user", "Cancel that build. " + ("撤销建设。" * 1800))
-            endpoint = SimpleNamespace(
-                model_context_window_tokens=4096, max_output_tokens=512
+            endpoint = ModelEndpoint(
+                endpoint_id="offline",
+                model="test",
+                model_transport="openai_sdk",
+                provider="chat_completions_compatible",
+                base_url="https://offline.example.test/v1",
+                auth_mode="none",
+                supports_reasoning=False,
+                supports_tools=True,
+                model_context_window_tokens=4096,
+                max_output_tokens=512,
+                priority=0,
+                enabled=True,
             )
             with self.assertRaises(ContextBudgetExceeded):
                 build_context_messages(

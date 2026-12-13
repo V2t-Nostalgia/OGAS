@@ -78,7 +78,7 @@ class AdmissionTests(unittest.TestCase):
             if any(isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute)
                    and node.func.attr == '_record_contract' for node in ast.walk(function)):
                 writers.add(function.name)
-        self.assertEqual(writers, {'_migrate_contracts','validated','finish','import_verified'})
+        self.assertEqual(writers, {'_migrate_contracts','validated','register_windows_event','register_windows_pending','finish','import_verified'})
         validated = next(node for node in ast.walk(tree) if isinstance(node,ast.FunctionDef) and node.name=='validated')
         self.assertTrue(any(isinstance(node,ast.Call) and isinstance(node.func,ast.Name)
                             and node.func.id=='admit_native_valid' for node in ast.walk(validated)))

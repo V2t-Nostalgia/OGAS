@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Any
 
 NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+# Save/rule parsing eligibility only. Native admission additionally binds the
+# exact executable hash; this set never grants execution or transfers evidence.
+SUPPORTED_46_SAVE_RULE_VERSIONS = frozenset(("4.6.0", "4.6.1", "4.6.2"))
 SCRIPTED_VARIABLE_RE = re.compile(
     r"(?m)^\s*@([A-Za-z0-9_.-]+)\s*=\s*"
     r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:#.*)?$"
@@ -161,6 +164,8 @@ def variables_for_source(game_root: Path, source_path: Path) -> dict[str, float]
 
 
 def strip_clausewitz_comments(text: str) -> str:
+    if "#" not in text:
+        return text
     output: list[str] = []
     in_quote = False
     escaped = False
@@ -258,6 +263,7 @@ def _parse_scope(
     index: int = 0,
     *,
     stop_on_brace: bool = False,
+    preserve_anonymous: bool = False,
 ) -> tuple[list[tuple[str, Any]], int]:
     entries: list[tuple[str, Any]] = []
     while index < len(tokens):
@@ -268,7 +274,10 @@ def _parse_scope(
             index += 1
             continue
         if token == "{":
-            _, index = _parse_scope(tokens, index + 1, stop_on_brace=True)
+            child, index = _parse_scope(tokens, index + 1, stop_on_brace=True,
+                                        preserve_anonymous=preserve_anonymous)
+            if preserve_anonymous:
+                entries.append(("__block__", child))
             continue
 
         key = _unquote(token)
@@ -281,7 +290,8 @@ def _parse_scope(
             entries.append((key, None))
             break
         if tokens[index] == "{":
-            child, index = _parse_scope(tokens, index + 1, stop_on_brace=True)
+            child, index = _parse_scope(tokens, index + 1, stop_on_brace=True,
+                                        preserve_anonymous=preserve_anonymous)
             entries.append((key, child))
         else:
             entries.append((key, _unquote(tokens[index])))
@@ -289,9 +299,9 @@ def _parse_scope(
     return entries, index
 
 
-def parse_clausewitz(text: str) -> list[tuple[str, Any]]:
+def parse_clausewitz(text: str, *, preserve_anonymous: bool = False) -> list[tuple[str, Any]]:
     tokens = TOKEN_RE.findall(strip_clausewitz_comments(text))
-    return _parse_scope(tokens)[0]
+    return _parse_scope(tokens, preserve_anonymous=preserve_anonymous)[0]
 
 
 def _resolved_number(value: object, variables: dict[str, float]) -> float | int | None:

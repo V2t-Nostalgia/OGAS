@@ -21,7 +21,8 @@ async function verifyBackendHandoff(page, report) {
   const health = ok(await request('empires/0/health'));
   assert.deepEqual(Object.keys(health.roles).sort(), ['diplomacy', 'economy', 'military', 'supreme_leader']);
   const research = ok(await request('bridge/overview')).research.fields;
-  assert.deepEqual(research.map(f => f.slot_status), ['selected', 'empty', 'unknown']);
+  assert.deepEqual(research.map(f => f.slot_status), ['selected', 'empty', 'empty']);
+  assert.equal(research[2].queue_reason, 'queue_block_absent');
   assert.equal(research[0].current.progress_points, 0);
   assert.equal(research[0].selection_started_at, null);
   assert.equal(research[0].stored_research_points, 42);
@@ -30,9 +31,9 @@ async function verifyBackendHandoff(page, report) {
   const researchText = await page.locator('.research-row').allTextContents();
   assert.ok(researchText[0].includes(zh ? '进度：0 原始点数' : 'Progress: 0 raw points'));
   assert.ok(researchText[1].includes(zh ? '明确空闲' : 'Idle'));
-  assert.ok(researchText[2].includes(zh ? '选择状态未知' : 'Selection unknown'));
+  assert.ok(researchText[2].includes(zh ? '明确空闲' : 'Idle'));
   assert.ok(!researchText.join('').includes('%'));
-  report.checks.push('real parsed fixture: selected zero, explicit idle, unknown queue, independent reserve, no inferred start/ETA/percentage');
+  report.checks.push('4.5.4 parsed fixture: selected zero, explicit idle, omitted empty queue, independent reserve, no inferred start/ETA/percentage');
   for (const role of ['coordinator', 'research']) {
     const rejected = await request('empires/0/config', { roles: { [role]: { model: { model: 'obsolete' } } } });
     assert.equal(rejected.ok, false);
@@ -64,62 +65,24 @@ async function verifyBackendHandoff(page, report) {
   ok(await request('empire_selection', { manage_player: false, ai_country_ids: [1, 2] }));
   await page.evaluate(() => window.__ogasBridge.data.refresh('overview'));
   await page.waitForFunction(() => window.__ogasBridge.store.get('overview').data?.diplomacy.available);
-  const view = ok(await request('diplomacy/0'));
-  assert.equal(view.country.control, 'human');
+  // Since the process-wide multiplayer lock (handoff 2026-11-15) every OGAS diplomacy mutation,
+  // including configuring the Galaxy Meeting session on first access, needs a fresh native guard
+  // check. This smoke has no native endpoint by design (see the header), so the correct behaviour
+  // here is a refusal. The authorized political-record, document and meeting flows run through
+  // real HTTP with the synthetic guard provider in src/iag/platform/tests/test_bridge.py.
+  const refused = await request('diplomacy/0');
+  assert.equal(refused.ok, false, 'Galaxy Meeting must be refused without native authority');
+  assert.match(refused.error.message, /Process guard denied diplomacy mutation/);
+  const source = { kind: 'operator_record', reference: 'bridge-smoke-denied' };
+  assert.equal((await request('diplomacy/0', { action: 'commitment_record', counterparty_ids: ['1'], text: 'denied', provenance: source })).ok, false);
+  assert.equal((await request('diplomacy/0', { action: 'meeting_request', recipients: ['1'], content: 'denied', urgency: 2 })).ok, false);
   assert.equal((await request('diplomacy/1')).ok, false, 'desktop must not impersonate peer');
-  assert.equal((await request('diplomacy/0', { action: 'send_text', room_id: '!not-a-member', content: 'denied' })).ok, false);
   await page.evaluate(() => { location.hash = '#/diplomacy/politics'; });
-  await page.getByRole('button', { name: zh ? '记录政治承诺' : 'Record commitment', exact: true }).click();
-  await page.locator('.dip-right input[type=checkbox]').first().check();
-  await page.locator('.dip-right textarea').fill('Smoke: discuss a future mineral supply agreement. Political intent only.');
-  await page.getByLabel(zh ? '来源类别' : 'Source kind', { exact: true }).fill('operator_record');
-  await page.getByLabel(zh ? '来源引用' : 'Source reference', { exact: true }).fill('bridge-smoke-20261114');
-  await page.locator('.dip-right').getByRole('button', { name: zh ? '保存' : 'Save', exact: true }).click();
-  await page.waitForFunction(() => window.__ogasBridge.store.get('diplomacy').data?.commitments.some(c => c.provenance.reference === 'bridge-smoke-20261114'));
-  const recorded = ok(await request('diplomacy/0')).commitments.find(c => c.provenance.reference === 'bridge-smoke-20261114');
-  assert.equal(recorded.state, 'active');
-  assert.equal(recorded.country_id, '0');
-  await page.getByRole('button', { name: zh ? '记录履约证据' : 'Record fulfillment evidence', exact: true }).click();
-  await page.getByLabel(zh ? '来源类别' : 'Source kind', { exact: true }).fill('operator_record');
-  await page.getByLabel(zh ? '来源引用' : 'Source reference', { exact: true }).fill('bridge-smoke-fulfillment');
-  await page.locator('.dip-right').getByRole('button', { name: zh ? '保存' : 'Save', exact: true }).click();
-  await page.waitForFunction(() => window.__ogasBridge.store.get('diplomacy').data?.commitments.some(c => c.state === 'fulfilled'));
-  await page.getByRole('button', { name: zh ? '记录政治关系' : 'Record political relation', exact: true }).click();
-  await page.locator('.dip-right input[type=radio]').first().check();
-  await page.locator('.dip-right select').selectOption('friendly');
-  await page.locator('.dip-right input[type=number]').fill('20');
-  await page.getByLabel(zh ? '来源类别' : 'Source kind', { exact: true }).fill('operator_record');
-  await page.getByLabel(zh ? '来源引用' : 'Source reference', { exact: true }).fill('bridge-smoke-relation');
-  await page.locator('.dip-right').getByRole('button', { name: zh ? '保存' : 'Save', exact: true }).click();
-  await page.waitForFunction(() => window.__ogasBridge.store.get('diplomacy').data?.relations.some(r => r.score === 20));
-  const native = ok(await request('bridge/overview')).game_diplomacy;
-  assert.equal(native.treaty_state.status, 'unknown');
+  await page.waitForFunction(() => window.__ogasBridge.store.get('diplomacy').error);
+  assert.ok((await page.locator('#page-diplomacy').innerText()).includes('Process guard denied diplomacy mutation'), 'the refusal is shown verbatim');
   await settleView(page);
-  await page.screenshot({ path: path.join(report.output, 'political-records.png'), fullPage: true });
-  report.checks.push('real UI sourced commitment create/update and political relation; game treaties remain unknown');
-
-  const draft = ok(await request('diplomacy/0', { action: 'joint_draft_create', publication_type: 'joint_statement', title: 'Smoke joint statement', body: 'Political statement only.', signatories: ['0', '1'] }));
-  ok(await request('diplomacy/0', { action: 'joint_draft_approve', draft_id: draft.draft_id, revision: draft.revision, document_hash: draft.document_hash }));
-  assert.equal((await request('diplomacy/0', { action: 'joint_draft_publish', draft_id: draft.draft_id })).ok, false);
-  await page.evaluate(() => { location.hash = '#/diplomacy/documents'; });
-  await page.getByRole('button').filter({ hasText: 'Smoke joint statement' }).first().click();
-  await settleView(page);
-  assert.equal(await page.locator('.dip-right .doc .seal').evaluate(el => el.scrollWidth <= el.clientWidth), true, 'full document identity wraps inside its detail panel');
-  await page.screenshot({ path: path.join(report.output, 'independent-approval.png'), fullPage: true });
-  report.checks.push('own exact revision approval retained; publication without peer approval refused; document UI inspected');
-  const meetingSent = ok(await request('diplomacy/0', { action: 'meeting_request', recipients: ['1'], content: 'Smoke political discussion', urgency: 2 }));
-  assert.ok(['sent', 'local'].includes(meetingSent.status));
-  await page.evaluate(() => { location.hash = '#/diplomacy/meetings'; });
-  await page.locator('.dip-meeting').filter({ hasText: 'Smoke political discussion' }).click();
-  const refresh = page.locator('.dip-right').getByRole('button', { name: zh ? '刷新' : 'Refresh', exact: true });
-  await refresh.click();
-  await page.waitForFunction(() => window.__ogasBridge.store.get('diplomacy').data?.meetings.some(m => m.topic === 'Smoke political discussion'));
-  const meeting = ok(await request('diplomacy/0')).meetings.find(m => m.topic === 'Smoke political discussion');
-  assert.ok(meeting.participants.some(p => p.mxid === view.country.mxid));
-  assert.equal(meeting.invitation_approvals.includes(view.identities.find(i => i.country_id === '1').mxid), false);
-  await settleView(page);
-  await page.screenshot({ path: path.join(report.output, 'meeting-independent-invitation.png'), fullPage: true });
-  report.checks.push('real local meeting request and participant refresh UI; peer invitation never auto-approved');
+  await page.screenshot({ path: path.join(report.output, 'diplomacy-refused-without-native.png'), fullPage: true });
+  report.checks.push('without native authority Galaxy Meeting access and political mutations are refused by the process guard; Bridge shows the refusal');
   assert.equal((await request('status')).data.session.write_allowed, false);
   const executions = ok(await request('bridge/executions')).executions;
   assert.equal(executions.length, 3);

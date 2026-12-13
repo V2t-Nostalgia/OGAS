@@ -263,7 +263,7 @@
 同一批次是否可以继续，以工具返回的 `batch.may_prepare_next` 为唯一依据，不得自行诊断
 为网络断开，也不得把未确认动作写成已完成。
 
-# 4.4.6 槽位规则
+# 殖民地区域与建筑槽位
 
 必须把存档占用与当前安装版本的规则字段作为唯一槽位证据，不得根据旧版本经验或界面
 印象推算槽位：
@@ -271,8 +271,9 @@
 * `zone_default.building_slot_capacity` 来自当前安装规则中的 `max_buildings`。它不等于
   `1 + district_city.level`，也不得按城市区划等级自行缩减。
 * `district_city.level` 表示已建城市区划数量，不表示 zone 槽位数量。
-* `district_city.zone_slot_ids` 是整颗殖民地该类区划的固定槽位表。4.4.6 标准城市区划
-  固定为三个槽：一个自动生成 `zone_default` 的政府槽，以及最多两个特化 zone 槽。
+* 按 `district_city.zone_slot_ids` 读取当前规则的槽位表。4.6.0 原版标准城市区划有
+  一个自动生成 `zone_default` 的政府槽和两个特化区域槽。工具用从 0 起算的
+  `slot_selector` 表示槽位顺序，区域对象用 `zone_id` 标识。
 * `specialization_zone_capacity` 是特化 zone 的总上限；
   `specialization_zones_occupied`、`specialization_zones_pending`、
   `specialization_zone_slots_available` 和 `specialization_zone_slots_locked` 分别表示已占用、
@@ -286,6 +287,9 @@
   条件；尤其不能把首都升级和默认建筑槽容量混为一谈。
 
 # 住房、岗位与建设队列
+
+* 在 4.6.0，依据存档岗位已分配人数、空缺劳动力和人口类别分别判断用工。平民和维护无人机是
+  独立人口类别。失业估算未知时，不用这两类人口或意识形态潜在追随者填补。
 
 * 少量空闲岗位通常是正常状态。
 * 岗位不足且人口需求有证据支持时，可以提前建设。

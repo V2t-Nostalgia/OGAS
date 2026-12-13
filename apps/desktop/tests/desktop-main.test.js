@@ -244,3 +244,95 @@ test("overlay controller toggles, stays click-through and persists drags", () =>
   assert.equal(shortcuts.size, 0);
   assert.deepEqual(calls.at(-1), ["destroy"]);
 });
+
+test("closing the main window while the overlay beacon is open exits Electron and its backend", { timeout: 50_000 }, async () => {
+  const { _electron: electron } = require("playwright-core");
+  const desktop = path.resolve(__dirname, "..");
+  const userData = temporary();
+  const pidFile = path.join(userData, "fake-backend.pid");
+  fs.writeFileSync(
+    path.join(userData, "bridge-preferences.json"),
+    JSON.stringify({ locale: "en", cinematic: { skip: true }, overlay: { enabled: true, hotkey: "" } }),
+  );
+  const env = {
+    ...process.env,
+    OGAS_DESKTOP_TEST_MODE: "1",
+    OGAS_DESKTOP_HEADLESS: "1",
+    OGAS_DESKTOP_OVERLAY: "1",
+    OGAS_DESKTOP_USER_DATA: userData,
+    OGAS_DESKTOP_TEST_BACKEND: path.join(__dirname, "fixtures", "fake_backend.js"),
+    OGAS_FAKE_BACKEND_PID_FILE: pidFile,
+  };
+  delete env.ELECTRON_RUN_AS_NODE;
+
+  const app = await electron.launch({
+    cwd: desktop,
+    args: [".", `--user-data-dir=${userData}`],
+    env,
+    timeout: 20_000,
+  });
+  const proc = app.process();
+  const exited = new Promise((resolve) => proc.once("exit", (code, signal) => resolve({ code, signal })));
+  let backendPid = null;
+  try {
+    // Wait until both the main window and the overlay beacon window exist and the fake backend is ready.
+    const deadline = Date.now() + 15_000;
+    let urls = [];
+    while (Date.now() < deadline) {
+      urls = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w) => w.webContents.getURL()));
+      if (urls.some((u) => u.includes("index.html")) && urls.some((u) => u.includes("overlay.html")) && fs.existsSync(pidFile)) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(urls.some((u) => u.includes("index.html")), `main window missing: ${JSON.stringify(urls)}`);
+    assert.ok(urls.some((u) => u.includes("overlay.html")), `overlay beacon window missing: ${JSON.stringify(urls)}`);
+    backendPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.ok(Number.isInteger(backendPid) && backendPid > 0, `invalid backend pid: ${backendPid}`);
+
+    // Close only the main window while the overlay beacon is still open.
+    await app.evaluate(({ BrowserWindow }) => {
+      const main = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes("index.html"));
+      main.close();
+    });
+
+    const outcome = await Promise.race([
+      exited,
+      // Chromium utility processes can take over 20 s to exit on a busy Windows host.
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Electron did not exit within 30s after closing main window with overlay open")), 30_000).unref()),
+    ]);
+    assert.equal(outcome.code, 0, `expected clean exit code 0, got ${JSON.stringify(outcome)}`);
+
+    // Confirm the child backend process exited too.
+    const backendDeadline = Date.now() + 5_000;
+    let backendAlive = true;
+    while (Date.now() < backendDeadline) {
+      try {
+        process.kill(backendPid, 0);
+        await new Promise((r) => setTimeout(r, 100));
+      } catch (err) {
+        if (err && err.code === "ESRCH") {
+          backendAlive = false;
+          break;
+        }
+        throw err;
+      }
+    }
+    assert.equal(backendAlive, false, `backend process ${backendPid} remained alive after main window closed`);
+  } finally {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try { proc.kill(); } catch {}
+    }
+    if (backendPid) {
+      try { process.kill(backendPid); } catch {}
+    }
+  }
+});
+
+test("main.js second-instance handler reuses focusMain instead of silently returning", () => {
+  const mainSource = fs.readFileSync(path.resolve(__dirname, "../src/main.js"), "utf8");
+  const match = mainSource.match(/app\.on\("second-instance",\s*\(\)\s*=>\s*\{([\s\S]*?)\}\);/);
+  assert.ok(match, "second-instance handler must exist");
+  assert.match(match[1], /\bfocusMain\(\)/);
+  assert.doesNotMatch(match[1], /if\s*\(\s*!mainWindow\s*\)\s*return/);
+});

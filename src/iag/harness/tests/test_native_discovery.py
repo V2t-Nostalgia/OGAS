@@ -5,8 +5,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from iag.applications.native_discovery import query_native_actions
+from iag.applications.native_discovery import _windows_exact, query_native_actions
 from iag.applications.native_tools import native_instance_schema
+from iag.harness.contracts import ToolDefinition
 from iag.harness.native import NativeHarnessAdapter
 from iag.stellaris.execution.capability_provider import NativeRuleRejected
 from iag.stellaris.execution.native_candidates import (
@@ -63,6 +64,64 @@ def run(f, **kwargs):
         return query_native_actions(f.service, action_type=f.cap.tool.action_type, **kwargs)
 
 
+def test_windows_exact_research_checks_current_slot_and_matches_the_full_offer():
+    target = {"area": "physics", "technology_id": "tech_desired", "expected_current_technology_id": None}
+    offer = {"instance_id": "desired", "parameters": target}
+    other = {"instance_id": "other", "parameters": {**target, "technology_id": "tech_other"}}
+    service = Mock()
+    frame = {"game_date": "2200.01.01", "paused": True, "research_state": []}
+    service._frame.return_value = frame
+    service.available_instances.return_value = {"evaluated": 2, "instances": [other, offer]}
+    assert _windows_exact(service, frame, "start_research", target, {"coverage": {}})["instances"] == [offer]
+    service.available_instances.assert_called_once_with("start_research", limit=16, budget=16)
+    occupied = {**frame, "research_state": [{"area": 0, "technology": "tech_other"}]}
+    service.available_instances.reset_mock()
+    result = _windows_exact(service, occupied, "start_research", target, {"coverage": {}})
+    assert result["reason"] == "current_research_project_changed"
+    service.available_instances.assert_not_called()
+
+
+def test_windows_exact_building_never_offers_a_zone_the_model_did_not_select():
+    target = {"colony_id": 4, "zone_id": 15, "building_id": "building_desired"}
+    service = Mock()
+    service.authority.actor_country_id = 0
+    frame = {"game_date": "2200.01.01", "paused": True}
+    service._frame.return_value = frame
+    service.provider.world.construction_positions.return_value = [
+        {"index": 700, "colony": 4, "building": "building_desired"},
+        {"index": 701, "colony": 5, "building": "building_desired"},
+    ]
+    service.available_instances.return_value = {"evaluated": 1, "instances": [
+        {"instance_id": "wrong-zone", "parameters": {**target, "zone_id": 16}},
+    ]}
+    result = _windows_exact(service, frame, "build_building", target, {"coverage": {}, "instances": []})
+    service.available_instances.assert_called_once_with("build_building", indices=[700], limit=1, budget=1)
+    assert result["status"] == "capability_gap" and result["instances"] == []
+
+
+def test_automatic_building_uses_the_live_zone_for_the_pinned_colony_and_definition():
+    target = {"colony_id": 0, "building_id": "building_foundry_1"}
+    current = {"instance_id": "chosen", "parameters": {**target, "zone_id": 2}}
+    service = Mock()
+    service.authority.actor_country_id = 0
+    frame = {"game_date": "2390.01.01", "paused": True}
+    service._frame.return_value = frame
+    service.provider.world.construction_positions.return_value = [
+        {"index": 1826, "colony": 0, "building": "building_foundry_1"},
+        {"index": 1827, "colony": 1, "building": "building_foundry_1"},
+    ]
+    service.available_instances.return_value = {"evaluated": 1, "instances": [current]}
+    result = _windows_exact(service, frame, "build_building", target, {"coverage": {}}, resolve_zone=True)
+    service.available_instances.assert_called_once_with("build_building", indices=[1826], limit=1, budget=1,
+                                                        allow_pause=False)
+    assert (result["status"], result["instances"]) == ("native_valid", [current])
+    service.available_instances.return_value = {"evaluated": 1, "instances": [
+        {"instance_id": "other-colony", "parameters": {**target, "colony_id": 1, "zone_id": 0}},
+    ]}
+    result = _windows_exact(service, frame, "build_building", target, {"coverage": {}}, resolve_zone=True)
+    assert result["status"] == "capability_gap"
+
+
 @pytest.mark.parametrize('qualified', [False, True])
 def test_cold_active_order_allows_only_qualified_exact_discovery(fixture, qualified):
     from iag.stellaris.execution.native_domain import active_order_parameters
@@ -74,6 +133,7 @@ def test_cold_active_order_allows_only_qualified_exact_discovery(fixture, qualif
     f.provider.native_domain_provider = Mock()
     f.provider.native_domain_provider._candidate_catalog.return_value = SimpleNamespace(
         native_fleet_order_target_version=int(qualified))
+    f.provider.native_domain_provider.command_for_action.return_value = None  # no enumerator for active orders
     target = {'fleet_id': 7, 'destination_system_id': 300, 'movement_mode': 'jump'}
     f.service.broker.registry = Mock()
     f.service.broker.registry.get.return_value.validate_target.return_value.model_dump.return_value = target
@@ -84,6 +144,32 @@ def test_cold_active_order_allows_only_qualified_exact_discovery(fixture, qualif
     assert result['status'] == ('rule_not_satisfied' if qualified else 'capability_gap')
     assert not result['instances']
     assert f.op.calls == 0
+
+
+def test_cold_native_enumerator_is_searched_before_any_contract_exists(fixture):
+    """T-029: start_research/move_fleet had no contract yet, so the query said invocation_path_unavailable."""
+    f = fixture
+    f.service.capabilities.return_value = [{**f.tool, 'execution_ready': False, 'verification_state': 'build_validation_pending'}]
+    f.provider.native_domain_provider = SimpleNamespace(command_for_action=lambda _a: 'index_only')
+    names = [p['name'] for p in f.tool['parameters']]
+    calls = []
+    def page(_action, **kw):
+        calls.append(kw['offset'])
+        return {'instances': [{'instance_id': 'x' + str(i), 'parameters': {name: 1000 + i for name in names}} for i in range(4)],
+                'evaluated': 4, 'next_offset': None, 'domain_complete': True, 'status': 'native_valid'}
+    with patch.object(f.service, 'available_instances', side_effect=page):
+        result = run(f)
+    assert calls == [0]
+    assert result['status'] == 'native_valid' and len(result['instances']) == 4
+
+
+def test_without_contract_or_enumerator_the_gap_is_reported(fixture):
+    f = fixture
+    f.service.capabilities.return_value = [{**f.tool, 'execution_ready': False}]
+    f.provider.native_domain_provider = SimpleNamespace(command_for_action=lambda _a: None)
+    with patch.object(f.service, 'available_instances') as pages:
+        result = run(f)
+    assert result['reason'] == 'invocation_path_unavailable' and not pages.called
 
 
 def test_exact_target_after_all_old_prefixes_uses_one_validation(fixture):
@@ -307,6 +393,23 @@ def test_schema_contains_no_model_cursor(fixture):
     schema = native_instance_schema([fixture.tool])['function']['parameters']
     assert not {'offset', 'continuation', 'next_offset'} & schema['properties'].keys()
     assert {'target', 'filters', 'order_by', 'limit'} <= schema['properties'].keys()
+
+
+def test_large_native_directory_keeps_all_target_fields_in_tool_schema():
+    capabilities = [
+        {"action_type": f"operation_{n:03}", "parameters": [
+            {"name": f"identifier_{n}", "parameter_type": "uint32"},
+            {"name": "enabled", "type": "bool"},
+        ]} for n in range(128)
+    ]
+    tool = ToolDefinition(**native_instance_schema(capabilities)["function"])
+    fields = tool.schema()["function"]["parameters"]["properties"]
+    assert fields["action_type"]["enum"] == [row["action_type"] for row in capabilities]
+    for n, row in enumerate(capabilities):
+        assert f"{row['action_type']}(identifier_{n}:uint32, enabled:bool)" in fields["target"]["description"]
+    # A later department only receives its own authorized field list.
+    other = native_instance_schema(capabilities[:1])["function"]
+    assert "identifier_127" not in str(other)
 
 
 def test_state_change_aborts_without_returning_stale_offer(fixture):

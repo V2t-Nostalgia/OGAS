@@ -7,7 +7,10 @@
 // fabricates game data: point --saves at a directory of real saves, or at the
 // clearly labelled synthetic fixture produced by tools/make_fixture_save.py.
 //
-//   node tools/bridge-dev-server.mjs [--port 8765] [--data-dir DIR] [--saves DIR] [--python PY]
+//   node tools/bridge-dev-server.mjs [--port 8765] [--data-dir DIR] [--saves DIR] [--python PY] [--backend-script FILE]
+//
+// --backend-script runs a Python file instead of `-m apps.platform_backend` with the same
+// arguments, e.g. tools/launch_fixture_backend.py (synthetic mods and a fake launch host).
 
 import http from "node:http";
 import fs from "node:fs";
@@ -36,6 +39,7 @@ const port = Number(argument("port", process.env.OGAS_DEV_PORT || 8765));
 const dataDir = path.resolve(argument("data-dir", process.env.OGAS_DEV_DATA || path.join(os.tmpdir(), "ogas-bridge-dev")));
 const savesDir = argument("saves", process.env.OGAS_SAVE_ROOTS || "");
 const python = argument("python", process.env.OGAS_PYTHON || "python");
+const backendScript = argument("backend-script", process.env.OGAS_DEV_BACKEND_SCRIPT || "");
 fs.mkdirSync(dataDir, { recursive: true });
 
 const settingsStore = new SettingsStore(path.join(dataDir, "desktop-settings.json"), {});
@@ -47,7 +51,7 @@ const packs = new PackManager({ builtinRoot: path.join(WEB_ROOT, "packs"), userR
 const backend = new BackendController({
   commandFactory: async () => ({
     command: python,
-    args: ["-m", "apps.platform_backend", "--data-dir", path.join(dataDir, "platform-data"), "--port", "0"],
+    args: [...(backendScript ? [path.resolve(backendScript)] : ["-m", "apps.platform_backend"]), "--data-dir", path.join(dataDir, "platform-data"), "--port", "0"],
     cwd: PROJECT_ROOT,
     env: {
       PYTHONPATH: [PROJECT_ROOT, path.join(PROJECT_ROOT, "src"), path.join(PROJECT_ROOT, "modules", "galaxy_meeting")].join(path.delimiter),

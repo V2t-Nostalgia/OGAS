@@ -8,12 +8,12 @@ runtime manifest with its authority and semantic contracts first.
 from __future__ import annotations
 
 import hashlib
+import math
 import json
 import os
 import re
 import socket
 import stat
-import subprocess
 import threading
 import time
 import uuid
@@ -23,35 +23,104 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Protocol
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, model_validator, model_serializer
 
 from iag.core.contracts import FrozenContract
-from iag.core.paths import project_root
 from iag.stellaris.execution.native_object_state import (
     NativeObjectBatch, NativeObjectState, NativeParameterSelectorProfile,
 )
+from .science_next_targets_t378 import ScienceNextArchive
+from .artifact_targets_t378 import ArtifactCurrentValues
+from .native_move_conditions import NativeMoveConditions
 
 LINUX_NATIVE_RUNTIME_BUILD_ID: Final = "121ecb516cbc5f1d39917fbcc36620534384e2c2"
 LINUX_454_NATIVE_RUNTIME_BUILD_ID: Final = "d949b9e3c0f5b849e57bfcdd477c2eb9e4f20a46"
 WINDOWS_NATIVE_RUNTIME_BUILD_ID: Final = (
     "sha256:400df27c82ddc845aa9dce79bd468d81f18f060d299cd263e3afa93aef4f7a83"
 )
+WINDOWS_454_NATIVE_RUNTIME_BUILD_ID: Final = (
+    "sha256:10d2613a392fe8ac7982701899dc2e43ebf4c1c721ea1baeba6c3fb25db36eb1"
+)
+WINDOWS_460_NATIVE_RUNTIME_BUILD_ID: Final = (
+    "sha256:6b23d65a93d2a96b1544fed649d1f383a23e84dbe31082ee25897ab4cef0971c"
+)
+WINDOWS_461_NATIVE_RUNTIME_BUILD_ID: Final = (
+    "sha256:9b78ebc26d2a11e08a9d19bd158cae23e3b01797eb96505c775311f375948c8f"
+)
+WINDOWS_462_NATIVE_RUNTIME_BUILD_ID: Final = (
+    "sha256:acacab222b23eac42b350ce6f0eb951b036cde3c6f282625dee33b2b3e710f38"
+)
 # Compatibility name retained for fixtures written before platform profiles.
 NATIVE_RUNTIME_BUILD_ID: Final = LINUX_NATIVE_RUNTIME_BUILD_ID
 SUPPORTED_NATIVE_RUNTIME_BUILD_IDS: Final = frozenset(
     {LINUX_NATIVE_RUNTIME_BUILD_ID, LINUX_454_NATIVE_RUNTIME_BUILD_ID,
-     WINDOWS_NATIVE_RUNTIME_BUILD_ID}
+     WINDOWS_NATIVE_RUNTIME_BUILD_ID, WINDOWS_454_NATIVE_RUNTIME_BUILD_ID,
+     WINDOWS_460_NATIVE_RUNTIME_BUILD_ID, WINDOWS_461_NATIVE_RUNTIME_BUILD_ID,
+     WINDOWS_462_NATIVE_RUNTIME_BUILD_ID}
 )
 DEFAULT_NATIVE_RUNTIME_SOCKET: Final = Path("/tmp/iag-stellaris-native.sock")
 DEFAULT_NATIVE_RUNTIME_PIPE: Final = r"\\.\pipe\iag-stellaris-native"
 _PROTOCOL_VERSION: Final = "IAG1"
 _DESCRIBE_ACTION: Final = "describe_tools"
 _INSPECT_OPEN_EVENTS_ACTION: Final = "inspect_open_events"
+_CONSTRUCTION_POSITIONS_ACTION: Final = "construction_positions"
+_SESSION_IDENTITY_ACTION: Final = "session_identity"
+_PAUSE_CONTROL_STATUS_ACTION: Final = "pause_control_status"
+_PAUSE_CONTROL_GRANT_ACTION: Final = "pause_control_grant"
+_REQUEST_PAUSE_ACTION: Final = "request_pause"
+_REQUEST_RESUME_ACTION: Final = "request_resume"
+_INSPECT_PLAYER_EVENTS_ACTION: Final = "inspect_player_events"
+_SELECT_PLAYER_EVENT_OPTION_ACTION: Final = "select_player_event_option"
+_VALIDATE_PLAYER_EVENT_OPTION_ACTION: Final = "validate_player_event_option"
 _INSPECT_PENDING_DIPLOMATIC_ACTIONS_ACTION: Final = "inspect_pending_diplomatic_actions"
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _TECHNOLOGY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _MAX_RESPONSE_BYTES = 65_536
 _MAX_BATCH_RESPONSE_BYTES = 1024 * 1024
+
+
+def classify_pause_source(
+    before: Mapping[str, Any] | None, after: Mapping[str, Any],
+) -> dict[str, str]:
+    """Classify a single same-day opening across two complete scoped status samples."""
+    unknown = {"source": "unknown"}
+    if (before is None or before.get("paused_by") != "none" or before.get("paused") is not False
+            or after.get("paused_by") != "other" or after.get("paused") is not True):
+        return unknown
+    prior_date, pause_date = before.get("game_date"), after.get("game_date")
+    if not all(isinstance(date, str) and re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", date)
+               for date in (prior_date, pause_date)) or prior_date > pause_date:
+        return unknown
+    prior, current = before.get("open_events"), after.get("open_events")
+    if not all(isinstance(view, Mapping) and view.get("truncated") is False for view in (prior, current)):
+        return unknown
+    for field in ("country_id", "process_start_ticks", "epoch"):
+        if prior.get(field) is None or prior[field] != current.get(field):
+            return unknown
+
+    def rows(view):
+        events = view.get("events")
+        if not isinstance(events, list) or view.get("count") != len(events):
+            return None
+        indexed = {}
+        for row in events:
+            if (not isinstance(row, Mapping) or type(row.get("open_event_id")) is not int
+                    or not isinstance(row.get("event_key"), str) or not row["event_key"]
+                    or row["open_event_id"] in indexed):
+                return None
+            indexed[row["open_event_id"]] = row
+        return indexed
+
+    previous_rows, current_rows = rows(prior), rows(current)
+    if previous_rows is None or current_rows is None:
+        return unknown
+    new = [row for id_, row in current_rows.items() if id_ not in previous_rows]
+    if any(row.get("opened_date") is None for row in new):
+        return unknown
+    candidates = [row for row in new if row.get("opened_date") == pause_date]
+    if len(candidates) == 1:
+        return {"source": "event_popup", "event_key": candidates[0]["event_key"]}
+    return unknown
 
 
 class NativeRuntimeError(RuntimeError):
@@ -90,8 +159,8 @@ class NativeRuntimeParameter(FrozenContract):
         populate_by_name=True,
     )
 
-    name: str = Field(pattern=r"^[a-z][a-z0-9_]{1,63}$")
-    parameter_type: Literal["uint32", "uint64", "int32", "int64", "string", "boolean", "native_text", "uint32_array"] = Field(
+    name: str = Field(pattern=r"^(?:[a-z][a-z0-9_]{1,63}|x|y)$")
+    parameter_type: Literal["uint32", "uint64", "int32", "int64", "string", "boolean", "native_text", "uint32_array", "string_array", "definition_keys", "number", "object"] = Field(
         alias="type"
     )
     required: bool
@@ -100,6 +169,14 @@ class NativeRuntimeParameter(FrozenContract):
     maximum: int | None = None
     maximum_length: int | None = Field(default=None, ge=1, le=60_000)
     maximum_items: int | None = Field(default=None, ge=1, le=16)
+    object_schema: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_scalar_parameter_encoding(self, handler):
+        result = handler(self)
+        if self.object_schema is None:
+            result.pop("object_schema", None)
+        return result
 
     @model_validator(mode="after")
     def validate_type_limits(self) -> NativeRuntimeParameter:
@@ -120,9 +197,47 @@ class NativeRuntimeParameter(FrozenContract):
             raise ValueError("String runtime parameters require maximum_length.")
         elif self.parameter_type == "uint32_array" and self.maximum_items is None:
             raise ValueError("Reference arrays require maximum_items.")
+        if self.parameter_type == "string_array" and (self.maximum_items != 16 or self.maximum_length != 512):
+            raise ValueError("Complete civic arrays require the exact bounded string-array codec.")
+        if self.parameter_type == "definition_keys" and (self.maximum_items != 16 or self.maximum_length != 160):
+            raise ValueError("Navigation key arrays require the exact bounded key-array codec.")
+        if self.parameter_type == "object":
+            from .ship_design_integration_t378_targets import object_schema
+            if self.object_schema != object_schema():
+                raise ValueError("Only the complete ship design object schema is supported.")
+        elif self.object_schema is not None:
+            raise ValueError("Scalar runtime parameters cannot carry an object schema.")
         return self
 
     def encode(self, value: object) -> str:
+        if self.parameter_type == "number":
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise NativeRuntimeError(f"{self.name} requires a finite number.")
+            return str(value)
+        if self.parameter_type == "definition_keys":
+            if (not isinstance(value, (list, tuple)) or len(value) > 16
+                    or any(not isinstance(item, str) or len(item) > 160
+                           or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", item) for item in value)):
+                raise NativeRuntimeError(f"{self.name} requires bounded definition keys.")
+            wire = ",".join(value)
+            if len(wire.encode("utf-8")) > 512:
+                raise NativeRuntimeError("Key array exceeds existing Native text envelope.")
+            return wire
+        if self.parameter_type == "string_array":
+            from .empire_remainder_t378_targets import civic_wire
+            try:
+                return civic_wire(value)
+            except ValueError as error:
+                raise NativeRuntimeError("A complete bounded civic key array is required.") from error
+        if self.parameter_type == "object":
+            from .ship_design_integration_t378_targets import encode_blueprint
+            try:
+                wire = encode_blueprint(value)
+            except ValueError as error:
+                raise NativeRuntimeError("A complete supported ship design object is required.") from error
+            if len(wire) > 8192:
+                raise NativeRuntimeError("Complete ship design value exceeds the existing request envelope.")
+            return wire
         if self.parameter_type in {"uint32", "uint64", "int32", "int64"}:
             if isinstance(value, bool) or not isinstance(value, int):
                 raise NativeRuntimeError(f"{self.name} must be an integer.")
@@ -182,6 +297,8 @@ class NativeRuntimeTool(FrozenContract):
     verification_scope: str = Field(default="implementation", max_length=240)
     candidate_validation_required: bool = False
     execution_observed: bool = False
+    # Situations this build's implementation refuses (stable reason tokens).
+    limitations: tuple[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{1,95}$")], ...] = ()
 
     @model_validator(mode="after")
     def validate_unique_parameters(self) -> NativeRuntimeTool:
@@ -191,7 +308,8 @@ class NativeRuntimeTool(FrozenContract):
         names = tuple(item.name for item in self.parameters)
         if len(names) != len(set(names)):
             raise ValueError("Runtime tool parameter names must be unique.")
-        if any(not item.required for item in self.parameters[:-1]):
+        if any(right.required and not left.required
+               for left, right in zip(self.parameters, self.parameters[1:])):
             raise ValueError("Optional runtime parameters must follow required ones.")
         if self.execution_available and (self.source=="sdk_recovered" or self.verification_state=="native_valid"):
             if ((not self.candidate_ids and not self.candidate_validation_required)
@@ -247,6 +365,9 @@ class NativeRuntimeManifest(FrozenContract):
     build_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     tools: tuple[NativeRuntimeTool, ...]
     recovered_capabilities: NativeRecoveredCapabilityTransport | None = None
+    # Runtime-owned diagnostics, not an execution grant. Native predicates
+    # decide table qualification; preserve their report without inferring access.
+    definition_selfcheck: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def validate_catalog(self) -> NativeRuntimeManifest:
@@ -265,6 +386,56 @@ class NativeRuntimeManifest(FrozenContract):
         raise KeyError(f"Runtime does not expose {action_type}.v{action_version}.")
 
 
+class NativeCurrentFleetFacts(FrozenContract):
+    """One already resolved fleet, observed in the validate_move_fleet game-thread turn."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    schema_version: Literal["iag.current_fleet_facts.v1"]
+    read_only: Literal[True]
+    build_id: str
+    sdk_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    world_identity: int = Field(gt=0)
+    instance_id: int = Field(gt=0)
+    actor_country_id: int = Field(ge=0, lt=0xFFFFFFFF)
+    fleet_id: int = Field(ge=0, lt=0xFFFFFFFF)
+    requested_destination_system_id: int = Field(ge=0, lt=0xFFFFFFFF)
+    native_date: int | None = Field(ge=0)
+    owner_country_id: int | None = Field(ge=0, lt=0xFFFFFFFF)
+    controller_country_id: int | None = Field(ge=0, lt=0xFFFFFFFF)
+    current_system_id: int | None = Field(ge=0, lt=0xFFFFFFFF)
+    has_current_order: bool | None
+    current_order_type: int | None = Field(ge=0)
+    current_order_is_move: bool | None
+    is_moving: bool | None
+    current_order_target_system_id: int | None = Field(ge=0, lt=0xFFFFFFFF)
+    queued_order_count: int | None = Field(ge=0)
+    unavailable: dict[str, str]
+
+
+class NativeMoveIntentCheck(FrozenContract):
+    """The original movement conditions compared in Native's Idle handler."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    schema_version: Literal["iag.move_intent_check.v1"]
+    intent_id: str = Field(pattern=r"^intent-[0-9a-f]{64}$")
+    fleet_id: int = Field(ge=0, lt=0xFFFFFFFF)
+    expected_origin: int = Field(ge=0, lt=0xFFFFFFFF)
+    destination_system_id: int = Field(ge=0, lt=0xFFFFFFFF)
+    allow_replace_order: bool
+    decision_date: int = Field(ge=0, le=0xFFFFFFFF)
+    valid_through_date: int = Field(ge=0, le=0xFFFFFFFF)
+    deadline_qpc_ticks: int = Field(gt=0, lt=1 << 63)
+    native_date: int = Field(ge=0, le=0xFFFFFFFF)
+    check_qpc_ticks: int = Field(ge=0, lt=1 << 63)
+    current_system_id: int | None = Field(ge=0, lt=0xFFFFFFFF)
+    has_current_order: bool | None
+    queued_order_count: int | None = Field(ge=0)
+    current_move_target: int | None = Field(ge=0, lt=0xFFFFFFFF)
+    passed: bool
+    already_in_effect: bool
+    reason: str = Field(max_length=96)
+
+
 class NativeRuntimeResponse(FrozenContract):
     """Strictly parsed evidence returned by the in-process runtime."""
 
@@ -278,6 +449,8 @@ class NativeRuntimeResponse(FrozenContract):
     target_echo: str = Field(min_length=1, max_length=2*1024*1024)
     detail: str = Field(max_length=240)
     evidence: dict[str, Any] = Field(default_factory=dict)
+    current_fleet: NativeCurrentFleetFacts | None = None
+    move_condition_check: NativeMoveIntentCheck | None = None
 
     @model_validator(mode='after')
     def bounded_payload(self):
@@ -382,6 +555,9 @@ class NativeConstructorTransport(FrozenContract):
         return f'native_typed_constructor:{self.constructor_rva}:{self.profile_sha256}:{self.parameter_map_sha256}'
 
 
+from .terraforming_targets_t378 import NativeTerraformLink
+
+
 class NativeRecoveredCommandCatalog(FrozenContract):
     """Research-only SDK directory; deliberately not a Broker tool manifest."""
 
@@ -418,6 +594,22 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     native_navigation_query_version: int = Field(default=0, ge=0)
     native_movement_target_version: int = Field(default=0, ge=0)
     native_fleet_order_target_version: int = Field(default=0, ge=0)
+    native_atomic_market_conditions_version: int = Field(default=0, ge=0)
+    native_finance_system_version: int = Field(default=0, ge=0)
+    native_atomic_market_conditions_clock: Literal["windows_qpc_ticks_v1"] | None = None
+    native_atomic_move_conditions_version: int = Field(default=0, ge=0)
+    native_atomic_move_conditions_clock: Literal["windows_qpc_ticks_v1"] | None = None
+    native_building_target_version: int = Field(default=0, ge=0)
+    leader_location: dict[str, int] = Field(default_factory=dict)
+    station_classes: dict[str, int] = Field(default_factory=dict)
+    excavate_queue_default: int | None = Field(default=None, ge=-(2**31), lt=2**31)
+    player_order_queue_defaults: dict[str, int] = Field(default_factory=dict)
+    terraform_links: tuple[NativeTerraformLink, ...] = ()
+    terraform_links_status: Literal["current_engine", "unavailable"] = "unavailable"
+    terraform_links_reason: str = ""
+    science_next_archive: ScienceNextArchive | None = None
+    science_next_archive_reason: str = ""
+    artifact_current_values: ArtifactCurrentValues | None = None
     native_world_root_query_types: tuple[str, ...] = ()
     native_parameter_selectors: tuple[NativeParameterSelectorProfile, ...] = ()
     native_reference_query_types: tuple[str, ...] = ()
@@ -556,6 +748,7 @@ class NativeProbeBinding(FrozenContract):
     storage_kind: Literal[
         "ref",
         "u32",
+        "u8",
         "bool",
         "i32",
         "i64",
@@ -564,19 +757,44 @@ class NativeProbeBinding(FrozenContract):
         "reference_array",
         "game_date32",
         "native_text_value",
+        "definition_member",
+        "buildable_producer",
+        "fleet_order_producer",
+        "diplomatic_proposal",
+        "diplomacy_variant",
+        "ship_design_value",
     ]
     reference_type: str
     value: int = Field(ge=-(1 << 63), le=(1 << 63) - 1)
     text_value: str = Field(default="", max_length=512)
+    complete_value: str = Field(default="", max_length=8192)
+
+    @model_serializer(mode="wrap")
+    def preserve_scalar_binding_encoding(self, handler):
+        result = handler(self)
+        if not self.complete_value:
+            result.pop("complete_value", None)
+        return result
     reference_ids: tuple[Annotated[int, Field(ge=0, le=0xFFFFFFFF)], ...] = Field(
         default=(), max_length=16
     )
 
     @model_validator(mode="after")
     def check_storage_range(self) -> NativeProbeBinding:
+        if self.storage_kind == "ship_design_value":
+            from .ship_design_integration_t378_targets import decode_value
+            if self.field != "design" or self.reference_type or self.value or self.text_value or self.reference_ids:
+                raise ValueError("Complete design binding cannot carry scalar/text/ref echoes.")
+            decode_value(self.complete_value)
+        elif self.complete_value:
+            raise ValueError("Complete design payload requires ship_design_value storage.")
         # Existing i32 reports carry uint32 bit patterns; only i64 is signed.
         if self.storage_kind != "i64" and not 0 <= self.value <= 0xFFFFFFFF:
             raise ValueError("Non-i64 probe values require an unsigned 32-bit representation.")
+        if self.storage_kind == "definition_member" and self.value > 4096:
+            raise ValueError("Definition member index exceeds 4096.")
+        if self.storage_kind == "u8" and self.value > 0xFF:
+            raise ValueError("Unsigned byte probe values require a value in 0..255.")
         return self
 
 
@@ -605,6 +823,63 @@ class NativeValidationFrame(FrozenContract):
     world_identity: int = Field(strict=True, ge=1)
     game_date: int = Field(strict=True, ge=0)
     frame_stable: Literal[True]
+
+
+class NativeDiplomaticAcceptance(FrozenContract):
+    total: int = Field(ge=-(1 << 31), lt=1 << 31)
+    factors: str = Field(max_length=4096)
+
+
+class NativeMarketQuote(FrozenContract):
+    """Read-only engine market price quote for an exact market candidate.
+
+    Informational pricing evidence from CMarket::CalcResourcePriceForAmount in
+    the same current validation frame; never execution or affordability proof.
+    All fixed-point values use scale 100000 raw units.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    resource_key: str = Field(min_length=1, max_length=128)
+    direction: Literal["buy", "sell"]
+    lots: int = Field(ge=1)
+    # Total resource quantity: lots * recovered MarketBaseAmount (never lots * 100).
+    quantity_fixed: int
+    currency_key: str = Field(min_length=1, max_length=64)
+    # Exact whole-order total in market currency; the engine prices the full
+    # order once (lot-by-lot fluctuation accumulation), not unit price * lots.
+    total_fixed: int
+    before_fee_fixed: int | None = None
+    # UI mirror of the exact total: buys display ceil, sells display floor.
+    ui_price: int
+    # Sells only: actual credit of a regular country without an active resource
+    # converter, floor-truncated by CCountryResources::AddResource.
+    credit_fixed: int | None = None
+    scale: Literal[100000] = 100000
+
+
+class NativeShipDesignImplementation(FrozenContract):
+    """Evidence for the temporary design value used by a shipyard command."""
+
+    path: Literal["default_setter", "borrowed_source", "unavailable"]
+    fallback_reason: str | None
+    design_resolved: bool
+    factory_called: bool
+    wrapper_vtable_matches: bool
+    implementation_vtable_matches: bool
+    setter_slot_matches: bool
+    setter_prefix_matches: bool
+    setter_called: bool
+    wrapper_destroyed: bool
+
+
+class NativeConstructionBaseline(FrozenContract):
+    source: Literal["paused_native_construction"]
+    queue_id: int = Field(ge=0, lt=2**32)
+    colony_id: int = Field(ge=0, lt=2**32)
+    zone_id: int = Field(ge=0, lt=2**32)
+    queued_item_ids: tuple[int, ...] = Field(max_length=1024)
+    existing_building_ids: tuple[int, ...] = Field(max_length=1024)
 
 
 class NativeCommandValidation(FrozenContract):
@@ -657,13 +932,34 @@ class NativeCommandValidation(FrozenContract):
     constructor_profile_sha256: str = Field(default='', pattern=r'^(?:[0-9a-f]{64})?$')
     parameter_map_sha256: str = Field(default='', pattern=r'^(?:[0-9a-f]{64})?$')
     native_is_valid: bool | None
+    # Exact bound definition evaluated by CColonyType::IsPotential in colony/FROM-country scope.
+    native_colony_designation_eligible: bool | None = None
     native_reason: str = Field(default="", max_length=4096)
+    ship_design_implementation: NativeShipDesignImplementation | None = None
+    # Raw CFixedPoint units (1 resource = 100000), from the same current validation frame.
+    native_cost: dict[str, int] | None = None
+    # Station quote: engine command total, used solely to cross-check unit * eligible targets.
+    native_cost_check: dict[str, int] | None = None
+    # Market quote: engine read-only price evaluation for exact market candidates.
+    native_market_quote: NativeMarketQuote | None = None
+    native_market_condition_check: dict | None = None
+    native_diplomatic_acceptance: NativeDiplomaticAcceptance | None = None
+    native_monthly_upkeep: dict[str, int] | None = None
+    # Current-engine progression values; per-field fixed-point scale is included.
+    native_timing: dict[str, int] | None = None
+    quote_unavailable_reason: str | None = None
+    native_cost_source: Literal["unknown", "current_engine", "engine_no_cost"] = "unknown"
+    native_cost_proof_sha256: str | None = None
+    native_cost_state: dict | None = None
+    # Exact quote evaluation can fail independently of native legality.
+    quote_unavailable_reason: str | None = None
     validator_kind: Literal["native_predicate", "context_free_constant", "unknown"] = (
         "unknown"
     )
     parameters_populated: bool | None = None
     serialization_comparison: NativeSerializationComparison | None = None
     submission_writer: dict | None = None
+    construction_baseline: NativeConstructionBaseline | None = None
     factory_rva: int = Field(ge=0)
     vtable_rva: int = Field(ge=0)
     object_size: int = Field(ge=0, le=1024 * 1024)
@@ -764,6 +1060,7 @@ class NativePendingDiplomaticAction(FrozenContract):
     recipient_country_id: int = Field(ge=0, le=0xFFFFFFFF)
     can_accept: bool
     can_reject: bool
+    expire_date_raw: int | None = None
 
 
 class NativePendingDiplomaticActionState(FrozenContract):
@@ -801,8 +1098,6 @@ class NativeRuntimeClient:
         endpoint: str | os.PathLike[str] | None = None,
         *,
         timeout_seconds: float = 20.0,
-        loader_path: str | os.PathLike[str] | None = None,
-        library_path: str | os.PathLike[str] | None = None,
     ) -> None:
         self.endpoint = str(
             endpoint
@@ -815,13 +1110,6 @@ class NativeRuntimeClient:
         )
         self.socket_path = Path(self.endpoint)
         self.timeout_seconds = max(1.0, min(float(timeout_seconds), 60.0))
-        native_root = project_root() / "native_runtime"
-        self.loader_path = Path(
-            loader_path or native_root / "iag_stellaris_native_runtime_loader.exe"
-        )
-        self.library_path = Path(
-            library_path or native_root / "iag_stellaris_native_runtime.dll"
-        )
         self._manifest: NativeRuntimeManifest | None = None
         self._manifest_lock = threading.Lock()
         self._pipeline_lock = threading.Lock()
@@ -863,36 +1151,6 @@ class NativeRuntimeClient:
                 return False
         return False
 
-    def ensure_available(self) -> bool:
-        """Load the exact-build Windows runtime once when explicitly enabled."""
-
-        if self.available():
-            return True
-        if os.name != "nt":
-            return False
-        if not self.loader_path.is_file() or not self.library_path.is_file():
-            return False
-        creation_flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        try:
-            completed = subprocess.run(
-                (str(self.loader_path), str(self.library_path)),
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-                creationflags=creation_flags,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if completed.returncode != 0:
-            return False
-        deadline = time.monotonic() + min(self.timeout_seconds, 10.0)
-        while time.monotonic() < deadline:
-            if self.available():
-                return True
-            time.sleep(0.1)
-        return False
-
     @staticmethod
     def _receive_line(connection: socket.socket, maximum=_MAX_RESPONSE_BYTES) -> str:
         payload = bytearray()
@@ -920,6 +1178,34 @@ class NativeRuntimeClient:
                 "Native runtime response was not valid UTF-8."
             ) from error
 
+    def _open_pipe(self):
+        """Open the pipe, waiting for a free instance on ERROR_PIPE_BUSY only.
+
+        Nothing is written before the open succeeds, so waiting cannot repeat a
+        request. Python's open() reports a busy pipe as a bare EINVAL, hence
+        CreateFileW, which keeps the exact Windows error.
+        """
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        kernel32.WaitNamedPipeW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
+        endpoint = str(self.endpoint)
+        deadline = time.monotonic() + self.timeout_seconds
+        while True:
+            handle = kernel32.CreateFileW(endpoint, 0x80000000 | 0x40000000, 0, None, 3, 0, None)
+            if handle not in (None, wintypes.HANDLE(-1).value):
+                return open(msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY), "r+b", buffering=0)
+            code = ctypes.get_last_error()
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if code != 231 or remaining <= 0:
+                raise OSError(None, ctypes.FormatError(code), endpoint, code)
+            kernel32.WaitNamedPipeW(endpoint, min(remaining, 5000))
+
     def _exchange(self, request: bytes) -> str:
         parts = request.split(b'\t', 3)
         maximum = (_MAX_BATCH_RESPONSE_BYTES if len(parts) == 4 and parts[2] in {
@@ -940,7 +1226,7 @@ class NativeRuntimeClient:
                 ) from error
         if os.name == "nt":
             try:
-                with open(self.endpoint, "r+b", buffering=0) as pipe:
+                with self._open_pipe() as pipe:
                     pipe.write(request)
                     payload = bytearray()
                     while len(payload) <= maximum:
@@ -967,8 +1253,13 @@ class NativeRuntimeClient:
         target_echo: str | None = None,
     ) -> NativeRuntimeResponse:
         fields = line.split("\t")
-        if len(fields) != 8 or fields[0] != _PROTOCOL_VERSION:
+        if len(fields) not in (8, 9, 10) or fields[0] != _PROTOCOL_VERSION:
             raise NativeRuntimeError("Native runtime returned an invalid response.")
+        if len(fields) == 9 and (action != "validate_move_fleet" or fields[3] != "confirmed"):
+            raise NativeRuntimeError("Unexpected current fleet facts extension.")
+        if len(fields) == 10 and (action not in ("validate_move_fleet", "submit_bound_move_fleet")
+                or fields[8] != "-" and (action != "validate_move_fleet" or fields[3] != "confirmed")):
+            raise NativeRuntimeError("Unexpected move intent comparison extension.")
         if fields[1] != request_id or fields[2] != action:
             raise NativeRuntimeError("Native runtime response correlation failed.")
         try:
@@ -986,6 +1277,9 @@ class NativeRuntimeClient:
                 country_id=response_country_id,
                 target_echo=fields[6],
                 detail=fields[7],
+                current_fleet=(NativeCurrentFleetFacts.model_validate_json(fields[8])
+                               if len(fields) >= 9 and fields[8] != "-" else None),
+                move_condition_check=NativeMoveIntentCheck.model_validate_json(fields[9]) if len(fields) == 10 else None,
             )
         except ValueError as error:
             # A received but malformed response does not prove non-execution.
@@ -1005,6 +1299,11 @@ class NativeRuntimeClient:
                 )
             if target_echo is not None and response.target_echo != target_echo:
                 raise NativeRuntimeError("Native runtime echoed a different target.")
+        if response.current_fleet is not None:
+            facts = response.current_fleet
+            if (facts.build_id != response.build_id or facts.actor_country_id != response.country_id
+                    or response.target_echo != f"{facts.fleet_id}:{facts.requested_destination_system_id}"):
+                raise NativeRuntimeError("Current fleet facts belong to another validation.")
         return response
 
     def _request(
@@ -1042,6 +1341,80 @@ class NativeRuntimeClient:
                 return cached
         return response
 
+    def inspect_player_resources(self, *, country_id, session, game_date, resource_keys):
+        """Bound local-player protected read, using current resource DB indices."""
+        from .execution_scope import is_managed_session
+        from .player_resources import PlayerResources
+
+        keys = tuple(resource_keys)
+        if (session["build_id"] != WINDOWS_462_NATIVE_RUNTIME_BUILD_ID
+                or country_id != session["country_id"] or is_managed_session(session)
+                or not 1 <= len(keys) <= 16
+                or any(not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,128}", key) for key in keys)
+                or len(set(keys)) != len(keys)
+                or type(game_date) is not int or not 0 <= game_date <= 0xFFFFFFFF):
+            raise NativeRuntimeError("Invalid player resources scope or selector")
+        token = _require_token(session["token"], maximum=64, label="session")
+        response = self._request(request_id="resources-" + uuid.uuid4().hex, action="inspect_player_resources",
+            country_id=country_id, target_fields=(str(int(session["world_identity"])),
+                str(int(session["instance_id"])), token, str(game_date), ",".join(keys)))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != session["build_id"]:
+            raise NativeRuntimeError("Player resources unavailable: " + response.detail)
+        try:
+            value = PlayerResources.model_validate_json(response.target_echo)
+        except ValueError as error:
+            raise NativeRuntimeError("Invalid player resources response") from error
+        if (value.country_id != country_id or value.world_identity != int(session["world_identity"])
+                or value.instance_id != int(session["instance_id"]) or value.game_date != game_date
+                or set(value.resources_fixed) != set(keys)):
+            raise NativeRuntimeError("Player resources do not match the bound selection")
+        return value.model_dump(by_alias=True)
+
+    def inspect_player_topbar(self, *, country_id, session, game_date):
+        from .diplomatic_menu import Topbar
+        from .execution_scope import is_managed_session
+        from .product_actions import WINDOWS_462
+
+        if (session["build_id"] != WINDOWS_462 or country_id != session["country_id"]
+                or is_managed_session(session)):
+            raise NativeRuntimeError("Invalid player top bar scope")
+        token = _require_token(session["token"], maximum=64, label="session")
+        response = self._request(request_id="topbar-"+uuid.uuid4().hex, action="inspect_player_topbar",
+            country_id=country_id, target_fields=(str(int(session["world_identity"])),
+                str(int(session["instance_id"])), token, str(int(game_date))))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != WINDOWS_462:
+            raise NativeRuntimeError("Player top bar unavailable: "+response.detail)
+        try:
+            bar = Topbar.model_validate_json(response.target_echo)
+        except ValueError as error:
+            raise NativeRuntimeError("Invalid player top bar response") from error
+        if bar.country_id != country_id or any(not key.startswith("alert_") for key in bar.alerts):
+            raise NativeRuntimeError("Invalid player top bar data")
+        return bar.model_dump(by_alias=True)
+
+    def inspect_diplomatic_menu(self, *, country_id, target_country_id, session, game_date):
+        from .diplomatic_menu import Menu
+        from .product_actions import WINDOWS_462
+
+        if (session["build_id"] != WINDOWS_462 or country_id != session["country_id"]
+                or type(target_country_id) is not int or not 0 <= target_country_id < 0xFFFFFFFF
+                or target_country_id == country_id):
+            raise NativeRuntimeError("Invalid diplomatic menu selector")
+        token = _require_token(session["token"], maximum=64, label="session")
+        response = self._request(request_id="diplo-menu-"+uuid.uuid4().hex, action="inspect_diplomatic_menu",
+            country_id=country_id, target_fields=(str(int(session["world_identity"])),
+                str(int(session["instance_id"])), token, str(int(game_date)), str(target_country_id)))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != WINDOWS_462:
+            raise NativeRuntimeError("Diplomatic menu unavailable: "+response.detail)
+        try:
+            menu = Menu.model_validate_json(response.target_echo)
+        except ValueError as error:
+            raise NativeRuntimeError("Invalid diplomatic menu response") from error
+        if (menu.country_id != country_id or menu.target_country_id != target_country_id
+                or (not menu.can_open and menu.items)):
+            raise NativeRuntimeError("Diplomatic menu does not match its scope")
+        return menu.model_dump(by_alias=True)
+
     def inspect_multiplayer_guard(self):
         """Read process-wide native admission without enqueuing game-thread work."""
         request_id = "guard-" + uuid.uuid4().hex
@@ -1056,6 +1429,20 @@ class NativeRuntimeClient:
             raise NativeRuntimeError("Multiplayer guard schema mismatch")
         return status
 
+    def inspect_campaign_identity(self):
+        """Read the game's current campaign identity without enqueuing game-thread work."""
+        request_id = "campaign-" + uuid.uuid4().hex
+        response = self._parse_response(
+            self._exchange(f"IAG1\t{request_id}\tinspect_campaign_identity\t0\n".encode("ascii")),
+            request_id=request_id, action="inspect_campaign_identity", country_id=0,
+        )
+        if response.outcome != "confirmed":
+            raise NativeRuntimeError("Campaign identity status unavailable: " + response.detail)
+        status = json.loads(response.target_echo)
+        if status.get("schema") != "ogas.campaign_identity.v1":
+            raise NativeRuntimeError("Campaign identity schema mismatch")
+        return status
+
     def reconcile_request(self, *, request_id, action, country_id, target_echo=None, command_name=None):
         """Read the original ticket only. This cannot enqueue or replay its work."""
         diagnostic = dict(request_id=request_id, action=action, command_name=command_name,
@@ -1063,7 +1450,8 @@ class NativeRuntimeClient:
         result = None
         try:
             query_id = 'reconcile-' + uuid.uuid4().hex
-            wire = f'IAG1\t{query_id}\tinspect_request_result\t0\t{request_id}\n'.encode('ascii')
+            actor_selector = f'\t{country_id}' if os.name == 'nt' else ''
+            wire = f'IAG1\t{query_id}\tinspect_request_result\t0\t{request_id}{actor_selector}\n'.encode('ascii')
             response = self._parse_response(self._exchange(wire), request_id=query_id,
                 action='inspect_request_result', country_id=0)
             if response.outcome != NativeRuntimeOutcome.CONFIRMED:
@@ -1127,6 +1515,113 @@ class NativeRuntimeClient:
                 raise NativeRuntimeError("Runtime manifest build identity changed.")
             self._manifest = manifest
             return self._capabilities.manifest(manifest) if self._capabilities else manifest
+
+    def session_identity(self, *, request_id: str) -> dict:
+        """Windows: current world identity, raw session date, local country and process."""
+        request_id = _require_token(str(request_id), maximum=96, label="request id")
+        response = self._request(request_id=request_id, action=_SESSION_IDENTITY_ACTION, country_id=0,
+                                 target_fields=())
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            raise NativeRuntimeError(f"Session identity query failed: {response.detail}")
+        try:
+            state = json.loads(response.target_echo)
+            if state.get("schema") != "ogas.windows_session_identity.v1":
+                raise ValueError("schema")
+            return {key: int(state[key]) for key in ("world_identity", "game_date", "country_id", "process_id")} | {
+                "paused": state.get("paused"),
+                **({"world_generation": int(state["world_generation"])} if "world_generation" in state else {}),
+            }
+        except (ValueError, TypeError, KeyError) as error:
+            raise NativeRuntimeError("Native runtime returned an invalid session identity.") from error
+
+    def inspect_windows_test_state(self) -> dict:
+        response = self._request(request_id="win-test-" + uuid.uuid4().hex, action="headless_query_state",
+                                 country_id=0, target_fields=())
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            raise NativeRuntimeError(f"Test instance state unavailable: {response.detail}")
+        state = json.loads(response.target_echo)
+        if state.get("schema") != "ogas.windows_headless_state.v1":
+            raise NativeRuntimeError("Invalid Windows test instance state.")
+        return state
+
+    def bound_move_fleet(self, *, request_id: str, country_id: int, fleet_id: int, destination_system_id: int,
+                         world_identity: int, instance_id: int, game_date: int, token: str,
+                         validate_only: bool, expected_origin: int | None = None,
+                         move_conditions: NativeMoveConditions | None = None) -> NativeRuntimeResponse:
+        request_id = _require_token(request_id, maximum=96, label="request id")
+        _require_token(token, maximum=64, label="research token")
+        target = (str(fleet_id), str(destination_system_id))
+        action = "validate_move_fleet" if validate_only else "submit_bound_move_fleet"
+        if move_conditions is not None:
+            if ((fleet_id, expected_origin, destination_system_id) !=
+                    (move_conditions.fleet_id, move_conditions.expected_origin,
+                     move_conditions.destination_system_id)):
+                raise ValueError("move_intent_semantics_changed")
+            if not validate_only and request_id != move_conditions.request_id:
+                raise ValueError("move_intent_request_identity_mismatch")
+        response = self._request(request_id=request_id, action=action, country_id=country_id,
+                             target_fields=(*target, str(world_identity), str(instance_id), str(game_date), token,
+                                            *((str(expected_origin),) if expected_origin is not None else ()),
+                                            *((move_conditions.to_wire(),) if move_conditions is not None else ())),
+                             target_echo=":".join(target))
+        facts = response.current_fleet
+        if facts is not None and (facts.world_identity != world_identity or facts.instance_id != instance_id
+                or facts.native_date is not None and facts.native_date != game_date):
+            raise NativeRuntimeError("Current fleet facts belong to another world, instance or date.")
+        if move_conditions is not None:
+            original = move_conditions
+            evidence = response.move_condition_check
+            if evidence is not None:
+                expected = {
+                    "intent_id": original.intent_id, "fleet_id": original.fleet_id,
+                    "expected_origin": original.expected_origin,
+                    "destination_system_id": original.destination_system_id,
+                    "allow_replace_order": original.allow_replace_order,
+                    "decision_date": original.decision_date,
+                    "valid_through_date": original.valid_through_date,
+                    "deadline_qpc_ticks": original.deadline_qpc_ticks,
+                }
+                if any(getattr(evidence, key) != value for key, value in expected.items()):
+                    raise NativeRuntimeError("Invalid native response contract: move intent correlation failed.")
+            if response.outcome in (NativeRuntimeOutcome.CONFIRMED, NativeRuntimeOutcome.PENDING):
+                if (evidence is None or not evidence.passed or evidence.reason
+                        or not original.decision_date <= evidence.native_date <= original.valid_through_date
+                        or not 0 <= evidence.check_qpc_ticks < original.deadline_qpc_ticks
+                        or evidence.current_system_id != original.expected_origin
+                        or evidence.has_current_order is None or evidence.queued_order_count is None
+                        or evidence.already_in_effect and (
+                            not evidence.has_current_order or evidence.queued_order_count != 0
+                            or evidence.current_move_target != original.destination_system_id)
+                        or not evidence.already_in_effect and not original.allow_replace_order and (
+                            evidence.has_current_order or evidence.queued_order_count != 0)):
+                    raise NativeRuntimeError("Invalid native response contract: missing successful move intent comparison.")
+        return response
+
+    def construction_positions(self, *, request_id: str, country_id: int) -> list[dict]:
+        """Selector positions of BuildingCandidate, read in-process by the runtime.
+
+        Same shape and order as ``ReadOnlyWorld.construction_positions``
+        (``index = type * len(colonies) + colony``; empty definition slots keep
+        their index). Positions are not legality proofs.
+        """
+        request_id = _require_token(str(request_id), maximum=96, label="request id")
+        if country_id < 0 or country_id > 0xFFFFFFFF:
+            raise NativeRuntimeError("Invalid country id for native runtime protocol.")
+        response = self._request(request_id=request_id, action=_CONSTRUCTION_POSITIONS_ACTION,
+                                 country_id=country_id, target_fields=())
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            raise NativeRuntimeError(f"Construction positions query failed: {response.detail}")
+        try:
+            state = json.loads(response.target_echo)
+            colonies = [int(c) for c in state["colonies"]]
+            keys = [str(k) for k in state["building_types"]]
+        except (ValueError, TypeError, KeyError) as error:
+            raise NativeRuntimeError("Native runtime returned invalid construction positions.") from error
+        if (state.get("schema") != "ogas.construction_positions.v1" or state.get("country_id") != country_id
+                or len(keys) * len(colonies) > 65536):
+            raise NativeRuntimeError("Native construction positions belong to another query or exceed budget.")
+        return [{"index": t * len(colonies) + c, "building": key, "colony": colony}
+                for t, key in enumerate(keys) if key for c, colony in enumerate(colonies)]
 
     def inspect_open_events(
         self,
@@ -1196,6 +1691,7 @@ class NativeRuntimeClient:
         candidate_source: Literal["legacy_bounded", "native_domain"] = "legacy_bounded",
         movement_target: tuple[int, int] | None = None,
         fleet_order_target: tuple[str, int, int] | None = None,
+        building_target: tuple[int, int, str] | None = None,
     ) -> NativeCommandValidation:
         """One automatically selected, typed candidate on the existing game-thread lane.
 
@@ -1231,6 +1727,16 @@ class NativeRuntimeClient:
             or any(type(value) is not int or not 0 <= value < 0xFFFFFFFF for value in fleet_order_target[1:])
         ):
             raise NativeRuntimeError('Invalid exact native fleet order target.')
+        if building_target is not None and (
+            movement_target is not None or fleet_order_target is not None
+            or candidate_source != 'native_domain'
+            or command_name != 'add_buildable_to_queue_command' or candidate_index != 0 or country_id is None
+            or not isinstance(building_target, tuple) or len(building_target) != 3
+            or any(type(value) is not int or not 0 <= value < 0xFFFFFFFF for value in building_target[:2])
+            or not isinstance(building_target[2], str)
+            or re.fullmatch(r'[A-Za-z0-9_]{1,160}', building_target[2]) is None
+        ):
+            raise NativeRuntimeError('Invalid exact native building target.')
         attestation_id = hashlib.sha256(request_id.encode("ascii")).hexdigest()
         if candidate_source == "native_domain":
             # This older protocol has no SDK/instance fields in its payload.
@@ -1244,6 +1750,8 @@ class NativeRuntimeClient:
                 raise NativeRuntimeError('Loaded Runtime lacks direct native movement target construction.')
             if fleet_order_target is not None and catalog.native_fleet_order_target_version != 1:
                 raise NativeRuntimeError('Loaded Runtime lacks owned native fleet order construction.')
+            if building_target is not None and catalog.native_building_target_version != 1:
+                raise NativeRuntimeError('Loaded Runtime lacks exact native building zone construction.')
         response = self._request(
             request_id=request_id,
             action="validate_recovered_command",
@@ -1253,7 +1761,9 @@ class NativeRuntimeClient:
                 "auto" if leader_id is None else str(leader_id),
                 str(candidate_index),
             )
-            + ((f'native_fleet_order.{fleet_order_target[0]}.{fleet_order_target[1]}.{fleet_order_target[2]}',)
+            + ((f'native_building.{building_target[0]}.{building_target[1]}.{building_target[2]}',)
+               if building_target is not None else
+               (f'native_fleet_order.{fleet_order_target[0]}.{fleet_order_target[1]}.{fleet_order_target[2]}',)
                if fleet_order_target is not None else (f'native_movement.{movement_target[0]}.{movement_target[1]}',)
                if movement_target is not None else ("native_domain",) if candidate_source == "native_domain" else ()),
         )
@@ -1292,6 +1802,12 @@ class NativeRuntimeClient:
                 f'native_fleet_order.{fleet_order_target[0]}.{fleet_order_target[1]}.{fleet_order_target[2]};')
         ):
             raise NativeRuntimeError('Native fleet order target correlation failed.')
+        if building_target is not None and result.native_is_valid is True and (
+            result.parameter_source != 'player_selected_exact_building_zone'
+            or not result.candidate_identity.startswith(
+                f'native_building.{building_target[0]}.{building_target[1]}.{building_target[2]};')
+        ):
+            raise NativeRuntimeError('Native building target correlation failed.')
         if catalog is not None:
             current = self.describe_recovered_commands(request_id="domain-after-" + attestation_id)
             keys = ("build_id", "sdk_fingerprint", "instance_id", "process_id", "probe_revision")
@@ -1303,6 +1819,194 @@ class NativeRuntimeClient:
             result = result.model_copy(update={"sdk_fingerprint":catalog.sdk_fingerprint,
                                                 "instance_id":catalog.instance_id})
         return result
+
+    def pause_control_status(
+        self, *, request_id: str, country_id: int | None = None, world_identity: int | None = None,
+        instance_id: int | None = None, token: str | None = None,
+    ) -> dict:
+        """Windows pause status. A bound session also requests its local event evidence."""
+        request_id = _require_token(str(request_id), maximum=96, label="request id")
+        session = (country_id, world_identity, instance_id, token)
+        if session == (None, None, None, None):
+            country_id, fields = 0, ()
+        elif country_id is None or world_identity is None or instance_id is None or token is None:
+            raise NativeRuntimeError("Pause status event evidence requires a complete session.")
+        else:
+            fields = self._session_fields(country_id, world_identity, instance_id, token)
+        response = self._request(request_id=request_id, action=_PAUSE_CONTROL_STATUS_ACTION, country_id=country_id,
+                                 target_fields=fields)
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            raise NativeRuntimeError(f"Pause control status failed: {response.detail}")
+        try:
+            state = json.loads(response.target_echo)
+            if state.get("schema") != "ogas.pause_control.v1":
+                raise ValueError("schema")
+            return state
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError("Pause control status returned an invalid payload.") from error
+
+    def capture_observation_save(
+        self, *, request_id: str, country_id: int, world_identity: int,
+        instance_id: int, token: str,
+    ) -> dict:
+        """Write one uniquely named current-campaign save under a granted pause.
+
+        Internal platform control, not a model action or an execution grant.
+        Current runtimes report state=completed after the engine save flag
+        clears. Older runtimes only acknowledge start; their callers still
+        observe the completed file before business quotations.
+        """
+        if not isinstance(request_id, str) or re.fullmatch(r"observation_[0-9a-f]{32}", request_id) is None:
+            raise NativeRuntimeError("Invalid observation-save request identity.")
+        fields = self._session_fields(country_id, world_identity, instance_id, token)
+        response = self._request(request_id=request_id, action="capture_observation_save",
+                                 country_id=country_id, target_fields=fields)
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            raise NativeRuntimeError("Observation save not confirmed: " + response.detail)
+        try:
+            value = json.loads(response.target_echo)
+            if value.get("schema") != "ogas.observation_save.v1" or value.get("name") != "ogas_" + request_id:
+                raise ValueError("schema/identity")
+            return value
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError("Invalid observation-save response.") from error
+
+    def pause_control(
+        self,
+        *,
+        request_id: str,
+        operation: Literal["grant", "revoke", "pause", "resume"],
+        country_id: int,
+        world_identity: int,
+        instance_id: int,
+        token: str,
+    ) -> NativeRuntimeResponse:
+        """Windows: grant/revoke OGAS pause control for the bound session, or pause/resume the game.
+
+        A pause or resume returns confirmed only after the game's paused state changed; pending means
+        the pause command was posted once and its effect was not seen within the runtime's wait.
+        """
+        request_id = _require_token(request_id, maximum=96, label="request id")
+        if operation not in {"grant", "revoke", "pause", "resume"}:
+            raise NativeRuntimeError("Invalid pause-control operation.")
+        if type(country_id) is not int or not 0 <= country_id <= 0xFFFFFFFF:
+            raise NativeRuntimeError("Invalid pause-control country.")
+        for value in (world_identity, instance_id):
+            if type(value) is not int or not 0 < value <= 0xFFFFFFFFFFFFFFFF:
+                raise NativeRuntimeError("Invalid pause-control session identity.")
+        if re.fullmatch(r"[0-9a-f]{64}", token) is None:
+            raise NativeRuntimeError("Invalid pause-control token.")
+        session = (str(world_identity), str(instance_id), token)
+        if operation in {"grant", "revoke"}:
+            return self._request(request_id=request_id, action=_PAUSE_CONTROL_GRANT_ACTION, country_id=country_id,
+                                 target_fields=(*session, "allow" if operation == "grant" else "revoke"))
+        return self._request(request_id=request_id,
+                             action=_REQUEST_PAUSE_ACTION if operation == "pause" else _REQUEST_RESUME_ACTION,
+                             country_id=country_id, target_fields=session)
+
+    @staticmethod
+    def _session_fields(country_id: int, world_identity: int, instance_id: int, token: str) -> tuple[str, ...]:
+        if type(country_id) is not int or not 0 <= country_id <= 0xFFFFFFFF:
+            raise NativeRuntimeError("Invalid session country.")
+        for value in (world_identity, instance_id):
+            if type(value) is not int or not 0 < value <= 0xFFFFFFFFFFFFFFFF:
+                raise NativeRuntimeError("Invalid session identity.")
+        if re.fullmatch(r"[0-9a-f]{64}", token) is None:
+            raise NativeRuntimeError("Invalid session token.")
+        return (str(world_identity), str(instance_id), token)
+
+    def player_events(self, *, request_id: str, country_id: int, world_identity: int, instance_id: int,
+                      token: str) -> dict:
+        """Windows: the local player's open events and which options the game currently allows (read-only)."""
+        request_id = _require_token(request_id, maximum=96, label="request id")
+        response = self._request(request_id=request_id, action=_INSPECT_PLAYER_EVENTS_ACTION, country_id=country_id,
+                                 target_fields=self._session_fields(country_id, world_identity, instance_id, token))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            raise NativeRuntimeError(f"Player events query failed: {response.detail}")
+        try:
+            state = json.loads(response.target_echo)
+            if state.get("schema") != "ogas.player_events.v1":
+                raise ValueError("schema")
+            return state
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError("Player events query returned an invalid payload.") from error
+
+    def validate_player_event_option(self, *, request_id: str, country_id: int, world_identity: int,
+                                     instance_id: int, token: str, open_event_id: int, option_index: int) -> dict:
+        """Construct, ask the game IsValid and destroy; never clone or Post."""
+        request_id = _require_token(request_id, maximum=96, label="request id")
+        if (type(open_event_id) is not int or not 0 <= open_event_id <= 0xFFFFFFFF
+                or type(option_index) is not int or not 0 <= option_index <= 63):
+            raise NativeRuntimeError("Invalid player event selector.")
+        fields = self._session_fields(country_id, world_identity, instance_id, token)
+        response = self._request(request_id=request_id, action=_VALIDATE_PLAYER_EVENT_OPTION_ACTION,
+                                 country_id=country_id, target_fields=(*fields, str(open_event_id), str(option_index)))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            raise NativeRuntimeError(f"Player event validation failed: {response.detail}")
+        try:
+            quote = json.loads(response.target_echo)
+            expected = {"schema": "ogas.player_event_quote.v1", "country_id": country_id,
+                        "world_identity": world_identity, "instance_id": instance_id,
+                        "open_event_id": open_event_id, "option_index": option_index, "post_invoked": False}
+            if (any(quote.get(key) != value for key, value in expected.items())
+                    or quote.get("post_invoked") is not False
+                    or type(quote.get("native_is_valid")) is not bool
+                    or type(quote.get("human")) is not int
+                    or (quote["human"] < 0 and not (quote["human"] == -1 and quote.get("managed_empire") is True))
+                    or not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", quote.get("game_date", ""))
+                    or not re.fullmatch(r"[0-9a-f]{64}", quote.get("sdk_fingerprint", ""))
+                    or not isinstance(quote.get("native_reason"), str)):
+                raise ValueError("quote binding")
+            return quote
+        except (ValueError, TypeError) as error:
+            raise NativeRuntimeError("Player event validation returned an invalid payload.") from error
+
+    def select_player_event_option(self, *, request_id: str, country_id: int, world_identity: int, instance_id: int,
+                                   token: str, open_event_id: int, option_index: int,
+                                   expected_binding: dict | None = None) -> NativeRuntimeResponse:
+        """Windows test instance: answer one open event with one option through the game's own command."""
+        request_id = _require_token(request_id, maximum=96, label="request id")
+        if type(open_event_id) is not int or not 0 <= open_event_id <= 0xFFFFFFFF or                 type(option_index) is not int or not 0 <= option_index <= 63:
+            raise NativeRuntimeError("Invalid player event selector.")
+        fields = self._session_fields(country_id, world_identity, instance_id, token)
+        guards = ()
+        if expected_binding is not None:
+            human = expected_binding.get("human")
+            date = expected_binding.get("game_date")
+            if (type(human) is not int or not -1 <= human <= 0x7FFFFFFF
+                    or (human == -1 and expected_binding.get("managed_empire") is not True)
+                    or not isinstance(date, str) or not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", date)):
+                raise NativeRuntimeError("Invalid frozen event quote binding.")
+            guards = (date, str(human),
+                _require_token(expected_binding.get("event_key"), maximum=512, label="event key"),
+                _require_token(expected_binding.get("option_key"), maximum=512, label="option key"))
+        return self._request(request_id=request_id, action=_SELECT_PLAYER_EVENT_OPTION_ACTION, country_id=country_id,
+                             target_fields=(*fields, str(open_event_id), str(option_index), *guards))
+
+    def describe_managed_empire_control(self):
+        response = self._request(request_id="managed-cap-" + uuid.uuid4().hex,
+            action="describe_managed_empire_control", country_id=0, target_fields=())
+        if response.outcome.value != "confirmed":
+            raise NativeRuntimeError("Managed capability query rejected: " + response.detail)
+        return json.loads(response.target_echo)
+
+    def managed_empire_control(self, *, context, country_id, operation):
+        if operation not in {"claim", "status", "pause", "resume", "release", "retry_restore"}:
+            raise NativeRuntimeError("Invalid managed-empire operation")
+        from .native_session import fields_for
+        fields_for(context, "status")
+        if type(country_id) is not int or not 0 <= country_id < 0xffffffff:
+            raise NativeRuntimeError("Invalid managed Country reference")
+        response = self._request(request_id="managed-" + uuid.uuid4().hex,
+            action="managed_empire_control", country_id=country_id,
+            target_fields=(operation, str(context["world_identity"]), str(context["instance_id"]),
+                           str(context["game_date"]), context["token"]))
+        if response.outcome.value == "rejected":
+            # An explicit native refusal: nothing was registered for this Country.
+            raise NativeRuntimePrePostRejection("Managed control rejected: " + response.detail)
+        if response.outcome.value != "confirmed":
+            raise NativeRuntimeError("Managed control rejected: " + response.detail)
+        return json.loads(response.target_echo)
 
     def research_session(
         self,
@@ -1450,6 +2154,7 @@ class NativeRuntimeClient:
         bindings: tuple[NativeProbeBinding, ...],
         country_id: int | None = None,
         constructor: NativeConstructorTransport | None = None,
+        validation_only: bool = False,
     ) -> tuple[str, ...]:
         """One strict codec shared by validation and session-bound research."""
         _require_token(command_name, maximum=96, label="command name")
@@ -1474,9 +2179,13 @@ class NativeRuntimeClient:
         for binding in bindings:
             _require_token(binding.field, maximum=96, label="recovered field")
             kind = binding.storage_kind
-            if kind not in {"ref", "i32", "i64", "u32", "bool", "definition_pointer", "string", "native_text_value", "reference_array", "game_date32"}:
+            if kind not in {"ref", "i32", "i64", "u32", "u8", "bool", "definition_pointer", "string", "native_text_value", "reference_array", "game_date32", "definition_member", "buildable_producer", "fleet_order_producer", "diplomatic_proposal", "diplomacy_variant", "ship_design_value"}:
                 raise NativeRuntimeError("Unsupported constraint-plan field kind.")
-            expanded = kind in {"string", "native_text_value", "reference_array", "game_date32"}
+            if kind == "definition_member" and (kind not in catalog.constraint_storage_kinds or not 0 <= binding.value <= 4096):
+                raise NativeRuntimeError("Definition member requires runtime support and an index from 0 to 4096.")
+            if kind in {"buildable_producer", "fleet_order_producer", "diplomatic_proposal", "diplomacy_variant", "u8"} and kind not in catalog.constraint_storage_kinds:
+                raise NativeRuntimeError("Producer and byte-enum bindings require an advertising runtime.")
+            expanded = kind in {"string", "native_text_value", "reference_array", "game_date32", "ship_design_value"}
             if expanded and (catalog.probe_revision < 8 or catalog.constraint_codec_version < 2
                              or kind not in catalog.constraint_storage_kinds):
                 raise NativeRuntimeError("Expanded constraint bindings require advertised codec 2 and revision 8.")
@@ -1486,6 +2195,37 @@ class NativeRuntimeClient:
                 raise NativeRuntimeError("Signed i64 constraint bindings require probe revision 7.")
             if kind == "definition_pointer":
                 value = _require_token(binding.text_value, maximum=128, label="definition key")
+            elif kind == "buildable_producer":
+                # "<producer>.<object id>.<definition key>": the runtime's exact-build producer resolves it
+                value = _require_token(binding.text_value, maximum=160, label="buildable producer selector")
+            elif kind == "fleet_order_producer":
+                if binding.value != 0 or binding.text_value not in {"repair", "return"}:
+                    raise NativeRuntimeError("Fleet order requires a compiled repair/return operation.")
+                value = binding.text_value
+            elif kind == "diplomatic_proposal":
+                if binding.value != 0 or command_name != "diplo_action_propose_command":
+                    raise NativeRuntimeError("Diplomatic proposal requires its reviewed command.")
+                value = _require_token(binding.text_value, maximum=96, label="diplomatic proposal selector")
+            elif kind == "diplomacy_variant":
+                if binding.value != 0 or binding.field != "action" or command_name not in {
+                        "assign_leader_command", "propose_resolution_command",
+                        "add_system_claim_command", "remove_system_claim_command",
+                        "freeze_proposed_resolution_command", "veto_resolution_command", "end_senate_session_command",
+                        "borrow_diplo_weight_for_resolution_command",
+                        "diplo_action_set_defender_war_goal_command",
+                        "create_espionage_operation_command", "destroy_espionage_operation_command",
+                        "set_espionage_operation_auto_accept_event_command",
+                        "track_event_chain_command", "pin_event_chain_command",
+                        "track_first_contact_command", "pin_first_contact_command"}:
+                    raise NativeRuntimeError("Diplomacy variant requires its reviewed command.")
+                value = _require_token(binding.text_value, maximum=96, label="diplomacy variant selector")
+            elif kind == "ship_design_value":
+                from .ship_design_integration_t378_targets import decode_value, COMMAND
+                if (command_name != COMMAND or binding.field != "design" or binding.value
+                        or binding.text_value or binding.reference_type):
+                    raise NativeRuntimeError("Complete design value belongs only to its reviewed command.")
+                decode_value(binding.complete_value)
+                value = binding.complete_value
             elif kind in {"string", "native_text_value"}:
                 if binding.value != 0:
                     raise NativeRuntimeError("Native text bindings require a zero numeric echo.")
@@ -1497,7 +2237,12 @@ class NativeRuntimeClient:
                 value = NativeRuntimeParameter(name="native_refs", parameter_type="uint32_array", required=True,
                     description="Recovered native reference array", maximum_items=16).encode(binding.reference_ids)
             else:
-                if binding.text_value or (kind == "ref" and binding.value == 0xFFFFFFFF) or (kind == "bool" and binding.value > 1):
+                null_mega_site = (command_name == "build_megastructure_command" and
+                    ((binding.field == "planet" and binding.reference_type == "CPlanet") or
+                     (validation_only and binding.field == "coordinate_origin" and
+                      binding.reference_type == "CGalacticObject")) and
+                    catalog.build_id == "sha256:acacab222b23eac42b350ce6f0eb951b036cde3c6f282625dee33b2b3e710f38")
+                if binding.text_value or (kind == "ref" and binding.value == 0xFFFFFFFF and not null_mega_site) or (kind == "bool" and binding.value > 1):
                     raise NativeRuntimeError("Invalid constraint-plan field value.")
                 if kind == "game_date32" and binding.value != expected_date:
                     raise NativeRuntimeError("Date binding must match the paused fixture date.")
@@ -1530,7 +2275,7 @@ class NativeRuntimeClient:
         _require_token(request_id, maximum=96, label="request id")
         fields = self._constraint_target_fields(command_name=command_name, catalog=catalog,
             expected_world=expected_world, expected_date=expected_date,
-            candidate_identity=candidate_identity, bindings=bindings, country_id=country_id, constructor=constructor)
+            candidate_identity=candidate_identity, bindings=bindings, country_id=country_id, constructor=constructor, validation_only=True)
         response = self._request(
             request_id=request_id, action="validate_recovered_command",
             country_id=0xFFFFFFFF if country_id is None else country_id,

@@ -1,0 +1,339 @@
+{
+  "campaign_id": "t015_e2b",
+  "player_spec_id": "player",
+  "galaxy": {
+    "template": "tiny",
+    "shape": "elliptical",
+    "num_empires": 2
+  },
+  "empires": [
+    {
+      "spec_id": "player",
+      "design_key": "ogas_player",
+      "name": "OGAS Player Sovereign",
+      "adjective": "Sovereign",
+      "ship_prefix": "OPS",
+      "species": {
+        "class": "HUM",
+        "portrait": "human",
+        "name": "Terran",
+        "plural": "Terrans",
+        "adjective": "Terran",
+        "name_list": "HUMAN1",
+        "gender": "not_set",
+        "traits": [
+          "trait_organic",
+          "trait_adaptive",
+          "trait_nomadic",
+          "trait_wasteful"
+        ]
+      },
+      "authority": "auth_democratic",
+      "government": "gov_representative_democracy",
+      "ethics": [
+        "ethic_fanatic_egalitarian",
+        "ethic_xenophile"
+      ],
+      "civics": [
+        "civic_beacon_of_liberty",
+        "civic_idealistic_foundation"
+      ],
+      "origin": "origin_default",
+      "planet_name": "New Terra",
+      "planet_class": "pc_continental",
+      "system_name": "New Sol",
+      "initializer": "sol_system_initializer",
+      "graphical_culture": "humanoid_01",
+      "city_graphical_culture": "humanoid_01",
+      "empire_flag": {
+        "icon": {
+          "category": "human",
+          "file": "flag_human_9.dds"
+        },
+        "background": {
+          "category": "backgrounds",
+          "file": "00_solid.dds"
+        },
+        "colors": [
+          "blue",
+          "black",
+          "null",
+          "null"
+        ]
+      },
+      "ruler": {
+        "name": "President Aria",
+        "gender": "female",
+        "portrait": "human_female_05",
+        "texture": 0,
+        "evolution_mask": 0,
+        "attachment": 1,
+        "clothes": 0,
+        "trait": "trait_ruler_eye_for_talent",
+        "leader_class": "official"
+      },
+      "room": "personality_federation_builders_room"
+    },
+    {
+      "spec_id": "sol_clash",
+      "design_key": "ogas_sol_clash",
+      "name": "OGAS Sol Clash Empire",
+      "adjective": "Clash",
+      "ship_prefix": "OSC",
+      "species": {
+        "class": "REP",
+        "portrait": "rep9",
+        "name": "Solari",
+        "plural": "Solaris",
+        "adjective": "Solarian",
+        "name_list": "REP1",
+        "gender": "not_set",
+        "traits": [
+          "trait_organic",
+          "trait_strong",
+          "trait_resilient"
+        ]
+      },
+      "authority": "auth_imperial",
+      "government": "gov_star_empire",
+      "ethics": [
+        "ethic_authoritarian",
+        "ethic_fanatic_militarist"
+      ],
+      "civics": [
+        "civic_police_state",
+        "civic_slaver_guilds"
+      ],
+      "origin": "origin_default",
+      "planet_name": "Sol Clone",
+      "planet_class": "pc_desert",
+      "system_name": "Sol Clone Sys",
+      "initializer": "sol_system_initializer",
+      "graphical_culture": "reptilian_01",
+      "city_graphical_culture": "reptilian_01",
+      "empire_flag": {
+        "icon": {
+          "category": "pointy",
+          "file": "flag_pointy_2.dds"
+        },
+        "background": {
+          "category": "backgrounds",
+          "file": "v.dds"
+        },
+        "colors": [
+          "red",
+          "black",
+          "null",
+          "null"
+        ]
+      },
+      "ruler": {
+        "name": "Emperor Sol",
+        "gender": "male",
+        "portrait": "rep9",
+        "texture": 1,
+        "evolution_mask": 0,
+        "attachment": 0,
+        "clothes": 4,
+        "trait": "trait_ruler_logistic_understanding",
+        "leader_class": "commander"
+      },
+      "room": "personality_slaving_despots_room"
+    },
+    {
+      "spec_id": "dup_a",
+      "design_key": "ogas_dup_a",
+      "name": "Twin Horizon Republic",
+      "adjective": "HorizonA",
+      "ship_prefix": "THRA",
+      "species": {
+        "class": "MAM",
+        "portrait": "mam16",
+        "name": "Mammali",
+        "plural": "Mammalis",
+        "adjective": "Mammalian",
+        "name_list": "MAM3",
+        "gender": "not_set",
+        "traits": [
+          "trait_organic",
+          "trait_adaptive"
+        ]
+      },
+      "authority": "auth_democratic",
+      "government": "gov_representative_democracy",
+      "ethics": [
+        "ethic_fanatic_egalitarian",
+        "ethic_xenophile"
+      ],
+      "civics": [
+        "civic_beacon_of_liberty",
+        "civic_idealistic_foundation"
+      ],
+      "origin": "origin_default",
+      "planet_name": "Horizon A",
+      "planet_class": "pc_continental",
+      "system_name": "Horizon Sys A",
+      "initializer": "",
+      "graphical_culture": "mammalian_01",
+      "city_graphical_culture": "mammalian_01",
+      "empire_flag": {
+        "icon": {
+          "category": "human",
+          "file": "flag_human_9.dds"
+        },
+        "background": {
+          "category": "backgrounds",
+          "file": "00_solid.dds"
+        },
+        "colors": [
+          "purple",
+          "black",
+          "null",
+          "null"
+        ]
+      },
+      "ruler": {
+        "name": "Consul Mam",
+        "gender": "male",
+        "portrait": "mam16",
+        "texture": 0,
+        "evolution_mask": 0,
+        "attachment": 0,
+        "clothes": 0,
+        "trait": "trait_ruler_eye_for_talent",
+        "leader_class": "official"
+      },
+      "room": "personality_peaceful_traders_room"
+    },
+    {
+      "spec_id": "dup_b",
+      "design_key": "ogas_dup_b",
+      "name": "Twin Horizon Republic",
+      "adjective": "HorizonB",
+      "ship_prefix": "THRB",
+      "species": {
+        "class": "MOL",
+        "portrait": "mol7",
+        "name": "Mollusci",
+        "plural": "Molluscis",
+        "adjective": "Molluscan",
+        "name_list": "MOL2",
+        "gender": "not_set",
+        "traits": [
+          "trait_organic",
+          "trait_intelligent"
+        ]
+      },
+      "authority": "auth_dictatorial",
+      "government": "gov_military_dictatorship",
+      "ethics": [
+        "ethic_fanatic_militarist",
+        "ethic_xenophobe"
+      ],
+      "civics": [
+        "civic_nationalistic_zeal",
+        "civic_distinguished_admiralty"
+      ],
+      "origin": "origin_default",
+      "planet_name": "Horizon B",
+      "planet_class": "pc_ocean",
+      "system_name": "Horizon Sys B",
+      "initializer": "",
+      "graphical_culture": "molluscoid_01",
+      "city_graphical_culture": "molluscoid_01",
+      "empire_flag": {
+        "icon": {
+          "category": "zoological",
+          "file": "flag_zoological_6.dds"
+        },
+        "background": {
+          "category": "backgrounds",
+          "file": "stripes.dds"
+        },
+        "colors": [
+          "dark_purple",
+          "black",
+          "null",
+          "null"
+        ]
+      },
+      "ruler": {
+        "name": "Marshal Mol",
+        "gender": "female",
+        "portrait": "mol7",
+        "texture": 0,
+        "evolution_mask": 0,
+        "attachment": 0,
+        "clothes": 0,
+        "trait": "trait_ruler_logistic_understanding",
+        "leader_class": "commander"
+      },
+      "room": "personality_migrating_flock_room"
+    },
+    {
+      "spec_id": "dup_c",
+      "design_key": "ogas_dup_c",
+      "name": "Twin Horizon Republic",
+      "adjective": "HorizonC",
+      "ship_prefix": "THRC",
+      "species": {
+        "class": "FUN",
+        "portrait": "fun13",
+        "name": "Fungari",
+        "plural": "Fungaris",
+        "adjective": "Fungarian",
+        "name_list": "FUN1",
+        "gender": "not_set",
+        "traits": [
+          "trait_organic",
+          "trait_conformists"
+        ]
+      },
+      "authority": "auth_imperial",
+      "government": "gov_star_empire",
+      "ethics": [
+        "ethic_authoritarian",
+        "ethic_fanatic_militarist"
+      ],
+      "civics": [
+        "civic_police_state",
+        "civic_slaver_guilds"
+      ],
+      "origin": "origin_default",
+      "planet_name": "Horizon C",
+      "planet_class": "pc_alpine",
+      "system_name": "Horizon Sys C",
+      "initializer": "",
+      "graphical_culture": "fungoid_01",
+      "city_graphical_culture": "fungoid_01",
+      "empire_flag": {
+        "icon": {
+          "category": "pointy",
+          "file": "flag_pointy_2.dds"
+        },
+        "background": {
+          "category": "backgrounds",
+          "file": "v.dds"
+        },
+        "colors": [
+          "red",
+          "orange",
+          "null",
+          "null"
+        ]
+      },
+      "ruler": {
+        "name": "Archon Fun",
+        "gender": "male",
+        "portrait": "fun13",
+        "texture": 0,
+        "evolution_mask": 0,
+        "attachment": 0,
+        "clothes": 0,
+        "trait": "trait_ruler_eye_for_talent",
+        "leader_class": "official"
+      },
+      "room": "personality_harmonious_hierarchy_room"
+    }
+  ]
+}

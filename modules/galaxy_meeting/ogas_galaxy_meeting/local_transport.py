@@ -6,10 +6,10 @@ import json
 import sqlite3
 from dataclasses import asdict
 
-from .transport import MemoryMatrixTransport, MemoryRoom
+from .transport import MemoryRoomTransport, MemoryRoom
 
 
-class LocalTransport(MemoryMatrixTransport):
+class LocalTransport(MemoryRoomTransport):
     """Persist room effects before acknowledging them to the domain outbox."""
 
     identity = "ogas-local"

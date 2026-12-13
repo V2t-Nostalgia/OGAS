@@ -49,6 +49,25 @@ def task(node_id: str, depends_on: list[str] | None = None) -> PlanTask:
 
 
 class SchedulerPersistenceTests(unittest.TestCase):
+    def test_appended_ready_tasks_preserve_the_existing_claim_and_failed_attempt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            harness = AgentHarness(Path(temporary) / "harness.sqlite3", full_config())
+            harness.register_empire("s", "c")
+            current = GameDate.parse("2200.01.01")
+            plan = plan_with_tasks(task("first"), task("second"))
+            harness.store.replace_plan("s", "c", plan, current_date=current)
+            rows = {row["node_id"]: row for row in harness.store.due_tasks("s", "c", current)}
+            first = harness.store.claim_task("s", "c", rows["first"]["schedule_key"], current)
+            harness.store.claim_task("s", "c", rows["second"]["schedule_key"], current)
+            harness.store.finish_accepted(first["request"], SubmissionReceipt(accepted=False, error="Exact target changed"))
+
+            extended = plan_with_tasks(task("first"), task("second"), task("third"))
+            harness.store.replace_plan("s", "c", extended, current_date=current, append_tasks=True)
+            assert [row["node_id"] for row in harness.store.due_tasks("s", "c", current)] == ["third"]
+            assert {row["node_id"]: row["state"] for row in harness.store.schedule("s", "c")} == {
+                "first": "failed", "second": "claimed", "third": "planned",
+            }
+
     def test_monthly_reviews_batch_all_departments_without_changing_legacy_defaults(self):
         default = full_config()
         self.assertEqual(default.review_months(AgentRole.SUPREME), 48)

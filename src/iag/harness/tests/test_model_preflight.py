@@ -2,11 +2,13 @@ import io
 import json
 
 from iag.harness import model_preflight
+from iag.infrastructure.llm.deployment_endpoints import load_deployment_endpoints
 
 
 def test_preflight_uses_each_alias_endpoint_and_consumes_tool_results(monkeypatch):
-    urls = {'qwopus3.5-9b-v3' + (f':{i}' if i > 1 else ''): f'http://127.0.0.1:{12400+i}/v1'
-            for i in range(1, 5)}
+    roles = load_deployment_endpoints('local_multi_instance')['roles']
+    urls = {row['model']['model']: f'http://127.0.0.1:{12400+i}/v1'
+            for i, row in enumerate(roles.values(), 1)}
     reads = []
     calls = []
 

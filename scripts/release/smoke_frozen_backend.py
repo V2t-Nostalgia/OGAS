@@ -137,7 +137,7 @@ def main() -> int:
                 },
             )
             message = str(create_error.get("error", create_error))
-            if status not in {400, 503}:
+            if status not in {400, 403}:
                 raise SmokeError(f"Military create unexpectedly succeeded without an observation: {status} {create_error}")
             if any(name in message for name in ("ModuleNotFound", "ImportError", "No module named")):
                 raise SmokeError(f"Military create failed because of a frozen import error: {message}")

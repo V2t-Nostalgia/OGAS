@@ -132,11 +132,17 @@ def test_selection_is_independent_of_progress(progress, quality):
     assert field["current"]["estimated_completion_date"] is None
 
 
-@pytest.mark.parametrize("queue,status", [("", "unknown"), ("society_queue={\n}\n", "empty"), ("society_queue={\n { date=2200.01.01 }\n}\n", "unknown")])
-def test_empty_requires_observed_empty_queue(queue, status):
+@pytest.mark.parametrize("queue,status,reason", [
+    ("", "empty", "queue_block_absent"),
+    ("society_queue={\n}\n", "empty", "explicitly_empty_queue"),
+    ("society_queue={\n { date=2200.01.01 }\n}\n", "unknown", "no_technology_in_saved_queue"),
+])
+def test_empty_requires_observed_empty_queue_or_absent_block(queue, status, reason):
     profile = extract_research_profile(FIXTURE.replace('technology="tech_shields_1"', queue + 'technology="tech_shields_1"'))
     assert profile["fields"]["society"]["slot_status"] == status
     assert profile["fields"]["society"]["progress_quality"] == "unknown"
+    assert profile["fields"]["society"]["progress_unknown_reason"] == reason
+    assert (profile["fields"]["society"]["queue"] == []) == (status == "empty")
 
 
 def test_semantics_do_not_modify_raw_evidence():
@@ -186,6 +192,9 @@ def test_frozen_country1_mixed_queue_keeps_technology_date():
     assert field["current"]["completion_percentage"] is None
     assert field["selection_started_at"] is None
     assert field["slot_status"] == "selected"
+    assert [(item["special_project_id"], item["technology_id"]) for item in field["queue"]] == [
+        (237, None), (None, "tech_doctrine_fleet_size_5"),
+    ]
 
 
 @pytest.mark.parametrize("progress", [None, "0", "12.5"])

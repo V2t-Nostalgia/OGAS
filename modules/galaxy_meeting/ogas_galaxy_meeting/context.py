@@ -7,10 +7,11 @@ from enum import Enum
 from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from .mail.base import PoliticalEntityRef
 from .system.gameDate import GameDate
+from .system.agreementExecution import ExecutionTerms
 
 
 class IdentityControl(str, Enum):
@@ -20,7 +21,7 @@ class IdentityControl(str, Enum):
 
 
 class CountryIdentity(BaseModel):
-    """A game-country identity; Matrix fields apply only to interactive players."""
+    """A game-country identity; communication handles apply only to interactive players."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -34,14 +35,14 @@ class CountryIdentity(BaseModel):
     @model_validator(mode="after")
     def validate_mxid(self):
         if self.mxid is not None and not self.mxid.startswith("@"):
-            raise ValueError("matrix identity must be a full MXID")
+            raise ValueError("Diplomacy handles must start with @")
         if self.control in {IdentityControl.HUMAN, IdentityControl.LLM} and not self.mxid:
-            raise ValueError("interactive diplomacy identities require an MXID")
+            raise ValueError("interactive countries require a diplomacy handle")
         return self
 
     def political_ref(self) -> PoliticalEntityRef:
         if not self.mxid:
-            raise ValueError("this country has no Matrix diplomacy identity")
+            raise ValueError("this country has no diplomacy identity handle")
         entity_uuid = self.entity_uuid or uuid5(NAMESPACE_URL, f"ogas-country:{self.country_id}")
         return PoliticalEntityRef(uuid=entity_uuid, name=self.display_name, mxid=self.mxid)
 
@@ -91,11 +92,24 @@ class Commitment(BaseModel):
     created_game_date: GameDate
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     fulfillment: list[SourceRef] = Field(default_factory=list)
+    execution: ExecutionTerms | None = None
+
+    @model_serializer(mode='wrap')
+    def legacy_shape(self, handler):
+        data = handler(self)
+        if self.execution is None:
+            data.pop('execution', None)
+        return data
 
     @model_validator(mode="after")
     def validate_parties(self):
         if self.country_id in self.counterparty_ids:
             raise ValueError("a country cannot be its own counterparty")
+        if self.execution is not None and (
+            self.country_id != str(self.execution.actor_country_id)
+            or self.counterparty_ids != [str(self.execution.target_country_id)]
+        ):
+            raise ValueError('execution terms must match the commitment owner and sole counterparty')
         return self
 
 

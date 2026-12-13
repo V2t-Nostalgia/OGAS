@@ -80,6 +80,33 @@ def anthropic_endpoint(**overrides: Any) -> ModelEndpoint:
     return ModelEndpoint.model_validate(value)
 
 
+class RequestBudgetTests(unittest.TestCase):
+    def test_chat_reserves_output_and_counts_tools_in_input(self) -> None:
+        messages = [{"role": "user", "content": "Summarize the current situation."}]
+        small = base_endpoint(model_context_window_tokens=128, max_output_tokens=64)
+        bigger = base_endpoint(model_context_window_tokens=1200, max_output_tokens=64)
+        tools = [{"type": "function", "function": {
+            "name": "example", "description": "a game observation " * 18,
+            "parameters": {"type": "object"},
+        }}]
+        self.assertEqual(chat_completion_body(small, messages)["max_tokens"], 64)
+        with self.assertRaisesRegex(ValueError, "endpoint allows 64"):
+            chat_completion_body(small, messages, tools=tools)
+        self.assertEqual(chat_completion_body(bigger, messages, tools=tools)["tools"], tools)
+        cap = bigger.model_copy(update={"max_input_tokens": 64})
+        with self.assertRaisesRegex(ValueError, "endpoint allows 64"):
+            chat_completion_body(cap, messages, tools=tools)
+
+    def test_other_transports_enforce_input_cap_before_io(self) -> None:
+        messages = [{"role": "user", "content": "long request " * 100}]
+        endpoints = (base_endpoint(provider="responses_compatible", max_input_tokens=32),
+                     anthropic_endpoint(max_input_tokens=32))
+        for endpoint in endpoints:
+            with self.subTest(endpoint=endpoint.provider):
+                with self.assertRaisesRegex(ValueError, "endpoint allows 32"):
+                    asyncio.run(async_chat_completion_message(endpoint, messages, transport=object()))
+
+
 class ApiKeyResolutionTests(unittest.TestCase):
     def test_endpoint_key_is_unwrapped(self) -> None:
         endpoint = ModelEndpoint(
@@ -825,3 +852,78 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_prefix_annotation_preserves_system_text_and_merged_user_messages():
+    history = [{"role": "system", "content": "policy"}, {"role": "system", "content": "state"},
+               {"role": "user", "content": "first"}, {"role": "user", "content": "second"}]
+    endpoint = anthropic_endpoint()
+    plain = anthropic_message_body(endpoint, history)
+    marked = anthropic_message_body(endpoint, history, request_options={"stable_prefix_messages": 1})
+    assert "\n\n".join(block["text"] for block in marked["system"]) == plain["system"]
+    assert [block.get("cache_control") for block in marked["system"]] == [{"type": "ephemeral"}, None]
+    marked = anthropic_message_body(endpoint, history, request_options={"stable_prefix_messages": 3})
+    first, second = marked["messages"][0]["content"]
+    assert first.pop("cache_control") == {"type": "ephemeral"}
+    assert marked == plain
+    assert chat_completion_body(base_endpoint(), history, request_options={"stable_prefix_messages": 3}) == chat_completion_body(base_endpoint(), history)
+
+
+def test_cache_meter_keeps_reported_zero_distinct_from_missing():
+    class Transport:
+        async def create_chat_completion(self, endpoint, body):
+            return {"choices": [{"message": {"content": "ok"}}], "usage": self.usage}
+
+    transport = Transport()
+    for usage, expected in [({}, None), ({"prompt_tokens_details": {"cached_tokens": 0}}, 0),
+                            ({"prompt_tokens_details": {"cached_tokens": 128}, "total_tokens": 200}, 128)]:
+        transport.usage = usage
+        result = asyncio.run(async_chat_completion_message(base_endpoint(), [], transport=transport))
+        assert result["usage"].get("cached_input_tokens") == expected
+        assert {k:v for k,v in result["usage"].items() if k != "cached_input_tokens"} == usage
+
+
+def test_default_ca_context_reuse_respects_explicit_trust_and_bundle_updates(tmp_path, monkeypatch):
+    from iag.infrastructure.llm import providers
+
+    bundle = tmp_path / "test-ca.pem"
+    bundle.write_bytes(b"first")
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setattr(providers.certifi, "where", lambda: str(bundle))
+    monkeypatch.setattr(providers.ssl, "create_default_context", lambda **kwargs: object())
+    first = providers._default_tls_context(AsyncOpenAI)
+    assert providers._default_tls_context(AsyncOpenAI) is first
+    bundle.write_bytes(b"replacement")
+    assert providers._default_tls_context(AsyncOpenAI) is not first
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    assert providers._default_tls_context(AsyncOpenAI) is None
+
+def test_role_client_reuse_is_scoped_to_route_and_released_on_error(monkeypatch):
+    import pytest
+    from iag.infrastructure.llm import providers
+    from iag.infrastructure.llm.model_client import chat_completion_message, role_request_session
+
+    clients = []
+    headers = []
+    async def handler(request):
+        headers.append((request.headers["authorization"], request.headers.get("cookie")))
+        return httpx.Response(200, headers={"set-cookie": "session=from-last-reply"}, json={
+            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        })
+
+    def http_client(**kwargs):
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        clients.append(client)
+        return client
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(providers, "CompletionsHTTPClient", http_client)
+    with pytest.raises(ValueError, match="role failed"), role_request_session():
+        for key in ("first", "first", "second"):
+            chat_completion_message(base_endpoint(api_key=key), [{"role": "user", "content": "test"}])
+        assert len(clients) == 2
+        raise ValueError("role failed")
+    assert all(client.is_closed for client in clients)
+    assert headers == [("Bearer first", None), ("Bearer first", None), ("Bearer second", None)]

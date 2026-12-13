@@ -29,6 +29,56 @@ class ParseError(ValueError):
 class ParserUnavailableError(RuntimeError):
     """No community parser bridge is available for this installation."""
 
+    def __init__(self, message: str, *, code: str = "rules_parser_unavailable"):
+        super().__init__(message)
+        self.code = code
+
+
+# A development project is compiled once per backend process. Parser workers
+# still own separate protocol processes; different projects never share builds.
+_PROJECT_BUILDS: dict[Path, tuple[tempfile.TemporaryDirectory, tuple[str, ...]]] = {}
+_PROJECT_BUILD_LOCK = threading.Lock()
+
+
+def _project_invocation(project: Path, timeout: float) -> tuple[str, ...]:
+    with _PROJECT_BUILD_LOCK:
+        if project in _PROJECT_BUILDS:
+            return _PROJECT_BUILDS[project][1]
+        build = tempfile.TemporaryDirectory(prefix="ogas-cwtools-")
+        build_root = Path(build.name)
+        try:
+            copied = build_root / "source"
+            shutil.copytree(project.parent, copied, ignore=shutil.ignore_patterns("bin", "obj", ".git"))
+            output = build_root / "output"
+            try:
+                built = subprocess.run(
+                    ["dotnet", "build", str(copied / project.name), "-o", str(output), "--verbosity", "quiet"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise ParserUnavailableError(
+                    f"CWTools build timed out after {timeout:g} seconds: {project}",
+                    code="rules_parser_build_timeout",
+                ) from error
+            except OSError as error:
+                raise ParserUnavailableError(
+                    f"Cannot start CWTools build: {error}", code="rules_parser_start_failed",
+                ) from error
+            if built.returncode:
+                raise ParserUnavailableError(
+                    f"CWTools build failed: {(built.stdout + built.stderr)[-4000:]}",
+                    code="rules_parser_build_failed",
+                )
+            invocation = ("dotnet", str(output / (project.stem + ".dll")))
+        except BaseException:
+            build.cleanup()
+            raise
+        # Keep the isolated output alive until process exit, including while
+        # another RuleService indexes a different playset with this parser.
+        _PROJECT_BUILDS[project] = (build, invocation)
+        return invocation
+
 
 @dataclass(frozen=True)
 class Node:
@@ -141,17 +191,7 @@ class CwtoolsParser:
         elif selected.suffix.lower() == ".csproj":
             # Keep build diagnostics off the protocol stream and do not rebuild
             # another executor's parser binaries in the shared source tree.
-            build_root = Path(tempfile.mkdtemp(prefix="ogas-cwtools-"))
-            copied = build_root / "source"
-            shutil.copytree(selected.parent, copied, ignore=shutil.ignore_patterns("bin", "obj", ".git"))
-            output = build_root / "output"
-            built = subprocess.run(
-                ["dotnet", "build", str(copied / selected.name), "-o", str(output), "--verbosity", "quiet"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
-            )
-            if built.returncode:
-                raise ParserUnavailableError(f"CWTools build failed ({build_root}): {(built.stdout + built.stderr)[-4000:]}")
-            invocation = ("dotnet", str(output / (selected.stem + ".dll")))
+            invocation = _project_invocation(selected, timeout)
         elif selected.suffix.lower() == ".dll":
             dotnet = shutil.which("dotnet")
             if dotnet is None:
@@ -159,27 +199,41 @@ class CwtoolsParser:
             invocation = (dotnet, str(selected))
         else:
             invocation = (str(selected),)
+        self._process = None
+        self._closed = False
+        self.timeout = timeout
+        self.bridge = selected
+        self._invocation = tuple(invocation)
+        self._lock = threading.Lock()
+
+    def _start(self):
         try:
-            self._process = subprocess.Popen(
-                list(invocation),
+            return subprocess.Popen(
+                list(self._invocation),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
                 bufsize=1,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except OSError as error:
             raise ParserUnavailableError(
-                f"Cannot start CWTools bridge: {error}"
+                f"Cannot start CWTools bridge: {error}", code="rules_parser_start_failed",
             ) from error
-        self.timeout = timeout
-        self.bridge = selected
-        self._lock = threading.Lock()
+
+    def spawn(self) -> CwtoolsParser:
+        """Run an independent bridge using the already resolved executable."""
+        return CwtoolsParser(self.bridge, timeout=self.timeout, command=self._invocation)
 
     def parse(self, text: str, path: str = "fixture.txt") -> tuple[Node, ...]:
         if len(text.encode("utf-8")) > 16 * 1024 * 1024:
             raise ParseError("Document exceeds parser byte limit")
         with self._lock:
+            if self._closed:
+                raise ParseError("CWTools bridge is closed")
+            if self._process is None:
+                self._process = self._start()
             process = self._process
             if process.poll() is not None:
                 raise ParseError("CWTools bridge has exited")
@@ -208,6 +262,7 @@ class CwtoolsParser:
         return self.parse(path.read_text(encoding="utf-8-sig"), str(path))
 
     def close(self) -> None:
+        self._closed = True
         process = getattr(self, "_process", None)
         if process is None:
             return
@@ -251,12 +306,7 @@ def default_cwtools_bridge() -> Path | None:
     ]
     if getattr(sys, "frozen", False):
         executable = Path(sys.executable).resolve().parent
-        roots.extend(
-            (
-                executable / "resources" / "rules-parser",
-                executable / "rules-parser",
-            )
-        )
+        roots[:0] = [executable / "resources" / "rules-parser", executable / "rules-parser"]
     for root in roots:
         for name in ("CwtoolsBridge.exe", "CwtoolsBridge.dll", "CwtoolsBridge.csproj"):
             packaged = root / name

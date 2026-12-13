@@ -6,6 +6,34 @@ import { classifyCommand } from './execution.js';
 
 export { buildAdjacency };
 
+// Group planning and current command callability are different observations.
+// Power and the display-only `kind` never establish combat membership.
+export function combatGroupEligibility(fleet = {}) {
+  const observed = fleet.combat_group_eligibility;
+  if (observed) return observed;
+  const reasons = [];
+  if (fleet.ship_class != null && fleet.ship_class !== 'shipclass_military') reasons.push(`not_a_combat_fleet:${fleet.ship_class}`);
+  if (fleet.stationary_installation === true) reasons.push('stationary_installation');
+  if (fleet.mobile === false) reasons.push('fleet_is_not_mobile');
+  if (fleet.valid_for_combat === false) reasons.push('valid_for_combat_is_false');
+  if (fleet.can_move === false) reasons.push('move_not_callable');
+  if (fleet.alive === false) reasons.push('fleet_not_alive');
+  if (fleet.manual === true) reasons.push('manual_control');
+  if (reasons.length) return { status: 'INELIGIBLE', planning_allowed: false, reasons };
+  if (fleet.ship_class == null) reasons.push('ship_class_not_observed');
+  if (fleet.can_move == null) reasons.push('move_callability_unknown');
+  return { status: reasons.length ? 'UNKNOWN' : 'ELIGIBLE', planning_allowed: fleet.ship_class === 'shipclass_military', reasons };
+}
+
+export function operationViewState(op) {
+  const plan = op.plan || {};
+  return [op.operation_id, op.name, op.status, op.revision, op.required_power, op.direction,
+    [plan.trunk, plan.left_flank_system_ids, plan.right_flank_system_ids, plan.flank_system_ids, plan.tasks, plan.revision, plan.fleet_eligibility],
+    Object.values(op.groups || {}).map((g) => [g.group_id, g.name, g.role, g.status, Object.entries(g.controls || {}).map(([id, c]) => [id, c.owner, c.state, c.manual_override])]),
+    operationLadder(op), [...trunkStatus(op)], op.execution, op.warnings, op.limitations, op.native_follow,
+    (op.commands || []).map((c) => [c.kind, c.state, c.fleet_id, c.destination_system_id])];
+}
+
 export function shortestPath(adj, from, to) {
   from = Number(from); to = Number(to);
   if (!adj.has(from) || !adj.has(to)) return from === to ? [from] : null;
@@ -87,6 +115,7 @@ export function removeWaypoint(d, id, adj) { return recomputeAttackLine({ ...d, 
 // (the backend refuses formal targets outside the trunk's candidates).
 export function toggleFlank(d, id, side, adj = null) {
   id = Number(id);
+  if (d[side].includes(id)) return { ...d, [side]: d[side].filter((s) => s !== id), flankError: null };
   if (d.attackLine.includes(id)) return { ...d, flankError: 'mil.err.flank_on_trunk' };
   if (adj && d.attackLine.length && !flankCandidates(adj, d.attackLine).has(id)) return { ...d, flankError: 'mil.err.flank_not_adjacent' };
   const without = { left: d.left.filter((s) => s !== id), right: d.right.filter((s) => s !== id), flank: d.flank.filter((s) => s !== id) };
@@ -110,6 +139,9 @@ export function validateOperationDraft(d, adj) {
   if (d.endpoint === null) errors.push('mil.err.endpoint');
   if (d.routeError) errors.push(d.routeError);
   else if (d.start !== null && d.endpoint !== null && !isLanePath(adj, d.attackLine) && d.attackLine.length > 1) errors.push('mil.err.not_lanes');
+  const flanks = [...d.left, ...d.right, ...d.flank];
+  if (flanks.some((id) => d.attackLine.includes(id))) errors.push('mil.err.flank_on_trunk');
+  else if (flanks.some((id) => !flankCandidates(adj, d.attackLine).has(id))) errors.push('mil.err.flank_not_adjacent');
   const rp = Number(d.requiredPower);
   if (!(rp > 0)) errors.push('mil.err.power');
   if (d.flankRequiredPower !== '' && d.flankRequiredPower !== null && !(Number(d.flankRequiredPower) > 0)) errors.push('mil.err.flank_power');
@@ -150,7 +182,8 @@ export function draftFromOperation(op) {
     right: (plan.right_flank_system_ids || []).map(Number),
     flank: (plan.flank_system_ids || []).map(Number).filter((s) => !(plan.left_flank_system_ids || []).includes(s) && !(plan.right_flank_system_ids || []).includes(s)),
     requiredPower: op.required_power ?? ((plan.tasks || []).filter((t) => t.role === 'ASSAULT').reduce((a, t) => Math.max(a, Number(t.required_power) || 0), 0) || ''),
-    weights: {},
+    flankRequiredPower: (plan.tasks || []).find((t) => t.role === 'FLANK')?.required_power ?? '',
+    weights: Object.fromEntries((plan.tasks || []).filter((t) => Number(t.weight) > 0).map((t) => [t.system_id, Number(t.weight)])),
     direction: (op.direction && op.direction.value) || 'advance',
     editing: op.operation_id,
   });
@@ -170,8 +203,18 @@ export function toEditOperationPayload(op, d) {
   if (!sameSet(d.right, plan.right_flank_system_ids || [])) p.right_flank_system_ids = d.right;
   const oldFlank = (plan.flank_system_ids || []).map(Number).filter((s) => !(plan.left_flank_system_ids || []).map(Number).includes(s) && !(plan.right_flank_system_ids || []).map(Number).includes(s));
   if (!sameSet(d.flank, oldFlank)) p.flank_system_ids = d.flank;
-  if (Object.keys(d.weights).length) p.weights = { ...d.weights };
-  if (String(d.name).trim() && d.name !== op.name) p.name = String(d.name).trim();
+  // The backend replaces all flank metadata as soon as any flank field is sent.
+  if (['left_flank_system_ids', 'right_flank_system_ids', 'flank_system_ids'].some((key) => key in p)) {
+    p.left_flank_system_ids = d.left; p.right_flank_system_ids = d.right; p.flank_system_ids = d.flank;
+  }
+  const oldWeights = Object.fromEntries((plan.tasks || []).filter((t) => Number(t.weight) > 0).map((t) => [t.system_id, Number(t.weight)]));
+  const weights = {};
+  for (const id of draftFormalTargets(d)) {
+    const value = d.weights[id] ?? (id === d.endpoint ? 2 : 1);
+    if (Number(value) !== Number(oldWeights[id] ?? (id === oldEnd ? 2 : 1))) weights[id] = Number(value);
+  }
+  if (Object.keys(weights).length) p.weights = weights;
+  if (String(d.name).trim() && String(d.name).trim() !== String(op.name || '').trim()) p.name = String(d.name).trim();
   if (Number(d.requiredPower) > 0) p.required_power = Number(d.requiredPower);
   if (d.flankRequiredPower !== '' && Number(d.flankRequiredPower) > 0) p.flank_required_power = Number(d.flankRequiredPower);
   return p;
@@ -203,7 +246,7 @@ export function buildCreateGroup(form, fleetsInUse = new Set()) {
   const payload = {
     operation: 'create_group', group_id: form.groupId, role: form.role, flagship_fleet_id: numOrStr(flag),
     member_fleet_ids: members.map(numOrStr), formation_level: level,
-    anchor_system_id: form.anchorSystemId ? Number(form.anchorSystemId) : 0,
+    anchor_system_id: form.anchorSystemId == null || form.anchorSystemId === '' ? null : Number(form.anchorSystemId),
     allow_emergency_reserve: !!form.allowEmergencyReserve,
   };
   if (form.operationId) payload.operation_id = form.operationId;
@@ -301,13 +344,14 @@ export function flankCandidates(adj, trunk) {
 export function editDraft(op) {
   const d = draftFromOperation(op);
   const trunk = d.attackLine;
-  return { ...d, waypoints: trunk.length > 2 ? trunk.slice(1, -1) : [], originalPower: d.requiredPower };
+  return { ...d, waypoints: trunk.length > 2 ? trunk.slice(1, -1) : [], originalPower: d.requiredPower, originalFlankPower: d.flankRequiredPower };
 }
 
 // Edit payload without unchanged power fields (draftFromOperation pre-fills power).
 export function editPayload(op, d) {
   const p = toEditOperationPayload(op, d);
   if (d.originalPower !== undefined && d.originalPower !== '' && Number(d.requiredPower) === Number(d.originalPower)) delete p.required_power;
+  if (d.originalFlankPower !== undefined && Number(d.flankRequiredPower) === Number(d.originalFlankPower)) delete p.flank_required_power;
   return p;
 }
 

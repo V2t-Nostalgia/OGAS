@@ -39,6 +39,23 @@ def graph_hash(graph: ObservedGraph) -> str:
 class OperationPlanner:
     """Create and edit plans without inventing systems or hyperlanes."""
 
+    @staticmethod
+    def _fleet_eligibility(world: MilitaryWorldView) -> dict[int, dict[str, Any]]:
+        return {
+            fleet_id: fleet.combat_group_eligibility.to_dict()
+            for fleet_id, fleet in world.fleets.items()
+        }
+
+    @staticmethod
+    def _require_group_fleet(fleet_id: int, world: MilitaryWorldView) -> None:
+        fleet = world.fleet(fleet_id)
+        eligibility = fleet.combat_group_eligibility
+        if not eligibility.planning_allowed:
+            raise MilitaryError(
+                f"fleet {fleet_id} cannot join a combat group ({eligibility.status}): "
+                + ", ".join(eligibility.reasons)
+            )
+
     def _route_through(
         self,
         graph: ObservedGraph,
@@ -69,34 +86,31 @@ class OperationPlanner:
         candidates = [
             fleet
             for fleet in world.fleets.values()
-            if fleet.alive and not fleet.manual and fleet.system_id is not None
+            if fleet.combat_group_eligibility.planning_allowed
         ]
         if not candidates:
             raise MilitaryError(
-                "no observed, non-manual fleets are available for an operation"
+                "no fleets qualify for combat-group planning: "
+                + "; ".join(
+                    f"fleet {fleet.fleet_id}: {', '.join(fleet.combat_group_eligibility.reasons)}"
+                    for fleet in sorted(
+                        world.fleets.values(), key=lambda fleet: fleet.fleet_id
+                    )
+                )
             )
         if intent.flagship_fleet_id is not None:
-            flagship = next(
-                (
-                    fleet
-                    for fleet in candidates
-                    if fleet.fleet_id == intent.flagship_fleet_id
-                ),
-                None,
-            )
-            if flagship is None:
-                raise MilitaryError(
-                    "the requested flagship is not an observed available fleet"
-                )
+            self._require_group_fleet(intent.flagship_fleet_id, world)
+            flagship = world.fleet(intent.flagship_fleet_id)
         else:
-            stable = sorted(
-                (fleet for fleet in candidates if not fleet.in_transit),
-                key=lambda fleet: (-fleet.power, fleet.fleet_id),
+            flagship = min(
+                candidates,
+                key=lambda fleet: (
+                    fleet.can_move is not True,
+                    fleet.in_transit,
+                    -fleet.power,
+                    fleet.fleet_id,
+                ),
             )
-            flagship = (
-                stable
-                or sorted(candidates, key=lambda fleet: (-fleet.power, fleet.fleet_id))
-            )[0]
         members = tuple(
             sorted(
                 fleet.fleet_id
@@ -133,14 +147,29 @@ class OperationPlanner:
         groups: Sequence[ArmyGroupSpec],
         world: MilitaryWorldView,
     ) -> tuple[ArmyGroupSpec, ...]:
+        """Resolve null automatic anchors and validate all explicit observed IDs."""
         if not groups:
             raise MilitaryError("at least one army group is required")
         seen_fleets: set[int] = set()
         seen_groups: set[str] = set()
+        resolved: list[ArmyGroupSpec] = []
         for group in groups:
             if group.group_id in seen_groups:
                 raise MilitaryError("duplicate group identifier")
             seen_groups.add(group.group_id)
+            if group.anchor_system_id is None:
+                if not world.graph.nodes:
+                    raise MilitaryError(
+                        "group anchor cannot be derived from an empty observed map"
+                    )
+                group = replace(
+                    group,
+                    anchor_system_id=(
+                        min(world.controlled_systems)
+                        if world.controlled_systems
+                        else min(world.graph.nodes)
+                    ),
+                )
             if group.anchor_system_id not in world.graph.nodes:
                 raise MilitaryError("group anchor is not in the observed map")
             for fleet_id in (group.flagship_fleet_id, *group.member_fleet_ids):
@@ -152,10 +181,10 @@ class OperationPlanner:
                     raise MilitaryError(
                         f"fleet {fleet_id} belongs to more than one group role"
                     )
+                self._require_group_fleet(fleet_id, world)
                 seen_fleets.add(fleet_id)
-            if not world.fleet(group.flagship_fleet_id).alive:
-                raise MilitaryError("a dead fleet cannot be the initial flagship")
-        return tuple(groups)
+            resolved.append(group)
+        return tuple(resolved)
 
     def _tasks(
         self,
@@ -267,6 +296,8 @@ class OperationPlanner:
             revision=1,
             created_at=_now(),
             source_graph_hash=graph_hash(world.graph),
+            fleet_eligibility=self._fleet_eligibility(world),
+            player_directed=intent.player_directed,
         )
 
     def edit(
@@ -372,15 +403,16 @@ class OperationPlanner:
                         if update.get("formation_level") is None
                         else int(update["formation_level"])
                     ),
-                    anchor_system_id=(
-                        current.anchor_system_id
-                        if update.get("anchor_system_id") is None
-                        else int(update["anchor_system_id"])
+                    anchor_system_id=update.get(
+                        "anchor_system_id", current.anchor_system_id
                     ),
                     allow_emergency_reserve=(
                         current.allow_emergency_reserve
                         if update.get("allow_emergency_reserve") is None
                         else bool(update["allow_emergency_reserve"])
+                    ),
+                    reserve_flagship=update.get(
+                        "reserve_flagship", current.reserve_flagship
                     ),
                 )
                 # Re-run the dataclass invariants for the modified group.
@@ -431,6 +463,7 @@ class OperationPlanner:
             allow_flagship_emergency=any(
                 group.allow_emergency_reserve for group in validated_groups
             ),
+            player_directed=plan.player_directed,
             emergency=any(task.emergency for task in plan.tasks),
             emergency_revision=max(
                 (task.emergency_revision for task in plan.tasks), default=0
@@ -455,6 +488,7 @@ class OperationPlanner:
             right_flank_system_ids=tuple(sorted(right_flanks)),
             revision=plan.revision + 1,
             source_graph_hash=graph_hash(world.graph),
+            fleet_eligibility=self._fleet_eligibility(world),
         )
 
 

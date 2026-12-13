@@ -64,8 +64,13 @@ export function orderDepartments(depts) {
 }
 
 // Is the diplomacy workspace meaningful? (≥1 counterpart identity)
-export function diplomacyVisible(overview) {
-  return !!(overview && overview.diplomacy && overview.diplomacy.available);
+export function managedLocked(session) {
+  return !!(session?.autonomy_revocation_reason || session?.multiplayer_guard?.room_state || session?.sticky_locked || session?.multiplayer_guard?.sticky_locked
+    || session?.desktop_execution?.reason === 'multiplayer_locked');
+}
+
+export function diplomacyVisible(overview, session) {
+  return !managedLocked(session) && !!overview?.diplomacy?.available;
 }
 
 export function sectionState(section) {
@@ -73,4 +78,21 @@ export function sectionState(section) {
   if (section.error) return 'error';
   if (section.available === false) return 'unavailable';
   return 'ok';
+}
+
+// Filename of the save currently being observed (follows latest autosave / manual save),
+// falling back to the initial login save label only until observation data arrives.
+function saveBaseName(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const parts = value.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : null;
+}
+
+export function observedSaveLabel(overview, status, fallback = null) {
+  const obs = overview && overview.observation;
+  const session = status && status.session;
+  return (obs && (obs.save_name || saveBaseName(obs.source)))
+    || (session && (session.save_name || saveBaseName(session.save_path)))
+    || fallback
+    || null;
 }

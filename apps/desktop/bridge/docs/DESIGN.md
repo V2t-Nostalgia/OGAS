@@ -25,6 +25,9 @@ other.
    and stops entirely when the window is hidden.
 5. **Authority is visible.** Any disabled control says why (no live session,
    empire not delegated, model not configured, not the chairman, …).
+   Read-only planning mode is a global caution chip in the crown (reason →
+   Settings › Launch Stellaris); actions that reach the live game (`live` /
+   `game` action classes) are disabled with that reason.
 
 ## 2. Information architecture
 
@@ -43,7 +46,9 @@ Login terminal ─► Startup sequence ─► Bridge
 Routes (hash): `#/overview`, `#/command[/role]`, `#/military`,
 `#/diplomacy[/tab]`, `#/modules`, `#/settings[/section]`, `#/events`.
 Settings sections: appearance, cinematic, sound, overlay, performance,
-empires, session, language, advanced (Developer Mode lives here, off by
+empires, session, launch (Launch Stellaris: session mode, preflight, launch outcome),
+playsets (Mod playsets: list, load-order editor, Launcher import, dlc_load.json restore),
+language, advanced (Developer Mode lives here, off by
 default; when enabled it adds capability catalog, rules query, raw ledger,
 backend logs and raw payload inspection).
 

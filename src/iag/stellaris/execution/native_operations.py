@@ -5,6 +5,8 @@ consumes these receipts for automatic promotion after attributable effects.
 """
 from __future__ import annotations
 
+from iag.stellaris.execution.session_admission import player_session
+
 import gzip
 import hashlib
 import json
@@ -24,7 +26,7 @@ from .native_world_layout import live_state_layout
 
 def native_provider_page(client, catalog, state, command, indices, output):
     """Shared Watch/Gameplay Provider decision; records every admitted member."""
-    if (state.get('paused') is not True or state.get('single_player') is not True
+    if (state.get('paused') is not True or not player_session(state)
             or state.get('authorized') is not True or state.get('instance_id') != catalog.instance_id
             or type(indices) is not tuple or not indices or len(set(indices)) != len(indices)):
         raise ValueError('Provider page requires one authorized frozen invocation')
@@ -424,7 +426,7 @@ class PhaseTwoOperator:
             snapshot = self.observation.snapshot(set())
             self.context["game_date"] = snapshot["raw_game_date"]
             result = request(self.client, self.context, self.output, "status",refresh_context=self._fresh_control_context)
-            if result["payload"] and result["payload"].get("single_player"):
+            if result["payload"] and player_session(result["payload"]):
                 return result["payload"]
             # Status is read-only. A late response after a Headless day step
             # may be queried again; never apply this retry policy to Post.
@@ -501,7 +503,7 @@ class PhaseTwoOperator:
         state = self.status() if before_state is None else before_state
         if state["paused"] is not True:
             raise RuntimeError("Provider experiment requires a frozen world")
-        if before_state is not None and (state.get("single_player") is not True or state.get("authorized") is not True
+        if before_state is not None and (not player_session(state) or state.get("authorized") is not True
                 or any(state.get(key) != self.context[context_key] for key,context_key in
                     (("world_identity","world_identity"),("instance_id","instance_id"),
                      ("country_id","country_id"),("game_date","game_date")))):
@@ -541,7 +543,11 @@ class PhaseTwoOperator:
 
     def submit_typed(self, command: str, identity: str, bindings, actor_field: str,
                      proof: Path, class_name: str, effect_query, *, request_id=None, before_state=None,
-                     execution_country_id=None, constructor=None) -> dict:
+                     execution_country_id=None, constructor=None, market_conditions=None) -> dict:
+        if market_conditions is not None:
+            if request_id is not None and request_id != market_conditions.request_id:
+                raise ValueError("market_intent_request_identity_mismatch")
+            request_id = market_conditions.request_id
         before = self.status()
         if before_state is not None:before["effect_state"]=before_state
         if not before["paused"]:
@@ -550,6 +556,8 @@ class PhaseTwoOperator:
                   "bindings":bindings,"actor_field":actor_field,"proof":proof,"execution_country_id":execution_country_id}
         if constructor is not None:
             kwargs['constructor'] = constructor
+        if market_conditions is not None:
+            kwargs['market_conditions'] = market_conditions
         approved = constraint_request(self.client,self.context,self.output,**kwargs,
             request_id=(request_id+"-approve") if request_id else None)
         if (approved["payload"] or {}).get("status") != "candidate_approved":
@@ -645,6 +653,6 @@ class NativePlayOperator(PhaseTwoOperator):
 
     def owns_frozen_fixture(self, state):
         return bool(state.get("paused") and state.get("authorized")
-                    and state.get("single_player")
+                    and player_session(state)
                     and state.get("world_identity") == self.context["world_identity"]
                     and state.get("instance_id") == self.context["instance_id"])

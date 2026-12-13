@@ -57,12 +57,13 @@ def test_unauthorized_binding_cannot_claim_native_country():
 def test_platform_claims_only_enabled_authorized_empires():
     ports = SimpleNamespace(adapters={"etc": object()}, lock=threading.RLock(),
                             controlled={}, synchronize_control=Mock(return_value={}))
-    platform = SimpleNamespace(native_ports=ports, session_id="galaxy", errors={},
+    platform = SimpleNamespace(native_ports=ports, session_id="galaxy", errors={}, read_only_planning=False,
         _require_current_autonomy=Mock(),
         empires=lambda: [{"country_id": country} for country in range(4)],
         empire_enabled=lambda country: country != 0,
         execution_config=lambda country: {"execution_authorized": country != 2,
                                           "allowed_actions": ["move_fleet"] if country != 3 else []})
+    platform.require_live_game = lambda: PlatformService.require_live_game(platform)
     PlatformService._prepare_native_control(platform)
     platform._require_current_autonomy.assert_called_once_with()
     ports.synchronize_control.assert_called_once_with("galaxy", [1])

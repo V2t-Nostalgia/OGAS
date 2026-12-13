@@ -6,7 +6,7 @@ goal:
 - `cb_ogas_diplomatic_dispute`
 - `wg_ogas_enforce_demands`
 
-The definitions target Stellaris 4.5.2 and the `0.7.0-alpha.1` integration. They
+The definitions target Stellaris 4.5.2 and the `0.6.0-alpha.5` integration. They
 do not create a CB through normal diplomacy, claims, rivalry, ethics, or AI
 eligibility. The fixed hidden-event bridge below is the only grant route.
 
@@ -89,7 +89,7 @@ allowlist containing:
 - a newly generated descriptor
 
 The fresh descriptor must use the companion name `OGAS Diplomacy Runtime`,
-`version="0.7.0-alpha.1"`, and `supported_version="4.5.*"`. The helper must not
+`version="<OGAS release version>"` (from `iag.__version__`, currently `0.6.0-alpha.5`), and `supported_version="4.5.*"`. The helper must not
 copy the legacy carrier events, edicts, on_actions, static modifiers, solar
 system initializers, or carrier effects into the companion package.
 

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from iag.stellaris.state.planet_profiles import (
+    district_slot_objects,
     extract_profiles,
     find_braced_section,
     integer_list,
@@ -27,6 +28,7 @@ from iag.stellaris.state.planet_profiles import (
     quoted_scalar,
     scalar,
 )
+from iag.stellaris.state.population import population_by_category
 from iag.stellaris.state.research_profiles import extract_research_profile
 
 if TYPE_CHECKING:
@@ -46,6 +48,8 @@ PRIMARY_RESOURCES = (
     "consumer_goods",
     "alloys",
     "unity",
+    "influence",
+    "willpower",
     "trade",
     "physics_research",
     "society_research",
@@ -219,6 +223,8 @@ def extract_country_state(
     *,
     state_index: WorldStateIndex | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    from iag.stellaris.state.empire_profiles import saved_counter
+
     countries = (
         state_index.numeric_map("country")
         if state_index is not None
@@ -243,6 +249,10 @@ def extract_country_state(
         owner=country_id,
         state_index=state_index,
     )
+    # R-39: economy resources mirror science reserves only after some Native writes.
+    # The saved tech-status reserve is authoritative, including zero/unknown.
+    for area, slot in research["fields"].items():
+        stockpile[area + "_research"] = slot["stored_research_points"]
     wars = integer_list(country_block, "wars")
     last_war = loose_quoted_scalar(country_block, "last_date_at_war")
 
@@ -258,6 +268,7 @@ def extract_country_state(
 
     country_state = {
         "country_id": country_id,
+        "origin": loose_quoted_scalar(optional_section(country_block, "government"), "origin"),
         "stockpile": {
             key: stockpile.get(key)
             for key in PRIMARY_RESOURCES
@@ -282,6 +293,7 @@ def extract_country_state(
         "num_sapient_pops_raw": scalar(
             country_block, "num_sapient_pops"
         ),
+        "num_pops_raw": saved_counter(country_block, "num_pops"),
         "war": {
             "active_war_ids": wars,
             "is_at_war": bool(wars)
@@ -321,6 +333,8 @@ def construction_items(
 def construction_item_profile(
     item_id: int,
     item_block: str | None,
+    *,
+    state_index: WorldStateIndex | None = None,
 ) -> dict[str, Any]:
     profile: dict[str, Any] = {
         "item_id": item_id,
@@ -346,25 +360,35 @@ def construction_item_profile(
 
     building = optional_section(item_block, "buildable_planet_building")
     if building:
+        # Construction records can serialize several scalar members on one line.
+        from iag.stellaris.state.fleet_profiles import integer_scalar, quoted_value
+
         profile.update(
             {
                 "kind": "building",
-                "building_id": quoted_scalar(building, "building"),
-                "colony_id": scalar(building, "planet"),
-                "zone_id": scalar(building, "zone"),
+                "building_id": quoted_value(building, "building"),
+                "colony_id": integer_scalar(building, "planet"),
+                "zone_id": integer_scalar(building, "zone"),
             }
         )
         return profile
 
     zone = optional_section(item_block, "buildable_zone")
     if zone:
+        district_id = scalar(zone, "district")
+        selector = scalar(zone, "zone_slot")
+        if state_index is not None and state_index.optional_section("zone_slots"):
+            # 4.6 saves the slot object ID, while consumers use its ordinal.
+            district = state_index.numeric_map("districts").get(district_id)
+            slots = district_slot_objects(district or "")
+            selector = slots.index(selector) if selector is not None and selector in slots else None
         profile.update(
             {
                 "kind": "zone",
                 "zone_type": quoted_scalar(zone, "zone"),
                 "colony_id": scalar(zone, "planet"),
-                "district_id": scalar(zone, "district"),
-                "slot_selector": scalar(zone, "zone_slot"),
+                "district_id": district_id,
+                "slot_selector": selector,
             }
         )
         return profile
@@ -498,6 +522,9 @@ def colony_metrics(
     colony_block: str,
     pop_jobs: dict[int, str | None],
 ) -> dict[str, Any]:
+    from iag.stellaris.state.empire_profiles import saved_counter
+    from iag.stellaris.state.population_jobs import saved_job_rules
+
     employable = scalar(colony_block, "employable_pops")
     employed_raw = 0
     workforce_raw = 0
@@ -545,7 +572,9 @@ def colony_metrics(
         "total_housing_raw": float_scalar(colony_block, "total_housing"),
         "housing_usage_raw": float_scalar(colony_block, "housing_usage"),
         "employable_pops_raw": employable,
+        "num_pops_raw": saved_counter(colony_block, "num_pops"),
         "sapient_pops_raw": scalar(colony_block, "num_sapient_pops"),
+        "potential_ideology_followers_raw": saved_counter(colony_block, "num_potential_followers"),
         "employed_raw": employed_raw,
         "unemployed_raw": unemployed_raw,
         "free_workforce_raw": free_workforce_raw,
@@ -573,6 +602,7 @@ def colony_metrics(
             optional_section(colony_block, "profits")
         ),
         "active_jobs": active_jobs,
+        "job_rules": saved_job_rules(colony_block, pop_jobs),
     }
 
 
@@ -610,6 +640,9 @@ def extract_game_state(
     owner: int | None = None,
     state_index: WorldStateIndex | None = None,
 ) -> dict[str, Any]:
+    from iag.stellaris.state.fleet_profiles import direct_bare_scalar
+    from iag.stellaris.state.state_index import WorldStateIndex
+
     identity = player_identity(text, state_index=state_index)
     owner_id = identity["country_id"] if owner is None else owner
     country_state, research = extract_country_state(
@@ -633,6 +666,10 @@ def extract_game_state(
         colonies = state_index.numeric_map("colony")
         pop_jobs = state_index.numeric_map("pop_jobs")
         planet_blocks = state_index.planets()
+    index = state_index if state_index is not None else WorldStateIndex(text)
+    pop_groups = index.optional_numeric_map("pop_groups")
+    owner_block = index.numeric_map("country").get(owner_id) or ""
+    owned_colonies = integer_list(owner_block, "owned_planets")
     queues = construction_queues(text, state_index=state_index)
     items = construction_items(text, state_index=state_index)
 
@@ -648,7 +685,7 @@ def extract_game_state(
         queue_block = queues.get(queue_id) or ""
         queued_items = integer_list(queue_block, "items")
         pending_items = [
-            construction_item_profile(item_id, items.get(item_id))
+            construction_item_profile(item_id, items.get(item_id), state_index=index)
             for item_id in queued_items
         ]
         planet_block = planet_blocks.get(planet_id) or ""
@@ -662,6 +699,15 @@ def extract_game_state(
         is_carrier = is_iag_carrier_planet(planet_block, colony_block, name)
         is_colonizing = colony_is_establishing(colony_block)
         ownership = planet_ownership(planet_block, owner_id)
+        metrics = colony_metrics(colony_block, pop_jobs)
+        counts = population_by_category(colony_id, colony_block, pop_groups) if pop_groups else None
+        metrics["population_by_category"] = counts
+        if counts is not None:
+            metrics["sapient_pops_raw"] = sum(size for category, size in counts.items() if category != "pre_sapients")
+            metrics["population_source"] = "saved_pop_groups"
+        else:
+            metrics["population_source"] = ("saved_colony_counter"
+                                            if metrics["sapient_pops_raw"] is not None else "unknown")
 
         zones_flat: list[dict[str, Any]] = []
         for district in profile["districts"]:
@@ -681,6 +727,7 @@ def extract_game_state(
         planets.append(
             {
                 "name_key": name,
+                "saved_name": profile["saved_name"],
                 "name_variables": profile.get("name_variables", {}),
                 "display_name_hint": planet_display_name_hint(
                     name,
@@ -712,12 +759,27 @@ def extract_game_state(
                         and not special_marked
                     ),
                 },
-                "metrics": colony_metrics(colony_block, pop_jobs),
+                "metrics": metrics,
                 "districts": profile["districts"],
                 "zones": zones_flat,
             }
         )
 
+    # An economic profile can omit colonies without a construction queue; do
+    # not sum such a partial list and publish it as an empire total.
+    colony_metrics_by_id = {p["colony_id"]: p["metrics"] for p in planets}
+    if pop_groups and owned_colonies and len(owned_colonies) == len(set(owned_colonies)) and all(
+        colony_metrics_by_id.get(cid, {}).get("population_source") == "saved_pop_groups"
+        for cid in owned_colonies
+    ):
+        country_state["num_sapient_pops_raw"] = sum(colony_metrics_by_id[cid]["sapient_pops_raw"]
+                                                   for cid in owned_colonies)
+        country_state["population_source"] = "saved_pop_groups"
+    else:
+        raw = direct_bare_scalar(owner_block, "num_sapient_pops")
+        country_state["num_sapient_pops_raw"] = int(raw) if raw is not None and raw.isdecimal() else None
+        country_state["population_source"] = ("saved_country_counter"
+                                              if country_state["num_sapient_pops_raw"] is not None else "unknown")
     date_match = DATE_RE.search(text)
     result: dict[str, Any] = {
         "schema": "iag.game_state.v1",
@@ -734,7 +796,7 @@ def extract_game_state(
             "source_kind": "synchronized_save",
             "fact_priority": "authoritative_for_the_save_timestamp",
             "precision": {
-                "country_stockpile": "direct save value",
+                "country_stockpile": "direct save resource values; research reserves from tech_status/stored_techpoints, never the resource mirror",
                 "country_monthly_balance": "direct current-month budget aggregation",
                 "planet_stability_crime_housing_amenities": "direct save values",
                 "free_jobs_estimate": "unfilled workforce capacity in workforce units; not a population count",

@@ -7,13 +7,13 @@ import time
 import urllib.request
 from pathlib import Path
 
-from iag.harness.profiles import qwopus_platform_profile
+from iag.harness.experiment_deployments import local_multi_instance_platform_config
 from iag.infrastructure.llm.model_client import chat_completion_message
 from iag.infrastructure.llm.model_pool import ModelEndpoint
 
 
 def qualify(base_url, *, instance_urls=None):
-    profile = qwopus_platform_profile(base_url, instance_urls=instance_urls)
+    profile = local_multi_instance_platform_config(base_url, instance_urls=instance_urls)
     configurations = [profile["roles"]["supreme_leader"], *profile["experts"]]
     inventories = {}
     records = []
@@ -23,7 +23,7 @@ def qualify(base_url, *, instance_urls=None):
                        "required": ["key"], "additionalProperties": False}}}
     for role in configurations:
         endpoint = ModelEndpoint.model_validate(dict(role["model"], priority=0, auth_mode="none",
-                                                    enabled=True, display_name="Qwopus preflight"))
+                                                    enabled=True, display_name="Model protocol preflight"))
         endpoint_url = str(endpoint.base_url).rstrip("/")
         row = {"model": endpoint.model, "base_url": endpoint_url, "listed": False, "passed": False}
         records.append(row)
@@ -67,8 +67,8 @@ def qualify(base_url, *, instance_urls=None):
             "models_response": inventories.get(base_url), "endpoint_models": inventories,
             "instances": records, "game_actions": 0,
             "passed": all(r["passed"] for r in records),
-            "configured_context_tokens": 120000, "context_capacity_benchmarked": False,
-            "shared_checkpoint": "Jackrong/Qwopus3.5-9B-v3-GGUF/Q4_K_M"}
+            "configured_context_tokens": configurations[0]["model"]["model_context_window_tokens"], "context_capacity_benchmarked": False,
+            "shared_checkpoint": configurations[0]["model"]["model_id"]}
 
 
 def main():

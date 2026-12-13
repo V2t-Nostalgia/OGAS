@@ -10,11 +10,13 @@ import {
   createOperationDraft, setStart, setEndpoint, addWaypoint, removeWaypoint, toggleFlank, setWeight, validateOperationDraft,
   toCreateOperationPayload, hasEditChanges, newGroupId, buildCreateGroup, buildRelease, fleetsInUse, operationLadder, trunkStatus,
   arrowGeometry, flankCandidates, editDraft, editPayload, operationSystems, fleetAssignments, draftFormalTargets, statusLamp,
-  commandTier, executionReadiness, recomputeAttackLine,
+  commandTier, executionReadiness, recomputeAttackLine, combatGroupEligibility, operationViewState,
 } from '../logic/military.js';
 import { consoleEl, lamp, tierChip, stateBox, errorState, staleNote, tabs, gateNote, actionButton, field, check, seg, defList, provenance, jsonBlock } from './ui.js';
-import { createGalaxyMap } from './galaxymap.js';
+import { splitForces } from '../logic/galaxy.js';
+import { createGalaxyMap, surveyLabel } from './galaxymap.js';
 import { icon } from './icons.js';
+import { isReadOnlyPlanning } from '../logic/launch.js';
 
 const LADDER = ['planned', 'accepted', 'arrived', 'controlled'];
 
@@ -26,6 +28,14 @@ export function createMilitaryPage(ctx) {
   let draft = null;                    // operation draft while planning/editing
   let pick = null;                     // start | endpoint | waypoint | left | right | flank | anchor
   let groupForm = null;
+  let fleetSystem = null;
+  let orderSig = null;
+  let inspectorSig = null;
+  let plannerInputRefresh = null;
+  let ladderLocale = null;
+  let completionTimer = null;
+  const pendingForms = new Set();
+  const releaseReasons = new Map();
 
   const order = consoleEl({ title: t('mil.order'), cls: 'mil-order' });
   const map = createGalaxyMap(ctx, { onSelect: onMapSelect, onPick: onMapPick, overlay: drawOverlay, ariaLabel: t('mil.map_aria') });
@@ -43,33 +53,90 @@ export function createMilitaryPage(ctx) {
   const ops = () => ((status() || {}).operations) || [];
   const groups = () => ((status() || {}).groups) || [];
   const linkState = () => (store.get('link') || {}).state;
+  const recordGate = () => ctx.can(isReadOnlyPlanning(store.get('status')?.data) ? 'live' : 'platform');
   function ownFleets() {
+    const observed = status();
+    const overview = store.get('overview').data;
+    const mapObservation = ctx.galaxy.meta;
+    if (Array.isArray(observed?.fleets)) {
+      const snapshot = observed.observed_snapshot_id;
+      const saved = observed.runtime_observation?.saved_source;
+      const savedDate = saved?.game_date ?? (snapshot && (
+        (snapshot === mapObservation?.snapshot_id ? mapObservation.game_date : null) ??
+        (snapshot === overview?.observation?.snapshot_id ? overview.observation.game_date : null)
+      ));
+      return observed.fleets.map((f) => {
+        const movement = observed.fact_sources?.[f.fleet_id]?.movement;
+        return { ...f, savedLocation: movement?.source !== 'native_runtime',
+          savedLocationDate: movement?.source === 'save' ? movement.game_date ?? savedDate : savedDate };
+      });
+    }
     const dyn = ctx.galaxy.dynamic;
-    const fromMap = ((dyn && dyn.fleets) || []).filter((f) => !f.hostile && Number(f.owner_country_id) === Number(countryId));
-    const list = fromMap.length ? fromMap : (((store.get('overview').data || {}).military || {}).fleets || []);
-    return list.filter((f) => f.kind !== 'civilian');
+    const fromMap = Array.isArray(dyn?.fleets) ? dyn.fleets.filter((f) => !f.hostile && Number(f.owner_country_id) === Number(countryId)) : null;
+    const list = fromMap || overview?.military?.fleets || [];
+    const savedDate = fromMap ? mapObservation?.game_date : overview?.observation?.game_date;
+    // Map/overview are display fallbacks, not a current FleetState qualification.
+    return list.map((f) => ({ ...f, savedLocation: true, savedLocationDate: savedDate, can_move: null, can_attack: null,
+      combat_group_eligibility: { status: 'UNKNOWN', planning_allowed: false, reasons: ['current_military_world_unavailable'] } }));
   }
-  const fleetName = (id) => { const f = ownFleets().find((x) => String(x.fleet_id) === String(id)); return f ? (f.name || `#${id}`) : `#${id}`; };
-  const sysName = (id) => { const s = ctx.galaxy.system(id); return s ? (s.name || `#${id}`) : `#${id}`; };
+  const fleetName = (id) => ownFleets().find((x) => String(x.fleet_id) === String(id))?.name || t('map.unnamed_fleet');
+  const sysName = (id) => id == null ? t('common.unknown') : ctx.galaxy.system(id)?.name || t('map.unnamed_system');
+  const fleetSavedLabel = (f) => !f.savedLocation || f.system_id == null ? null : f.savedLocationDate
+    ? t('mil.location_saved_on', { date: f.savedLocationDate }) : t('mil.location_saved_unknown_date');
+  const fleetPosition = (f) => [f.system_name || sysName(f.system_id), fleetSavedLabel(f)].filter(Boolean).join(' · ');
   const opById = (id) => ops().find((o) => o.operation_id === id) || null;
   const groupById = (id) => groups().find((g) => g.group_id === id) || null;
+  const fleetSignature = () => ownFleets().map((f) => [f.fleet_id, f.name, f.system_id, f.system_name, f.power, f.in_transit, combatGroupEligibility(f), f.can_move, f.can_attack, f.ship_class, f.mobile, f.valid_for_combat, f.stationary_installation, f.availability_reasons, fleetSavedLabel(f)]);
+  const planningFleets = () => ownFleets().filter((f) => combatGroupEligibility(f).planning_allowed);
+  const systemNames = () => (ctx.galaxy.geometry?.systems || []).map((s) => [s.id, s.name]);
+  function eligibilityPanel(fleets) {
+    if (!fleets.length) return null;
+    const truth = (value) => t(value === true ? 'common.yes' : value === false ? 'common.no' : 'common.unknown');
+    return h('div', { class: 'stack' }, fleets.map((f) => {
+      const e = combatGroupEligibility(f);
+      return h('div', { class: 'tiny' },
+        h('div', null, f.name || fleetName(f.fleet_id), ` #${f.fleet_id} · `,
+          t(e.status === 'UNKNOWN' ? 'common.unknown' : e.planning_allowed ? 'mil.planning_only' : 'state.unavailable')),
+        defList([[t('mil.step.group'), t(e.planning_allowed ? 'mil.planning_only' : 'state.unavailable')], [t('mil.kind.MOVE'), truth(f.can_move)], [t('mil.kind.ATTACK'), truth(f.can_attack)]]),
+        h('details', { class: 'more' }, h('summary', null, t('common.details')), jsonBlock({ ship_class: f.ship_class ?? null, mobile: f.mobile ?? null, valid_for_combat: f.valid_for_combat ?? null, stationary_installation: f.stationary_installation ?? null, availability_reasons: f.availability_reasons ?? [], can_move: f.can_move ?? null, can_attack: f.can_attack ?? null, combat_group_eligibility: e })));
+    }));
+  }
+  function groupFleets(g) {
+    return [g.flagship_fleet_id, ...(g.member_fleet_ids || [])].filter((id) => id != null).map((id) => ownFleets().find((f) => String(f.fleet_id) === String(id)) || { fleet_id: id });
+  }
 
   // ---------------------------------------------------------------- left column
   function renderOrder() {
     const slice = store.get('military');
     const st = status();
-    const items = [['operations', t('mil.tab.operations'), ops().length || null], ['groups', t('mil.tab.groups'), groups().length || null], ['fleets', t('mil.tab.fleets'), ownFleets().length || null]];
+    // Same discipline as the other pages: op cards and fleet rows carry lamps
+    // and tier chips; a poll that changes nothing visible must not rebuild
+    // them, even when the slice carries a fresh per-request timestamp. Sign
+    // only what the list renders.
+    const sig = JSON.stringify([
+      ctx.i18n.locale, leftTab, mode.kind === 'operation' || mode.kind === 'group' ? [mode.kind, mode.id] : mode.kind,
+      fleetSystem, linkState(), recordGate(),
+      st ? 'data' : (slice.error && slice.error.message) || 'loading', slice.error?.message,
+      ops().map((o) => [o.operation_id, o.name, o.status, o.revision, operationSystems(o).trunk, operationLadder(o)]),
+      groups().map((g) => [g.group_id, g.name, g.status, g.role, g.operational_state, g.operation_id, g.flagship_fleet_id, (g.member_fleet_ids || []).length]),
+      fleetSignature(), systemNames(),
+    ]);
+    if (sig === orderSig) return;
+    orderSig = sig;
+    const forces = splitForces(ownFleets().filter((fleet) => fleetSystem === null ||
+      (fleet.system_id != null && Number(fleet.system_id) === fleetSystem)));
+    const items = [['operations', t('mil.tab.operations'), ops().length || null], ['groups', t('mil.tab.groups'), groups().length || null], ['fleets', t('mil.tab.fleets'), forces.fleets.length || null]];
     let body;
     if (!st) body = slice.error ? errorState(t, slice.error, t('mil.unavailable')) : stateBox('loading', t('state.loading'), t('mil.loading'));
     else if (leftTab === 'operations') body = renderOps();
     else if (leftTab === 'groups') body = renderGroups();
-    else body = renderFleets();
-    mount(order.bodyEl, tabs(items, leftTab, (id) => { leftTab = id; ctx.sound.play('tap'); renderOrder(); }, { label: t('mil.order') }), staleNote(t, slice), h('div', { class: 'tab-body' }, body));
+    else body = renderFleets(forces);
+    mount(order.bodyEl, tabs(items, leftTab, (id) => { leftTab = id; fleetSystem = null; ctx.sound.play('tap'); renderOrder(); }, { label: t('mil.order') }), staleNote(t, slice), h('div', { class: 'tab-body' }, body));
   }
 
   function renderOps() {
     const list = ops();
-    const gate = ctx.can('platform');
+    const gate = recordGate();
     return h('div', { class: 'stack' },
       h('button', { type: 'button', class: 'btn primary', disabled: !gate.ok, title: gate.reason || '', on: { click: () => startPlan() } }, icon('plus'), t('mil.new_operation')),
       gate.ok ? null : gateNote(gate.reason),
@@ -94,7 +161,7 @@ export function createMilitaryPage(ctx) {
 
   function renderGroups() {
     const list = groups();
-    const gate = ctx.can('platform');
+    const gate = recordGate();
     return h('div', { class: 'stack' },
       h('button', { type: 'button', class: 'btn', disabled: !gate.ok, title: gate.reason || '', on: { click: () => startGroup() } }, icon('plus'), t('mil.new_group')),
       list.length ? list.map((g) => h('button', { type: 'button', class: 'op-card', 'aria-selected': String(mode.kind === 'group' && mode.id === g.group_id), on: { click: () => selectGroup(g.group_id) } },
@@ -104,22 +171,75 @@ export function createMilitaryPage(ctx) {
         stateBox('empty', t('mil.no_groups_head'), t('mil.no_groups')));
   }
 
-  function renderFleets() {
-    const list = ownFleets();
+  function renderFleets({ fleets, stations }) {
     const assign = fleetAssignments(status());
-    if (!list.length) return stateBox('empty', null, t('overview.no_fleets'));
-    return h('div', null, list.map((f) => {
+    if (!fleets.length && !stations.length) return stateBox('empty', null, t('overview.no_fleets'));
+    function focusFleet(f) {
+      if (f.system_id == null) return;
+      map.focusSystems([f.system_id]);
+      map.setSelected(Number(f.system_id));
+    }
+    const rows = fleets.map((f) => {
       const a = assign.get(String(f.fleet_id));
-      return h('button', { type: 'button', class: 'fleet-pick as-row', on: { click: () => { if (f.system_id !== null && f.system_id !== undefined) { map.focusSystems([f.system_id]); map.setSelected(Number(f.system_id)); } } } },
+      const eligibility = combatGroupEligibility(f);
+      return h('button', { type: 'button', class: 'fleet-pick as-row', on: { click: () => focusFleet(f) } },
         h('span', { class: `lamp ${a ? 'working' : 'idle'}` }),
-        h('span', { class: 'col', style: { gap: '0' } }, h('span', { class: 'ellipsis' }, f.name || `#${f.fleet_id}`),
-          h('span', { class: 'tiny dim' }, [f.system_name || sysName(f.system_id), a ? (a.flagship ? t('mil.flagship_of', { group: a.groupId }) : t('mil.member_of', { group: a.groupId })) : t('mil.unassigned'), f.in_transit ? t('mil.in_transit') : null].filter(Boolean).join(' · '))),
+        h('span', { class: 'col', style: { gap: '0' } }, h('span', { class: 'ellipsis' }, f.name || t('map.unnamed_fleet')),
+          h('span', { class: 'tiny dim' }, [fleetPosition(f), a ? (a.flagship ? t('mil.flagship_of', { group: a.groupId }) : t('mil.member_of', { group: a.groupId })) : t('mil.unassigned'), f.in_transit ? t('mil.in_transit') : null, eligibility.status === 'UNKNOWN' ? t('common.unknown') : !eligibility.planning_allowed ? t('state.unavailable') : null].filter(Boolean).join(' · '))),
         h('span', { class: 'num small' }, fmtNumber(f.power)));
-    }));
+    });
+    return h('div', null, rows, stations.length ? h('details', { class: 'more' },
+      h('summary', null, t('map.station_count', { n: stations.length })),
+      stations.map(f => h('button', { type: 'button', class: 'fleet-pick as-row',
+        on: { click: () => focusFleet(f) } },
+        h('span', { class: 'col' }, f.name || t('map.unnamed_station'),
+          h('span', { class: 'tiny dim' }, fleetPosition(f)))))) : null);
   }
 
   // ---------------------------------------------------------------- inspector
+  function inspectorSignature() {
+    // Sign the rendered inputs; identical poll data (even with fresh
+    // bookkeeping timestamps) must not rebuild the inspector or restart its
+    // lamps.
+    const gate = recordGate();
+    return JSON.stringify([
+      ctx.i18n.locale, mode, linkState(), gate.ok, gate.reason, ctx.prefs.get().developer.enabled,
+      draft, pick, groupForm,
+      ops().map((o) => ctx.prefs.get().developer.enabled ? o : operationViewState(o)),
+      groups().map((g) => [g.group_id, g.name, g.role, g.status, g.operational_state, g.operation_id, g.flagship_fleet_id, g.member_fleet_ids, g.formation_level, g.anchor_system_id, g.flagship_alive, g.warnings]),
+      mode.kind === 'group-new' ? [...fleetsInUse(status())].sort() : null,
+      fleetSignature(),
+      ((ctx.galaxy.dynamic && ctx.galaxy.dynamic.fleets) || []).filter((f) => f.hostile).length,
+      mode.kind === 'system' ? JSON.stringify(ctx.galaxy.dyn(mode.id) || {}) : null,
+      mode.kind === 'system' ? ctx.galaxy.country(ctx.galaxy.dyn(mode.id)?.owner_country_id)?.name : null,
+      systemNames(),
+      mode.kind === 'plan' ? [...ctx.galaxy.adjacency].map(([id, neighbors]) => [id, [...neighbors]]) : null,
+    ]);
+  }
+
   function renderInspector() {
+    if (mode.kind === 'group-new' && groupForm) {
+      const taken = fleetsInUse(status());
+      const free = new Set(planningFleets().map(fleet => String(fleet.fleet_id)).filter(id => !taken.has(id)));
+      const f = groupForm;
+      if (f.flagshipFleetId !== null && !free.has(f.flagshipFleetId)) {
+        f.flagshipFleetId = null;
+        f.selectionRemoved = true;
+      }
+      if (f.memberFleetIds.some(id => !free.has(id))) {
+        f.memberFleetIds = f.memberFleetIds.filter(id => free.has(id));
+        f.selectionRemoved = true;
+      }
+      if (f.operationId && !opById(f.operationId)) {
+        f.operationId = null;
+        f.selectionRemoved = true;
+      }
+    }
+    const sig = inspectorSignature();
+    if (sig === inspectorSig) return;
+    inspectorSig = sig;
+    disposeInspectorActions();
+    plannerInputRefresh = null;
     const head = inspector.querySelector('.console-head h2');
     let body;
     if (mode.kind === 'plan') { head.textContent = draft && draft.editing ? t('mil.edit_operation') : t('mil.new_operation'); body = renderPlanner(); }
@@ -138,7 +258,7 @@ export function createMilitaryPage(ctx) {
   }
 
   function renderTheatreSummary() {
-    const fl = ownFleets();
+    const fl = planningFleets();
     const power = fl.reduce((a, f) => a + (Number(f.power) || 0), 0);
     const hostile = ((ctx.galaxy.dynamic && ctx.galaxy.dynamic.fleets) || []).filter((f) => f.hostile);
     return h('div', { class: 'stack' },
@@ -181,10 +301,11 @@ export function createMilitaryPage(ctx) {
         tierChip(t, commandTier(c.state)), h('span', { class: 'grow small' }, `${t(`mil.kind.${c.kind}`, { default: c.kind })} · ${fleetName(c.fleet_id)} → ${sysName(c.destination_system_id)}`),
         h('span', { class: 'tiny dim mono' }, humanize(c.state)))) : h('div', { class: 'tiny dim' }, t('mil.no_commands'))),
       section(t('mil.readiness'), h('div', { class: 'readiness' }, ready.items.map((i) => h('div', { class: 'row' }, lamp(i.ok ? 'ok' : 'off'), h('span', { class: 'small' }, t(`mil.ready.${i.key}`)))),
+        eligibilityPanel(Object.entries(plan.fleet_eligibility || {}).map(([id, eligibility]) => ({ ...(ownFleets().find((f) => String(f.fleet_id) === id) || { fleet_id: id }), combat_group_eligibility: eligibility }))),
         op.native_follow && op.native_follow.supported === false ? h('div', { class: 'tiny dim' }, t('mil.native_follow', { reason: op.native_follow.reason || '—' })) : null)),
       (op.warnings || []).length || (op.limitations || []).length ? section(t('mil.warnings'), [...(op.warnings || []), ...(op.limitations || [])].map((w) => h('div', { class: 'notice-line' }, String(w)))) : null,
       h('div', { class: 'row wrap-row' },
-        h('button', { type: 'button', class: 'btn', disabled: !ctx.can('platform').ok, title: ctx.can('platform').reason || '', on: { click: () => startPlan(op) } }, t('mil.edit')),
+        h('button', { type: 'button', class: 'btn', disabled: !recordGate().ok, title: recordGate().reason || '', on: { click: () => startPlan(op) } }, t('mil.edit')),
         releaseControls({ operationId: op.operation_id })),
       ctx.prefs.get().developer.enabled ? h('details', { class: 'more' }, h('summary', null, t('dev.raw')), jsonBlock(op)) : null);
   }
@@ -199,57 +320,93 @@ export function createMilitaryPage(ctx) {
         [t('mil.flagship'), `${fleetName(g.flagship_fleet_id)}${g.flagship_alive === false ? ` · ${t('mil.flagship_lost')}` : ''}`],
         [t('mil.members'), (g.member_fleet_ids || []).map(fleetName).join(', ') || '—'],
         [t('mil.formation'), String(g.formation_level ?? '—')],
-        [t('mil.anchor'), g.anchor_system_id ? sysName(g.anchor_system_id) : t('mil.anchor_derived')],
+        [t('mil.anchor'), g.anchor_system_id != null ? sysName(g.anchor_system_id) : t('mil.anchor_derived')],
         [t('mil.operation'), g.operation_id ? ((opById(g.operation_id) || {}).name || g.operation_id) : '—'],
       ]),
+      eligibilityPanel(groupFleets(g)),
       (g.warnings || []).map((w) => h('div', { class: 'notice-line' }, String(w))),
       releaseControls({ groupId: g.group_id }));
+  }
+
+  function systemForces(rows, unnamed) {
+    return Array.from(Map.groupBy(rows, fleetSavedLabel), ([source, group]) =>
+      h('div', null, group.map(f => f.name || unnamed).join(', '),
+        source ? h('div', { class: 'tiny dim' }, source) : null));
   }
 
   function renderSystem(id) {
     const s = ctx.galaxy.system(id);
     const d = ctx.galaxy.dyn(id) || {};
-    const gate = ctx.can('platform');
-    const here = ownFleets().filter((f) => Number(f.system_id) === Number(id));
+    const gate = recordGate();
+    const { fleets: here, stations } = splitForces(ownFleets().filter((f) => f.system_id != null && Number(f.system_id) === Number(id)));
     return h('div', { class: 'stack' },
-      h('div', { class: 'op-title' }, s ? s.name || `#${id}` : `#${id}`),
+      h('div', { class: 'op-title' }, s?.name || t('map.unnamed_system')),
+      h('div', { class: 'tiny dim' }, surveyLabel(t, d.survey_status)),
       defList([
-        [t('map.owner'), d.owned_by_player ? t('map.you') : d.owner_country_id !== null && d.owner_country_id !== undefined ? ((ctx.galaxy.country(d.owner_country_id) || {}).name || `#${d.owner_country_id}`) : t('map.unclaimed')],
-        [t('mil.your_fleets_here'), here.map((f) => f.name || f.fleet_id).join(', ') || '—'],
+        [t('map.owner'), d.owned_by_player ? t('map.you') : d.owner_country_id != null ? (ctx.galaxy.country(d.owner_country_id)?.name || t('game.unnamed_empire')) : t('map.owner_unknown')],
+        [t('mil.your_fleets_here'), here.length ? systemForces(here, t('map.unnamed_fleet')) : '—'],
+        stations.length ? [t('map.stations'), systemForces(stations, t('map.unnamed_station'))] : null,
       ]),
       h('div', { class: 'row wrap-row' },
-        h('button', { type: 'button', class: 'btn', disabled: !gate.ok, on: { click: () => { startPlan(); draft = setStart(draft, id, ctx.galaxy.adjacency); afterDraft(); } } }, t('mil.start_here')),
+        h('button', { type: 'button', class: 'btn', disabled: !gate.ok, on: { click: () => { startPlan(); draft = setStart(draft, id, ctx.galaxy.adjacency); pick = 'endpoint'; afterDraft(); } } }, t('mil.start_here')),
         h('button', { type: 'button', class: 'btn ghost', disabled: !gate.ok, on: { click: () => { startPlan(); draft = setEndpoint(draft, id, ctx.galaxy.adjacency); afterDraft(); } } }, t('mil.target_here'))));
   }
 
   function section(title, body) { return h('section', { class: 'mil-sec' }, h('div', { class: 'label' }, title), body); }
 
   function releaseControls({ operationId = null, groupId = null }) {
-    let reason = '';
-    const input = h('input', { type: 'text', placeholder: t('mil.reason_ph'), 'aria-label': t('mil.reason'), on: { input: (e) => { reason = e.target.value; } } });
-    const mk = (kind) => actionButton(ctx, {
+    const key = JSON.stringify([operationId, groupId]);
+    const input = h('input', { type: 'text', value: releaseReasons.get(key) || '', placeholder: t('mil.reason_ph'), 'aria-label': t('mil.reason'), on: { input: (e) => { releaseReasons.set(key, e.target.value); } } });
+    const mk = (kind) => {
+      let action;
+      action = actionButton(ctx, {
       label: t(`mil.${kind}`), confirmLabel: t('mil.confirm_release'), kind: 'platform', cls: 'btn small danger',
+      disabled: formGateReason,
       run: async () => {
-        const { payload, errors } = buildRelease(kind, { operationId, groupId, reason });
+        const { payload, errors } = buildRelease(kind, { operationId, groupId, reason: releaseReasons.get(key) || '' });
         if (errors.length) return { ok: false, error: { message: errors.map((e) => t(e)).join(' ') } };
-        const res = await ctx.api.post(`military/${countryId}`, payload);
-        if (res.ok) ctx.data.refresh('military');
-        return res;
+        return postForm(payload, action);
       },
-    });
+      });
+      return action;
+    };
     return h('details', { class: 'more release' }, h('summary', null, t('mil.release')),
       h('p', { class: 'tiny dim' }, t('mil.release_note')), field(t('mil.reason'), input), h('div', { class: 'row wrap-row' }, mk('release_task'), mk('release_control')));
   }
 
   // ---------------------------------------------------------------- planner
   function startPlan(op = null) {
+    groupForm = null;
     draft = op ? recomputeAttackLine(editDraft(op), ctx.galaxy.adjacency) : createOperationDraft({ name: '' });
     mode = { kind: 'plan', opId: op ? op.operation_id : null };
     pick = op ? null : 'start';
     ctx.sound.play('open');
+    renderOrder();
     afterDraft();
   }
-  function cancelPlan() { draft = null; pick = null; mode = { kind: 'theatre' }; map.setPickMode(false); renderAll(); ctx.sound.play('close'); }
+  function clearForms() { clearTimeout(completionTimer); completionTimer = null; draft = null; groupForm = null; pick = null; map.setPickMode(false); renderPickBar(); }
+  function disposeInspectorActions() { inspector.bodyEl.querySelectorAll('.act').forEach((action) => action.dispose()); }
+  function cancelPlan() { clearForms(); mode = { kind: 'theatre' }; renderAll(); ctx.sound.play('close'); }
+  async function postForm(payload, owner, complete) {
+    const submittedMode = mode;
+    const actionIndex = [...inspector.bodyEl.querySelectorAll('.act')].indexOf(owner);
+    pendingForms.add(submittedMode);
+    try {
+      const res = await ctx.api.post(`military/${countryId}`, payload, { timeoutMs: 60000 });
+      if (res.ok) {
+        ctx.data.refresh('military');
+        if (complete && mode === submittedMode) completionTimer = setTimeout(() => { completionTimer = null; if (mode === submittedMode) complete(res); }, 1400);
+      }
+      if (mode === submittedMode) {
+        const current = inspector.bodyEl.querySelectorAll('.act')[actionIndex];
+        if (current && current !== owner) current.show(res);
+      }
+      return res;
+    } finally {
+      pendingForms.delete(submittedMode);
+      inspector.bodyEl.querySelectorAll('.act').forEach((action) => action.refresh());
+    }
+  }
   function afterDraft() {
     map.setPickMode(!!pick);
     renderPickBar();
@@ -257,6 +414,37 @@ export function createMilitaryPage(ctx) {
     map.redraw();
   }
   function setPick(p) { pick = pick === p ? null : p; ctx.sound.play('tap'); afterDraft(); }
+
+  // Inputs already own their DOM value. Acknowledge edits after updating derived
+  // state in place, so the next unchanged poll cannot remount the input.
+  function formInput(update) {
+    update();
+    if (plannerInputRefresh) plannerInputRefresh();
+    inspectorSig = inspectorSignature();
+  }
+  function plannerState() {
+    const current = recomputeAttackLine(draft, ctx.galaxy.adjacency);
+    const editing = mode.opId ? opById(mode.opId) : null;
+    const errors = validateOperationDraft(current, ctx.galaxy.adjacency);
+    if (mode.opId && !editing) errors.push('mil.unavailable');
+    if (draft.groupId) {
+      const group = groupById(draft.groupId);
+      if (!group || group.operation_id || groupFleets(group).some((f) => !combatGroupEligibility(f).planning_allowed)) errors.push('mil.unavailable');
+    }
+    const payload = editing ? editPayload(editing, current) : mode.opId ? { operation: 'edit_operation', operation_id: mode.opId } : toCreateOperationPayload(current);
+    return { editing, errors, payload };
+  }
+  function formGateReason() {
+    const gate = recordGate();
+    if (!gate.ok) return gate.reason;
+    return pendingForms.has(mode) ? t('act.submitting') : null;
+  }
+  function plannerDisabled() {
+    const gate = formGateReason();
+    if (gate) return gate;
+    const { errors, payload } = plannerState();
+    return errors.length ? t('mil.fix_errors') : mode.opId && !hasEditChanges(payload) ? t('mil.no_changes') : null;
+  }
 
   function renderPickBar() {
     if (!pick) { pickBar.hidden = true; return; }
@@ -267,105 +455,139 @@ export function createMilitaryPage(ctx) {
 
   function renderPlanner() {
     const d = draft;
-    const adj = ctx.galaxy.adjacency;
-    const errors = validateOperationDraft(d, adj);
-    const editing = mode.opId ? opById(mode.opId) : null;
-    const payload = editing ? editPayload(editing, d) : toCreateOperationPayload(d);
+    const { errors, payload } = plannerState();
+    const editing = !!mode.opId;
+    const errorList = h('ul', { class: 'tiny refused', hidden: !errors.length }, errors.map((e) => h('li', null, t(e))));
+    const noChanges = editing ? h('div', { class: 'tiny dim', hidden: hasEditChanges(payload) }, t('mil.no_changes')) : null;
+    const raw = ctx.prefs.get().developer.enabled ? jsonBlock(payload) : null;
+    let submit;
     const step = (n, title, done, active, body) => h('div', { class: `step${done ? ' done' : ''}${active ? ' active' : ''}`, 'data-n': n }, h('h4', null, title), body);
     const pickBtn = (p, label) => h('button', { type: 'button', class: 'btn small', 'aria-pressed': String(pick === p), on: { click: () => setPick(p) } }, label);
     const tag = (id, onRemove) => h('span', { class: 'sys-tag' }, sysName(id), onRemove ? h('button', { type: 'button', 'aria-label': t('form.remove'), on: { click: onRemove } }, '×') : null);
-    const freeGroups = groups().filter((g) => !g.operation_id);
-    const power = ownFleets().reduce((a, f) => a + (Number(f.power) || 0), 0);
+    const freeGroups = groups().filter((g) => !g.operation_id && groupFleets(g).every((f) => combatGroupEligibility(f).planning_allowed));
+    const unavailableGroup = d.groupId && !freeGroups.some((g) => g.group_id === d.groupId);
+    const selectedFleets = () => draft.groupId && groupById(draft.groupId) ? groupFleets(groupById(draft.groupId)) : [];
+    const groupDetails = h('div', { class: 'stack' }, eligibilityPanel(selectedFleets()));
+    let groupDetailsSig = JSON.stringify(selectedFleets());
+    const power = planningFleets().reduce((a, f) => a + (Number(f.power) || 0), 0);
     const targets = draftFormalTargets(d);
-    return h('div', { class: 'stepper' },
+    const form = h('div', { class: 'stepper' },
       honesty(),
       step(1, t('mil.step.name'), !!String(d.name).trim(), true,
-        h('input', { type: 'text', value: d.name, placeholder: t('mil.name_ph'), 'aria-label': t('mil.step.name'), on: { input: (e) => { d.name = e.target.value; } , change: () => renderInspector() } })),
-      step(2, t('mil.step.start'), d.start !== null, pick === 'start', h('div', { class: 'row wrap-row' }, d.start !== null ? tag(d.start) : h('span', { class: 'tiny dim' }, t('mil.none_yet')), pickBtn('start', t('mil.pick_on_map')))),
+        h('input', { type: 'text', value: d.name, placeholder: t('mil.name_ph'), 'aria-label': t('mil.step.name'), on: { input: (e) => formInput(() => { draft.name = e.target.value; }) } })),
+      step(2, t('mil.step.start'), d.start !== null, pick === 'start', h('div', { class: 'row wrap-row' }, d.start !== null ? tag(d.start) : h('span', { class: 'tiny dim' }, t('mil.none_yet')), editing ? null : pickBtn('start', t('mil.pick_on_map')))),
       step(3, t('mil.step.endpoint'), d.endpoint !== null, pick === 'endpoint', h('div', { class: 'row wrap-row' }, d.endpoint !== null ? tag(d.endpoint) : h('span', { class: 'tiny dim' }, t('mil.none_yet')), pickBtn('endpoint', t('mil.pick_on_map')))),
       step(4, t('mil.step.route'), d.attackLine.length > 1 && !d.routeError, pick === 'waypoint',
         h('div', { class: 'stack' },
           d.routeError ? h('div', { class: 'refused small' }, t(d.routeError)) : d.attackLine.length > 1 ? h('div', { class: 'tiny dim' }, t('mil.route_line', { n: d.attackLine.length, list: d.attackLine.map(sysName).join(' → ') })) : h('div', { class: 'tiny dim' }, t('mil.route_auto')),
-          d.waypoints.length ? h('div', { class: 'chips' }, d.waypoints.map((w) => tag(w, () => { draft = removeWaypoint(d, w, adj); afterDraft(); }))) : null,
+          d.waypoints.length ? h('div', { class: 'chips' }, d.waypoints.map((w) => tag(w, () => { draft = removeWaypoint(draft, w, ctx.galaxy.adjacency); afterDraft(); }))) : null,
           h('div', null, pickBtn('waypoint', t('mil.add_waypoint'))))),
       step(5, t('mil.step.flanks'), d.left.length + d.right.length + d.flank.length > 0, ['left', 'right', 'flank'].includes(pick),
         h('div', { class: 'stack' },
           h('div', { class: 'row wrap-row' }, pickBtn('left', t('mil.left')), pickBtn('right', t('mil.right')), pickBtn('flank', t('mil.flank'))),
           d.flankError ? h('div', { class: 'refused tiny' }, t(d.flankError)) : h('div', { class: 'tiny dim' }, t('mil.flank_rule')),
-          ['left', 'right', 'flank'].map((side) => d[side].length ? h('div', { class: 'row wrap-row' }, h('span', { class: 'tiny dim' }, t(`mil.${side}`)), d[side].map((s) => tag(s, () => { draft = toggleFlank(d, s, side, adj); afterDraft(); }))) : null))),
+          ['left', 'right', 'flank'].map((side) => d[side].length ? h('div', { class: 'row wrap-row' }, h('span', { class: 'tiny dim' }, t(`mil.${side}`)), d[side].map((s) => tag(s, () => { draft = toggleFlank(draft, s, side, ctx.galaxy.adjacency); afterDraft(); }))) : null))),
       step(6, t('mil.step.power'), Number(d.requiredPower) > 0, false,
         h('div', { class: 'stack' },
           h('div', { class: 'form-grid' },
-            field(t('mil.required_power'), h('input', { type: 'number', min: 1, value: d.requiredPower, on: { input: (e) => { d.requiredPower = e.target.value; }, change: () => renderInspector() } }), { help: t('mil.power_hint', { n: fmtNumber(power) }) }),
-            field(t('mil.flank_power'), h('input', { type: 'number', min: 1, value: d.flankRequiredPower, on: { input: (e) => { d.flankRequiredPower = e.target.value; } } }), { help: t('mil.optional') })),
+            field(t('mil.required_power'), h('input', { type: 'number', min: 1, value: d.requiredPower, on: { input: (e) => formInput(() => { draft.requiredPower = e.target.value; }) } }), { help: t('mil.power_hint', { n: fmtNumber(power) }) }),
+            field(t('mil.flank_power'), h('input', { type: 'number', min: 1, value: d.flankRequiredPower, on: { input: (e) => formInput(() => { draft.flankRequiredPower = e.target.value; }) } }), { help: t('mil.optional') })),
           targets.length ? h('details', { class: 'more' }, h('summary', null, t('mil.weights')), targets.map((s) => h('div', { class: 'row' }, h('span', { class: 'grow small' }, sysName(s)),
-            h('input', { type: 'number', min: 0, step: 0.1, style: { width: '6rem' }, value: d.weights[s] ?? '', placeholder: '1', on: { change: (e) => { draft = setWeight(d, s, e.target.value); } } })))) : null)),
+            h('input', { type: 'number', min: 0, step: 0.1, style: { width: '6rem' }, value: d.weights[s] ?? '', placeholder: s === d.endpoint ? '2' : '1', on: { input: (e) => formInput(() => { draft = setWeight(draft, s, e.target.value); }), change: (e) => formInput(() => { draft = setWeight(draft, s, e.target.value); }) } })))) : null)),
       editing ? null : step(7, t('mil.step.group'), !!d.groupId, false,
-        freeGroups.length ? h('select', { on: { change: (e) => { d.groupId = e.target.value || null; } } }, h('option', { value: '' }, t('mil.no_group')), freeGroups.map((g) => h('option', { value: g.group_id, selected: d.groupId === g.group_id }, `${g.name || g.group_id} · ${t(`mil.role.${g.role}`, { default: g.role })}`))) :
-          h('div', { class: 'tiny dim' }, t('mil.no_free_groups'))),
+        h('div', { class: 'stack' }, freeGroups.length || d.groupId ? h('select', { on: { change: (e) => formInput(() => { draft.groupId = e.target.value || null; }) } }, h('option', { value: '', selected: !d.groupId }, t('mil.no_group')), unavailableGroup ? h('option', { value: '__unavailable_group__', selected: true, disabled: true }, `${d.groupId} · ${t('state.unavailable')}`) : null, freeGroups.map((g) => h('option', { value: g.group_id, selected: d.groupId === g.group_id }, `${g.name || g.group_id} · ${t(`mil.role.${g.role}`, { default: g.role })}`))) :
+          h('div', { class: 'tiny dim' }, t('mil.no_free_groups')), groupDetails)),
       step(editing ? 7 : 8, t('mil.step.confirm'), false, false,
         h('div', { class: 'stack' },
-          errors.length ? h('ul', { class: 'tiny refused' }, errors.map((e) => h('li', null, t(e)))) : null,
-          editing && !hasEditChanges(payload) ? h('div', { class: 'tiny dim' }, t('mil.no_changes')) : null,
+          errorList, noChanges,
           h('div', { class: 'row wrap-row' },
-            actionButton(ctx, {
+            (submit = actionButton(ctx, {
               label: editing ? t('mil.save_changes') : t('mil.create_operation'), cls: 'btn primary', kind: 'platform',
-              disabled: () => (errors.length ? t('mil.fix_errors') : editing && !hasEditChanges(payload) ? t('mil.no_changes') : null),
+              disabled: plannerDisabled,
               run: async () => {
-                const res = await ctx.api.post(`military/${countryId}`, payload, { timeoutMs: 60000 });
-                if (res.ok) {
-                  ctx.data.refresh('military');
+                const { errors, payload, editing } = plannerState();
+                if (errors.length) return { ok: false, error: { message: errors.map((e) => t(e)).join(' ') } };
+                return postForm(payload, submit, (res) => {
                   const id = (res.data && (res.data.operation_id || (res.data.operation && res.data.operation.operation_id))) || (editing && editing.operation_id);
-                  setTimeout(() => { draft = null; pick = null; map.setPickMode(false); mode = id ? { kind: 'operation', id } : { kind: 'theatre' }; renderAll(); }, 1400);
-                }
-                return res;
+                  clearForms(); mode = id ? { kind: 'operation', id } : { kind: 'theatre' }; renderAll();
+                });
               },
-            }),
+            })),
             h('button', { type: 'button', class: 'btn ghost', on: { click: cancelPlan } }, t('common.cancel'))),
-          ctx.prefs.get().developer.enabled ? h('details', { class: 'more' }, h('summary', null, t('dev.raw')), jsonBlock(payload)) : null)));
+          raw ? h('details', { class: 'more' }, h('summary', null, t('dev.raw')), raw) : null)));
+    let errorSig = JSON.stringify(errors);
+    plannerInputRefresh = () => {
+      const { errors, payload } = plannerState();
+      const next = JSON.stringify(errors);
+      if (next !== errorSig) { errorSig = next; mount(errorList, errors.map((e) => h('li', null, t(e)))); errorList.hidden = !errors.length; }
+      if (noChanges) noChanges.hidden = hasEditChanges(payload);
+      const steps = form.querySelectorAll('.step');
+      steps[0].classList.toggle('done', !!String(draft.name).trim());
+      steps[5].classList.toggle('done', Number(draft.requiredPower) > 0);
+      if (!editing) steps[6].classList.toggle('done', !!draft.groupId);
+      const nextGroup = JSON.stringify(selectedFleets());
+      if (nextGroup !== groupDetailsSig) { groupDetailsSig = nextGroup; mount(groupDetails, eligibilityPanel(selectedFleets())); }
+      if (raw) raw.textContent = JSON.stringify(payload, null, 2);
+      submit.refresh();
+    };
+    return form;
   }
 
   // ---------------------------------------------------------------- group form
   function startGroup() {
+    draft = null; pick = null; map.setPickMode(false); renderPickBar();
     groupForm = { name: '', role: 'ASSAULT', flagshipFleetId: null, memberFleetIds: [], formationLevel: 1, anchorSystemId: null, allowEmergencyReserve: false, operationId: null };
     mode = { kind: 'group-new' };
     ctx.sound.play('open');
+    renderOrder();
     renderInspector();
   }
   function renderGroupForm() {
     const f = groupForm;
     const inUse = fleetsInUse(status());
-    const free = ownFleets().filter((x) => !inUse.has(String(x.fleet_id)));
-    const groupId = () => f.groupId || (f.groupId = newGroupId(f.name));
-    const preview = () => buildCreateGroup({ ...f, groupId: groupId() }, inUse);
+    const free = planningFleets().filter((x) => !inUse.has(String(x.fleet_id)));
+    const groupId = () => groupForm.groupId || (groupForm.groupId = newGroupId(groupForm.name));
+    const preview = () => {
+      const result = buildCreateGroup({ ...groupForm, groupId: groupId() }, fleetsInUse(status()));
+      if (groupForm.operationId && !opById(groupForm.operationId)) result.errors.push('mil.selection_removed');
+      for (const id of [groupForm.flagshipFleetId, ...groupForm.memberFleetIds].filter((id) => id != null)) {
+        const fleet = ownFleets().find((f) => String(f.fleet_id) === String(id));
+        if (!fleet || !combatGroupEligibility(fleet).planning_allowed) result.errors.push('mil.unavailable');
+      }
+      return result;
+    };
     const opsAvail = ops();
+    let submit;
     return h('div', { class: 'stack' },
       h('p', { class: 'tiny dim' }, t('mil.group_note')),
-      field(t('mil.group_name'), h('input', { type: 'text', value: f.name, placeholder: t('mil.group_name_ph'), on: { input: (e) => { f.name = e.target.value; f.groupId = null; } } })),
-      field(t('mil.role_label'), seg([['ASSAULT', t('mil.role.ASSAULT')], ['FOLLOW_ON', t('mil.role.FOLLOW_ON')]], f.role, (v) => { f.role = v; renderInspector(); }, { label: t('mil.role_label') })),
+      f.selectionRemoved ? h('p', { class: 'notice-line', role: 'status' }, t('mil.selection_removed')) : null,
+      eligibilityPanel(ownFleets()),
+      field(t('mil.group_name'), h('input', { type: 'text', value: f.name, placeholder: t('mil.group_name_ph'), on: { input: (e) => formInput(() => { groupForm.name = e.target.value; groupForm.groupId = null; }) } })),
+      h('div', { class: 'field' }, h('span', null, t('mil.role_label')), seg([['ASSAULT', t('mil.role.ASSAULT')], ['FOLLOW_ON', t('mil.role.FOLLOW_ON')]], f.role, (v) => { f.role = v; renderInspector(); }, { label: t('mil.role_label') })),
       field(t('mil.flagship'), free.length ? h('select', { on: { change: (e) => { f.flagshipFleetId = e.target.value || null; f.memberFleetIds = f.memberFleetIds.filter((m) => m !== f.flagshipFleetId); renderInspector(); } } },
-        h('option', { value: '' }, t('mil.choose_flagship')), free.map((x) => h('option', { value: String(x.fleet_id), selected: String(f.flagshipFleetId) === String(x.fleet_id) }, `${x.name || x.fleet_id} · ${fmtNumber(x.power)}`))) : h('div', { class: 'tiny dim' }, t('mil.no_free_fleets'))),
-      field(t('mil.members'), h('div', { class: 'recip' }, free.filter((x) => String(x.fleet_id) !== String(f.flagshipFleetId)).map((x) => check(`${x.name || x.fleet_id} · ${x.system_name || sysName(x.system_id)} · ${fmtNumber(x.power)}`, f.memberFleetIds.includes(String(x.fleet_id)), (on) => {
+        h('option', { value: '' }, t('mil.choose_flagship')), free.map((x) => h('option', { value: String(x.fleet_id), selected: String(f.flagshipFleetId) === String(x.fleet_id) }, `${x.name || t('map.unnamed_fleet')} · ${fmtNumber(x.power)}`))) : h('div', { class: 'tiny dim' }, t(planningFleets().length ? 'mil.no_free_fleets' : 'state.unavailable'))),
+      field(t('mil.members'), h('div', { class: 'recip' }, free.filter((x) => String(x.fleet_id) !== String(f.flagshipFleetId)).map((x) => check(`${x.name || t('map.unnamed_fleet')} · ${fleetPosition(x)} · ${fmtNumber(x.power)}`, f.memberFleetIds.includes(String(x.fleet_id)), (on) => {
         const id = String(x.fleet_id);
-        f.memberFleetIds = on ? [...f.memberFleetIds, id] : f.memberFleetIds.filter((m) => m !== id);
+        formInput(() => { groupForm.memberFleetIds = on ? [...groupForm.memberFleetIds, id] : groupForm.memberFleetIds.filter((m) => m !== id); });
       }))), { help: t('mil.whole_fleets') }),
-      field(t('mil.formation'), seg([[1, t('mil.formation_1')], [2, t('mil.formation_2')]], f.formationLevel, (v) => { f.formationLevel = v; renderInspector(); }, { label: t('mil.formation') })),
-      field(t('mil.anchor'), h('div', { class: 'row wrap-row' }, f.anchorSystemId ? h('span', { class: 'sys-tag' }, sysName(f.anchorSystemId), h('button', { type: 'button', on: { click: () => { f.anchorSystemId = null; renderInspector(); } } }, '×')) : h('span', { class: 'tiny dim' }, t('mil.anchor_derived')),
-        h('button', { type: 'button', class: 'btn small', 'aria-pressed': String(pick === 'anchor'), on: { click: () => { pick = pick === 'anchor' ? null : 'anchor'; map.setPickMode(!!pick); renderPickBar(); renderInspector(); } } }, t('mil.pick_on_map')))),
-      check(t('mil.emergency_reserve'), f.allowEmergencyReserve, (v) => { f.allowEmergencyReserve = v; }, { help: t('mil.emergency_reserve_help') }),
-      opsAvail.length ? field(t('mil.attach_operation'), h('select', { on: { change: (e) => { f.operationId = e.target.value || null; } } }, h('option', { value: '' }, t('mil.no_operation')), opsAvail.map((o) => h('option', { value: o.operation_id, selected: f.operationId === o.operation_id }, o.name || o.operation_id)))) : null,
+      h('div', { class: 'field' }, h('span', null, t('mil.formation')), seg([[1, t('mil.formation_1')], [2, t('mil.formation_2')]], f.formationLevel, (v) => { f.formationLevel = v; renderInspector(); }, { label: t('mil.formation') })),
+      h('div', { class: 'field', role: 'group', 'aria-label': t('mil.anchor') }, h('span', null, t('mil.anchor')),
+        h('div', { class: 'row wrap-row' }, f.anchorSystemId !== null ? h('span', { class: 'sys-tag' }, sysName(f.anchorSystemId), h('button', { type: 'button', 'aria-label': t('form.remove'), on: { click: () => { f.anchorSystemId = null; renderInspector(); } } }, '×')) : h('span', { class: 'tiny dim' }, t('mil.anchor_derived')),
+          h('button', { type: 'button', class: 'btn small', 'aria-pressed': String(pick === 'anchor'), on: { click: () => { pick = pick === 'anchor' ? null : 'anchor'; map.setPickMode(!!pick); renderPickBar(); renderInspector(); } } }, t('mil.pick_on_map')))),
+      check(t('mil.emergency_reserve'), f.allowEmergencyReserve, (v) => formInput(() => { groupForm.allowEmergencyReserve = v; }), { help: t('mil.emergency_reserve_help') }),
+      opsAvail.length ? field(t('mil.attach_operation'), h('select', { on: { change: (e) => formInput(() => { groupForm.operationId = e.target.value || null; }) } }, h('option', { value: '', selected: !f.operationId }, t('mil.no_operation')), opsAvail.map((o) => h('option', { value: o.operation_id, selected: f.operationId === o.operation_id }, o.name || o.operation_id)))) : null,
       h('div', { class: 'row wrap-row' },
-        actionButton(ctx, {
+        (submit = actionButton(ctx, {
           label: t('mil.create_group'), cls: 'btn primary', kind: 'platform',
+          disabled: formGateReason,
           run: async () => {
             const { payload, errors } = preview();
+            inspectorSig = inspectorSignature();
             if (errors.length) return { ok: false, error: { message: errors.map((e) => t(e)).join(' ') } };
-            const res = await ctx.api.post(`military/${countryId}`, payload, { timeoutMs: 60000 });
-            if (res.ok) { ctx.data.refresh('military'); setTimeout(() => { mode = { kind: 'group', id: payload.group_id }; leftTab = 'groups'; groupForm = null; renderAll(); }, 1400); }
-            return res;
+            return postForm(payload, submit, () => { clearForms(); mode = { kind: 'group', id: payload.group_id }; leftTab = 'groups'; renderAll(); });
           },
-        }),
-        h('button', { type: 'button', class: 'btn ghost', on: { click: () => { groupForm = null; mode = { kind: 'theatre' }; pick = null; map.setPickMode(false); renderAll(); } } }, t('common.cancel'))));
+        })),
+        h('button', { type: 'button', class: 'btn ghost', on: { click: cancelPlan } }, t('common.cancel'))));
   }
 
   // ---------------------------------------------------------------- map
@@ -395,7 +617,7 @@ export function createMilitaryPage(ctx) {
       drawOperation(c, screenOf, colors, dot, op, op.operation_id === selected ? 1 : 0.42);
     }
     if (draft) drawDraft(c, screenOf, colors, dot);
-    if (mode.kind === 'group-new' && groupForm && groupForm.anchorSystemId) ring(c, screenOf(groupForm.anchorSystemId), dot + 8, colors.signal2, 1.4, [2, 3]);
+    if (mode.kind === 'group-new' && groupForm && groupForm.anchorSystemId !== null) ring(c, screenOf(groupForm.anchorSystemId), dot + 8, colors.signal2, 1.4, [2, 3]);
   }
 
   function polyline(c, pts, color, width, dash = []) {
@@ -454,29 +676,47 @@ export function createMilitaryPage(ctx) {
   }
 
   function renderLadderLegend() {
+    if (ladderLocale === ctx.i18n.locale) return;
+    ladderLocale = ctx.i18n.locale;
     mount(ladderEl, LADDER.map((k, i) => [i ? h('span', { class: 'sep-arrow' }, '›') : null, tierChip(t, k)]), h('span', { class: 'tiny dim' }, t('mil.ladder_short')));
   }
 
   // ---------------------------------------------------------------- selection
-  function selectOperation(id) { mode = { kind: 'operation', id }; ctx.sound.play('tap'); const op = opById(id); if (op) map.focusSystems(operationSystems(op).all); renderAll(); }
-  function selectGroup(id) { mode = { kind: 'group', id }; ctx.sound.play('tap'); renderAll(); }
+  function selectOperation(id) { clearForms(); mode = { kind: 'operation', id }; ctx.sound.play('tap'); const op = opById(id); if (op) map.focusSystems(operationSystems(op).all); renderAll(); }
+  function selectGroup(id) { clearForms(); mode = { kind: 'group', id }; ctx.sound.play('tap'); renderAll(); }
 
   function renderAll() { renderOrder(); renderInspector(); renderLadderLegend(); map.redraw(); }
 
   const unsubs = [
-    store.on('military', () => { renderOrder(); if (mode.kind !== 'plan' && mode.kind !== 'group-new') renderInspector(); map.redraw(); }),
-    store.on('galaxy', () => { renderOrder(); map.redraw(); }),
-    store.on('link', () => { renderOrder(); if (mode.kind !== 'plan' && mode.kind !== 'group-new') renderInspector(); }),
+    store.on('military', () => { renderOrder(); renderInspector(); map.redraw(); }),
+    store.on('galaxy', () => {
+      if (draft) draft = recomputeAttackLine(draft, ctx.galaxy.adjacency);
+      renderOrder(); renderInspector(); map.redraw();
+    }),
+    store.on('overview', () => { renderOrder(); renderInspector(); }),
+    store.on('status', () => { renderOrder(); renderInspector(); }),
+    store.on('link', () => { renderOrder(); renderInspector(); }),
   ];
   renderAll();
 
   return {
     el,
     onShow(params) {
-      if (params && params[0] && opById(params[0])) mode = { kind: 'operation', id: params[0] };
+      fleetSystem = null;
+      if (params?.[0] === 'system' && /^\d+$/.test(params[1] || '') && ctx.galaxy.system(Number(params[1]))) {
+        clearForms();
+        const id = Number(params[1]);
+        mode = { kind: 'system', id };
+        if (params[2] === 'fleets') { leftTab = 'fleets'; fleetSystem = id; }
+        map.setSelected(id);
+        requestAnimationFrame(() => map.focusSystems([id]));
+      } else if (params?.[0] && opById(params[0])) {
+        clearForms();
+        mode = { kind: 'operation', id: params[0] };
+      }
       ctx.data.refresh('military');
       renderAll();
     },
-    destroy() { unsubs.forEach((u) => u()); map.destroy(); },
+    destroy() { clearTimeout(completionTimer); disposeInspectorActions(); unsubs.forEach((u) => u()); map.destroy(); },
   };
 }

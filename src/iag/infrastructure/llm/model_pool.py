@@ -41,6 +41,7 @@ class ModelEndpoint(BaseModel):
     auth_mode: Literal["bearer", "none"] = "bearer"
     api_key: SecretStr | None = None
     max_output_tokens: PositiveInt
+    max_input_tokens: PositiveInt | None = None
     priority: int = Field(ge=0)
     enabled: bool
     supports_tools: bool
@@ -91,6 +92,11 @@ class ModelEndpoint(BaseModel):
                 "max_output_tokens cannot exceed model_context_window_tokens"
             )
         return self
+
+    def input_token_limit(self, output_tokens: int | None = None) -> int:
+        reserve = self.max_output_tokens if output_tokens is None else output_tokens
+        available = self.model_context_window_tokens - reserve
+        return available if self.max_input_tokens is None else min(available, self.max_input_tokens)
 
     @model_validator(mode="after")
     def validate_transport_protocol_pair(self) -> "ModelEndpoint":

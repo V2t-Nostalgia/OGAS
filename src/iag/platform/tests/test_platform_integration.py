@@ -16,6 +16,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
+import pytest
+
 from apps.platform_backend.__main__ import make_server
 from iag.platform.execution import PlatformExecutor
 from iag.platform.observation import ObservationSource
@@ -49,6 +51,45 @@ def save_fixture(path, date):
             "gamestate",
             'country=\n{\n0=\n{\nname="First"\n}\n1=\n{\nname="Second"\n}\n}\n',
         )
+
+
+@pytest.mark.parametrize("damaged_member", [False, True])
+def test_bound_desktop_waits_for_complete_monthly_autosave(tmp_path, monkeypatch, damaged_member):
+    saves = tmp_path / "campaign"
+    saves.mkdir()
+    save_fixture(saves / "manual.sav", "2200.01.30")
+    monthly = saves / "autosave_2200.02.01.sav"
+    service = PlatformService(tmp_path / "platform", windows_desktop=True)
+    try:
+        service.save_settings({"save_directory": str(saves)})
+        assert service.observe()
+        service._desktop_native = True
+        service._campaign_binding = {"state": "bound", "source": "runtime"}
+        live = {"in_campaign": True, "date": "2200.02.01", "paused": False}
+        monkeypatch.setattr(service, "_live_campaign_identity", lambda: live)
+        monkeypatch.setattr(service, "_check_saves_since_launch", lambda: None)
+        monthly.write_bytes(b"PK\x03\x04")
+        waiting = service.observe_at_startup()
+        assert waiting == {"state": "observed", "changed": False, "game_date": "2200.01.30"}
+        assert "observation" not in service.errors
+        live["paused"] = True
+        assert not service.observe()
+        live["date"] = "2200.02.02"
+        if damaged_member:
+            save_fixture(monthly, "2200.02.01")
+            # A ZIP whose central directory and metadata survived but whose gamestate did not.
+            monthly.write_bytes(monthly.read_bytes().replace(b'name="First"', b'name="Other"'))
+            with zipfile.ZipFile(monthly) as archive:
+                assert archive.testzip() == "gamestate"
+        failed = service.tick(run_models=False)
+        assert failed["state"] == "observation_unavailable"
+        assert monthly.name in service.errors["observation"]
+        assert service.observations.game_date == "2200.01.30"
+        save_fixture(monthly, "2200.02.01")
+        assert service.observe_at_startup() == {"state": "observed", "changed": True, "game_date": "2200.02.01"}
+        assert "observation" not in service.errors
+    finally:
+        service.close()
 
 
 class CompositionTests(unittest.TestCase):
@@ -242,7 +283,6 @@ class CompositionTests(unittest.TestCase):
         self.service.save_settings(
             {
                 "diplomacy": {
-                    "transport_mode": "memory",
                     "start_date": "2200.01.01",
                     "countries": [
                         {
@@ -319,7 +359,9 @@ class CompositionTests(unittest.TestCase):
             commitments[0]["text"],
         )
 
+    @patch("iag.platform.session_policy.time", SimpleNamespace(monotonic=lambda:100.0))
     def test_broker_submission_rechecks_mode_and_deduplicates_across_restart(self):
+        # This test checks authority and deduplication, not five-second wall time.
         service = self.service
         source = SourceSnapshot(
             campaign_id="default",

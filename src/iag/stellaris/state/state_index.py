@@ -8,8 +8,10 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any, TypeVar, cast
 
+from iag.stellaris.game_knowledge import parse_clausewitz
 from iag.stellaris.state.planet_profiles import (
     find_braced_section,
+    outer_blocks,
     parse_numeric_map,
 )
 
@@ -54,6 +56,7 @@ class WorldStateIndex:
                 self.text,
                 name,
                 allow_indent=allow_indent,
+                blocks=self._memo(("outer_blocks",), lambda: outer_blocks(self.text)),
             ),
         )
 
@@ -81,19 +84,32 @@ class WorldStateIndex:
 
         return self._memo(("optional_numeric_map", name), build)
 
-    def player_countries(self) -> list[int]:
+    def player_slots(self) -> tuple[int, ...]:
+        """Keep duplicate country IDs so a co-op seat still counts as a separate player."""
         return self._memo(
-            ("player_countries",),
-            lambda: sorted(
-                {
-                    int(value)
-                    for value in re.findall(
-                        r"\bcountry=(\d+)",
-                        self.optional_section("player", allow_indent=True),
-                    )
-                }
-            ),
+            ("player_slots",),
+            lambda: tuple(int(value) for value in re.findall(
+                r"\bcountry\s*=\s*(\d+)", self.optional_section("player", allow_indent=True),
+            )),
         )
+
+    def player_countries(self) -> list[int]:
+        return sorted(set(self.player_slots()))
+
+    def country_profile_fields(self, owner: int) -> dict:
+        """Share leader and market input without retaining the full country AST."""
+        def build():
+            country = self.numeric_map("country").get(owner) or ""
+            return {k: v for k, v in parse_clausewitz(country)
+                    if k in {"owned_leaders", "budget", "trade_conversions"}}
+
+        return self._memo(("country_profile_fields", owner), build)
+
+    def player_events(self, owner: int, date: str) -> dict:
+        """Return the country-scoped situation log for this frozen save."""
+        from .player_events import project_player_events
+
+        return self._memo(("scoped_player_events", owner, date), lambda: project_player_events(self, owner, date))
 
     def planets(self) -> dict[int, str | None]:
         def build() -> dict[int, str | None]:

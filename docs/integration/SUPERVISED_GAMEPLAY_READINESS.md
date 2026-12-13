@@ -37,13 +37,14 @@ next explicit authorization. This preparation does not authorize it implicitly.
 | Legitimate waiting | An explicit no-action coordinator result is valid, advances planning cadence and preserves previously scheduled tasks. Missing observations are unknown, not proof of native illegality. |
 | One native operation window at a time | NativePorts serializes query/submit windows while model inference remains parallel. It adds no execution queue. |
 
-## Deployment Profile
+## Deployment Configuration
 
-`iag.harness.profiles.qwopus_platform_profile()` produces an unprivileged profile:
-execution authorization is false and allowed actions are empty. It uses the existing
-ModelEndpoint and Platform configuration schemas.
+`iag.harness.experiment_deployments.local_multi_instance_platform_config()`
+produces an unprivileged configuration with execution authorization set to false
+and an empty allowed-action list. It uses the existing ModelEndpoint and Platform
+configuration schemas.
 
-| API identifier | Use in this profile | Protocol result |
+| Recorded API identifier | Role in the historical qualification | Protocol result |
 | --- | --- | --- |
 | `qwopus3.5-9b-v3` | Supreme leader and coordinator | Passed structured function call and tool-result round trip |
 | `qwopus3.5-9b-v3:2` | Economy and proposer 1 | Passed |
@@ -123,14 +124,18 @@ Read-only preflight reports paths and configuration without creating Native serv
 pausing a game, querying native legality, starting a scheduler or doing model calls.
 
 ```sh
-python -m iag.harness.profiles --output /new/path/qwopus-profile.json
+python -m iag.harness.experiment_deployments --output /new/path/local-multi-instance.json
 python -m iag.harness.model_preflight --output /new/path/model-protocol.json
 python -m apps.platform_backend --data-dir /new/path/platform --native-play-config /path/native-play.json --preflight
 ```
 
-The first two output files are exclusive-create. The profile is supplied through
+The first two output files are exclusive-create. The experiment configuration is supplied through
 the existing `save_empire_config` or authenticated empire-config API after an empire
-is selected. No default working data directory or existing grants were changed.
+is selected. Native run configuration JSON uses `model_profile: "local_multi_instance"`
+or `model_profile: "hosted_single_model"`. Previously saved selectors remain readable.
+Endpoint presets supply model routes. Platform applies the same OGAS governance
+and context defaults as desktop planning. Drivers can declare named policy overrides
+for a particular evidence run.
 `--no-scheduler` is **not** a general read-only safety mode: API requests may still
 invoke planning/execution. Use `--preflight` for this turn's no-game diagnostics.
 
@@ -146,7 +151,7 @@ invoke planning/execution. Use `--preflight` for this turn's no-game diagnostics
 3. Bind the exact observed session, SDK, ledger and full Country ref. Ingest the
    corresponding current save through existing ObservationSource; keep later
    GameDate observations current. A save is planning evidence, not current IsValid.
-4. Load the Qwopus profile, explicitly authorize reviewed Application/action/risk
+4. Load the intended experiment configuration, explicitly authorize reviewed Application/action/risk
    scopes in both bindings and empire configuration, and confirm current native
    candidate enumeration. Do not infer legality from the capability count.
 5. Only after user authorization, start the existing Harness tick/scheduler in

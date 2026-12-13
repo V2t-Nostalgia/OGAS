@@ -251,6 +251,7 @@ def test_direct_construction_callback_does_not_require_legacy_page_scope(status,
     if status == 'observed':
         result['instances'] = [{'instance_id': 'Babcdefghijklmnop.1', 'legality': 'native_valid'}]
     service.search_construction_candidates.return_value = result
+    service.provider.native_domain_provider = None  # no Runtime enumerator: research query is a reported gap
     adapter = NativeHarnessAdapter({('s', '0', 'economy_governance'): service},
         application_id='economy_governance', domain='economy')
     session = ModelToolSession(LazyToolRegistry(adapter), session_id='s', country_id='0', role=AgentRole.ECONOMY)
@@ -294,7 +295,7 @@ def test_service_single_search_audit_and_reference_scope(rules, native_case, mon
         handle = first["instances"][0]["instance_id"]
         assert handle != second["instances"][0]["instance_id"]
         assert service.resolve_instance_reference(handle) == original["instance_id"]
-        assert native_query.call_args.kwargs == {"offset": 111, "budget": 1, "limit": 16}
+        assert native_query.call_args.kwargs == {"offset": 111, "budget": 1, "limit": 16, "indices": (111,)}
         wrong = NativePlayService(case.provider, case.authority.model_copy(update={"actor_country_id": 2}), campaign_id="play")
         with pytest.raises(ValueError, match="authority scope"):
             wrong.resolve_instance_reference(handle)
@@ -363,14 +364,26 @@ def test_batching_does_not_validate_unselected_gaps():
     def query(action, **kw):
         calls.append(kw)
         assert action == 'build_building'
-        return {'instances': [offer({'index': i, 'building': 'b', 'colony': 0})
-            for i in range(kw['offset'], kw['offset']+kw['budget'])]}
+        return {'instances': [offer({'index': i, 'building': 'b', 'colony': 0}) for i in kw['indices']]}
     pages = validate_selected_positions(positions, query)
-    assert calls == [{'offset': 0, 'budget': 16, 'limit': 16},
-                     {'offset': 16, 'budget': 4, 'limit': 16},
-                     {'offset': 100, 'budget': 2, 'limit': 16}]
+    assert calls == [{'offset': 0, 'budget': 16, 'limit': 16, 'indices': tuple(range(16))},
+                     {'offset': 16, 'budget': 6, 'limit': 16, 'indices': (16, 17, 18, 19, 100, 101)}]
     assert set(pages) == {p['index'] for p in positions}
     assert all(len(p['instances']) == 1 for p in pages.values())
+
+
+def test_spread_selection_uses_one_frame_per_sixteen_positions():
+    """T-040: positions one per definition/colony are never adjacent; 128 selections took 128 frames."""
+    from iag.stellaris.execution.construction_search import validate_selected_positions
+    positions = [{'index': 22 * i + 3, 'building': f'b{i}', 'colony': i % 22} for i in range(128)]
+    calls = []
+    def query(action, **kw):
+        calls.append(kw['indices'])
+        return {'instances': [], 'rejected': [{'candidate_index': i, 'native_rule_false': True} for i in kw['indices']]}
+    pages = validate_selected_positions(list(reversed(positions)), query)
+    assert len(calls) == 8 and all(len(c) == 16 for c in calls)
+    assert [i for c in calls for i in c] == sorted(p['index'] for p in positions)
+    assert all(pages[p['index']]['rejected'] == [{'candidate_index': p['index'], 'native_rule_false': True}] for p in positions)
 
 
 def test_rule_version_conflict_cannot_classify_or_score(rules):

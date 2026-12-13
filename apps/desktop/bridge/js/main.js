@@ -5,6 +5,7 @@ import { h } from './core/dom.js';
 import { setFormatLocale } from './core/format.js';
 import { normalizePrefs, deepMerge, effectiveQuality, effectiveReducedMotion } from './logic/prefs.js';
 import { canPerform } from './logic/linkstate.js';
+import { campaignBlocks, campaignMismatch, modeBlocks, planningMode, reasonCode } from './logic/launch.js';
 import { createSoundEngine } from './engine/sound.js';
 import { createAmbience } from './engine/ambience.js';
 import { createThemeEngine } from './engine/theme.js';
@@ -79,13 +80,20 @@ async function boot() {
     bridgeAwake: false,
     onTheme(fn) { themeListeners.add(fn); return () => themeListeners.delete(fn); },
     locales: LOCALES,
+    syncPlayerLanguage() {
+      return ctx.api.post('settings', { player_language: i18n.locale });
+    },
     // Change the interface language. Before the bridge exists the login terminal
     // re-renders in place; afterwards the bridge reloads (all state is server-side)
     // without replaying the startup cinematic.
     async setLocale(id) {
       await prefs.set({ locale: id });
-      if (ctx.bridgeAwake) { ctx.reload(); return; }
       await applyLocale(i18n, id, systemLanguages());
+      if (ctx.bridgeAwake) {
+        await ctx.syncPlayerLanguage();
+        ctx.reload({ resumeVerified: true });
+        return;
+      }
       applyDocumentLocale(i18n);
       document.title = i18n.t('app.title');
       if (ctx.onLocaleChange) ctx.onLocaleChange();
@@ -112,16 +120,32 @@ async function boot() {
     // Is an action class allowed right now? {ok, reason} — reason is a localized sentence.
     //  'platform' — OGAS-internal mutations (chat, diplomacy, planning, configuration of the session)
     //  'game'     — native game writes (need a live native session for the player's empire)
+    //  'live'     — OGAS actions that reach the live game session (connect, military orders);
+    //               like 'platform', but refused in read-only planning mode
     can(kind) {
       const link = store.get('link');
       const state = link ? link.state : 'boot';
-      if (canPerform(state, kind)) return { ok: true, reason: null };
-      if (kind === 'game' && state === 'observing') return { ok: false, reason: i18n.t('gate.no_native') };
+      const status = (store.get('status') || {}).data;
+      if (modeBlocks(status, kind)) {
+        const code = reasonCode((planningMode(status) || {}).reason_code);
+        return { ok: false, reason: i18n.t('gate.read_only_planning', { reason: code ? i18n.t(`launch.reason.${code}`) : i18n.t('launch.mode.read_only') }) };
+      }
+      if (campaignBlocks(status, kind)) {
+        const m = campaignMismatch(status);
+        if (m) {
+          const key = m.reason === 'galaxy_uuid_mismatch' ? 'gate.campaign_uuid_mismatch' : 'gate.campaign_mismatch';
+          return { ok: false, reason: i18n.t(key, { campaign: m.actual.campaign }) };
+        }
+        return { ok: false, reason: i18n.t('gate.campaign_unverified') };
+      }
+      const cls = kind === 'live' ? 'platform' : kind;
+      if (canPerform(state, cls)) return { ok: true, reason: null };
+      if (cls === 'game' && state === 'observing') return { ok: false, reason: i18n.t('gate.no_native') };
       if (state === 'boot') return { ok: false, reason: i18n.t('gate.linking') };
       return { ok: false, reason: i18n.t('gate.link_down') };
     },
-    reload() {
-      try { sessionStorage.setItem(NO_CINEMATIC_KEY, '1'); } catch { /* ignore */ }
+    reload({ resumeVerified = false } = {}) {
+      try { sessionStorage.setItem(NO_CINEMATIC_KEY, resumeVerified ? 'locale' : '1'); } catch { /* ignore */ }
       if (ctx.data) ctx.data.stop();
       location.reload();
     },
@@ -191,7 +215,10 @@ async function boot() {
   }
 
   // 1–2. login terminal (real backend start-up, saves, identity)
-  const login = await runLogin(ctx);
+  const login = await runLogin(ctx, {
+    resumeVerified: sessionStorage.getItem(NO_CINEMATIC_KEY) === 'locale',
+  });
+  await ctx.syncPlayerLanguage();
   ctx.identity = login.identity;
   ctx.saveLabel = fileName(login.identity.save_path);
   ctx.onLocaleChange = null;
@@ -204,7 +231,7 @@ async function boot() {
   applyActivity();
 
   const vars = {
-    empire: login.identity.name || `#${login.identity.country_id}`,
+    empire: login.identity.name || ctx.t('game.unnamed_empire'),
     save: ctx.saveLabel,
     game_date: (login.inspect && login.inspect.game_date) || null,
     version: null,

@@ -228,7 +228,7 @@ class RecipeField(FrozenContract):
     name: str
     native_type: str | None = None
     storage_kind: Literal['ref', 'reference_array', 'bool', 'u32', 'i32', 'i64',
-                          'game_date32', 'string', 'native_text_value', 'definition_pointer']
+                          'game_date32', 'string', 'native_text_value', 'definition_pointer', 'definition_member']
     role: Literal['actor', 'owned', 'controlled', 'member_of', 'located_at', 'listed_in',
                   'external_target', 'unconstrained', 'selected_by']
     source: Literal['actor', 'relation', 'role', 'native_enumerator', 'sdk_value', 'caller', 'native_selector']
@@ -1285,7 +1285,8 @@ def _typed_value(f, value):
         return type(value) is bool
     if f.storage_kind in ('string', 'native_text_value', 'definition_pointer'):
         return type(value) is str and len(value.encode()) <= 512 and '\x00' not in value
-    limits = {'u32':(0,1<<32), 'game_date32':(0,1<<32), 'i32':(-(1<<31),1<<31), 'i64':(-(1<<63),1<<63)}
+    limits = {'u32':(0,1<<32), 'game_date32':(0,1<<32), 'i32':(-(1<<31),1<<31),
+              'i64':(-(1<<63),1<<63), 'definition_member':(0,4097)}
     low, high = limits[f.storage_kind]
     return type(value) is int and low <= value < high
 

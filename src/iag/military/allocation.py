@@ -208,12 +208,21 @@ class OperationAllocator:
             fleet = world.fleets.get(fleet_id)
             if fleet is None or not fleet.alive or fleet.manual:
                 continue
+            if not fleet.combat_group_eligibility.planning_allowed:
+                continue
             if fleet_id in locked:
                 continue
             if fleet.system_id is None or fleet.system_id not in world.graph.nodes:
                 continue
+            if fleet.in_transit:
+                continue
             is_flagship = fleet_id == group.flagship_fleet_id
-            if is_flagship:
+            if is_flagship and group.reserve_flagship is True:
+                continue
+            player_movement = bool(
+                plan.player_directed and group.reserve_flagship is not True
+            )
+            if is_flagship and not player_movement:
                 if not (
                     group.allow_emergency_reserve and emergency and emergency_tasks
                 ):
@@ -221,8 +230,19 @@ class OperationAllocator:
                 allowed = tuple(sorted(emergency_tasks))
             else:
                 allowed = tuple(sorted(effective_required))
-                if not fleet.available or not fleet.can_move:
-                    continue
+            # Scheduling is tentative. UNKNOWN move evidence is resolved for
+            # the exact chosen target by the readonly movement port at dispatch.
+            # It must never become an inferred attack capability.
+            allowed = tuple(
+                task_id
+                for task_id in allowed
+                if plan.task(task_id).target_fleet_id is None
+                or (
+                    not (is_flagship and player_movement)
+                    and fleet.available
+                    and fleet.can_attack is True
+                )
+            )
             if not allowed:
                 continue
             assignable.append(
@@ -230,7 +250,7 @@ class OperationAllocator:
                     fleet_id=str(fleet_id),
                     power=fleet.power,
                     location=str(fleet.system_id),
-                    flagship=is_flagship,
+                    flagship=is_flagship and not player_movement,
                     available=True,
                     in_transit=False,
                     allowed_tasks=allowed,

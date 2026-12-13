@@ -28,13 +28,13 @@ class CountryIdentity(BaseModel):
     @classmethod
     def validate_mxid(cls, value):
         if value is not None and not value.startswith("@"):
-            raise ValueError("Matrix identities must be full MXIDs")
+            raise ValueError("Diplomacy handles must start with @")
         return value
 
     @model_validator(mode="after")
     def require_interactive_mxid(self):
         if self.control in {"human", "llm"} and not self.mxid:
-            raise ValueError("interactive diplomacy countries require an MXID")
+            raise ValueError("interactive countries require a diplomacy handle")
         return self
 
 
@@ -81,7 +81,7 @@ class SessionConfig(BaseModel):
         if len(ids) != len(set(ids)):
             raise ValueError("country ids must be unique")
         if len(mxids) != len(set(mxids)):
-            raise ValueError("Matrix identities must be unique")
+            raise ValueError("Diplomacy handles must be unique")
         return self
 
 

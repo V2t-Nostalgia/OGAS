@@ -522,3 +522,27 @@ def test_action_reference_citation_recovery_explains_reference_kinds():
     assert len(calls) == 2
     assert result == {"assessment": "Candidate observed; defer action", "actions": []}
     assert len(p.bases) == 1
+def test_construction_model_projection_keeps_all_exact_offers_and_shared_target_evidence():
+    condition = "is_planet_class = pc_continental AND " * 32
+    effects = [{"resource": "minerals", "condition": condition, "declared_amount": 4},
+               {"resource": "food", "condition": condition, "declared_amount": 2}]
+    offers = [{"instance_id": f"{i + 1:032x}", "candidate_ref": f"{i + 1:032x}",
+               "action_type": "build_building", "building": "building_mine", "colony": i, "zone": 7,
+               "resource": "minerals", "construction_cost": {"minerals": 80}, "effects": effects,
+               "declared_channels": {"outputs": ["minerals", "food"]}} for i in range(8)]
+    page = {"schema": "construction_search.v2", "status": "observed", "instances": offers}
+    payload = json.dumps({"success": True, "result": page})
+    original = {"role": "tool", "tool_call_id": "call", "content": payload}
+    ctx = SemanticPresentation(scope={"role": "economy"}, actions={"build_building"})
+    projected, _ = ctx.request([original])
+    wire = json.loads(projected[-1]["content"])["result"]["instances"]
+    assert [r["colony"] for r in wire] == list(range(8))
+    assert [ctx.restore_handles({"instance_id": r["instance_id"]})["instance_id"] for r in wire] == [
+        o["instance_id"] for o in offers]
+    definition, = {row["definition"] for row in wire}
+    facts = ctx.resolve(definition, scope=ctx.scope)
+    assert facts["construction_cost"] == {"minerals": 80}
+    assert facts["effects"] == [effects[0]]
+    assert facts["declared_channels"] == {"outputs": ["minerals", "food"]}
+    assert len(json.dumps(projected)) < len(payload) // 2
+    assert page["instances"][0]["effects"] == effects

@@ -1,0 +1,242 @@
+{
+  "provenance": {
+    "save": "C:\\Users\\KaiserReich\\PycharmProjects\\imperial-auto-governor-execution-broker\\.ogas-team\\accept\\user-session-20261205\\autosave_2201.01.01.sav",
+    "save_sha256": "d1b929f1fe23d0bf6e94473ad9cea2eb7b300ab71926ab483f501652700b2697",
+    "game_date": "2201.01.01",
+    "purpose": "historical 4.6.1 save parsing/name projection only; localized display catalog from current read-only installation, not 4.6.2 gameplay acceptance",
+    "localization_game_root": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Stellaris"
+  },
+  "domain": {
+    "systems": [
+      {
+        "system_id": 20,
+        "name_key": "NAME_Deneb",
+        "display_name": "天津四",
+        "display_name_hint": "NAME_Deneb",
+        "name": null,
+        "hyperlane_neighbors": [
+          551
+        ]
+      },
+      {
+        "system_id": 551,
+        "name_key": "GailDo",
+        "display_name": "盖尔多",
+        "display_name_hint": "GailDo",
+        "name": null,
+        "hyperlane_neighbors": [
+          20
+        ]
+      }
+    ],
+    "fleets": [
+      {
+        "fleet_id": 0,
+        "owner_country_id": null,
+        "ship_class": "shipclass_starbase",
+        "name_key": "shipclass_starbase_name",
+        "display_name": "恒星基地",
+        "ship_count": 1,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 22.26,
+            "y": -22.26,
+            "origin": 20
+          },
+          "target_coordinate": null,
+          "current_system_id": 20,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      },
+      {
+        "fleet_id": 1,
+        "owner_country_id": null,
+        "ship_class": "shipclass_science_ship",
+        "name_key": "PREFIX_NAME_FORMAT",
+        "display_name": "CNS领航者",
+        "ship_count": 1,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 21.3828,
+            "y": 50.9838,
+            "origin": 551
+          },
+          "target_coordinate": null,
+          "current_system_id": 551,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      },
+      {
+        "fleet_id": 2,
+        "owner_country_id": null,
+        "ship_class": "shipclass_constructor",
+        "name_key": "PREFIX_NAME_FORMAT",
+        "display_name": "CNS勤勉",
+        "ship_count": 1,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 21.26,
+            "y": -21.26,
+            "origin": 20
+          },
+          "target_coordinate": null,
+          "current_system_id": 20,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": 0
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      },
+      {
+        "fleet_id": 3,
+        "owner_country_id": null,
+        "ship_class": "shipclass_military",
+        "name_key": "HUMAN2_FLEET_StrikeForceCyclops",
+        "display_name": "独眼巨人强袭分队",
+        "ship_count": 3,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 21.26,
+            "y": -19.26,
+            "origin": 20
+          },
+          "target_coordinate": null,
+          "current_system_id": 20,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": 0
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      },
+      {
+        "fleet_id": 392,
+        "owner_country_id": null,
+        "ship_class": "shipclass_mining_station",
+        "name_key": "shipclass_mining_station_name",
+        "display_name": "天津四开采站",
+        "ship_count": 1,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": -13.26,
+            "y": -13.26,
+            "origin": 20
+          },
+          "target_coordinate": null,
+          "current_system_id": 20,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      },
+      {
+        "fleet_id": 393,
+        "owner_country_id": null,
+        "ship_class": "shipclass_mining_station",
+        "name_key": "shipclass_mining_station_name",
+        "display_name": "炼狱开采站",
+        "ship_count": 1,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": -47.6772,
+            "y": -49.1676,
+            "origin": 20
+          },
+          "target_coordinate": null,
+          "current_system_id": 20,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      },
+      {
+        "fleet_id": 394,
+        "owner_country_id": null,
+        "ship_class": "shipclass_mining_station",
+        "name_key": "shipclass_mining_station_name",
+        "display_name": "杰克逊星开采站",
+        "ship_count": 1,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 182.976,
+            "y": 46.534,
+            "origin": 20
+          },
+          "target_coordinate": null,
+          "current_system_id": 20,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      },
+      {
+        "fleet_id": 395,
+        "owner_country_id": null,
+        "ship_class": "shipclass_mining_station",
+        "name_key": "shipclass_mining_station_name",
+        "display_name": "大理石开采站",
+        "ship_count": 1,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 15.4844,
+            "y": 132.6518,
+            "origin": 20
+          },
+          "target_coordinate": null,
+          "current_system_id": 20,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      },
+      {
+        "fleet_id": 396,
+        "owner_country_id": null,
+        "ship_class": "shipclass_research_station",
+        "name_key": "shipclass_research_station_name",
+        "display_name": "海伯利安研究站",
+        "ship_count": 1,
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": -169.848,
+            "y": -43.6416,
+            "origin": 20
+          },
+          "target_coordinate": null,
+          "current_system_id": 20,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "military_callability": null,
+        "availability": "UNKNOWN"
+      }
+    ]
+  }
+}

@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ogas-galaxy-meeting"
-version = "0.7.0a2"
-description = "Optional AstrBot-free OGAS diplomacy module"
+dynamic = ["version"]
+description = "Embedded OGAS diplomacy module"
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.9,<3"]
 license = {text = "GPL-3.0-only"}
+
+[tool.setuptools.dynamic]
+version = {attr = "ogas_galaxy_meeting.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["ogas_galaxy_meeting*"]

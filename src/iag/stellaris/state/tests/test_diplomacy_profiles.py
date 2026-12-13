@@ -17,6 +17,8 @@ country=1
 contact=yes
 closed_borders=no
 truce=9
+commercial_pact=yes
+details={ research_agreement=yes }
 }
 relation=
 {
@@ -59,6 +61,8 @@ defenders={ { country=2 } }
     assert first["closed_borders"] is False
     assert first["hostile"] is None and first["communications"] is None
     assert first["truce_id"] == 9
+    assert first["commercial_pact"] is True
+    assert first["research_agreement"] is None
     assert result["active_war_ids"] == [8]
     assert result["treaty_state"]["status"] == "unknown"
     assert "Uncontacted secret" not in str(result)

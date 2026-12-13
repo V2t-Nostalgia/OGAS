@@ -35,6 +35,92 @@ class ResponsibilityCatalogTests(unittest.TestCase):
     def session(self, role):
         return ModelToolSession(self.registry, session_id='s', country_id='0', role=role)
 
+    def test_large_plan_only_lists_actions_after_current_target_discovery(self):
+        from copy import deepcopy
+        from iag.harness.planner import _PlanningPrompt
+
+        names = sorted(f"new_action_{i}" for i in range(147))
+        self.services["economy_app"].capabilities.return_value = [
+            dict(action_type=name, description="Select colony", parameters=[
+                dict(name="colony_id", parameter_type="uint32")]) for name in names]
+        session = self.session(AgentRole.ECONOMY)
+        original = deepcopy(session.schemas())
+        seen = []
+        query = "economy_app__inspect_native_instances"
+        response = {"schema": "native_action_query.v1", "status": "native_valid",
+                    "instances": [{"instance_id": "fresh", "action_type": "new_action_146",
+                                   "parameters": {"colony_id": 3}}]}
+
+        def complete(_endpoint, messages, **options):
+            seen.append(deepcopy((messages, options["tools"])))
+            if len(seen) == 1:
+                return {"tool_calls": [{"id": "query", "type": "function", "function": {
+                    "name": query, "arguments": '{"action_type":"new_action_146"}'}}]}
+            return {"content": '{"tasks":[]}', "finish_reason": "stop"}
+
+        prompt = _PlanningPrompt({"role": "system", "content":
+            '[LAYER 4: scoped_tools]\n[{"name":"search_tools","domain":"general",'
+            '"read_only":true,"description":"duplicate text"}]'},
+            [{"role": "system", "content": "Plan"}], [{"role": "user", "content": "observed"}])
+        final = {"properties": {"tasks": {"items": {"properties": {
+            "action": {"properties": {"action_type": {"type": "string"}}}}}}}}
+        with patch("iag.applications.native_discovery.query_native_actions", return_value=response):
+            RoleModelInvoker(complete).invoke(ModelRoleConfig(endpoint=endpoint("economy")), prompt,
+                role_name="economy", tool_session=session, final_schema=final, max_rounds=3)
+        messages, tools = seen[0]
+        wire = json.dumps(seen)
+        for text in ("move_secret_fleet", "duplicate text", "Current semantic fields:"):
+            self.assertNotIn(text, wire)
+        self.assertIn("observed", json.dumps(messages))
+        self.assertIn("search_tools", json.dumps(messages))
+        self.assertNotIn("new_action_", json.dumps(seen[0]))
+        before = next(t["function"] for t in tools if t["function"]["name"] == "finalize_plan")
+        self.assertEqual(before["parameters"]["properties"]["tasks"]["maxItems"], 0)
+        self.assertIn("native_index", json.dumps(messages))
+        self.assertEqual(len(seen), 2)
+        _, tools = seen[1]
+        plan = next(t["function"] for t in tools if t["function"]["name"] == "finalize_plan")
+        props = plan["parameters"]["properties"]["tasks"]["items"]["properties"]
+        self.assertEqual(["new_action_146"], props["action"]["properties"]["action_type"]["enum"])
+        self.assertEqual(session.schemas(), original)
+        self.assertIn("Current semantic fields:", json.dumps(original))
+        search = session.handle("search_tools", {"query": "new_action_146"})["tools"]
+        loaded = session.handle("load_tools", {"names": ["new_action_146"]})["plan_actions"]
+        for row in (search[0], loaded[0]):
+            self.assertEqual(row["action_type"], "new_action_146")
+            self.assertEqual(row["target_fields"], {"colony_id": "uint32"})
+            self.assertEqual(row["instance_queries"], ["economy_app__inspect_native_instances"])
+            self.assertEqual(row["use"], "structured_plan_only")
+        with self.assertRaises(ToolRegistryError):
+            session.handle("economy_app__inspect_native_instances", {"action_type": "move_secret_fleet"})
+        for service in self.services.values():
+            service.execute_instance.assert_not_called()
+
+    def test_prompt_directory_round_trips_shared_schemas_and_grant_changes(self):
+        from copy import deepcopy
+        from iag.harness.planner import _directory_text
+
+        directory = self.session(AgentRole.ECONOMY).capability_directory()
+        first = directory["actions"][0]
+        directory["actions"].extend([
+            {**first, "action_type": "another"},
+            {**first, "action_type": "special", "arguments_schema": {"type": "integer"}},
+        ])
+        original = deepcopy(directory)
+        text = _directory_text(directory)
+        self.assertEqual(original, directory)
+        directory["actions"].reverse()
+        self.assertEqual(_directory_text(directory), text)
+        doc = json.loads(text)
+        definitions = doc.pop("$defs")
+        for item in doc["actions"]:
+            if ref := item["arguments_schema"].get("$ref"):
+                item["arguments_schema"] = definitions[ref.removeprefix("#/$defs/")]
+        self.assertCountEqual(doc["actions"], original["actions"])
+        directory["actions"].pop()
+        self.assertNotIn('"action_type":"buy_resource"', _directory_text(directory))
+        self.assertNotIn("$defs", _directory_text(directory))
+
     def test_directory_and_preload_are_role_scoped_without_queries(self):
         for role, app, action in [(AgentRole.ECONOMY, 'economy_app', 'buy_resource'),
                                   (AgentRole.MILITARY, 'military_app', 'move_secret_fleet'),

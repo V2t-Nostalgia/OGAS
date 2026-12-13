@@ -174,8 +174,13 @@ credentials remain in the platform secret store rather than harness SQLite.
 The 2026-10-28 readiness qualification adds real LM Studio protocol checks but
 does not start a real gameplay session or establish a gameplay-performance claim.
 See [Supervised Gameplay Readiness](SUPERVISED_GAMEPLAY_READINESS.md) for the
-original-design comparison, truthful same-checkpoint Qwopus profile, lazy native
+original-design comparison, the shared-checkpoint deployment, lazy native
 composition, recovery changes, tests, and the explicit user-authorization boundary.
+
+Desktop, scheduler and acceptance deployments compose endpoint data and policy
+overrides in `iag.harness.platform_config.compose_platform_config`. The shared
+observation default is `evidence_summary`. OGAS adds the role's built-in duties
+before any text saved in the role's instructions field.
 
 Composition regressions live in
 `src/iag/platform/tests/test_harness_composition.py`.

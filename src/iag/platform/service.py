@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+from iag.stellaris.execution.session_admission import player_session
+
 import copy
 import dataclasses
 import hashlib
+import io
 import json
 import math
+import re
+import sys
 import threading
+import time
 import uuid
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from iag.harness.calendar import GameDate
 from functools import wraps
 from pathlib import Path
 
 from iag.infrastructure.llm.model_pool import ModelEndpoint
+from iag.stellaris.execution.broker import ReadOnlyPlanningDenied
 from iag.platform.session_policy import (
     LiveSessionGate,
     SessionEpoch,
@@ -24,9 +34,15 @@ from iag.platform.session_policy import (
 )
 
 from .async_runtime import AsyncRuntime
-from .bridge import PLATFORM_VERSION, BridgeService
+from . import campaign_binding
+from .bridge import PLATFORM_VERSION, BridgeService, read_save_meta
+from . import diplomacy_dialogue as dialogue
+from . import desktop_managed
 from .diplomacy_war import DiplomacyWarCoordinator
 from .execution import PlatformExecutor
+from .launch import (NORMAL_PIPE_SCHEME, REASONS, LaunchOrchestrator, LaunchPaths,
+                     normal_pipe_for_executable, uses_installation_pipe)
+from .launch_host import SystemLaunchHost
 from .modules import ModuleManager
 from .observation import ObservationSource
 from .secrets import SecretStore
@@ -37,6 +53,7 @@ RULE_CONFIG_KEYS = frozenset(
     {
         "rules",
         "game_root",
+        "game_executable",
         "game_version",
         "enabled_mods",
         "read_launcher_order",
@@ -46,6 +63,14 @@ RULE_CONFIG_KEYS = frozenset(
         "mod_user_data_dir",
     }
 )
+# Features unavailable in read-only planning mode (T-013 semantics), reported by the status API.
+READ_ONLY_RESTRICTED_FEATURES = (
+    "game_connection", "game_actions", "autonomous_execution", "native_queries",
+    "native_rule_validation", "military_operations", "diplomacy_actions", "galaxy_meeting",
+)
+READ_ONLY_AVAILABLE_FEATURES = ("save_observation", "chat", "advisory_plans", "rules_query", "playsets")
+SESSION_LAUNCH_STATES = frozenset({"launched", "launched_plain", "launched_degraded", "uncertain"})
+_CHAT_RULES_CONTEXT = ContextVar("chat_rules_context", default=None)
 
 
 class _CountryScopedRuleService:
@@ -137,12 +162,26 @@ class PlatformTools:
     def __init__(self, service):
         self.service = service
 
+    def contextual_catalog(self, session_id, country_id):
+        from .automatic_planning import PLANNING
+
+        view = PLANNING.get()
+        if view is None:
+            return None
+        self.service.require_scope(session_id, country_id)
+        from .domain_directory import tools
+        return [*view.catalog(), *tools(view.department)]
+
     def catalog(self, *, session_id, country_id):
         self.service.require_scope(session_id, country_id)
         result = [
             {
                 "name": "observe_empire",
-                "description": "Read this empire's current visible game state.",
+                "description": (
+                    "Read this empire's visible state from the current save. Economy includes population "
+                    "categories and saved market evidence; Economy and Military include the owned leader roster. "
+                    "Market evidence is dated; a current quote comes from Native market inspection."
+                ),
                 "domain": "general",
                 "read_only": True,
                 "parameters": {
@@ -165,6 +204,7 @@ class PlatformTools:
                 "description": "Inspect ArmyGroups, operations and observed progress.",
                 "domain": "military",
                 "read_only": True,
+                **({"application_id": "fleet_operations"} if self.service.read_only_planning else {}),
             },
             {
                 "name": "military_create_operation",
@@ -207,8 +247,8 @@ class PlatformTools:
         # Native diplomatic contracts are supplied separately by NativePorts.
         if self.service._diplomacy is None or self.service.errors.get("diplomacy"):
             result = [tool for tool in result if tool["name"] != "diplomacy_action"]
-        elif self.service.autonomous_domain_allowed(country_id, "diplomacy_action")[0]:
-            actions = self.service._diplomacy.action_contracts()["actions"]
+        elif self.service._political_planning_allowed(country_id)[0]:
+            actions = self.service._political_action_contracts(country_id)["actions"]
             writer = next(tool for tool in result if tool["name"] == "diplomacy_action")
             writer["application_id"] = "etc"
             writer["parameters"]["properties"]["action"]["enum"] = list(actions)
@@ -217,12 +257,28 @@ class PlatformTools:
                            "read_only": True, "tags": ["observation_detail"],
                            "description": "Read Galaxy Meeting business action contracts. No action parameter lists all operations; selecting an action returns its payload schema and actual semantics. Not a Native catalog or execution.",
                            "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": list(actions)}}, "additionalProperties": False}})
+        from .domain_directory import tools
+        result.extend(tools())
         from iag.rules.tools import RULE_TOOL_DEFINITIONS
 
         for item in RULE_TOOL_DEFINITIONS:
-            result.append({**item["function"], "domain": "general", "read_only": True})
+            function = item["function"]
+            name = function["name"]
+            if self.service.read_only_planning and name == "rules_validate_candidate":
+                continue
+            scope = {"domain": "general"}
+            if self.service.read_only_planning and name in {
+                "rules_search", "rules_lookup", "rules_conditions", "rules_source"
+            }:
+                scope = {"domain": "economy", "application_id": "economy_governance"}
+            result.append({**function, **scope, "read_only": True})
+        if self.service._in_diplomacy_dialogue(country_id):
+            return [tool for tool in result if tool["name"] in dialogue.READ_TOOLS
+                    or tool["name"] == "diplomacy_action" and self.service._political_planning_allowed(country_id)[0]]
         result = [tool for tool in result if tool.get("read_only", True)
                   or self.service.autonomous_domain_allowed(country_id, tool["name"])[0]]
+        if self.service.read_only_planning:
+            return [tool for tool in result if tool["read_only"]]
         if self.service.native_ports.adapters:
             return result + self.service.native_ports.catalog(session_id, country_id)
         capabilities = self.service.executor.capabilities()
@@ -252,7 +308,29 @@ class PlatformTools:
 
     def invoke(self, *, session_id, country_id, name, arguments):
         self.service.require_scope(session_id, country_id)
+        from .automatic_planning import PLANNING
+
+        if (view := PLANNING.get()) is not None:
+            if not view.batch.open():
+                raise SessionWriteDenied("automatic_turn_finished")
+            if name.startswith("inspect_domain_"):
+                from .domain_directory import DIRECTORY
+                from .domain_queries import query
+                key = name.removeprefix("inspect_domain_")
+                if key not in DIRECTORY or view.department and DIRECTORY[key].domain != view.department:
+                    raise PermissionError("domain_not_in_department")
+                return query(self.service, int(country_id), key, arguments, batch=view.batch)
+            if name == "observe_empire":
+                return (view.batch.observation["domains"].get(arguments["domain"], {})
+                        if arguments.get("domain") else view.batch.observation)
+            if any(tool["name"] == name for tool in view.catalog()):
+                return view.read(name, arguments)
         country_id = int(country_id)
+        if self.service._in_diplomacy_dialogue(country_id) and name not in dialogue.READ_TOOLS:
+            raise PermissionError(dialogue.WRITE_DENIED)
+        if name.startswith("inspect_domain_"):
+            from .domain_queries import query
+            return query(self.service, country_id, name.removeprefix("inspect_domain_"), arguments)
         if name == "observe_empire":
             view = self.service.visible(country_id)
             return (
@@ -263,50 +341,109 @@ class PlatformTools:
         if name == "political_context":
             return self.service.political_context(country_id)
         if name == "inspect_diplomacy_actions":
-            allowed, reason = self.service.autonomous_domain_allowed(country_id, "diplomacy_action")
+            self.service.require_live_game()
+            allowed, reason = self.service._political_planning_allowed(country_id)
             if not allowed:
                 raise PermissionError(reason)
-            return self.service._diplomacy.action_contracts(arguments.get("action"))
+            return self.service._political_action_contracts(country_id, arguments.get("action"))
         if name == "military_status":
             return self.service.military_status(country_id)
+        if name == "rules_validate_candidate":
+            self.service.require_live_game()
         if name.startswith("rules_"):
             return self.service.rule_toolbox(country_id).call(name, arguments)
+        self.service.require_live_game()
         if "__" in name and self.service.native_ports.adapters:
             return self.service.native_ports.invoke(session_id, country_id, name, arguments)
         raise ValueError("This tool is not an authorized read-only query.")
 
 
+def _probe_runtime_guard(pipe):
+    from iag.platform.launch_host import wait_for_pipe
+    from iag.stellaris.execution.native_runtime import NativeRuntimeClient
+
+    if not wait_for_pipe(pipe):
+        raise RuntimeError("runtime pipe is not listening")
+    return NativeRuntimeClient(pipe, timeout_seconds=5).inspect_multiplayer_guard()
+
+
+def _probe_runtime_campaign_identity(pipe):
+    from iag.platform.launch_host import wait_for_pipe
+    from iag.stellaris.execution.native_runtime import NativeRuntimeClient
+
+    if not wait_for_pipe(pipe):
+        raise RuntimeError("runtime pipe is not listening")
+    return NativeRuntimeClient(pipe, timeout_seconds=5).inspect_campaign_identity()
+
+
 class PlatformService:
+    _DIPLOMACY_SETTINGS = {"countries", "claimable_countries", "start_date", "policies"}
+
     def __init__(self, data_dir: Path, *, completion_fn=None, native_adapters=(), native_capability_provider=None,
-                 native_play_config=None, developer_mode=False):
+                 native_play_config=None, developer_mode=False, desktop_preferences=None, read_only_planning=False, launch_host=None,
+                 guard_probe=None, campaign_probe=None, windows_desktop=False, automatic_pause=False,
+                 pause_transport=None, prewarm_rules=False, prebuilt_rules=None,
+                 ai_diplomacy_experiment=False, desktop_qualification=False):
         from .native_composition import ConfiguredNativeServices
         from .native_ports import NativePorts
+        from .automatic_turn import AutomaticTurn
+        from iag.core.paths import project_root
         self.native_composition = None
+        self._operator_read_only = bool(read_only_planning)
+        # Set only by the launch path; ``None`` while the session is in its default mode.
+        self._degraded: dict | None = None
+        self._mode_since = None
+        self._native_capability_provider = native_capability_provider
         self.developer_mode = bool(developer_mode)
+        self.desktop_preferences = desktop_preferences
         native_adapters = tuple(native_adapters)
         config_path = Path(native_play_config) if native_play_config is not None else Path(data_dir) / "native-play.json"
-        if config_path.is_file() or native_play_config is not None:
+        if self.read_only_planning:
+            native_adapters = ()
+        elif config_path.is_file() or native_play_config is not None:
             if native_adapters:
                 raise ValueError("Choose caller-owned native adapters or a trusted native-play config")
-            self.native_composition = ConfiguredNativeServices.from_path(config_path, rules_service_factory=self.rules)
+            self.native_composition = ConfiguredNativeServices.from_path(
+                config_path, rules_service_factory=self.rules, queue_source=self._construction_queue_context,
+                fleet_source=self._windows_fleet_observation, edition_actions=self._edition_native_actions,
+                department_snapshot_source=self._windows_department_snapshot)
             native_adapters = self.native_composition.adapters
-        self.native_ports = NativePorts(native_adapters)
+        self._desktop_native = windows_desktop and sys.platform == "win32" and self.native_composition is None and not native_adapters
+        self.ai_diplomacy_experiment = bool(ai_diplomacy_experiment and self._desktop_native)
+        self._desktop_qualification = bool(desktop_qualification)
+        self._desktop_binding_key = None
+        self._desktop_window = (0.0, None)
+        self._desktop_grant_lock = threading.Lock()
+        self._byoa_paused_date = None
+        self.native_ports = NativePorts(native_adapters, edition_actions=self._actor_native_actions)
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.store = PlatformStore(self.data_dir / "platform.sqlite3")
         self.secrets = SecretStore(self.data_dir / "credentials.json")
         self.modules = ModuleManager(self.data_dir / "modules", self.store)
         self.modules.activate()
-        self.observations = ObservationSource(self.data_dir / "snapshots")
-        self.gate = LiveSessionGate(epoch=SessionEpoch(session_id=self.session_id))
-        self.executor = PlatformExecutor(
-            self.store,
-            self.observations,
-            self.gate,
-            self.settings,
-            self.execution_config,
-            native_capability_provider=native_capability_provider,
+        self.observations = self._new_observation_source()
+        self.gate = LiveSessionGate(
+            epoch=SessionEpoch(session_id=self.session_id),
+            requires_seat_fields=lambda: self._edition_seat_verification() in ("live", "offline"),
         )
+        self.executor = self._make_executor()
+        from iag.stellaris.mods import PlaysetService
+
+        self.playsets = PlaysetService(self.data_dir / "mods", self._mod_environment)
+        self.launch_host = launch_host or SystemLaunchHost()
+        self.launcher = LaunchOrchestrator(self.launch_host, self.playsets, self.data_dir / "launch")
+        self._live_native_ports = None
+        self._session_launch: dict | None = None
+        self._windows_native_session: dict | None = None
+        # Which campaign the game is playing, verified from the runtime with save fallback (T-058 / T-070).
+        self._campaign_binding: dict = campaign_binding.binding_state(None, [], game_started=False)
+        self._pending_campaign_mismatch: dict | None = None
+        self.gate.hold(campaign_binding.denial_reason(self._campaign_binding))
+        # Read-only runtime probes over the pipe; replaced in tests.
+        self._guard_probe = guard_probe or _probe_runtime_guard
+        self._campaign_probe = campaign_probe or _probe_runtime_campaign_identity
+        self._campaign_runtime_cache: tuple[float, tuple[int, str] | None, dict | None] = (0.0, None, None)
         self.async_runtime = AsyncRuntime()
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ogas-empire")
         self.tools = PlatformTools(self)
@@ -316,20 +453,32 @@ class PlatformService:
         self._military = None
         self._diplomacy = None
         self.diplomacy_war = DiplomacyWarCoordinator(self)
+        self._agreement_execution = None
         self._rules = None
         self._rules_build_lock = threading.Lock()
         self._rules_generation = 0
+        self._prewarm_rules = prewarm_rules
+        self._prebuilt_rules = Path(prebuilt_rules) if prebuilt_rules is not None else project_root() / "native_runtime"
+        self._rules_requested_generation = None
+        self._rule_index_status = {"stage": "idle"}
         self._rule_scopes = {}
         self._lock = threading.RLock()
+        self._session_idle = threading.Condition(self._lock)
         self._tick_lock = threading.Lock()
         self._empire_locks: dict[int, threading.Lock] = {}
         self.jobs: dict[str, dict] = {}
+        self._chat_job_tails: dict[tuple[str, int], Future] = {}
         self.errors: dict[str, str] = {}
         self._stop = threading.Event()
         self._thread = None
         self._session_producer = None
         self._session_producer_key = None
         self.bridge = BridgeService(self)
+        from .byoa import BYOAService
+
+        self.byoa = BYOAService(self)
+        self.automatic_turn = AutomaticTurn(self, enabled=automatic_pause, **(
+            {"transport": pause_transport} if pause_transport is not None else {}))
 
     @property
     def session_id(self):
@@ -337,16 +486,189 @@ class PlatformService:
             self.store.get("settings", "global", {}).get("session_id", "default")
         )
 
+    @property
+    def read_only_planning(self):
+        return self._operator_read_only or self._degraded is not None
+
+    def _make_executor(self):
+        return PlatformExecutor(
+            self.store,
+            self.observations,
+            self.gate,
+            self.settings,
+            self._executor_config,
+            native_capability_provider=self._native_capability_provider,
+            read_only_planning=self.read_only_planning,
+            edition_actions=self._edition_native_actions,
+        )
+
+    def _executor_config(self, country):
+        config = self.execution_config(country)
+        if self._desktop_native:
+            # Only the paused, capability-bound NativePlay port dispatches
+            # desktop department writes. The direct Broker remains a read port.
+            return {**config, "execution_authorized": False, "allowed_actions": []}
+        return config
+
+    def _selected_edition(self):
+        preflight = (self._session_launch or {}).get("preflight") or {}
+        return (preflight.get("edition_selection") or {}).get("selected")
+
+    def _edition_seat_verification(self):
+        # Selected Edition metadata is tied to the installed DLL and loader hashes.
+        return (self._selected_edition() or {}).get("seat_guard_verification")
+
+    def _edition_native_actions(self):
+        from .native_editions import candidate_actions
+
+        selected = self._selected_edition()
+        if selected is None:
+            return None
+        if self._desktop_native and not self._desktop_qualification:
+            actions = candidate_actions(selected)
+            return self._release_desktop_actions(selected) if actions is None else actions
+        return frozenset(selected["actions"])
+
+    def _actor_native_actions(self, country_id):
+        if self._desktop_native and not self._desktop_player_matches(country_id):
+            from iag.stellaris.execution.execution_scope import MANAGED_ACTIONS
+            return MANAGED_ACTIONS if self._managed_actor_ready(country_id) else frozenset()
+        return self._edition_native_actions()
+
+    @staticmethod
+    def _release_desktop_actions(selected):
+        from .native_editions import WINDOWS_462_BATCH02, WINDOWS_462_BATCH02_ACTIONS, WINDOWS_462_PROFILE
+        from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS, WINDOWS_462
+
+        if (selected.get("desktop_acceptance") == WINDOWS_462_BATCH02
+                and selected.get("profile_id") == WINDOWS_462_PROFILE):
+            # Formal desktop acceptance supersedes the older provisional quote annotation
+            # for this exact scope. An unavailable price stays unknown in the UI.
+            return frozenset(a for a in WINDOWS_462_BATCH02_ACTIONS.intersection(
+                selected["actions"], selected["desktop_verified_actions"])
+                if (entry := PRODUCT_ACTIONS.get(a)) and WINDOWS_462 in entry.builds)
+        # Previously authorized baseline actions keep their existing policy (T-082).
+        verified = set(selected.get("desktop_verified_actions", ()))
+        return frozenset(
+            action for action in selected["actions"]
+            if (entry := PRODUCT_ACTIONS.get(action)) and entry.builds
+            and not entry.desktop_quote_totals_pending
+            and (action in verified or entry.desktop_baseline_allowed)
+        )
+
+    def planning_mode(self):
+        if self._operator_read_only:
+            source, code, upgrade = "operator_flag", "operator_requested", "restart_backend_without_flag"
+        elif self._degraded is not None:
+            source, code, upgrade = "launch", self._degraded["reason_code"], "relaunch_via_ogas"
+        else:
+            source, code, upgrade = "default", None, None
+        read_only = self.read_only_planning
+        return {
+            "mode": "read_only_planning" if read_only else "native",
+            "source": source,
+            "reason_code": code,
+            "reason": REASONS.get(code) if code else None,
+            "detail": (self._degraded or {}).get("detail"),
+            "launch_id": (self._degraded or {}).get("launch_id"),
+            "since": self._mode_since,
+            "restricted_features": list(READ_ONLY_RESTRICTED_FEATURES) if read_only else [],
+            "available_features": list(READ_ONLY_AVAILABLE_FEATURES) if read_only else None,
+            "upgrade_path": upgrade,
+            "plain_launch_available": bool((self._degraded or {}).get("plain_launch_available")),
+        }
+
+    def _switch_mode(self, degraded, *, tick_held=False):
+        """Rebuild every mode-bound component.  Read-only -> native only follows an OGAS launch.
+
+        ``tick_held`` is set when the caller already runs inside ``tick`` (the tick lock
+        is not reentrant)."""
+        import contextlib
+        import datetime as _dt
+
+        from .native_ports import NativePorts
+
+        with (contextlib.nullcontext() if tick_held else self._tick_lock), self._lock:
+            was_read_only = self.read_only_planning
+            self._degraded = degraded
+            self._mode_since = _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds")
+            if was_read_only == self.read_only_planning:
+                return
+            for key, job in self.jobs.items():
+                if job.get("state") in {"queued", "running"} and job.get("kind") in {"governance", "chat", "connect_game"}:
+                    job.update(state="cancelled", error="session_mode_changed")
+            if self.read_only_planning:
+                self.native_ports.release_session(self.session_id)
+                self._live_native_ports = self.native_ports
+                self.native_ports = NativePorts(())
+            elif self._live_native_ports is not None:
+                self.native_ports, self._live_native_ports = self._live_native_ports, None
+            if self._session_producer:
+                self._session_producer.stop()
+                self._session_producer = None
+            if self._diplomacy:
+                self.async_runtime.run(self._diplomacy.close())
+                self._diplomacy = None
+            if self._harness is not None:
+                close = getattr(self._harness, "close", None)
+                if close:
+                    close()
+            self._harness = None
+            self.harnesses.clear()
+            self._invalidate_rules()
+            self.gate.invalidate("session_mode_changed")
+            self.executor = self._make_executor()
+
+    def _invalidate_rules(self):
+        self._rules_generation += 1
+        self._rule_index_status = {"stage": "idle"}
+        if self._rules:
+            self._rules.close()
+            self._rules = None
+            self._rule_scopes.clear()
+
+    def require_live_game(self):
+        if self.read_only_planning:
+            raise ReadOnlyPlanningDenied()
+
     def settings(self):
         settings = {"autonomy_enabled": True, **self.store.get("settings", "global", {})}
-        if self.native_composition:
+        diplomacy = settings.get("diplomacy")
+        if isinstance(diplomacy, dict):
+            # Old profiles may carry delivery modes and credentials. Rooms are always local.
+            settings["diplomacy"] = {k: v for k, v in diplomacy.items() if k in self._DIPLOMACY_SETTINGS}
+        if self.native_composition and not self._desktop_native:
             endpoint = self.native_composition.session_endpoints.get(str(settings.get("session_id", "default")))
             if endpoint is not None:
                 # The operator's Native composition pins the process for every empire.
                 settings["native_endpoint"] = endpoint
-        return settings
+        return {**settings, "read_only_planning": self.read_only_planning}
 
-    def save_settings(self, patch):
+    SWITCH_WAIT_SECONDS = 45
+
+    def queue_inspection(self, payload):
+        job_id = uuid.uuid4().hex
+        return self.queue_job("identity_inspect", None,
+                              lambda: self.bridge.inspect(payload, job=self.jobs[job_id]), job_id=job_id)
+
+    def _active_empire_jobs(self):
+        return sum(j["state"] in {"queued", "running"} and j["kind"] != "identity_inspect"
+                   for j in self.jobs.values())
+
+    def _wait_to_switch(self, old_session, job):
+        # The condition releases the service lock. Do not take the writer lock until the old work exits.
+        deadline = time.monotonic() + self.SWITCH_WAIT_SECONDS
+        while count := self._active_empire_jobs():
+            remaining = deadline - time.monotonic()
+            job["switch_wait"] = {"active_jobs": count, "remaining_seconds": max(0, math.ceil(remaining))}
+            if remaining <= 0:
+                raise RuntimeError("session_switch_timeout")
+            self._session_idle.wait(timeout=min(1, remaining))
+            if self.session_id != old_session or job["state"] == "cancelled":
+                raise RuntimeError("session_switch_superseded")
+        job.pop("switch_wait", None)
+
+    def save_settings(self, patch, *, switch_job=None):
         allowed = {
             "session_id",
             "observation_epoch",
@@ -370,10 +692,16 @@ class PlatformService:
             "game_version",
             "headless_session",
             "passive_network",
+            "steam_root",
+            "game_executable",
+            "native_runtime_dir",
+            "player_language",
         }
         unexpected = set(patch) - allowed
         if unexpected:
             raise ValueError("Unknown setting: " + ", ".join(sorted(unexpected)))
+        if "player_language" in patch and patch["player_language"] not in (None, "zh-CN", "en"):
+            raise ValueError("player_language must be zh-CN, en, or null.")
         if "poll_seconds" in patch:
             interval = patch["poll_seconds"]
             if (
@@ -394,6 +722,11 @@ class PlatformService:
             raise ValueError("native_capabilities must be a configuration object.")
         with self._lock:
             old_session = self.session_id
+            if patch.get("session_id", old_session) != old_session:
+                if switch_job is not None:
+                    self._wait_to_switch(old_session, switch_job)
+                elif self._active_empire_jobs():
+                    raise RuntimeError("Wait for active empire work to finish before changing game sessions.")
             old_endpoint = self.settings().get("native_endpoint")
             old_observation_epoch = int(self.settings().get("observation_epoch", 0))
             if "observation_epoch" in patch:
@@ -403,28 +736,18 @@ class PlatformService:
                         "observation_epoch must be a non-negative integer."
                     )
             settings = {**self.settings(), **copy.deepcopy(patch)}
-            if self.native_composition:
+            settings.pop("read_only_planning")
+            if self.native_composition and not self._desktop_native:
                 endpoint = self.native_composition.session_endpoints.get(str(settings.get("session_id", "default")))
                 if endpoint is not None:
                     if "native_endpoint" in patch and patch["native_endpoint"] != endpoint:
                         raise ValueError("Platform and configured Native empires must use the same Runtime endpoint")
                     settings["native_endpoint"] = endpoint
-            if settings.get("session_id", old_session) != old_session and any(
-                j["state"] in {"queued", "running"} and j["kind"] != "identity_inspect"
-                for j in self.jobs.values()
-            ):
-                raise RuntimeError(
-                    "Wait for active empire work to finish before changing game sessions."
-                )
             if not str(settings.get("session_id", "default")).strip():
                 raise ValueError("Session ID cannot be empty.")
             diplomacy = settings.get("diplomacy", {})
-            if isinstance(diplomacy, dict):
-                if diplomacy.get("transport_mode", "local") not in {"local", "offline", "memory", "matrix_http"}:
-                    raise ValueError("Only OGAS-owned diplomacy is supported")
-                for key in ("matrix_access_token",):
-                    if key in diplomacy:
-                        self.secrets.set("diplomacy/" + key, str(diplomacy.pop(key)))
+            if isinstance(diplomacy, dict) and diplomacy.keys() - self._DIPLOMACY_SETTINGS:
+                raise ValueError("Unknown diplomacy setting.")
             with self.native_ports.lock:
                 if settings.get("session_id", old_session) != old_session:
                     self.native_ports.release_session(old_session,
@@ -439,7 +762,7 @@ class PlatformService:
                     "game_session_changed",
                     epoch=SessionEpoch(session_id=self.session_id),
                 )
-                self.observations = ObservationSource(self.data_dir / "snapshots")
+                self.observations = self._new_observation_source()
                 self.executor.observations = self.observations
                 self.bridge = BridgeService(self)
                 self.harnesses.clear()
@@ -453,15 +776,14 @@ class PlatformService:
             elif "diplomacy" in patch and self._diplomacy:
                 self.async_runtime.run(self._diplomacy.close())
                 self._diplomacy = None
-            if set(patch) & RULE_CONFIG_KEYS:
-                self._rules_generation += 1
-                if self._rules:
-                    self._rules.close()
-                    self._rules = None
-                    self._rule_scopes.clear()
+            changed_rules = bool(set(patch) & RULE_CONFIG_KEYS)
+            if changed_rules:
+                self._invalidate_rules()
             if int(settings.get("observation_epoch", 0)) != old_observation_epoch:
                 self.gate.invalidate("observation_epoch_changed")
                 self.observations.source_signature = None
+        if changed_rules:
+            self.warm_rules()
         return self.settings()
 
     def reload_observation(self):
@@ -489,6 +811,9 @@ class PlatformService:
         )
         return {
             **value,
+            "ai_diplomacy_experiment": self.ai_diplomacy_experiment,
+            **({"ai_country_ids": []} if self._desktop_native and not self.ai_diplomacy_experiment
+               and not (self._session_launch or {}).get("test_instance") else {}),
             "normal_empire_count": sum(c["normal"] for c in available),
             "max_ai_empires": sum(c["ai_selectable"] for c in available),
         }
@@ -522,6 +847,9 @@ class PlatformService:
                 "Player governance requires the player's normal empire in this save."
             )
         ai_ids = [int(value) for value in payload.get("ai_country_ids", [])]
+        if (self._desktop_native and not self.ai_diplomacy_experiment and ai_ids
+                and not (self._session_launch or {}).get("test_instance")):
+            raise ValueError("AI empire participation is disabled in this desktop build.")
         if len(ai_ids) != len(set(ai_ids)):
             raise ValueError("An AI empire can be selected only once.")
         if any(
@@ -532,6 +860,9 @@ class PlatformService:
             )
         selected = set(ai_ids) | ({player} if manage_player else set())
         with self._lock, self.native_ports.lock:
+            # Saving the local player's delegation must not pause or release a different empire.
+            if self._desktop_native:
+                selected.update(desktop_managed.selected(self) & choices.keys())
             self.store.put(
                 "selection",
                 self.session_id,
@@ -558,6 +889,13 @@ class PlatformService:
 
     def execution_config(self, country_id):
         config = self.empire_config(country_id)
+        if self._desktop_native:
+            supported = self._actor_native_actions(country_id) or frozenset()
+            actions = [action for action in self._desktop_grants(country_id) if action in supported]
+            from .player_event_windows import granted_categories
+            if "select_event_option" in supported and granted_categories(self, country_id):
+                actions.append("select_event_option")
+            config = {**config, "allowed_actions": actions, "execution_authorized": bool(actions)}
         return {
             **config,
             "execution_authorized": bool(
@@ -566,12 +904,299 @@ class PlatformService:
             ),
         }
 
+    def _managed_controller(self, *, release_only=False):
+        from .managed_empires import ManagedEmpireController
+        from iag.stellaris.execution.native_windows import current_session_status
+
+        ordinary = not (self._session_launch or {}).get("test_instance")
+        if self._campaign_binding["state"] != campaign_binding.BOUND:
+            raise SessionWriteDenied("campaign_identity_required")
+        guard = self._require_own_runtime()
+        if ordinary or self._edition_seat_verification() in ("live", "offline"):
+            self.gate.observe_native_guard(guard)
+        if ordinary:
+            if not release_only and self._autonomy_revocation_reason():
+                raise SessionWriteDenied("multiplayer_locked")
+            player = self.bridge.require_player()
+            if not self._desktop_player_matches(player):
+                raise SessionWriteDenied("campaign_identity_required")
+            reason = self._desktop_execution_reason(player, guard=guard, release_only=release_only)
+            if reason and reason != "governance_required":
+                raise SessionWriteDenied(reason)
+        if self._windows_native_session is None:
+            raise SessionWriteDenied("bound_controller_session_required")
+        client = self.executor.native_client()
+        def current_controller():
+            context = self._windows_native_session
+            state = current_session_status(client, context)
+            return {**context, "game_date": state["game_date"]}
+        return ManagedEmpireController(client=client, store=self.store, campaign_id=self.session_id, ordinary_desktop=ordinary,
+            controller_context=current_controller, root=self.data_dir / "managed-native" /
+                hashlib.sha256(self.session_id.encode()).hexdigest())
+
+    def _managed_actor_ready(self, country_id):
+        row = self.store.get("managed_empires/" + self.session_id, str(country_id), {})
+        if not row.get("desired"):
+            return False
+        if not (self._session_launch or {}).get("test_instance") and (
+                not row.get("desktop_selected") or self.gate.status().sticky_locked or self._autonomy_revocation_reason()
+                or row.get("galaxy_uuid") != self._observed_galaxy_uuid()):
+            return False
+        if self._campaign_binding["state"] != campaign_binding.BOUND or self._windows_native_session is None:
+            return False
+        return int(country_id) in self._managed_controller().active_countries()
+
+    def managed_empire_status(self, country_id):
+        self.require_scope(self.session_id, country_id)
+        controller = self._managed_controller()
+        return {"country_id": country_id, "capabilities": controller.capabilities(),
+            "control": controller.saved().get(str(country_id), {"state": "released", "desired": False}),
+            "execution": self.execution_config(country_id)}
+
+    def managed_empire_control(self, payload):
+        from .native_composition import desktop_bindings
+        from iag.stellaris.execution.execution_scope import MANAGED_ACTIONS
+
+        with self._lock, self.native_ports.lock:
+            if payload.get("session_id") != self.session_id:
+                raise SessionWriteDenied("campaign_identity_required")
+            country = payload.get("country_id")
+            self.require_scope(self.session_id, country)
+            controller = self._managed_controller(release_only=payload.get("operation") == "release")
+            self.gate.observe_native_guard(self._require_own_runtime())
+            state = controller.change(country, payload.get("operation"),
+                galaxy_uuid=self._observed_galaxy_uuid())
+            if state["state"] == "active":
+                context, path = controller.bind(country)
+                if self.native_composition is None:
+                    raise SessionWriteDenied("native_product_composition_required")
+                config = desktop_bindings(path.parent, self.session_id, country,
+                    self._session_launch["pipe"], MANAGED_ACTIONS)
+                self.native_composition.extend(config)
+            else:
+                for key in tuple(self.native_composition.cache):
+                    if key[:2] == (self.session_id, str(country)):
+                        self.native_composition.cache.pop(key).provider.world.close()
+            if state["state"] == "released":
+                self.store.put("desktop_grants/" + self.session_id, str(country), [])
+            self.gate.invalidate("managed_scope_changed")
+            return state
+
+    def managed_reload_environment(self, *, test_instance=False):
+        """Only carry acknowledged player choices into the ordinary game process."""
+        rows = self.store.items("managed_empires/" + self.session_id)
+        if test_instance is not True:
+            rows = {key: row for key, row in rows.items()
+                    if row.get("desktop_selected") and not row.get("pending_operation")}
+        if not any(row.get("desired") for row in rows.values()):
+            return {}
+        from .managed_empires import write_reload_intents
+        path = self.data_dir / "managed-native" / hashlib.sha256(self.session_id.encode()).hexdigest() / "claims.txt"
+        write_reload_intents(path, rows)
+        return {"OGAS_MANAGED_EMPIRE_CLAIMS_FILE": str(path)}
+
+    def _desktop_grants(self, country_id):
+        return self.store.get("desktop_grants/" + self.session_id, str(country_id), [])
+
+    def _desktop_role_names(self, country_id, actions):
+        from .native_composition import desktop_roles
+        from .player_event_windows import granted_categories
+        return desktop_roles(actions, granted_categories(self, country_id) if "select_event_option" in actions else ())
+
+    def _desktop_actions_for_role(self, country_id, role, actions):
+        from .native_composition import DESKTOP_ROLES
+        selected = {action for action in actions if DESKTOP_ROLES.get(action) == role}
+        if "select_event_option" in actions and role in self._desktop_role_names(country_id, {"select_event_option"}):
+            selected.add("select_event_option")
+        return selected
+
+    def _desktop_player_matches(self, country_id):
+        identity = self.bridge.identity()
+        return bool(identity and identity["verified"] and identity["country_id"] == country_id)
+
+    def _desktop_execution_reason(self, country_id, *, guard=None, release_only=False):
+        if not release_only and self._autonomy_revocation_reason():
+            return "multiplayer_locked"
+        # D-030: desktop admission uses the current native session even for historical multiplayer saves.
+        launch = self._session_launch or {}
+        if guard is None:
+            guard = self._live_multiplayer_guard()
+        if self.gate.status().sticky_locked or (guard or {}).get("sticky_locked") is True:
+            return "multiplayer_locked"
+        if not self._desktop_native or not self._selected_edition():
+            return "adapter_required"
+        if self.read_only_planning or launch.get("status") != "launched":
+            return "read_only"
+        actor_matches = self._desktop_player_matches(country_id) or self._managed_actor_ready(country_id)
+        player = self.bridge.player_country_id()
+        if (not actor_matches
+                or (self._campaign_runtime_cache[2] or {}).get("player_country_id") != player
+                or (guard and guard.get("live_player_country_id", player) != player)
+                or self._campaign_binding["state"] != campaign_binding.BOUND
+                or self._campaign_binding["source"] != campaign_binding.SOURCE_RUNTIME):
+            return "campaign_identity_required"
+        if not guard or guard.get("write_allowed") is not True:
+            return "single_player_required"
+        if not self.empire_enabled(country_id):
+            return "governance_required"
+        return None
+
+    def desktop_window_state(self, country_id, *, release_only=False):
+        """The two status fields consumed by overview department cards."""
+        reason = self._desktop_execution_reason(country_id, release_only=release_only)
+        at, paused = self._desktop_window
+        if time.monotonic() - at > 5 or reason in {
+            "multiplayer_locked", "adapter_required", "read_only",
+            "campaign_identity_required", "single_player_required",
+        }:
+            paused = None
+        return reason, paused
+
+    def desktop_execution(self, country_id):
+        from .native_editions import candidate_actions
+        from iag.stellaris.game_knowledge import normalized_version
+        from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS, authorization_catalog, hook
+
+        from .player_event_windows import granted_categories, irreversible_granted
+
+        edition = self._selected_edition()
+        granted = self._desktop_grants(country_id)
+        supported = set(self._actor_native_actions(country_id) or ())
+        if not self._desktop_player_matches(country_id):
+            supported &= {key for key, row in PRODUCT_ACTIONS.items() if row.managed_migrated}
+        reason, paused = self.desktop_window_state(country_id)
+        descriptor = PRODUCT_ACTIONS["select_event_option"]
+        selection = ((self._session_launch or {}).get("preflight") or {}).get("edition_selection") or {}
+        digest = selection.get("game_sha256") if edition else None
+        catalog = authorization_catalog(supported, granted, reason, paused,
+                                        self.settings().get("player_language", "en"),
+                                        build_id=f"sha256:{digest}" if digest else None,
+                                        edition_actions=self._release_desktop_actions(edition) if edition else (),
+                                        development_actions=supported if self._desktop_qualification
+                                        else (candidate_actions(edition) or ()))
+        rules = self._rules
+        snapshot = self.observations.snapshot
+        observed_version = normalized_version(read_save_meta(snapshot.path).get("version")) if snapshot else None
+        rules_version = normalized_version(rules.package.game_version) if rules else None
+        mismatch = ({"save": observed_version, "rules": rules_version}
+                    if observed_version and rules_version and observed_version != rules_version else None)
+        return {"session_id": self.session_id, "country_id": country_id, "reason": reason,
+                "paused": paused, "granted_actions": granted,
+                "automatic_pause": self.automatic_turn.status(country_id, paused=paused),
+                "follows_latest": not self.settings().get("save_path"),
+                "saved_rules_version_mismatch": mismatch,
+                descriptor.authorization_group: hook(descriptor.category_catalog)(
+                    granted_categories(self, country_id), self.settings().get("player_language"), descriptor.risk_class),
+                "player_event_irreversible": {"granted": irreversible_granted(self, country_id), "default": False}
+                    if self._desktop_player_matches(country_id) else None,
+                "player_event_selection_supported": descriptor.action_type in supported and bool(descriptor.builds),
+                **catalog}
+
+    def _desktop_grant_scope(self):
+        settings = self.settings()
+        return (self.session_id, self.bridge.player_country_id(), self.gate.epoch,
+                settings.get("native_endpoint"), settings.get("save_path"), settings.get("save_directory"),
+                self.read_only_planning)
+
+    def _read_grant_evidence(self, payload):
+        """Collect fresh evidence without holding either the service or the writer lock."""
+        if payload.get("enabled") is not True:
+            return None
+        launch = self._session_launch
+        scope = self._desktop_grant_scope()
+        snapshot = self.observations.snapshot
+        if payload["session_id"] != scope[0]:
+            raise SessionWriteDenied("campaign_identity_required")
+        bound = campaign_binding.bound_campaign_dir(self.settings())
+        saves = self._saves_since_launch(bound)
+        runtime = self._read_campaign_identity(launch, refresh=True)
+        binding = campaign_binding.binding_state(
+            bound, saves, game_started=bool(launch), runtime_identity=runtime[2] if runtime else None,
+            observed_galaxy_uuid=self._observed_galaxy_uuid(),
+        )
+        event = "event_category" in payload or "event_irreversible" in payload
+        guard = self._require_own_runtime() if event or (self._selected_edition() and not self.read_only_planning) else None
+        return launch, snapshot, scope, (binding, runtime), guard
+
+    def save_desktop_execution(self, payload):
+        if not self._desktop_native:
+            raise SessionWriteDenied("adapter_required")
+        # Preserve the order of edits without serializing the scheduler, connection
+        # and identity endpoints behind filesystem scans and named-pipe reads.
+        with self._desktop_grant_lock:
+            evidence = self._read_grant_evidence(payload)
+            with self._lock, self.native_ports.lock:
+                if evidence is not None:
+                    launch, snapshot, scope, prepared, guard = evidence
+                    if (launch is not self._session_launch or snapshot is not self.observations.snapshot
+                            or scope != self._desktop_grant_scope()):
+                        raise SessionWriteDenied("campaign_identity_required")
+                    if guard is not None:
+                        self.gate.observe_native_guard(guard)
+                    self._refresh_campaign_binding(prepared=prepared)
+                self._change_desktop_grant(payload)
+        return self.desktop_execution(payload["country_id"])
+
+    def _change_desktop_grant(self, payload):
+        from .native_composition import DESKTOP_ROLES
+
+        if not self._desktop_native:
+            raise SessionWriteDenied("adapter_required")
+        if payload["session_id"] != self.session_id:
+            raise SessionWriteDenied("campaign_identity_required")
+        player = self.bridge.require_player()
+        country = payload.get("country_id")
+        managed = self.store.get("managed_empires/" + self.session_id, str(country), {}).get("desired")
+        if self._autonomy_revocation_reason():
+            raise SessionWriteDenied("multiplayer_locked")
+        if type(country) is not int or (country != player and not (managed and (payload.get("enabled") is False or self._managed_actor_ready(country)))):
+            raise SessionWriteDenied("campaign_identity_required")
+        action, enabled = payload.get("action_type"), payload.get("enabled")
+        if "event_irreversible" in payload:
+            from .player_event_windows import change_irreversible_grant
+
+            if payload["event_irreversible"] is not True or "action_type" in payload or "event_category" in payload:
+                raise ValueError("Choose the separate irreversible event grant.")
+            change_irreversible_grant(self, country, enabled)
+            return
+        if "event_category" in payload:
+            from .player_event_windows import change_category
+
+            if "action_type" in payload:
+                raise ValueError("Choose either an action or an event category grant.")
+            change_category(self, country, payload["event_category"], enabled)
+            return
+        if (type(enabled) is not bool or (action is None and enabled)
+                or (action is not None and (not isinstance(action, str) or action not in DESKTOP_ROLES))):
+            raise ValueError("Choose a department action and a boolean grant.")
+        current = set(self._desktop_grants(country))
+        if enabled:
+            reason = self._desktop_execution_reason(country)
+            if reason:
+                raise SessionWriteDenied(reason)
+            if country != player:
+                from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
+                if not PRODUCT_ACTIONS[action].managed_migrated:
+                    raise SessionWriteDenied("managed_action_not_migrated")
+            if action not in (self._actor_native_actions(country) or ()):
+                raise SessionWriteDenied("edition_action_unavailable")
+            current.add(action)
+        elif action is None:
+            current.clear()
+            self.store.put("player_event_categories/" + self.session_id, str(country), [])
+            self.store.put("player_event_irreversible/" + self.session_id, str(country), False)
+        else:
+            current.discard(action)
+        self.store.put("desktop_grants/" + self.session_id, str(country), sorted(current))
+
     def empire_enabled(self, country_id):
         empire = self.store.get("empires/" + self.session_id, str(country_id), {})
         selection = self.store.get("selection", self.session_id)
         active = empire.get("enabled", False)
         if selection is not None:
             allowed = set(selection["ai_country_ids"])
+            if active and self._desktop_native and country_id != selection.get("player_country_id"):
+                allowed.update(desktop_managed.selected(self))
             if selection["manage_player"]:
                 allowed.add(selection["player_country_id"])
             active = active and country_id in allowed
@@ -613,6 +1238,8 @@ class PlatformService:
                 )
             if selection and value.get("enabled", True):
                 allowed = set(selection.get("ai_country_ids", []))
+                if self._desktop_native:
+                    allowed.update(desktop_managed.selected(self))
                 if selection.get("manage_player"):
                     allowed.add(selection["player_country_id"])
                 if country_id not in allowed:
@@ -655,6 +1282,8 @@ class PlatformService:
     def save_empire_config(self, country_id, patch):
         with self._lock:
             value = {**self.empire_config(country_id), **copy.deepcopy(patch)}
+            if self._desktop_native and not self.bridge.is_player(country_id):
+                value.update(execution_authorized=False, allowed_actions=[])
             secret_updates = {}
             if "roles" in patch:
                 value["roles"] = {
@@ -675,12 +1304,23 @@ class PlatformService:
                     secret_updates.get(secret_key, self.secrets.get(secret_key))
                 )
             value["permission_revision"] = int(value.get("permission_revision", 0)) + 1
+            tool_limit = value.get("max_tool_schemas")
+            if tool_limit is None:
+                value.pop("max_tool_schemas", None)
+            elif type(tool_limit) is not int or not 1 <= tool_limit <= 32:
+                raise ValueError("Tool schema limit must be an integer between 1 and 32")
             self._harness_config(country_id, value)  # validate before publishing
             for secret_key, secret in secret_updates.items():
                 self.secrets.set(secret_key, secret)
             with self.native_ports.lock:
                 self.store.put("config/" + self.session_id, str(country_id), value)
-            if not value.get("execution_authorized") or not value.get("allowed_actions"):
+            effective = (self.execution_config(country_id)
+                         if self._desktop_native and not self.bridge.is_player(country_id)
+                         and (self._session_launch or {}).get("test_instance") else value)
+            # The config form never grants game writes to an AI. Editing its model is
+            # independent of the player's explicit pause/release control.
+            if ((not effective.get("execution_authorized") or not effective.get("allowed_actions"))
+                    and not (self._desktop_native and country_id in desktop_managed.selected(self))):
                 self._release_native_control(country_id)
             harness = self.harnesses.get((self.session_id, country_id))
             if harness:
@@ -692,6 +1332,8 @@ class PlatformService:
             return value
 
     def _release_native_control(self, country_id):
+        if self.store.get("managed_empires/" + self.session_id, str(country_id), {}).get("desired"):
+            self._managed_controller().change(country_id, "pause", galaxy_uuid=self._observed_galaxy_uuid())
         key = f"native_ai_release/{country_id}"
         try:
             self.native_ports.release_control(self.session_id, country_id)
@@ -731,7 +1373,18 @@ class PlatformService:
             "auth_mode": "bearer" if key else "none",
             "api_key": key,
         }
+        budget_keys = ("model_context_window_tokens", "max_input_tokens", "max_output_tokens")
+        for field in budget_keys:
+            if model.get(field) is None:
+                model.pop(field, None)
+            elif type(model[field]) is not int or model[field] < 1:
+                raise ValueError(f"{field} must be a positive integer or null")
         defaults.update(model)
+        if "max_output_tokens" not in model:
+            defaults["max_output_tokens"] = min(defaults["max_output_tokens"],
+                                                max(1, defaults["model_context_window_tokens"] // 2))
+        if defaults["max_output_tokens"] >= defaults["model_context_window_tokens"]:
+            raise ValueError("Model context window must leave room for input after reserving output")
         if provider == "anthropic_messages_compatible":
             defaults.update(
                 api_key_header="x-api-key",
@@ -742,53 +1395,13 @@ class PlatformService:
 
     def _harness_config(self, country_id, value=None):
         from iag.core.research_ownership import require_current_config
+        from iag.harness.platform_config import compose_platform_config
 
-        require_current_config(value if value is not None else self.empire_config(country_id))
-        from iag.harness import HarnessConfig
-
-        value = value or self.empire_config(country_id)
-        config = {}
-        for name, role in value.get("roles", {}).items():
-            endpoint = self._endpoint(
-                country_id, name, role.get("model", role.get("endpoint", {}))
-            )
-            if endpoint:
-                config["supreme" if name == "supreme_leader" else name] = {
-                    "endpoint": endpoint,
-                    "reasoning_effort": role.get("reasoning_effort", "low"),
-                    "system_prompt": role.get("system_prompt", ""),
-                    "request_options": role.get("request_options", {}),
-                }
-        config["experts"] = []
-        for i, expert in enumerate(value.get("experts", [])):
-            endpoint = self._endpoint(
-                country_id,
-                "expert/" + str(i),
-                expert.get("model", expert.get("endpoint", {})),
-            )
-            if endpoint:
-                config["experts"].append(
-                    {
-                        "expert_id": expert.get("expert_id", f"expert-{i}"),
-                        "checkpoint_id": expert.get("checkpoint_id"),
-                        "endpoint": endpoint,
-                        "reasoning_effort": expert.get("reasoning_effort", "low"),
-                        "system_prompt": expert.get("system_prompt", ""),
-                        "request_options": expert.get("request_options", {}),
-                    }
-                )
-        config["leader_review_interval_years"] = value.get(
-            "leader_review_interval_years", 4
+        value = self.empire_config(country_id) if value is None else value
+        require_current_config(value)
+        return compose_platform_config(
+            value, resolve_endpoint=lambda name, model: self._endpoint(country_id, name, model)
         )
-        for name in ("expert_mode", "diplomacy_interval_years", "department_review_interval_years",
-                     "leader_review_interval_months", "diplomacy_interval_months",
-                     "department_review_interval_months", "max_department_reviews_per_tick",
-                     "max_construction_tasks_per_plan",
-                     "max_tool_schemas",
-                     "query_max_output_chars", "compact_semantic_evidence", "economic_observation_mode"):
-            if name in value:
-                config[name] = value[name]
-        return HarnessConfig.model_validate(config)
 
     def preflight(self):
         """Local configuration diagnostics only. Never tick, query, bind or Post."""
@@ -806,6 +1419,10 @@ class PlatformService:
 
     def inspect_developer_empires(self, country_id=None):
         """Read persisted state only; never initialize, tick, bind or query a model."""
+        if self.gate.status().sticky_locked:
+            raise SessionWriteDenied("multiplayer_locked")
+        if self.desktop_preferences is not None:
+            return desktop_managed.inspect_persisted(self, country_id)
         if not self.developer_mode:
             raise PermissionError("Developer observation is disabled at backend startup.")
         session = self.session_id
@@ -868,14 +1485,18 @@ class PlatformService:
                     "dispatch_allowed": self.dispatch_allowed,
                     "application_resolver": self.resolve_application,
                     "action_preparer": self.prepare_harness_action,
-                    "autonomy_allowed": self._current_autonomy_allowed,
+                    "autonomy_allowed": (None if self.read_only_planning else self._harness_autonomy_allowed),
+                    "read_only_planning": self.read_only_planning,
+                    "rules_provider": self._rules_for_planning,
+                    "department_delegate": self.byoa.participants.plan,
                 }
-                if self.completion_fn:
+                if self.automatic_turn.available or self._desktop_native:
+                    options["completion_fn"] = self._window_completion
+                elif self.completion_fn:
                     options["completion_fn"] = self.completion_fn
                 # Crash recovery belongs to process startup, once for all empires.
-                self._harness = AgentHarness(
-                    self.data_dir / "harness.sqlite3", **options
-                )
+                filename = "harness-planning.sqlite3" if self.read_only_planning else "harness.sqlite3"
+                self._harness = AgentHarness(self.data_dir / filename, **options)
             if key not in self.harnesses:
                 self._harness.register_empire(
                     self.session_id,
@@ -897,7 +1518,14 @@ class PlatformService:
             return self._harness
 
     def prepare_harness_action(self, session_id, country_id, action):
+        self.require_live_game()
         self.require_scope(session_id, country_id)
+        from .automatic_planning import PLANNING
+
+        if (view := PLANNING.get()) is not None:
+            return view.prepare(action)
+        if self._in_diplomacy_dialogue(country_id) and not dialogue.allows(action.action_type, action.arguments):
+            return action  # Keep the attempted action for a refusal receipt, without Native preparation.
         if action.action_type == "diplomacy_action":
             payload = self._diplomacy.prepare_action(country_id, action.arguments["action"], action.arguments.get("payload", {}))
             return action.model_copy(update={"arguments": {"action": action.arguments["action"], "payload": payload}})
@@ -908,6 +1536,13 @@ class PlatformService:
 
     def resolve_application(self, session_id, country_id, action_type, role, arguments):
         self.require_scope(session_id, country_id)
+        from .automatic_planning import PLANNING
+
+        if (view := PLANNING.get()) is not None:
+            return next((tool["application_id"] for tool in view.catalog()
+                         if tool["name"] == action_type and tool["domain"] == role.value), None)
+        if self._in_diplomacy_dialogue(country_id):
+            return "etc" if str(getattr(role, "value", role)) == "diplomacy" else None
         if action_type == "military_create_operation":
             return "fleet_operations"
         if action_type == "diplomacy_action":
@@ -915,6 +1550,16 @@ class PlatformService:
                 raise ValueError("Political actions belong to the diplomacy department")
             return "etc"
         if self.native_ports.adapters:
+            if action_type == "select_event_option":
+                from iag.stellaris.execution.windows_player_events import department_for_offer
+                owner = self.native_ports.owner(session_id, country_id, action_type)
+                adapter = self.native_ports.adapters.get(owner)
+                if adapter is None:
+                    raise ValueError("A current event quote Application is required")
+                service = adapter.service(session_id, country_id)
+                if department_for_offer(service, arguments.get("instance_id")) != str(getattr(role, "value", role)):
+                    raise ValueError("Event quote is outside the planning department")
+                return owner
             from iag.harness.contracts import AgentRole
             from iag.harness.tools import ROLE_DOMAINS
             tools = [tool for tool in self.native_ports.catalog(session_id, country_id)
@@ -932,12 +1577,52 @@ class PlatformService:
             return next(iter(owners))
         return None
 
+    def _autonomy_denial(self, country_id=None):
+        # Multiplayer sticky lock takes precedence; report a campaign hold under its own code
+        # whenever a session launch or native authority exists (or on explicit mismatch).
+        status = self.gate.status()
+        if status.sticky_locked:
+            return "multiplayer_locked" if self._desktop_native else "multiplayer_autonomy_unavailable: " + status.reason
+        held = self.gate.held()
+        if held and (
+            held.startswith("campaign_mismatch:")
+            or getattr(self, "_session_launch", None) is not None
+            or self.gate._native_authority()
+        ):
+            return held
+        from .automatic_turn import CURRENT_TURN
+
+        permit = CURRENT_TURN.get()
+        if permit is not None and not permit.open():
+            return "automatic_turn_finished"
+        if self._desktop_native:
+            view = self.desktop_execution(self.bridge.player_country_id() if country_id is None else int(country_id))
+            if view["reason"]:
+                return view["reason"]
+            if view["paused"] is False:
+                return "game_not_paused"
+            return "decision_window_unavailable"
+        elif self._windows_native_bindings():
+            observed_at, paused = self._desktop_window
+            if paused is False and time.monotonic() - observed_at <= 5:
+                return "game_not_paused"
+        return "multiplayer_autonomy_unavailable: " + (held or status.reason)
+
     def autonomous_domain_allowed(self, country_id, action_type):
-        if not self._current_autonomy_allowed():
-            return False, "multiplayer_autonomy_unavailable: " + self.gate.status().reason
+        if not self._current_autonomy_allowed(country_id):
+            return False, self._autonomy_denial(country_id)
+        if self._windows_native_bindings() and int(country_id) != self._windows_native_session["country_id"]:
+            from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
+            descriptor = PRODUCT_ACTIONS.get(action_type)
+            if not descriptor or not descriptor.managed_migrated or not self._managed_actor_ready(country_id):
+                return False, "Managed empire scope is unavailable for this action."
+        actions = self._actor_native_actions(country_id)
+        if (actions is not None and action_type not in {"military_create_operation", "diplomacy_action"}
+                and action_type not in actions):
+            return False, "edition_action_unavailable: action is outside the selected adapter's support."
         if not self.empire_enabled(int(country_id)):
             return False, "Empire is not enabled for governance."
-        config = self.empire_config(int(country_id))
+        config = self.execution_config(int(country_id))
         granted = set(config.get("allowed_actions", []))
         authorized = bool(config.get("execution_authorized", False)) and (
             "*" in granted or action_type in granted
@@ -948,10 +1633,77 @@ class PlatformService:
             else "authorized"
         )
 
+    def _in_diplomacy_dialogue(self, country_id):
+        return dialogue.CURRENT_DIALOGUE.get() == (self.session_id, int(country_id))
+
+    def _diplomacy_dialogue_selected(self, country_id):
+        return self._diplomacy_ai_connected(country_id) and bool(self.settings().get("autonomy_enabled"))
+
+    def _dialogue_actor(self, country_id):
+        # Legacy, correspondence-only peers have no managed binding or Native authority.
+        return int(country_id) if int(country_id) in desktop_managed.selected(self) else self.bridge.player_country_id()
+
+    def _diplomacy_ai_connected(self, country_id):
+        return self._diplomacy_peer(country_id, require_model=True)
+
+    def _diplomacy_peer(self, country_id, *, require_model=False):
+        if self.bridge.is_player(country_id) or self.gate.status().sticky_locked:
+            return False
+        if desktop_managed.participant(self, country_id):
+            if not require_model:
+                return True
+        elif (not self.ai_diplomacy_experiment or country_id not in self.empire_selection()["ai_country_ids"]
+                or not self.empire_enabled(country_id)):
+            return False
+        model = self._harness_config(country_id).diplomacy
+        return model is not None and model.endpoint.enabled
+
+    def _diplomacy_participant(self, country_id):
+        country = int(country_id)
+        return self.bridge.is_player(country) or self._diplomacy_peer(country)
+
+    def _political_planning_allowed(self, country_id):
+        if not self._in_diplomacy_dialogue(country_id):
+            return self.autonomous_domain_allowed(country_id, "diplomacy_action")
+        if not self._diplomacy_dialogue_selected(int(country_id)):
+            return False, "AI empire diplomacy was disabled or its model is unavailable."
+        actor = self._dialogue_actor(country_id)
+        if not self._current_autonomy_allowed(actor):
+            return False, self._autonomy_denial(actor)
+        return True, "authorized"
+
+    def _political_action_contracts(self, country_id, action=None):
+        if not self._in_diplomacy_dialogue(country_id):
+            return self._diplomacy.action_contracts(action)
+        if action is None:
+            contracts = self._diplomacy.action_contracts()
+            return {**contracts, "actions": {
+                key: ("Send a message, proposal, response or ultimatum. A delivered document "
+                      "does not enact game terms. In-game actions are not yet supported on this build.")
+                if key == "mail_send" else description
+                for key, description in contracts["actions"].items() if key in dialogue.ACTIONS
+            }}
+        if action not in dialogue.ACTIONS:
+            raise PermissionError(dialogue.WRITE_DENIED)
+        if action == "mail_send":
+            return self._diplomacy.dialogue_mail_contract()
+        return self._diplomacy.action_contracts(action)
+
     def dispatch_allowed(self, session_id, country_id, task):
+        self.require_live_game()
         self.require_scope(session_id, country_id)
         action = task.get("action", {})
         action_type = action.get("action_type") or task.get("action_type")
+        if self._in_diplomacy_dialogue(country_id):
+            allowed, reason = self._political_planning_allowed(country_id)
+            return {"allowed": allowed, "reason": reason}
+        batch_id = action.get("arguments", {}).get("automatic_batch")
+        if batch_id:
+            from .automatic_turn import CURRENT_TURN
+
+            permit = CURRENT_TURN.get()
+            if permit is None or batch_id not in permit.batches:
+                return {"allowed": False, "reason": "automatic_review_requires_current_window"}
         if action_type in {"military_create_operation", "diplomacy_action"}:
             allowed, reason = self.autonomous_domain_allowed(country_id, action_type)
             return {"allowed": allowed, "reason": reason}
@@ -975,6 +1727,9 @@ class PlatformService:
             task.get("role"),
             action.get("arguments", {}),
         )
+        edition_actions = self._edition_native_actions()
+        if edition_actions is not None and action_type not in edition_actions:
+            return {"allowed": False, "reason": "edition_action_unavailable: action is outside the selected adapter's support."}
         if application is None:
             return {
                 "allowed": False,
@@ -994,23 +1749,163 @@ class PlatformService:
 
     def visible(self, country_id):
         self.require_scope(self.session_id, country_id)
-        root = self.settings().get("game_root")
-        return self.observations.visible(country_id, Path(root) if root else None)
+        settings = self.settings()
+        root = settings.get("game_root")
+        locale = settings.get("player_language")
+        visible = self.observations.visible(country_id, Path(root) if root else None,
+                                            presentation=(settings, self._session_playset_order()))
+        visible["player_language"] = locale
+        domains = visible["domains"]
+        if self._rules is not None and domains.get("economy", {}).get("ideology", {}).get("willpower"):
+            from iag.stellaris.game_knowledge import normalized_version, SUPPORTED_46_SAVE_RULE_VERSIONS
 
-    def submit(self, request):
+            with self._lock:
+                rules = self._rules.ideology_advocate_rules if self._rules is not None else None
+            if (rules and normalized_version(visible.get("game_version")) == normalized_version(rules["game_version"])
+                    and normalized_version(rules["game_version"]) in SUPPORTED_46_SAVE_RULE_VERSIONS):
+                from iag.stellaris.state.empire_profiles import apply_advocate_rules
+
+                for domain in ("economy", "diplomacy"):
+                    willpower = domains.get(domain, {}).get("ideology", {}).get("willpower")
+                    if willpower is not None:
+                        apply_advocate_rules(willpower, rules)
+        if event_state := visible.get("player_events"):
+            from iag.stellaris.execution.player_event_choices import saved_event_candidates
+            from iag.stellaris.game_knowledge import normalized_version, SUPPORTED_46_SAVE_RULE_VERSIONS
+
+            with self._lock:
+                rules = self._rules
+                matching = (rules is not None and rules.package.status == "ready"
+                            and normalized_version(rules.package.game_version) in SUPPORTED_46_SAVE_RULE_VERSIONS
+                            and normalized_version(rules.package.game_version) == normalized_version(visible.get("game_version")))
+                event_rules = rules.event_choices if matching else None
+                event_state["definitions"] = saved_event_candidates(event_state, event_rules, locale=locale)
+                if event_rules:
+                    for row in event_state["situations"]["rows"]:
+                        row["defined_approaches"] = event_rules.situation(row["key"], locale)
+        return visible
+
+    def submit(self, request, *, execution_scope=None):
+        self.require_live_game()
         raw = public_value(request)
         self.require_scope(raw["session_id"], raw["country_id"])
         country = int(raw["country_id"])
         action = raw["action_type"]
+        if self._desktop_native and self._autonomy_revocation_reason():
+            raise SessionWriteDenied("multiplayer_locked")
+        if execution_scope is not None and (
+                execution_scope.source.kind != "external_token"
+                or execution_scope.campaign_id != raw["session_id"]
+                or execution_scope.identity.country_id != country
+                or not self.byoa.execution_granted(country, action)
+                or (execution_scope.source.department is not None
+                    and execution_scope.source.department != raw["role"])
+                or action in {"military_create_operation", "diplomacy_action"}
+                or raw["application_id"] not in self.native_ports.adapters):
+            raise SessionWriteDenied("external_action_not_authorized")
+        local_dialogue = self._in_diplomacy_dialogue(country)
+        if local_dialogue and (raw["role"] != "diplomacy" or not dialogue.allows(action, raw["arguments"])):
+            return {"accepted": False, "verified": False, "error": dialogue.WRITE_DENIED,
+                    "evidence": {"effect_scope": "galaxy_meeting", "native_effect_verified": False}}
         if action not in {"military_create_operation", "diplomacy_action"} and self.native_ports.adapters:
             with self.native_ports.lock:
                 self.require_scope(raw["session_id"], raw["country_id"])
+                if self._desktop_native:
+                    from .native_composition import DESKTOP_ROLES
+                    expected_role = DESKTOP_ROLES.get(action)
+                    automatic_event = action == "select_event_option" and bool(raw["arguments"].get("automatic_batch"))
+                    if action == "select_event_option" and not automatic_event:
+                        from iag.stellaris.execution.windows_player_events import department_for_offer
+                        adapter = self.native_ports.adapters.get(raw["application_id"])
+                        if adapter is None:
+                            raise SessionWriteDenied("Event quote Application is unavailable.")
+                        event_service = adapter.service(raw["session_id"], raw["country_id"])
+                        try:
+                            expected_role = department_for_offer(event_service, raw["arguments"].get("instance_id"))
+                        except (ValueError, KeyError, OSError) as error:
+                            raise SessionWriteDenied("Event quote does not belong to this Application.") from error
+                    if not automatic_event and expected_role != raw["role"]:
+                        raise SessionWriteDenied("Action is outside the submitting department's authority.")
                 allowed, reason = self.autonomous_domain_allowed(country, action)
                 if not allowed:
                     raise SessionWriteDenied(reason)
-                return self.native_ports.submit(request)
+                from .automatic_turn import CURRENT_TURN
+                from .automatic_planning import PLANNING, target_key
+
+                if PLANNING.get() is not None:
+                    raise SessionWriteDenied("automatic_review_is_read_only")
+                permit = CURRENT_TURN.get()
+                batch_id = raw["arguments"].get("automatic_batch")
+                if batch_id:
+                    from iag.harness.contracts import SubmissionReceipt
+
+                    if permit is None or batch_id not in permit.batches:
+                        raise SessionWriteDenied("automatic_review_requires_current_window")
+                    self._require_automatic_pause(permit)
+                    from iag.stellaris.execution.capability_provider import NativeRuleRejected
+                    from iag.stellaris.execution.windows_fleet import AUTOMATIC_MOVE_BASIS
+
+                    target = raw["arguments"]["automatic_target"]
+                    is_refill = permit.batches[batch_id].refill_for is not None
+                    if prior := permit.rejected_targets.get(target_key(action, target)):
+                        permit.discarded += 1
+                        if is_refill:
+                            permit.refill_results[batch_id] = ("discarded", target, time.time())
+                        return SubmissionReceipt(accepted=False, error="unchanged_target_rejected_by_game",
+                            evidence={"outcome_tier": "discarded_after_revalidation",
+                                      "offered_parameters": target, "prior_game_rejection": prior})
+                    token = AUTOMATIC_MOVE_BASIS.set(raw["arguments"].get("automatic_move_basis"))
+                    try:
+                        resolve_zone = action == "build_building" and "zone_id" not in target
+                        prepared = self.native_ports.prepare_action(raw["session_id"], country,
+                            request.model_copy(update={"arguments": target}),
+                            **({"resolve_construction_zone": True} if resolve_zone else {}))
+                    except (OSError, RuntimeError, ValueError, KeyError) as error:
+                        self._require_automatic_pause(permit)
+                        permit.discarded += 1
+                        game_rejected = isinstance(error, NativeRuleRejected)
+                        from .revalidation_feedback import record as record_feedback
+                        feedback = record_feedback(self, permit.batches[batch_id], action, target, str(error), native=game_rejected)
+                        if game_rejected:
+                            permit.record_rejection(batch_id, action, target, str(error))
+                        if is_refill:
+                            permit.refill_results[batch_id] = ("discarded", target, time.time())
+                        return SubmissionReceipt(accepted=False, error=str(error), evidence={
+                            "outcome_tier": "discarded_after_revalidation", "game_rejected": game_rejected,
+                            "revalidation_feedback": feedback,
+                            "offered_parameters": target,
+                        })
+                    finally:
+                        AUTOMATIC_MOVE_BASIS.reset(token)
+                    request = prepared
+                    if self._desktop_native and automatic_event:
+                        # The planning handle was scoped to the saved review. Check the newly
+                        # revalidated real event offer, after resolving that semantic target.
+                        from iag.stellaris.execution.windows_player_events import department_for_offer
+                        event_service = self.native_ports.adapters[request.application_id].service(
+                            raw["session_id"], raw["country_id"])
+                        if department_for_offer(event_service, request.arguments["instance_id"]) != raw["role"]:
+                            raise SessionWriteDenied("Action is outside the submitting department's authority.")
+                pause_state = self._require_automatic_pause(permit) if permit is not None else None
+                if batch_id and is_refill:
+                    permit.refill_results[batch_id] = ("uncertain", target, time.time())
+                receipt = (self.native_ports.submit(request, execution_scope=execution_scope)
+                           if execution_scope is not None else self.native_ports.submit(request))
+                if permit is not None and receipt.accepted:
+                    permit.note_post(pause_state)
+                    if batch_id and is_refill:
+                        permit.refill_results[batch_id] = ("submitted", target, time.time())
+                elif batch_id:
+                    backend = receipt.evidence.get("native_result", {}).get("evidence", {}).get("backend_evidence", {})
+                    rejected = backend.get("native_rejection", {})
+                    if rejected.get("native_is_valid") is False:
+                        permit.record_rejection(batch_id, action, target, rejected.get("reason") or "native_is_valid_false")
+                        if is_refill:
+                            permit.refill_results[batch_id] = ("discarded", target, time.time())
+                return receipt
         if action in {"military_create_operation", "diplomacy_action"}:
-            allowed, reason = self.autonomous_domain_allowed(country, action)
+            allowed, reason = (self._political_planning_allowed(country) if local_dialogue
+                               else self.autonomous_domain_allowed(country, action))
             if not allowed:
                 raise SessionWriteDenied(reason)
             request_id = (
@@ -1032,7 +1927,8 @@ class PlatformService:
                     "Domain dispatch has an uncertain outcome; inspect it before resubmission."
                 )
             try:
-                allowed, reason = self.autonomous_domain_allowed(country, action)
+                allowed, reason = (self._political_planning_allowed(country) if local_dialogue
+                                   else self.autonomous_domain_allowed(country, action))
                 if not allowed:
                     raise SessionWriteDenied(reason)
                 if action == "military_create_operation":
@@ -1044,6 +1940,7 @@ class PlatformService:
                             "operation_id": request_id,
                         },
                         plan_only=True,
+                        player_directed=False,
                     )
                 else:
                     arguments = raw["arguments"]
@@ -1053,7 +1950,16 @@ class PlatformService:
                         "action": arguments["action"],
                         "request_id": str(uuid.uuid5(uuid.NAMESPACE_URL, request_id)),
                     }
-                    result = self.diplomacy_action(country, payload)
+                    if local_dialogue:
+                        with self._lock:
+                            allowed, reason = self._political_planning_allowed(country)
+                            if not allowed:
+                                raise SessionWriteDenied(reason)
+                            result = self.async_runtime.run(
+                                self._diplomacy.execute(country, payload)
+                            )
+                    else:
+                        result = self.diplomacy_action(country, payload)
             except Exception as error:
                 receipt = {
                     "accepted": False,
@@ -1126,16 +2032,36 @@ class PlatformService:
         run_models=True,
         process_diplomacy=True,
         run_political_models=None,
+        scheduled_departments=None,
+        on_start=None,
     ):
         lock = self._empire_locks.setdefault(country_id, threading.Lock())
         with lock:
-            if not self._current_autonomy_allowed():
-                return {"state": "autonomy_blocked", "reason": self.gate.status().reason}
+            if on_start is not None:
+                on_start()
+            if self.read_only_planning:
+                process_diplomacy = False
+            elif not self._current_autonomy_allowed(country_id):
+                if self._desktop_native:
+                    raise SessionWriteDenied(self._autonomy_denial(country_id))
+                return {"state": "autonomy_blocked", "reason": self._autonomy_denial(country_id)}
             self.require_scope(session_id or self.session_id, country_id)
+            if self.byoa.participants.owns_empire(self.session_id, country_id):
+                return {"state": "external_governor_registered", "country_id": country_id}
             if not self.empire_enabled(country_id):
                 return {"state": "empire_disabled", "country_id": country_id}
-            self._prepare_native_control()
-            observation = self.visible(country_id)
+            if run_models and self._rules_waiting():
+                return {"state": "rules_pending", "reason": self._rule_index_status["stage"]}
+            if not self.read_only_planning:
+                self._prepare_native_control()
+            if self._desktop_native and not self.read_only_planning:
+                military = (event.get("payload", {}).get("role") == "military" if event is not None
+                            else "move_fleet" in self.execution_config(country_id)["allowed_actions"])
+                observation = self._synchronize_decision_observation(country_id, military=military)
+            else:
+                from .decision_observation import dated_decision_facts
+                saved = self.visible(country_id)
+                observation = dated_decision_facts(saved, saved)
             harness = self.harness(country_id)
             try:
                 political_context = self.political_context(country_id)
@@ -1148,16 +2074,40 @@ class PlatformService:
             harness.configure_empire(
                 self.session_id,
                 str(country_id),
-                metadata_patch={"political_context": political_context},
+                metadata_patch=self._harness_player_context(country_id, political_context),
             )
-            result = harness.tick(
-                self.session_id,
-                str(country_id),
-                observation,
-                event=event,
-                run_models=run_models,
-            )
+            scheduled = {}
+            if self._desktop_native and not self.read_only_planning and event is None:
+                from .native_composition import DESKTOP_ROLES
+                from iag.harness.contracts import AgentRole
+
+                config = self.execution_config(country_id)
+                supported = self._edition_native_actions() or frozenset()
+                roles = {AgentRole(role) for role in self._desktop_role_names(country_id,
+                    [action for action in config["allowed_actions"] if action in supported])}
+                if self._harness_config(country_id, config).role(AgentRole.SUPREME) is not None:
+                    roles.add(AgentRole.SUPREME)
+                if scheduled_departments is not None:
+                    roles.intersection_update(scheduled_departments | {AgentRole.SUPREME})
+                    scheduled["all_scheduled_departments"] = True
+                scheduled["scheduled_roles"] = frozenset(roles)
+            try:
+                result = harness.tick(
+                    self.session_id,
+                    str(country_id),
+                    observation,
+                    event=event,
+                    run_models=run_models,
+                    **scheduled,
+                )
+            except Exception:
+                if self.store.get("managed_empires/" + self.session_id, str(country_id), {}).get("desired"):
+                    self._managed_controller().change(country_id, "pause", galaxy_uuid=self._observed_galaxy_uuid())
+                raise
             result = public_value(result)
+            if run_models and result.get("errors") and self.store.get(
+                    "managed_empires/" + self.session_id, str(country_id), {}).get("desired"):
+                self._managed_controller().change(country_id, "pause", galaxy_uuid=self._observed_galaxy_uuid())
             if run_models and event is None:
                 self.store.put("model_observation/" + self.session_id, str(country_id), {
                     "snapshot_id": observation.get("snapshot_id"),
@@ -1181,11 +2131,45 @@ class PlatformService:
             self.store.event(self.session_id, country_id, "harness_tick", result)
             return result
 
-    def _run_diplomacy_triggers(self, country_id, harness, observation):
+    def _harness_player_context(self, country_id, political_context):
+        settings = self.settings()
+        language = settings.get("player_language")
+        root = settings.get("game_root")
+        if language and not root:
+            from iag.stellaris.game_knowledge import detect_game_root
+            root = detect_game_root(settings)
+        countries = self.observations.countries()
+        country = next((item for item in countries if item["country_id"] == country_id), None)
+        observed_name = country["name"] if country else None
+        if country and not observed_name and country["human_player"] and sum(row["human_player"] for row in countries) == 1:
+            # The pinned save's header names the only player empire even without installed localization.
+            observed_name = read_save_meta(self.observations.snapshot.path)["empire_name"]
+        return {
+            **({"name": observed_name} if observed_name else {}),
+            "political_context": political_context,
+            "player_language": language,
+            "player_game_root": str(root) if language and root else None,
+        }
+
+    def _run_ai_diplomacy(self, session_id, country_id, triggers):
+        self.require_scope(session_id, country_id)
+        token = dialogue.CURRENT_DIALOGUE.set((session_id, country_id))
+        try:
+            if not self._political_planning_allowed(country_id)[0]:
+                return {"processed": 0}
+            triggers = sorted(triggers, key=lambda trigger: trigger["kind"] == "annual_review")
+            return {"processed": len(self._run_diplomacy_triggers(
+                country_id, self.harness(country_id), self.visible(country_id), triggers=triggers,
+            ))}
+        finally:
+            dialogue.CURRENT_DIALOGUE.reset(token)
+
+    def _run_diplomacy_triggers(self, country_id, harness, observation, *, triggers=None):
         results = []
         self._require_current_autonomy()
-        triggers = self.async_runtime.run(self._diplomacy.model_invocations(country_id))
-        allowed, reason = self.autonomous_domain_allowed(country_id, "diplomacy_action")
+        if triggers is None:
+            triggers = self.async_runtime.run(self._diplomacy.model_invocations(country_id))
+        allowed, reason = self._political_planning_allowed(country_id)
         if not allowed:
             return [
                 {
@@ -1197,10 +2181,12 @@ class PlatformService:
                 for trigger in triggers[:8]
             ]
         for trigger in triggers[:8]:
+            if self._in_diplomacy_dialogue(country_id) and not self._political_planning_allowed(country_id)[0]:
+                break
             trigger_id = trigger["trigger_id"]
             try:
                 harness.configure_empire(self.session_id, str(country_id),
-                                        metadata_patch={"political_context": self.political_context(country_id)})
+                                        metadata_patch=self._harness_player_context(country_id, self.political_context(country_id)))
                 context = trigger.get("context") or {}
                 result = harness.run_diplomacy_trigger(
                     self.session_id,
@@ -1211,6 +2197,7 @@ class PlatformService:
                         "event_kind": trigger.get("kind", "diplomacy_trigger"),
                         "event_chain_id": context.get("event_chain_id", trigger_id),
                         "observation": observation,
+                        **({"dialogue_only": True} if self._in_diplomacy_dialogue(country_id) else {}),
                     },
                 )
                 if not result.get("ok"):
@@ -1228,6 +2215,8 @@ class PlatformService:
                 # The Harness has already imported and scheduled the department plan.
                 # Acknowledge the trigger without a second direct execution path.
                 self._require_current_autonomy()
+                if self._in_diplomacy_dialogue(country_id) and not self._political_planning_allowed(country_id)[0]:
+                    break
                 applied = self.async_runtime.run(
                     self._diplomacy.finish_trigger(trigger_id, country_id, [])
                 )
@@ -1243,44 +2232,64 @@ class PlatformService:
                 results.append({**evidence, "retryable": True})
         return results
 
-    def queue_job(self, kind, country_id, callback):
-        if kind in {"governance", "chat"}:
-            self._require_current_autonomy()
+    def queue_job(self, kind, country_id, callback, *, job_id=None, on_accept=None, on_terminal=None):
+        if kind in {"governance", "connect_game"}:
+            self.require_live_game()
+        requires_autonomy = kind in {"governance", "chat"} and not self.read_only_planning
+        if requires_autonomy:
+            self._require_current_autonomy(country_id)
         with self._lock:
             completed = [
                 key
                 for key, value in self.jobs.items()
-                if value["state"] in {"completed", "failed"}
+                if value["state"] in {"completed", "failed", "cancelled"}
             ]
             for key in completed[:-200]:
                 self.jobs.pop(key, None)
-        job_id = uuid.uuid4().hex
+        job_id = job_id or uuid.uuid4().hex
         session = self.session_id
-        self.jobs[job_id] = {
+        job = {
             "job_id": job_id,
             "kind": kind,
             "session_id": session,
             "country_id": country_id,
             "state": "queued",
+            "created_at": datetime.now(UTC).isoformat(),
         }
+        turn_done = Future() if kind == "chat" else None
+        chat_key = (session, country_id)
+        with self._lock:
+            if on_accept is not None:
+                job.update(on_accept())
+            self.jobs[job_id] = job
+            previous = self._chat_job_tails.get(chat_key) if turn_done else None
+            if turn_done:
+                self._chat_job_tails[chat_key] = turn_done
 
         def run():
-            if self.jobs[job_id]["state"] == "cancelled":
-                return
-            self.jobs[job_id]["state"] = "running"
+            terminal = {}
             try:
-                if kind in {"governance", "chat"} and not self._current_autonomy_allowed():
-                    self.jobs[job_id].update(state="cancelled", error=self.gate.status().reason)
+                if job["state"] == "cancelled":
+                    return
+                if on_accept is None:
+                    job.update(state="running", started_at=datetime.now(UTC).isoformat())
+                if requires_autonomy and not self._current_autonomy_allowed(country_id):
+                    terminal.update(state="cancelled", error=self._autonomy_denial(country_id))
                     return
                 result = callback()
-                if self.jobs[job_id]["state"] == "cancelled":
+                if job["state"] == "cancelled":
                     return
-                self.jobs[job_id].update(state="completed", result=public_value(result))
+                terminal.update(state="completed", result=public_value(result))
+                if kind == "chat" and isinstance(result, dict) and result.get("errors"):
+                    terminal.update(state="failed", error="; ".join(map(str, result["errors"])))
             except Exception as error:  # noqa: BLE001 - job must record failure
-                if self.jobs[job_id]["state"] == "cancelled":
+                if job["state"] == "cancelled":
                     return
-                self.jobs[job_id].update(state="failed", error=str(error))
-                if country_id is not None:
+                if requires_autonomy and isinstance(error, SessionWriteDenied):
+                    terminal.update(state="cancelled", error=str(error))
+                    return
+                terminal.update(state="failed", error=str(error))
+                if country_id is not None and kind != "chat":
                     self.store.message(
                         session, country_id, "system", "system", str(error)
                     )
@@ -1290,26 +2299,143 @@ class PlatformService:
                     "job_failed",
                     {"job_id": job_id, "job_kind": kind, "error": str(error)},
                 )
+            finally:
+                final = {**job, **terminal, "finished_at": datetime.now(UTC).isoformat()}
+                try:
+                    if on_terminal is not None:
+                        on_terminal(final)
+                except Exception as error:  # A reply persistence failure must remain visible.
+                    final.update(state="failed", error=f"chat_reply_persist_failed: {error}")
+                finally:
+                    with self._session_idle:
+                        job.update(final)
+                        self._session_idle.notify_all()
+                    if turn_done is not None:
+                        with self._lock:
+                            if self._chat_job_tails.get(chat_key) is turn_done:
+                                del self._chat_job_tails[chat_key]
+                        turn_done.set_result(None)
 
-        self.pool.submit(run)
-        return dict(self.jobs[job_id])
+        def schedule(_previous=None):
+            if job["state"] == "cancelled":
+                run()
+            else:
+                self.pool.submit(run)
 
-    def _current_autonomy_allowed(self):
-        # Cached status is for display, never a side-effect admission permit.
-        if self.gate.process_revocation():
-            return False
+        if previous is not None:
+            previous.add_done_callback(schedule)
+        else:
+            schedule()
+        return dict(job)
+
+    @staticmethod
+    def _require_automatic_pause(permit):
         try:
-            status = self.executor.native_status()
+            state = permit.pause_state() if permit.open() else {}
+        except (OSError, ValueError, RuntimeError):
+            state = {}
+        if state.get("paused") is not True or not permit.open():
+            raise SessionWriteDenied("automatic_turn_finished")
+        if state.get("paused_by") == "other":
+            permit.player_pause = True
+        return state
+
+    def _current_autonomy_allowed(self, country_id=None):
+        # Cached status is for display, never a side-effect admission permit.
+        from .automatic_turn import CURRENT_TURN
+
+        permit = CURRENT_TURN.get()
+        if permit is not None and not permit.open():
+            return False
+        if self.read_only_planning:
+            return False
+        if self.gate.process_revocation() or self._autonomy_revocation_reason():
+            return False
+        if getattr(self, "_session_launch", None) is not None:
+            self._refresh_campaign_binding(refresh_runtime=True)
+        desktop = getattr(self, "_desktop_native", False)
+        actor = self.bridge.player_country_id() if desktop else None
+        if desktop and country_id is not None:
+            actor = int(country_id)
+        elif desktop and permit is not None:
+            actors = {batch.country for batch in permit.batches.values()}
+            if len(actors) == 1:
+                actor = next(iter(actors))
+        elif desktop and (dialogue_scope := dialogue.CURRENT_DIALOGUE.get()) is not None:
+            if dialogue_scope[0] != self.session_id:
+                return False
+            actor = self._dialogue_actor(dialogue_scope[1])
+        try:
+            if getattr(self, "_desktop_native", False) and (
+                    not self._windows_native_bindings()
+                    or self._desktop_execution_reason(actor) is not None):
+                return False
+            if desktop and permit is not None and actor != self.bridge.player_country_id():
+                # Host pause permission never substitutes for this actor's acknowledged scope.
+                if self.automatic_turn.context(actor) is None:
+                    return False
+                return self.gate.autonomy_allowed() and permit.open()
+            windows_composed = sys.platform == "win32" and getattr(self, "native_composition", None) is not None
+            status = self._platform_native_status() if windows_composed else self.executor.native_status()
             self.gate.observe_native_guard(status.get("multiplayer_guard"))
+            if windows_composed and self._windows_native_bindings() and status.get("authorized") is not True:
+                return False
         except Exception:
             self.gate.invalidate("Current native guard could not be confirmed")
-        return self.gate.autonomy_allowed()
+        return self.gate.autonomy_allowed() and (permit is None or permit.open())
 
-    def _require_current_autonomy(self):
-        if not self._current_autonomy_allowed():
-            raise SessionWriteDenied("multiplayer_autonomy_unavailable: " + self.gate.status().reason)
+    def _harness_autonomy_allowed(self):
+        from .automatic_planning import PLANNING
+        from .automatic_turn import binding_identity
+
+        if (scope := dialogue.CURRENT_DIALOGUE.get()) is not None:
+            if scope[0] != self.session_id:
+                raise SessionWriteDenied("AI empire diplomacy session changed.")
+            allowed, reason = self._political_planning_allowed(scope[1])
+            if not allowed:
+                raise SessionWriteDenied(reason)
+            return True
+
+        if (view := PLANNING.get()) is not None:
+            batch = view.batch
+            if (not batch.open() or self.session_id != batch.session_id
+                    or self.observations.timeline != batch.observation["timeline"]
+                    or not self.settings().get("autonomy_enabled")
+                    or not self.automatic_turn.settings(batch.key)["enabled"]
+                    or (context := self.automatic_turn.context(batch.country)) is None
+                    or binding_identity(*context) != batch.native_identity):
+                raise SessionWriteDenied("automatic_turn_finished")
+            return True
+        allowed = self._current_autonomy_allowed()
+        if not allowed and self._desktop_native:
+            raise SessionWriteDenied(self._autonomy_denial())
+        return allowed
+
+    def _window_completion(self, *args, **kwargs):
+        from iag.infrastructure.llm.model_client import chat_completion_message
+        from .automatic_turn import CURRENT_TURN
+        from .automatic_planning import PLANNING
+
+        permit = CURRENT_TURN.get()
+        view = PLANNING.get()
+        if view is not None or dialogue.CURRENT_DIALOGUE.get() is not None:
+            self._harness_autonomy_allowed()
+        if permit is not None and not permit.open():
+            raise SessionWriteDenied("automatic_turn_finished")
+        result = (self.completion_fn or chat_completion_message)(*args, **kwargs)
+        if view is not None or dialogue.CURRENT_DIALOGUE.get() is not None:
+            self._harness_autonomy_allowed()
+        if permit is not None and not permit.open():
+            raise SessionWriteDenied("automatic_turn_finished")
+        return result
+
+    def _require_current_autonomy(self, country_id=None):
+        self.require_live_game()
+        if not self._current_autonomy_allowed(country_id):
+            raise SessionWriteDenied(self._autonomy_denial(country_id))
 
     def session_producer(self):
+        self.require_live_game()
         settings = self.settings()
         key = (
             settings.get("headless_session"),
@@ -1322,7 +2448,7 @@ class PlatformService:
             peer = WindowsPassivePeerCollector() if key[1] else None
             self._session_producer = SessionEvidenceProducer(
                 self.gate,
-                native_status_provider=self.executor.native_status,
+                native_status_provider=self._platform_native_status,
                 headless_session=key[0],
                 peer_collector=peer,
             )
@@ -1330,14 +2456,32 @@ class PlatformService:
             self._session_producer_key = key
         return self._session_producer
 
-    @_locked
     def _poll_session(self):
+        previous = self._windows_native_session
+        status = self._poll_bound_session()
+        if self._windows_native_session is not None and self._windows_native_session != previous:
+            self.automatic_turn.sync_permission()
+        return status
+
+    @_locked
+    def _poll_bound_session(self):
         # Endpoint changes and native evidence application must be atomic with
         # respect to each other; an old in-flight probe cannot reopen writes.
+        self._configure_desktop_native()
+        if self._windows_native_bindings():
+            try:
+                self._ensure_windows_native_session()
+            except (OSError, ValueError, RuntimeError) as error:
+                self._desktop_window = (0.0, None)
+                self.gate.invalidate(str(error))
+                status = self.gate.status()
+                self.byoa.poll_window(status)
+                return status
         self.session_producer().poll(
             {"session_id": self.session_id, "timeline": self.observations.timeline}
         )
         status = self.gate.status()
+        self.byoa.poll_window(status)
         if status.sticky_locked:
             if self._harness is not None:
                 self._harness.revoke_autonomy(self.session_id, status.reason)
@@ -1347,13 +2491,594 @@ class PlatformService:
         return status
 
     def connect_game(self):
+        self.require_live_game()
+        self._require_own_runtime()
         result = self.executor.connect()
+        if self._windows_native_bindings():
+            self._refresh_campaign_binding(refresh_runtime=True)
         self._poll_session()
+        self._refresh_campaign_binding(refresh_runtime=True)
         return {
             "runtime": result,
             "session": public_value(self.gate.status()),
             "capabilities": self.executor.capabilities(),
         }
+
+    def connect_windows_test_instance(self, launch, *, loader_started_unix, save_directory):
+        """Adopt an explicit isolated loader result through the normal product connection."""
+        from iag.stellaris.execution.native_runtime import NativeRuntimeClient
+
+        self.require_live_game()
+        if self._session_launch is not None or launch.get("test_instance") is not True or (
+                launch.get("status") != "launched" or launch.get("runtime_ready") is not True):
+            raise SessionWriteDenied("An isolated, ready test-instance launch is required.")
+        pipe, pid, ticks = launch["pipe"], launch["pid"], launch["process_creation_time"]
+        if type(pid) is not int or pid <= 0 or not isinstance(ticks, str) or (
+                self.launch_host.process_start_ticks(pid) != ticks):
+            raise SessionWriteDenied("The test instance process creation time could not be verified.")
+        client = NativeRuntimeClient(pipe)
+        guard = client.inspect_multiplayer_guard()
+        if (guard.get("process_id"), guard.get("process_start_ticks")) != (pid, ticks):
+            raise SessionWriteDenied("The test instance pipe does not own the reported process.")
+        if client.inspect_windows_test_state().get("test_instance") is not True:
+            raise SessionWriteDenied("The runtime is outside test-instance mode.")
+        self.save_settings({"native_endpoint": pipe, "save_directory": str(save_directory)})
+        preflight = self.launch_preflight() if self._desktop_native else None
+        if self._desktop_native and not (preflight.get("edition_selection") or {}).get("selected"):
+            raise SessionWriteDenied("The isolated product path requires a matching Edition package.")
+        self._session_launch = {"status": "launched", "pipe": pipe, "test_instance": True,
+                                "process": {"pid": pid, "process_creation_time": ticks},
+                                "loader_started_unix": loader_started_unix,
+                                **({"preflight": preflight} if preflight is not None else {})}
+        return self.connect_game()
+
+    def _configure_desktop_native(self):
+        """Derive the runtime's upper bound from the owned launch and confirmed save."""
+        if not self._desktop_native or self.read_only_planning:
+            return
+        from .native_composition import ConfiguredNativeServices, DESKTOP_ACTION_TYPES, desktop_bindings
+        from .native_ports import NativePorts
+        from .player_event_windows import execution_event_window, granted_categories, irreversible_granted
+
+        edition, launch = self._selected_edition(), self._session_launch or {}
+        identity = self.bridge.identity()
+        if (not edition or launch.get("status") != "launched" or not identity or not identity["verified"]
+                or self._campaign_binding["state"] != campaign_binding.BOUND
+                or self._campaign_binding["source"] != campaign_binding.SOURCE_RUNTIME):
+            return
+        actions = set(edition["actions"]) & DESKTOP_ACTION_TYPES
+        if not actions:
+            return
+        country = identity["country_id"]
+        runtime = self._campaign_runtime_cache[2] or {}
+        if runtime.get("player_country_id") != country:
+            return
+        key = self.session_id, country, edition["profile_id"], launch["pipe"]
+        if key == self._desktop_binding_key:
+            return
+        root = self._desktop_native_root(*key[:3])
+        with self.native_ports.lock:
+            if self.native_composition is not None:
+                self.native_ports.release_session(self._desktop_binding_key[0])
+                self.native_composition.close()
+            self.native_composition = ConfiguredNativeServices(
+                desktop_bindings(root, self.session_id, country, launch["pipe"], actions),
+                windows_desktop=True, rules_service_factory=self.rules,
+                queue_source=self._construction_queue_context, fleet_source=self._windows_fleet_observation,
+                department_snapshot_source=self._windows_department_snapshot,
+                event_window_source=lambda country: execution_event_window(self, country),
+                event_categories_source=lambda country: granted_categories(self, country),
+                event_irreversible_source=lambda country: irreversible_granted(self, country),
+                observation_capture=self._capture_model_observation,
+                edition_actions=self._edition_native_actions)
+            ports = NativePorts(self.native_composition.adapters, edition_actions=self._actor_native_actions)
+            self.native_ports.adapters = ports.adapters
+            self._windows_native_session = None
+            self._desktop_binding_key = key
+
+    def _desktop_native_root(self, session_id, country, profile):
+        key = hashlib.sha256(f"{session_id}/{country}/{profile}".encode()).hexdigest()
+        return self.data_dir / "desktop-native" / key
+
+    def _windows_native_bindings(self):
+        if sys.platform != "win32" or self.native_composition is None:
+            return ()
+        return tuple(binding for binding in self.native_composition.bindings.values()
+                     if binding.session_id == self.session_id)
+
+    def _ensure_windows_native_session(self):
+        from iag.stellaris.execution.native_windows import bind_session, is_windows_session
+
+        if (self._campaign_binding["state"] != campaign_binding.BOUND
+                or self._campaign_binding["source"] != campaign_binding.SOURCE_RUNTIME
+                or not self._session_launch):
+            return
+        guard = self._require_own_runtime()
+        self.gate.observe_native_guard(guard)
+        client = self.executor.native_client()
+        if not self.gate.autonomy_allowed():
+            return
+        identity = client.session_identity(request_id="platform-win-" + uuid.uuid4().hex)
+        process = self._session_launch["process"]
+        country = identity["country_id"]
+        if self._desktop_native:
+            if not self._desktop_player_matches(country) or guard.get("live_player_country_id", country) != country:
+                return
+            self._desktop_window = (time.monotonic(), identity.get("paused"))
+        bindings = [b for b in self._windows_native_bindings() if b.country_id == country]
+        if not bindings or identity["process_id"] != process["pid"]:
+            return
+        paths = {Path(b.config["native_capability_session_path"]).resolve() for b in bindings}
+        if len(paths) != 1:
+            raise ValueError("Windows Applications for the local actor must share one session file.")
+        path = paths.pop()
+        ticks = process["process_creation_time"]
+        previous = self._windows_native_session
+        if previous is None and path.is_file():
+            previous = json.loads(path.read_text(encoding="utf-8"))
+        expected_build = ("sha256:" + self._session_launch["preflight"]["edition_selection"]["game_sha256"]
+                          if self._desktop_native else None)
+        if self._desktop_native and expected_build:
+            from .single_player import launch_binding
+            _, operator = launch_binding(self, identity)
+            if operator and operator['build_id'] == expected_build:
+                if previous != operator:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps(operator, indent=1), encoding='utf-8')
+                previous = operator
+        if (is_windows_session(previous) and (expected_build is None or previous["build_id"] == expected_build)
+                and previous["pid"] == process["pid"]
+                and previous["start_ticks"] == ticks and previous["country_id"] == country
+                and previous["world_identity"] == identity["world_identity"]
+                and previous.get("world_generation", 0) == identity.get("world_generation", 0)):
+            self._windows_native_session = previous
+            return
+        self._windows_native_session = None
+        if identity.get("paused") is not True:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.native_composition.close()
+        self._windows_native_session = bind_session(
+            client, country_id=country, start_ticks=ticks,
+            game_root=self._session_launch.get("game_root") or self.settings()["game_root"],
+            path=path, expected_pid=process["pid"],
+            expected_build_id=expected_build)
+
+    def _platform_native_status(self):
+        self._byoa_paused_date = None
+        status = self.executor.native_status()
+        if not self._windows_native_bindings():
+            return status
+        from iag.stellaris.execution.native_windows import current_session_status
+
+        context = self._windows_native_session
+        launch = self._session_launch or {}
+        process = launch.get("process") or {}
+        guard = status.get("multiplayer_guard") or {}
+        if (guard.get("process_id"), guard.get("process_start_ticks")) != (
+                process.get("pid"), process.get("process_creation_time")):
+            return {"multiplayer_guard": None}
+        if context is None or guard.get("write_allowed") is not True:
+            return {"multiplayer_guard": guard}
+        if self._desktop_native and (
+                self._desktop_execution_reason(context["country_id"], guard=guard) not in {None, "governance_required"}):
+            return {"multiplayer_guard": guard}
+        state = current_session_status(self.executor.native_client(), context)
+        self._desktop_window = (time.monotonic(), state.get("paused"))
+        if (not player_session(state) or state.get("authorized") is not True
+                or state.get("paused") is not True):
+            return {"multiplayer_guard": guard, "paused": state.get("paused")}
+        # ResearchSession reports the engine's raw date; use the verified
+        # campaign identity's displayed date for external observations.
+        self._byoa_paused_date = (self._campaign_runtime_cache[2] or {}).get("date")
+        countries = [context["country_id"]]
+        if state.get("single_player") is True:
+            countries.extend(self.byoa.active_managed_countries())
+        return {**state, "multiplayer_guard": guard, "authorized_country_ids": countries}
+
+    def _require_own_runtime(self):
+        """On Windows, connect only to the runtime of the game this OGAS launched.
+
+        A game can outlive the OGAS that launched it, so even an installation-specific
+        pipe may be served by a game another OGAS (e.g. the other release channel, with its own
+        data directory and launch record) launched.  The pipe must be the one recorded for this
+        backend's launch and must report that launch's process (PID and creation time).
+        """
+        if sys.platform != "win32":
+            return
+        launch = self._session_launch or {}
+        process = launch.get("process") or {}
+        pipe = launch.get("pipe")
+        if (launch.get("status") != "launched" or not pipe or self.settings().get("native_endpoint") != pipe
+                or not self._pipe_matches_installation(launch)):
+            raise SessionWriteDenied("native_runtime_not_owned: OGAS connects only to the runtime of a game it "
+                                     "launched itself; launch Stellaris from OGAS.")
+        guard = self._guard_probe(pipe)
+        if (guard.get("process_id"), guard.get("process_start_ticks")) != (process.get("pid"),
+                                                                           process.get("process_creation_time")):
+            raise SessionWriteDenied("native_runtime_not_owned: the runtime pipe is served by a different process "
+                                     "than the game this OGAS launched.")
+        return guard
+
+    def _pipe_matches_installation(self, launch):
+        if launch.get("test_instance"):
+            return True
+        pipe = launch.get("pipe")
+        scheme = launch.get("normal_pipe_scheme")
+        result = launch.get("loader_result") or {}
+        if scheme is None and result.get("pipe_scheme") is None and not uses_installation_pipe(pipe):
+            return True  # Earlier packages report the original endpoint.
+        if (scheme != NORMAL_PIPE_SCHEME or result.get("pipe_scheme") != scheme
+                or result.get("pipe") != pipe):
+            return False
+        try:
+            return pipe == normal_pipe_for_executable(self.launch_paths().game_exe)
+        except (OSError, ValueError):
+            return False
+
+    # -- playsets and launch (T-033) ------------------------------------------
+    def _mod_environment(self):
+        from iag.stellaris.game_knowledge import detect_game_root
+        from iag.stellaris.mods import steam_libraries
+        from iag.stellaris.mods.service import ModEnvironment
+
+        settings = self.settings()
+        user_dir = settings.get("mod_user_data_dir") or self.launch_host.default_user_dir()
+        if not user_dir:
+            raise ValueError("Configure mod_user_data_dir (the Stellaris user directory).")
+        steam_root = settings.get("steam_root") or self.launch_host.steam_root()
+        libraries = list(steam_libraries(Path(steam_root)) if steam_root else ())
+        game_root = detect_game_root(settings)
+        if game_root is not None:
+            parts = [part.lower() for part in Path(game_root).parts]
+            if len(parts) >= 3 and parts[-3:-1] == ["steamapps", "common"]:
+                libraries.append(Path(game_root).parents[2])
+        version = settings.get("game_version")
+        return ModEnvironment(Path(user_dir), tuple(dict.fromkeys(libraries)),
+                              None if version in (None, "", "unknown") else str(version))
+
+    def launch_paths(self):
+        from iag.core.paths import project_root
+        from iag.stellaris.game_knowledge import detect_game_root
+
+        settings = self.settings()
+        executable = settings.get("game_executable")
+        if not executable:
+            root = detect_game_root(settings)
+            if root is None:
+                raise ValueError("Configure game_root (the Stellaris installation directory).")
+            executable = Path(root) / "stellaris.exe"
+        runtime = settings.get("native_runtime_dir") or project_root() / "native_runtime"
+        return LaunchPaths(Path(executable), Path(runtime))
+
+    def launch_preflight(self):
+        return self.launcher.preflight(self.launch_paths())
+
+    def empire_designs(self, payload=None, *, locale=None):
+        if payload is not None and self._autonomy_revocation_reason():
+            raise SessionWriteDenied("multiplayer_locked")
+        from iag.platform.game_names import game_names, name_sources
+        from iag.stellaris.empires.user_designs import UserDesigns
+        from iag.stellaris.game_knowledge import detect_game_root
+
+        store = UserDesigns(self._mod_environment().user_dir)
+        settings = self.settings()
+        root = detect_game_root(settings)
+        catalog = {}
+        if root and (store.path.is_file() or store.backup.is_file()):
+            # The login terminal can change languages before any save or identity exists.
+            sources = name_sources(root.resolve(), settings, ())
+            catalog = game_names(sources, locale or settings.get("player_language"))
+        return self.launcher.empire_designs(store, catalog, payload, game_exe=self.launch_paths().game_exe)
+
+    def launch_path_report(self):
+        """Each path the launch uses: value, whether it was set or detected, and whether it exists."""
+        from iag.core.paths import project_root
+        from iag.stellaris.game_knowledge import detect_game_root
+
+        settings = self.settings()
+
+        def executable():
+            root = detect_game_root(settings)
+            return str(Path(root) / "stellaris.exe") if root else None
+
+        # Detection (Steam libraries, registry, known folders) runs only for unset keys.
+        detect = {
+            "game_executable": executable,
+            "native_runtime_dir": lambda: str(project_root() / "native_runtime"),
+            "steam_root": lambda: str(self.launch_host.steam_root() or "") or None,
+            "mod_user_data_dir": lambda: str(self.launch_host.default_user_dir() or "") or None,
+        }
+        report = {}
+        for key, fallback in detect.items():
+            value = settings.get(key) or fallback()
+            report[key] = {"value": value, "source": "setting" if settings.get(key) else ("detected" if value else "missing"),
+                           "exists": bool(value) and Path(value).exists()}
+        return report
+
+    def _live_multiplayer_guard(self, *, refresh=False, uncached=False):
+        """Read the bound OGAS-launched game; uncached admission requires a fresh pipe reply."""
+        launch = self._session_launch
+        if not isinstance(launch, dict) or launch.get("status") not in {"launched", "launched_degraded"}:
+            return None if uncached else self.gate.native_guard_snapshot()
+        if not self._pipe_matches_installation(launch):
+            return None
+        process = launch.get("process") or {}
+        pid, ticks = process.get("pid"), process.get("process_creation_time")
+        pipe = launch.get("pipe")
+        current = self.gate.native_guard_snapshot()
+        age = self.gate.native_guard_age()
+        matches_bound = (
+            isinstance(current, dict)
+            and current.get("process_id") == pid
+            and current.get("process_start_ticks") == ticks
+        )
+        if (refresh or uncached) and pipe and type(pid) is int and isinstance(ticks, str):
+            if uncached or not (matches_bound and age is not None and age <= 2.5):
+                try:
+                    guard = self._guard_probe(pipe)
+                    if (
+                        isinstance(guard, dict)
+                        and guard.get("process_id") == pid
+                        and guard.get("process_start_ticks") == ticks
+                    ):
+                        try:
+                            self.gate.observe_native_guard(guard)
+                        except SessionWriteDenied:
+                            pass
+                        return self.gate.native_guard_snapshot()
+                    return current if (matches_bound and current.get("sticky_locked") is True) else None
+                except Exception:  # noqa: BLE001 - unreachable pipe never keeps stale allowed state
+                    if matches_bound and current.get("sticky_locked") is True:
+                        return current
+                    return None
+        return current if matches_bound and not uncached else None
+
+    def _read_campaign_identity(self, launch, *, refresh):
+        """Read the bound game without publishing a result while a grant is in flight."""
+        if not isinstance(launch, dict) or launch.get("status") not in {"launched", "launched_degraded"}:
+            return None
+        if not self._pipe_matches_installation(launch):
+            return None
+        process = launch.get("process") or {}
+        pid, ticks = process.get("pid"), process.get("process_creation_time")
+        pipe = launch.get("pipe")
+        if not pipe or type(pid) is not int or not isinstance(ticks, str):
+            return None
+        identity_key = (pid, ticks)
+        cached_at, cached_key, cached_payload = self._campaign_runtime_cache
+        if not refresh and cached_key == identity_key and cached_payload is not None and (time.monotonic() - cached_at) <= 2.5:
+            return cached_at, cached_key, dict(cached_payload)
+        try:
+            payload = self._campaign_probe(pipe)
+        except Exception:  # noqa: BLE001 - unreachable runtime falls back to save-based or unverified
+            return None
+        if (
+            not isinstance(payload, dict)
+            or payload.get("schema") != campaign_binding.RUNTIME_SCHEMA
+            or payload.get("process_id") != pid
+            or payload.get("process_start_ticks") != ticks
+        ):
+            return None
+        return time.monotonic(), identity_key, dict(payload)
+
+    def _live_campaign_identity(self, *, refresh=False):
+        runtime = self._read_campaign_identity(self._session_launch, refresh=refresh)
+        self._campaign_runtime_cache = runtime or (0.0, None, None)
+        return dict(runtime[2]) if runtime else None
+
+    def _autonomy_revocation_reason(self):
+        # Persistent veto only. A clear result never substitutes for the live guard.
+        from iag.harness.storage import HarnessStore
+
+        reason = getattr(self._harness, "autonomy_revocation_reason", None)
+        if isinstance(reason, str) and reason:
+            return reason
+        filename = "harness-planning.sqlite3" if self.read_only_planning else "harness.sqlite3"
+        return HarnessStore.pending_multiplayer_revocation(self.data_dir / filename, self.session_id)
+
+    def launch_status(self):
+        return {"planning_mode": self.planning_mode(), "paths": self.launch_path_report(),
+                "session_launch": public_value(self._session_launch),
+                "last_launch": self.store.get("launch", "last"),
+                "current_playset_id": self.playsets.store.current_playset_id,
+                "autonomy_revocation_reason": self._autonomy_revocation_reason(),
+                "multiplayer_guard": self._live_multiplayer_guard(refresh=True)}
+
+    def launch_game(self, payload):
+        unknown = set(payload) - {"playset_id", "plain", "continue_last_save"}
+        if unknown:
+            raise ValueError("Unknown launch field: " + ", ".join(sorted(unknown)))
+        plain = payload.get("plain", False)
+        resume = payload.get("continue_last_save", False)
+        if resume is True and self._autonomy_revocation_reason():
+            raise SessionWriteDenied("multiplayer_locked")
+        if not isinstance(plain, bool) or not isinstance(resume, bool):
+            raise ValueError("plain and continue_last_save must be booleans.")
+        if self._operator_read_only:
+            raise ValueError("The backend was started with --read-only-planning; restart it without the flag "
+                             "to launch Stellaris from OGAS.")
+        playset_id = payload.get("playset_id", self.playsets.store.current_playset_id)
+        if playset_id is not None:
+            self.playsets.store.get(playset_id)
+        paths = self.launch_paths()
+        game_args = self._game_arguments(paths) + (("--continuelastsave",) if resume else ())
+        return {"job": self.queue_job("launch_game", None,
+                                      lambda: self._run_launch(paths, playset_id, plain, game_args))}
+
+    @staticmethod
+    def _game_arguments(paths):
+        """``exeArgs`` from the game's own launcher-settings.json, as the Paradox Launcher passes them."""
+        settings_file = paths.game_exe.parent / "launcher-settings.json"
+        if not settings_file.is_file():
+            return ()
+        try:
+            values = json.loads(settings_file.read_text(encoding="utf-8-sig")).get("exeArgs", [])
+        except (OSError, ValueError, AttributeError) as error:
+            raise ValueError(f"Cannot read {settings_file}: {error}") from error
+        if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+            raise ValueError(f"{settings_file} exeArgs must be a list of strings.")
+        return tuple(values)
+
+    def _run_launch(self, paths, playset_id, plain, game_args, *, single=None):
+        reload_env = self.managed_reload_environment() if self._desktop_native and not plain else {}
+        outcome = self.launcher.launch(paths, playset_id=playset_id, plain=plain, game_args=game_args,
+                                       **({"single": single} if single else {}),
+                                       **({"claims_file": reload_env["OGAS_MANAGED_EMPIRE_CLAIMS_FILE"]} if reload_env else {}))
+        status = outcome["status"]
+        if status in SESSION_LAUNCH_STATES and outcome.get("materialization"):
+            outcome["mod_consistency"] = {"status": "unverified", "reason": "no save written by this game observed yet",
+                                          "order_evidence": "dlc_load_sha256_verified_before_process_creation"}
+            outcome["game_root"] = str(paths.game_exe.resolve().parent)
+            with self._lock:
+                self._session_launch = outcome
+                self._invalidate_rules()
+        if status == "launched":
+            self._switch_mode(None)
+            try:
+                if outcome.get("pipe"):
+                    from .launch_host import wait_for_pipe
+
+                    self.save_settings({"native_endpoint": outcome["pipe"],
+                                        **({"game_root": outcome["game_root"]} if self._desktop_native else {})})
+                    # The loader's handshake used the first pipe instance; wait for the next one.
+                    wait_for_pipe(outcome["pipe"])
+                outcome["connection"] = public_value(self.connect_game())
+            except Exception as error:  # noqa: BLE001 - connection failure degrades, never retries attach
+                outcome.update(status="launched_degraded", reason_code="runtime_unreachable",
+                               reason=REASONS["runtime_unreachable"], detail=str(error))
+            else:
+                if self.gate.status().sticky_locked:
+                    outcome.update(status="launched_degraded", reason_code="multiplayer_latched",
+                                   reason=REASONS["multiplayer_latched"], detail=self.gate.status().reason)
+        if outcome["status"] in SESSION_LAUNCH_STATES:
+            self._refresh_campaign_binding(refresh_runtime=True)
+        if outcome["status"] != "launched" and status != "blocked":
+            self._switch_mode({"reason_code": outcome["reason_code"], "detail": outcome.get("detail"),
+                               "launch_id": outcome["launch_id"],
+                               "plain_launch_available": bool(outcome.get("plain_launch_available"))})
+        outcome["planning_mode"] = self.planning_mode()
+        stored = public_value(outcome)
+        self.store.put("launch", "last", stored)
+        self.store.event(self.session_id, None, "game_launch", {
+            "launch_id": outcome["launch_id"], "status": outcome["status"], "reason_code": outcome["reason_code"],
+            "mode": outcome["planning_mode"]["mode"]})
+        self.warm_rules()
+        return stored
+
+    def resume_launched_session(self):
+        """After OGAS restarts, re-bind the game it launched, or explain why it cannot.
+
+        The persisted launch is resumed only when its process is still alive with the
+        recorded creation time.  A native session additionally requires the runtime pipe to
+        report that same process; anything else degrades to read-only planning.  OGAS never
+        attaches to, or loads anything into, a process; it only reconnects to the pipe the
+        early-loaded runtime already serves.
+        """
+        last = self.store.get("launch", "last")
+        if self._operator_read_only or not isinstance(last, dict) or last.get("status") not in SESSION_LAUNCH_STATES:
+            return {"state": "nothing_to_resume"}
+        process = last.get("process") or {}
+        pid, ticks = process.get("pid"), process.get("process_creation_time")
+        if type(pid) is not int or not isinstance(ticks, str) or self.launch_host.process_start_ticks(pid) != ticks:
+            return {"state": "game_exited", "launch_id": last.get("launch_id")}
+        with self._lock:
+            self._session_launch = last
+            self._invalidate_rules()
+        degraded = None
+        if last["status"] == "launched":
+            try:
+                if not self._pipe_matches_installation(last):
+                    raise SessionWriteDenied("The configured installation differs from the recorded launch.")
+                guard = self._guard_probe(last.get("pipe"))
+                same = guard.get("process_id") == pid and guard.get("process_start_ticks") == ticks
+            except Exception as error:  # noqa: BLE001 - an unreachable pipe degrades
+                same, guard = False, {"error": str(error)}
+            if same:
+                if last.get("pipe"):
+                    self.save_settings({"native_endpoint": last["pipe"]})
+                self._switch_mode(None)
+                try:
+                    self.gate.observe_native_guard(guard)
+                except SessionWriteDenied as error:
+                    degraded = {"reason_code": "guard_not_installed", "detail": str(error)}
+                else:
+                    if guard.get("sticky_locked") is True or self.gate.status().sticky_locked:
+                        degraded = {"reason_code": "multiplayer_latched",
+                                    "detail": guard.get("reason") or self.gate.status().reason}
+                    else:
+                        self._check_saves_since_launch()
+                        if self._desktop_native:
+                            self._settle_native_receipts()
+                        return {"state": "resumed_native", "launch_id": last["launch_id"], "pid": pid}
+            else:
+                degraded = {"reason_code": "runtime_unreachable", "detail": "OGAS restarted and could not verify the runtime "
+                            "of the game it launched; it does not reconnect to an unverified process."}
+        else:
+            degraded = {"reason_code": last.get("reason_code") or "loader_failed", "detail": last.get("detail")}
+        self._switch_mode({**degraded, "launch_id": last["launch_id"],
+                           "plain_launch_available": bool(last.get("plain_launch_available"))})
+        return {"state": "resumed_read_only", "launch_id": last["launch_id"], "pid": pid,
+                "reason_code": degraded["reason_code"]}
+
+    def _new_observation_source(self):
+        return ObservationSource(
+            self.data_dir / "snapshots",
+            name_settings=lambda: (self.settings(), self._session_playset_order()),
+        )
+
+    def _session_playset_order(self):
+        from iag.rules.load_order import PlaysetOrder
+
+        record = (self._session_launch or {}).get("materialization")
+        if not record:
+            return None
+        return PlaysetOrder(playset_id=record["playset_id"], revision=record["playset_revision"],
+                            dlc_load_sha256=record["dlc_load_sha256"], user_data_dir=record["user_dir"],
+                            entries=tuple(item["registry_path"] for item in record["enabled"]))
+
+    def _check_mod_consistency(self, saves):
+        """Evidence: the first save the launched game wrote, in any campaign (``saves`` oldest first)."""
+        import zipfile
+
+        from iag.stellaris.mods import compare_loaded_mods, meta_mods
+
+        launch = self._session_launch
+        if not launch or (launch.get("mod_consistency") or {}).get("status") != "unverified":
+            return
+        for save in saves:
+            try:
+                data = save.read_bytes()
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    meta = archive.read("meta").decode("utf-8-sig", errors="replace")
+            except (OSError, KeyError, zipfile.BadZipFile):
+                return  # still being written; the next tick reads it
+            names = meta_mods(meta)
+            if names is not None:
+                break
+        else:
+            return
+        date = re.search(r'(?m)^date="([^"]+)"', meta)
+        report = compare_loaded_mods(launch["materialization"], names, evidence={
+            "kind": "save_meta_mods", "snapshot_sha256": hashlib.sha256(data).hexdigest(),
+            "game_date": date.group(1) if date else None, "save_name": save.name, "campaign": save.parent.name})
+        launch["mod_consistency"] = report
+        if report["status"] != "consistent":
+            # R-T-033 ruling 2: rules knowledge would not match the game, so a native
+            # session degrades.  An existing read-only reason is kept; the report says why.
+            if not self.read_only_planning:
+                self._switch_mode({"reason_code": "mod_set_mismatch", "launch_id": launch["launch_id"],
+                                   "detail": "not loaded: " + (", ".join(report["not_loaded"]) or "-")
+                                   + "; unexpected: " + (", ".join(report["unexpected"]) or "-"),
+                                   "plain_launch_available": False}, tick_held=True)
+                launch["status"] = "launched_degraded"
+                launch["reason_code"] = "mod_set_mismatch"
+                launch["reason"] = REASONS["mod_set_mismatch"]
+            launch["planning_mode"] = self.planning_mode()
+            self.store.event(self.session_id, None, "mod_load_mismatch", {
+                "launch_id": launch["launch_id"], "not_loaded": report["not_loaded"],
+                "unexpected": report["unexpected"], "mode": launch["planning_mode"]["mode"]})
+        self.store.put("launch", "last", public_value(launch))
 
     def chat(self, country_id, payload):
         self.require_scope(self.session_id, country_id)
@@ -1361,8 +3086,33 @@ class PlatformService:
         role = str(payload.get("role", "supreme_leader"))
         if role not in ROLES or not message or len(message) > 12000:
             raise ValueError("Choose a valid role and a message of 1–12000 characters.")
-        self.store.message(self.session_id, country_id, role, "user", message)
+        if self.read_only_planning and (self.observations.snapshot is None or not self.empire_enabled(country_id)):
+            raise ValueError("Load a save and enable planning for this empire before chatting.")
+        client_id = payload.get("client_message_id")
+        if client_id is not None and (not isinstance(client_id, str) or not 1 <= len(client_id) <= 64):
+            raise ValueError("Client message identity must contain 1–64 characters.")
+        with self._lock:
+            self.require_scope(self.session_id, country_id)
+            return self._queue_chat(country_id, role, message, client_id)
+
+    def _queue_chat(self, country_id, role, message, client_id):
+        """Register message identity and its FIFO job together, before any worker runs."""
+        session = self.session_id
         event_id = uuid.uuid4().hex
+        job_id = uuid.uuid4().hex
+        user_message = {}
+        association = {}
+
+        def accept():
+            user_message.update(self.store.message(session, country_id, role, "user", message))
+            association.update(job_id=job_id, role=role, country_id=country_id,
+                               user_message_id=user_message["id"], event_id=event_id,
+                               client_message_id=client_id)
+            self.store.put("chat_jobs/" + session, job_id, {
+                **association, "state": "queued", "created_at": user_message["created_at"],
+            })
+            return association
+
         event = {
             "event_id": event_id,
             "event_chain_id": event_id,
@@ -1370,29 +3120,85 @@ class PlatformService:
             "payload": {
                 "role": "supreme" if role == "supreme_leader" else role,
                 "message": message,
+                "job_id": job_id,
             },
         }
 
-        job_ref = {}
+        def start():
+            job = self.jobs[job_id]
+            if job["state"] == "cancelled":
+                raise SessionWriteDenied(job.get("error") or "chat_interrupted")
+            job.update(state="running", started_at=datetime.now(UTC).isoformat())
 
         def invoke():
-            result = self._run_empire(country_id, event, process_diplomacy=False)
+            event["payload"]["message_id"] = user_message["id"]
+            rules_context = {}
+            token = _CHAT_RULES_CONTEXT.set(rules_context)
+            try:
+                result = self._run_empire(country_id, event, session_id=session,
+                                          process_diplomacy=False, on_start=start)
+            finally:
+                _CHAT_RULES_CONTEXT.reset(token)
+            if rules_context:
+                result["rules_context"] = rules_context
             text = self._chat_response_text(result, role)
-            self.store.message(self.session_id, country_id, role, "assistant", text)
+            reply = self.store.message(session, country_id, role, "assistant", text)
+            self.jobs[job_id].update(reply_message_id=reply["id"], reply_message={
+                **reply, "reply_to": user_message["id"], "job_id": job_id})
             self.store.event(
-                self.session_id,
+                session,
                 country_id,
                 "department_reply",
-                {"role": role, "job_id": job_ref.get("job_id"), "excerpt": text[:240]},
+                {**association, "reply_message_id": reply["id"], "excerpt": text[:240]},
             )
             return result
 
-        job = self.queue_job("chat", country_id, invoke)
-        job_ref["job_id"] = job["job_id"]
+        def finish(job):
+            if not job.get("reply_message_id") and job["state"] in {"failed", "cancelled"}:
+                text = self._chat_response_text({"errors": [job.get("error") or job["state"]]}, role)
+                reply = self.store.message(session, country_id, role, "system", text)
+                job.update(reply_message_id=reply["id"], reply_message={
+                    **reply, "reply_to": user_message["id"], "job_id": job_id})
+            self.store.put("chat_jobs/" + session, job_id, {
+                **association, **{key: job[key] for key in (
+                    "state", "created_at", "started_at", "finished_at", "reply_message_id", "error") if key in job}})
+            self.store.event(session, country_id, "chat_job_terminal", {
+                **association, "state": job["state"], "reply_message_id": job.get("reply_message_id")})
+
+        job = self.queue_job("chat", country_id, invoke, job_id=job_id,
+                             on_accept=accept, on_terminal=finish)
         return {
             "job": job,
-            "messages": self.store.messages(self.session_id, country_id, role),
+            "user_message": {**user_message, "job_id": job_id, "client_message_id": client_id},
+            "messages": self.store.messages(session, country_id, role),
         }
+
+    def chat_history(self, country_id, role=None):
+        from .ui_messages import error_message, tagged
+
+        session = self.session_id
+        self.require_scope(session, country_id)
+        history = self.store.messages(session, country_id, role)
+        by_id = {row["id"]: row for row in history}
+        jobs = []
+        for record in self.store.items("chat_jobs/" + session).values():
+            if record["country_id"] != country_id or (role is not None and record["role"] != role):
+                continue
+            user_id, job_id = record["user_message_id"], record["job_id"]
+            user = by_id.get(user_id)
+            reply = by_id.get(record.get("reply_message_id"))
+            if user is None and reply is None:
+                continue
+            if user is not None:
+                user.update(job_id=job_id, client_message_id=record.get("client_message_id"))
+            if reply is not None:
+                reply.update(job_id=job_id, reply_to=user_id)
+            job = {**record, **self.jobs.get(job_id, {}), "kind": "chat"}
+            if job_id not in self.jobs and job["state"] in {"queued", "running"}:
+                job.update(state="failed", error="chat_interrupted")
+            detail = error_message(str(job.get("error") or ""))
+            jobs.append(tagged(job, error=detail) if detail else job)
+        return {"messages": history, "jobs": sorted(jobs, key=lambda job: job["user_message_id"])}
 
     def _ensure_rule_native_validators(self, service=None):
         service = service or self._rules
@@ -1411,6 +3217,7 @@ class PlatformService:
             )
 
     def validate_native_rule_candidate(self, candidate):
+        self.require_live_game()
         from iag.rules.candidates import NativeCandidateEvidence
 
         def evidence(native_is_valid, status, detail):
@@ -1510,83 +3317,256 @@ class PlatformService:
             self._rule_scopes[key] = scoped
         return RuleToolbox(scoped, world_provider=lambda: self.rules_world(country_id))
 
-    @staticmethod
-    def _chat_response_text(result, role):
+    def _chat_response_text(self, result, role):
+        language = self.settings().get("player_language")
         response_role = "supreme" if role == "supreme_leader" else role
         if isinstance(result, dict):
+            context = result.get("rules_context")
+            pending = result.get("state") == "rules_pending"
+            notice = self._chat_rules_notice(result.get("reason") if pending else context["stage"], language,
+                                             deferred=pending) if pending or context else None
             for item in result.get("role_responses", []):
                 if isinstance(item, dict) and item.get("role") == response_role:
                     message = str(item.get("message") or "").strip()
                     if message:
-                        return message
+                        if notice and message == "external_delegate_no_change":
+                            outcome = "本轮没有提交变更。" if language == "zh-CN" else "This review submitted no changes."
+                            return outcome + "\n\n" + notice
+                        return message + "\n\n" + notice if notice else message
             errors = [str(item) for item in result.get("errors", []) if str(item)]
+            failures = errors + ([str(result.get("reason"))] if result.get("state") == "autonomy_blocked" else [])
+            for failure in failures:
+                if not failure.startswith("multiplayer_"):
+                    continue
+                from .ui_messages import multiplayer_revocation_text
+
+                code, _, detail = failure.partition(":")
+                if code == "multiplayer_autonomy_revoked":
+                    return multiplayer_revocation_text(detail.strip(), language)
+                revoked = self._autonomy_revocation_reason()
+                if revoked and code in {"multiplayer_locked", "multiplayer_autonomy_unavailable", revoked}:
+                    return multiplayer_revocation_text(revoked, language)
             if errors:
+                if language == "zh-CN":
+                    return "所选部门未能完成请求。"
+                if language == "en":
+                    return "The selected department could not complete the request."
                 return (
                     "The selected department could not complete the request: "
                     + "; ".join(errors)
                 )
             if result.get("state") == "empire_disabled":
+                if language == "zh-CN":
+                    return "本国尚未启用治理。"
                 return "This empire is not enabled for governance."
+            if result.get("state") == "autonomy_blocked":
+                reason = str(result.get("reason") or "").split(":", 1)[0]
+                if language == "zh-CN":
+                    return {
+                        "game_not_paused": "暂停游戏后部门才会行动。",
+                        "campaign_mismatch": "当前对局与已确认的存档不一致。",
+                        "multiplayer_locked": "多人保护已锁定游戏写入。",
+                    }.get(reason, "当前无法运行部门回合。")
+                if language == "en":
+                    return {
+                        "game_not_paused": "Departments can act after you pause the game.",
+                        "campaign_mismatch": "The running campaign differs from the confirmed save.",
+                        "multiplayer_locked": "Multiplayer protection has locked game writes.",
+                    }.get(reason, "The department cannot run a turn right now.")
+                return "Department execution is paused. " + str(result.get("reason") or "Execution authority is unavailable.")
+            if notice:
+                return notice
+        if language == "zh-CN":
+            return "所选部门未返回回复。"
         return "The selected department returned no response."
 
-    def rules(self):
+    @staticmethod
+    def _chat_rules_notice(stage, language, *, deferred):
+        if language == "zh-CN":
+            availability = "规则资料暂不可用。" if stage == "failed" else "本轮的规则资料仍在准备。"
+            review = "此次委派未开始审议。" if deferred else "审议使用了可用的存档观测。"
+            return availability + review + "规则就绪后，请重新发送委派。"
+        availability = "Rules are temporarily unavailable." if stage == "failed" else "Rules were still being prepared for this turn."
+        review = "This assignment did not start a review." if deferred else "The review used the available save observations."
+        return f"{availability} {review} Send the assignment again once the rules are ready."
+
+    def _rules_for_planning(self, observation):
+        from .automatic_planning import PLANNING
+
+        if (view := PLANNING.get()) is not None:
+            return view.batch.rules
+        self.require_scope(observation.session_id, observation.country_id)
+        if observation.state.get("game_version") and self.settings().get("game_root"):
+            return self._ready_rules(chat_context=_CHAT_RULES_CONTEXT.get())
+        return None
+
+    def _ready_rules(self, *, chat_context=None):
+        """Planning may request indexing, but never wait for a cold parser build."""
+        self.warm_rules(force=True)
+        with self._lock:
+            if self._rules is None and chat_context is not None:
+                status = self._rule_index_status
+                chat_context.update(stage=status["stage"])
+                if status.get("error_code"):
+                    chat_context["error_code"] = status["error_code"]
+            return self._rules
+
+    def warm_rules(self, *, force=False):
+        """Start one background build for the current launch/configuration."""
+        if not (self._prewarm_rules or force):
+            return
+        with self._lock:
+            generation = self._rules_generation
+            if (self._stop.is_set() or self._rules is not None or not self.settings().get("game_root")
+                    or self._rules_requested_generation == generation):
+                return
+            self._rules_requested_generation = generation
+            self._rule_index_status = {"stage": "queued"}
+            self.pool.submit(self._warm_rules_job, generation)
+
+    def _warm_rules_job(self, generation):
+        try:
+            self.rules(expected_generation=generation)
+        except Exception:
+            # rules() publishes the failure to the current generation's status.
+            pass
+
+    def _rules_waiting(self):
+        if not self._prewarm_rules or not self.settings().get("game_root"):
+            return False
+        self.warm_rules()
+        return self._rules is None
+
+    def diplomacy_federation_laws(self):
+        from iag.stellaris.game_knowledge import normalized_version
+
+        with self._lock:
+            rules = self._rules
+            if (rules is None or rules.package.status != "ready"
+                    or normalized_version(rules.package.game_version) != "4.6.2"):
+                return None
+            return rules.federation_law_keys
+
+    def diplomacy_war_goals(self):
+        from iag.stellaris.game_knowledge import normalized_version
+
+        with self._lock:
+            rules = self._rules
+            if (rules is None or rules.package.status != "ready"
+                    or normalized_version(rules.package.game_version) != "4.6.2"):
+                return None
+            return rules.war_goal_keys
+
+    def diplomacy_resolution_definitions(self):
+        """Use the effective rules for this session without waiting for indexing."""
+        from iag.stellaris.game_knowledge import normalized_version
+
+        with self._lock:
+            rules = self._rules
+            if (rules is None or rules.package.status != "ready"
+                    or normalized_version(rules.package.game_version) != "4.6.2"):
+                return None
+            return rules.untargeted_resolution_keys
+
+    def diplomacy_targeted_definitions(self):
+        """Read explicitly typed candidates from the currently loaded rules."""
+        from iag.stellaris.game_knowledge import normalized_version
+
+        with self._lock:
+            rules = self._rules
+            if (rules is None or rules.package.status != "ready"
+                    or normalized_version(rules.package.game_version) != "4.6.2"):
+                return {}
+            return rules.targeted_resolution_keys
+
+    def rules(self, *, expected_generation=None):
+        from iag.rules.load_order import ContentPathOutsideLayerError
+        from iag.rules.parser import ParserUnavailableError
+
         # A real mod collection can take minutes to index. Serialize builds,
         # while allowing status, session gates and other empires to keep working.
         with self._rules_build_lock:
-            from iag.rules import RuleService
-
             with self._lock:
+                generation = self._rules_generation
+                if expected_generation is not None and expected_generation != generation:
+                    raise RuntimeError("Rules configuration changed during indexing; retry the query.")
                 if self._rules is not None:
                     return self._rules
-                generation = self._rules_generation
                 settings = self.settings()
-            rule_config = settings.get("rules", {})
-            if not settings.get("game_root"):
-                raise ValueError(
-                    "Configure the game installation path before indexing rules."
-                )
-            explicit_mods = "enabled_mods" in settings
-            built = RuleService(
-                game_root=settings["game_root"],
-                enabled_mods=settings.get("enabled_mods", []),
-                read_launcher_order=bool(
-                    settings.get(
-                        "read_launcher_order",
-                        rule_config.get("read_launcher_order", not explicit_mods),
-                    )
-                ),
-                dlc_load_path=settings.get(
-                    "dlc_load_path", rule_config.get("dlc_load_path")
-                ),
-                order_source=str(
-                    settings.get(
-                        "order_source", rule_config.get("order_source", "configured")
-                    )
-                ),
-                game_version=settings.get("game_version", "unknown"),
-                user_data_dir=settings.get("mod_user_data_dir"),
-                parser=settings.get("rules_parser"),
-                database_path=self.data_dir / "rules.sqlite3",
-                capability_registry=self.executor.broker,
-            )
+                playset = self._session_playset_order()
             try:
-                self._ensure_rule_native_validators(built)
+                return self._build_rules(generation, settings, playset)
+            except Exception as error:
                 with self._lock:
-                    if generation != self._rules_generation or self._stop.is_set():
-                        raise RuntimeError(
-                            "Rules configuration changed during indexing; retry the query."
-                        )
-                    self._rules = built
-            except BaseException:
-                built.close()
+                    if generation == self._rules_generation and not self._stop.is_set():
+                        self._rule_index_status = {"stage": "failed", "error": str(error)}
+                        if isinstance(error, ContentPathOutsideLayerError):
+                            self._rule_index_status["error_code"] = "content_path_outside_layer"
+                        elif isinstance(error, ParserUnavailableError):
+                            self._rule_index_status["error_code"] = error.code
                 raise
-            return built
 
-    def query_rules(self, payload):
+    def _build_rules(self, generation, settings, playset):
+        from iag.rules import RuleService
+
+        def progress(stage, processed, total, eta):
+            with self._lock:
+                if generation != self._rules_generation or self._stop.is_set():
+                    raise RuntimeError("Rules configuration changed during indexing; retry the query.")
+                self._rule_index_status = {"stage": stage, "processed_files": processed,
+                                           "total_files": total, "eta_seconds": eta}
+
+        progress("scanning", None, None, None)
+        rule_config = settings.get("rules", {})
+        if not settings.get("game_root"):
+            raise ValueError("Configure the game installation path before indexing rules.")
+        explicit_mods = "enabled_mods" in settings
+        game_root = Path(settings["game_root"])
+        game_version = settings.get("game_version", "unknown")
+        if game_version == "unknown" and (game_root / "launcher-settings.json").is_file():
+            from iag.stellaris.game_knowledge import install_identity
+
+            game_version = install_identity(game_root)["normalized_version"] or "unknown"
+        built = RuleService(
+            game_root=game_root,
+            enabled_mods=settings.get("enabled_mods", []),
+            read_launcher_order=bool(settings.get("read_launcher_order", rule_config.get("read_launcher_order", not explicit_mods))),
+            dlc_load_path=settings.get("dlc_load_path", rule_config.get("dlc_load_path")),
+            order_source=str(settings.get("order_source", rule_config.get("order_source", "configured"))),
+            game_version=game_version,
+            user_data_dir=settings.get("mod_user_data_dir"),
+            playset=playset,
+            parser=settings.get("rules_parser"),
+            database_path=self.data_dir / "rules.sqlite3",
+            cache_directory=(rule_config.get("cache_directory", self.data_dir / "rules-cache")
+                             if sys.platform == "win32" else None),
+            game_executable=settings.get("game_executable") or game_root / "stellaris.exe",
+            capability_registry=self.executor.broker,
+            prebuilt_directory=self._prebuilt_rules,
+            progress=progress,
+        )
+        try:
+            self._ensure_rule_native_validators(built)
+            package = public_value(built.package)
+            with self._lock:
+                if generation != self._rules_generation or self._stop.is_set():
+                    raise RuntimeError("Rules configuration changed during indexing; retry the query.")
+                self._rules = built
+                self._rule_index_status = {"stage": package["status"], "source": built.index_source,
+                                           "processed_files": package["files"], "total_files": package["files"],
+                                           "eta_seconds": 0}
+        except BaseException:
+            built.close()
+            raise
+        return built
+
+    def query_rules(self, payload, *, background=False):
         key = str(payload.get("key") or "").strip()
         query_text = str(payload.get("query") or "").strip()
         if not key and not query_text:
             raise ValueError("Rules query requires a non-empty key or query.")
+        if background:
+            return {"job": self.queue_job("rules_query", None, lambda: self.query_rules(payload))}
         service = self.rules()
         rows = (
             service.lookup(key, family=payload.get("kind"))
@@ -1597,19 +3577,24 @@ class PlatformService:
                 limit=int(payload.get("limit", 20)),
             )
         )
-        return {
+        result = {
             "results": [public_value(r) for r in rows],
             "package": public_value(service.package),
         }
+        if key and payload.get("kind") == "events":
+            result["event_choices"] = service.event_choices.event(key, self.settings().get("player_language"))
+        return result
 
     def rules_world(self, country_id):
         from iag.rules.candidates import ParameterChoice, ScopedWorldView
 
         observation = self.visible(country_id)
-        try:
-            native = self.executor.native_status()
-        except Exception:  # noqa: BLE001 - native rules evidence fails closed
-            native = None
+        native = None
+        if not self.read_only_planning:
+            try:
+                native = self.executor.native_status()
+            except Exception:  # noqa: BLE001 - native rules evidence fails closed
+                pass
         world_identity = getattr(native, "world_id", None)
         native_game_date = getattr(native, "game_date", None)
         military = observation["domains"].get("military", {})
@@ -1665,26 +3650,128 @@ class PlatformService:
             self._military = MilitaryService(self.data_dir / "military.sqlite3")
         return self._military
 
+    def _synchronize_military_observation(self, country_id):
+        return self._synchronize_decision_observation(country_id, military=True)
+
+    def _synchronize_decision_observation(self, country_id, *, military=False):
+        from .decision_observation import dated_decision_facts
+        from .military_window import paused_military_window
+        from .runtime_military_observation import observe_runtime_military, read_native_fleets
+
+        with self.native_ports.lock:
+            endpoint, session, transport = paused_military_window(self, country_id)
+            frame = transport(endpoint, session, "status")[2]["runtime_frame"]
+            saved = self.visible(country_id)
+            if saved["session_id"] != self.session_id or int(saved["country_id"]) != country_id:
+                raise SessionWriteDenied("military_runtime_actor_or_snapshot_mismatch")
+            adapter = self.native_ports.adapters.get("fleet_operations") if military else None
+            play = None
+            if adapter is not None:
+                try:
+                    play = adapter.service(self.session_id, country_id)
+                except KeyError:  # This actor has no configured Native application.
+                    pass
+            reader = None
+            if play is not None and getattr(play.provider, "sdk", None) is not None:
+                def reader(ids):
+                    catalog = play.client.describe_recovered_commands(request_id="military-catalog-" + uuid.uuid4().hex)
+                    serialization_sdk = None
+                    if play.provider.sdk.get("platform") == "windows-x64":
+                        # The provider's Windows SDK is a small command identity table.
+                        # A CFleet Writer needs the full, fingerprinted SDK from this launch.
+                        selected = ((self._session_launch or {}).get("preflight", {})
+                                    .get("edition_selection", {}).get("selected") or {})
+                        profile = selected.get("profile_id")
+                        if not profile:
+                            raise ValueError("runtime_military_serialization_sdk_missing")
+                        serialization_sdk = self.launch_paths().runtime_dir / profile / "sdk" / "windows_sdk.json"
+                    return read_native_fleets(play.client, catalog=catalog, context=session,
+                                              frame=frame, fleet_ids=ids, sdk=play.provider.sdk,
+                                              serialization_sdk=serialization_sdk)
+            def persist(record):
+                record["observation"] = dated_decision_facts(record["observation"], saved, military=military)
+                self.store.event(self.session_id, country_id,
+                                 "runtime_military_observation" if military else "runtime_decision_observation", record)
+            result = observe_runtime_military(saved, frame=frame, read_fleets=reader, sink=persist)
+            if transport(endpoint, session, "status")[2]["runtime_frame"] != frame:
+                raise SessionWriteDenied("military_runtime_frame_changed")
+            return dated_decision_facts(result, saved, military=military)
+
+    def _military_world(self, country_id):
+        if self._desktop_native and not self.read_only_planning:
+            return self._synchronize_military_observation(country_id)
+        return self.visible(country_id)
+
+    def _military_movement_port(self, country_id):
+        from iag.military.model import MilitaryWorldView
+        from .military_execution import native_movement_port
+        from .military_window import paused_military_window
+
+        def check_window():
+            paused_military_window(self, country_id)
+
+        return native_movement_port(self.native_ports,
+            current_world=lambda country: MilitaryWorldView.from_observation(self._military_world(country)),
+            current_authority=self.military_authority, check_window=check_window)
+
+    def _tick_military(self, country_id):
+        world = self._military_world(country_id)
+        self.executor.broker.refresh_native_capabilities()
+        self._military.capabilities = self.executor.broker.capabilities()
+        self._require_current_autonomy()
+        return self._military.tick(self.session_id, country_id, world=world,
+            authority=self.military_authority(country_id), executor=self.executor.submit_prepared,
+            movement_port=self._military_movement_port(country_id))
+
     def military_authority(self, country_id):
         authority = self.executor.authority(country_id, "fleet_operations")
+        adapter = self.native_ports.adapters.get("fleet_operations")
+        if self.read_only_planning or adapter is None:
+            return authority.model_copy(update={"execution_authorized": False, "granted_action_types": ()})
         try:
+            native = adapter.service(self.session_id, country_id).authority
+        except KeyError:
+            return authority.model_copy(update={"execution_authorized": False, "granted_action_types": ()})
+        config = self.execution_config(country_id)
+        try:
+            self._require_current_autonomy()
             self.gate.check("game_write", actor_country_id=country_id)
         except RuntimeError:
-            return authority.model_copy(update={"execution_authorized": False})
-        return authority
+            return authority.model_copy(update={"execution_authorized": False, "granted_action_types": ()})
+        if native.actor_country_id != country_id or native.application_id != "fleet_operations":
+            return authority.model_copy(update={"execution_authorized": False, "granted_action_types": ()})
+        granted = tuple(action for action in config["allowed_actions"] if action in native.granted_action_types)
+        return authority.model_copy(update={
+            "execution_authorized": bool(config["execution_authorized"] and native.execution_authorized and granted),
+            "granted_action_types": granted, "allowed_risk_classes": native.allowed_risk_classes,
+            "permission_revision": config.get("permission_revision", 0)})
 
     def military_status(self, country_id):
         self.require_scope(self.session_id, country_id)
         if not self.empire_enabled(country_id) and not self.bridge.is_player(country_id):
             raise PermissionError("Military status is disabled for this empire.")
-        status = self.military().status(self.session_id, country_id)
+        world = None
+        if self.observations.snapshot is not None:
+            try:
+                world = self._military_world(country_id)
+            except SessionWriteDenied as error:
+                world = self.visible(country_id)
+                world["domains"]["military"]["runtime_observation"] = {
+                    "status": "unavailable", "reason": str(error),
+                    "saved_source": {"source": "save", "snapshot_id": world["snapshot_id"],
+                                     "game_date": world["game_date"]}}
+        status = self.military().status(self.session_id, country_id, world=world,
+            authority=self.military_authority(country_id), movement_port=self._military_movement_port(country_id))
         try:
             galaxy = self.observations.galaxy_map(country_id)
         except (ValueError, RuntimeError):
             galaxy = {"systems": [], "edges": []}
-        return {**public_value(status), "map": galaxy}
+        return {**public_value(status), "map": galaxy, "ship_names": self.observations.ship_names(country_id),
+                "runtime_observation": (world or {}).get("domains", {}).get("military", {}).get("runtime_observation"),
+                "fact_sources": (world or {}).get("domains", {}).get("military", {}).get("fact_sources")}
 
-    def military_action(self, country_id, payload, *, plan_only=False):
+    def military_action(self, country_id, payload, *, plan_only=False, player_directed=True):
+        self.require_live_game()
         self.require_scope(self.session_id, country_id)
         self._require_current_autonomy()
         if not self.empire_enabled(country_id) and not self.bridge.is_player(country_id):
@@ -1706,7 +3793,8 @@ class PlatformService:
                 world=world,
             )
         if operation == "create_operation":
-            world = self.visible(country_id)
+            arguments["player_directed"] = player_directed
+            world = self._military_world(country_id)
             authority = self.military_authority(country_id)
             self._require_current_autonomy()
             return service.create(
@@ -1716,6 +3804,7 @@ class PlatformService:
                 world,
                 authority=authority,
                 executor=None if plan_only else self.executor.submit_prepared,
+                movement_port=self._military_movement_port(country_id),
             )
         if operation == "edit_operation":
             operation_id = arguments.pop("operation_id")
@@ -1740,52 +3829,55 @@ class PlatformService:
             )
         raise ValueError("Unknown military operation.")
 
+    def _diplomacy_countries(self):
+        # The confirmed player remains a human participant without an AI model.
+        player = self.bridge.player_country_id()
+        if self._desktop_native:
+            entries = [
+                item for item in self.observations.countries()
+                if self._diplomacy_participant(item["country_id"])
+            ]
+        else:
+            entries = [item for item in self.empires()
+                       if item["country_id"] == player or self.empire_enabled(item["country_id"])]
+        return [
+            {"country_id": str(country), "display_name": item["name"],
+             "mxid": f"@country-{country}:ogas.local",
+             "control": "human" if player in (None, country) else "llm",
+             **({} if player in (None, country) else {"model_role": "diplomacy"})}
+            for item in entries if (country := item["country_id"]) is not None
+        ]
+
     @_locked
     def diplomacy(self):
+        self.require_live_game()
         if self._diplomacy is None:
             from iag.diplomacy import DiplomacyAdapter
             from iag.diplomacy.contracts import SessionConfig
 
             config = dict(self.settings().get("diplomacy", {}))
-            identities = config.pop("countries", [])
+            identities = config.get("countries", []) if not self._desktop_native else []
             if not identities:
-                # The confirmed player corresponds as a human; every other
-                # governed empire answers through its Diplomacy department.
-                player = self.bridge.player_country_id()
-                identities = [
-                    {"country_id": str(item["country_id"]),
-                     "display_name": item.get("name") or str(item["country_id"]),
-                     "mxid": f"@country-{item['country_id']}:ogas.local",
-                     "control": "human" if player in (None, item["country_id"]) else "llm",
-                     **({} if player in (None, item["country_id"]) else {"model_role": "diplomacy"})}
-                    for item in self.empires()
-                    if item["country_id"] == player or self.empire_enabled(item["country_id"])
-                ]
-            claimable_countries = config.pop("claimable_countries", [])
-            policies = dict(config.pop("policies", {}) or {})
-            start_date = config.pop("start_date", None) or self.observations.game_date
-            config = {
-                k: v
-                for k, v in config.items()
-                if k
-                in {
-                    "transport_mode",
-                    "matrix_homeserver",
-                    "matrix_user_id",
-                }
-            }
-            for key in ("matrix_access_token",):
-                secret = self.secrets.get("diplomacy/" + key)
-                if secret:
-                    config[key] = secret
-            adapter = DiplomacyAdapter(self.data_dir / "diplomacy",
-                                       write_allowed=self._current_autonomy_allowed, **config)
+                identities = self._diplomacy_countries()
+            claimable_countries = config.get("claimable_countries", [])
+            policies = dict(config.get("policies", {}) or {})
+            start_date = config.get("start_date") or self.observations.game_date
+            adapter = DiplomacyAdapter(
+                self.data_dir / "diplomacy", write_allowed=self._current_autonomy_allowed,
+                participant_allowed=self._diplomacy_participant if self._desktop_native else None,
+                game_effects=not self._desktop_native,
+            )
             try:
                 self.async_runtime.run(adapter.start())
                 restored = getattr(adapter, "_service", None)
+                if restored is not None and restored.start_date is not None and self._desktop_native:
+                    known = {item["country_id"]: item for item in identities}
+                    known.update((country, identity.model_dump(mode="json"))
+                                 for country, identity in restored.identities.items())
+                    identities = list(known.values())
                 if restored is not None and restored.start_date is not None:
                     start_date = restored.start_date.model_dump()
-                if identities and start_date:
+                if identities and start_date and (not self._desktop_native or len(identities) >= 2):
                     for identity in identities:
                         key = (
                             str(identity.get("country_id"))
@@ -1824,21 +3916,63 @@ class PlatformService:
                     error.add_note(f"Diplomacy cleanup also failed: {cleanup_error}")
                 raise
             self._diplomacy = adapter
+            self.modules.loaded.setdefault("galaxy_meeting", {"entrypoint": adapter.module_entrypoint})
         return self._diplomacy
 
     def diplomacy_status(self, country_id):
         self.require_scope(self.session_id, country_id)
         if not self.empire_enabled(country_id) and not self.bridge.is_player(country_id):
             raise PermissionError("Diplomacy is disabled for this empire.")
-        result = self.async_runtime.run(self.diplomacy().desktop_get(country_id))
+        if self.read_only_planning:
+            return {
+                "available": False, "reason": str(ReadOnlyPlanningDenied()),
+                "source": "save", "game_diplomacy": self.visible(country_id)["domains"].get("diplomacy", {}),
+                "game_executions": [],
+            }
+        adapter = self.diplomacy()
+        if self._desktop_native and not adapter.session_configured:
+            result = {"available": False, "identities": []}
+        else:
+            result = self.async_runtime.run(adapter.desktop_get(country_id))
+        names = {str(row["country_id"]): row for row in self.observations.countries()}
+        for identity in result.get("identities", []):
+            if current := names.get(str(identity["country_id"])):
+                identity.update(display_name=current["name"], saved_name=current["saved_name"])
         result["game_executions"] = self.diplomacy_war.records(country_id)
+        if self._desktop_native:
+            result["participant_country_ids"] = [
+                row["country_id"] for row in self._diplomacy_countries()
+            ]
+            result["game_effects_supported"] = False
         return result
 
     def diplomacy_action(self, country_id, payload, *, operator=False):
+        self.require_live_game()
         self.require_scope(self.session_id, country_id)
         self._require_current_autonomy()
         if not self.empire_enabled(country_id) and not self.bridge.is_player(country_id):
             raise PermissionError("Diplomacy is disabled for this empire.")
+        if self._desktop_native:
+            if not self._diplomacy_participant(country_id):
+                raise PermissionError(dialogue.PARTICIPANT_REQUIRED)
+            action = payload.get("action")
+            if action in {"mail_submit", "mail_send"} and (
+                payload.get("msg_type") == "declaration"
+                or (payload.get("mail") or {}).get("msgType") == "declaration"
+            ):
+                raise PermissionError(dialogue.WRITE_DENIED)
+            if action in {
+                "declare_war", "grant_diplomatic_dispute_cb", "make_peace", "ceasefire",
+                "enact_treaty", "transfer_reparations", "cede_territory", "create_vassal",
+            }:
+                raise PermissionError(dialogue.WRITE_DENIED)
+            for field in ("recipients", "recipient_country_ids", "signatories",
+                          "counterparty_ids", "to_country_id"):
+                targets = payload.get(field, [])
+                if isinstance(targets, (int, str)):
+                    targets = [targets]
+                if any(not self._diplomacy_participant(target) for target in targets):
+                    raise PermissionError(dialogue.PARTICIPANT_REQUIRED)
         # Stamp formal decisions with the current observation, before evaluating
         # whether a response met its ultimatum deadline.
         date_synced = self._sync_diplomacy_date()
@@ -1854,9 +3988,12 @@ class PlatformService:
         result["game_actions"] = self._run_diplomacy_game_actions(
             country_id, date_synced=date_synced
         )
+        if self._desktop_native:
+            result["game_effect_status"] = "not_executed"
         return result
 
     def verify(self, request, receipt):
+        self.require_live_game()
         if request.action_type == "diplomacy_action":
             result = self.reconcile(request)
             return {"verified": bool(result and result["verified"]),
@@ -1867,6 +4004,7 @@ class PlatformService:
         return self.executor.verify(request, receipt)
 
     def reconcile(self, request):
+        self.require_live_game()
         self.require_scope(request.session_id, request.country_id)
         if request.action_type == "diplomacy_action":
             request_id = "domain-" + hashlib.sha256(
@@ -1896,14 +4034,34 @@ class PlatformService:
             return self.native_ports.reconcile(request)
         return None
 
-    def _sync_diplomacy_date(self):
+    def _sync_meeting_participants(self):
+        """Open the mailbox and update its roster without scheduling a department or a game write."""
+        adapter = self.diplomacy()
+        if not self._desktop_native:
+            return adapter
+        countries = self._diplomacy_countries()
+        if adapter.session_configured:
+            self.async_runtime.run(adapter.add_countries(countries))
+        elif len(countries) >= 2:
+            from iag.diplomacy.contracts import SessionConfig
+
+            self.async_runtime.run(adapter.configure_session(SessionConfig(
+                session_id=self.session_id, start_date=self.observations.game_date, countries=countries,
+            )))
+        else:
+            return None
+        return adapter
+
+    def _sync_diplomacy_date(self, country_id=None):
         """Synchronize the diplomacy clock before any pending game write."""
 
         if not self.observations.game_date:
             return False
         try:
-            self._require_current_autonomy()
-            adapter = self.diplomacy()
+            self._require_current_autonomy(country_id)
+            adapter = self._sync_meeting_participants()
+            if adapter is None:
+                return False
             self.async_runtime.run(
                 adapter.update_game_date(self.observations.game_date)
             )
@@ -1913,15 +4071,35 @@ class PlatformService:
             self.errors["diplomacy"] = f"{type(error).__name__}: {error}"
             return False
 
+    def install_experimental_agreement_execution(self, native, *, enabled=False):
+        """Trusted laboratory composition only; no HTTP/config/Edition route."""
+        if not enabled:
+            raise PermissionError('agreement_experiment_disabled')
+        if self.read_only_planning:
+            raise ReadOnlyPlanningDenied()
+        if self._agreement_execution is not None:
+            raise ValueError('agreement_experiment_already_installed')
+        self.require_live_game()
+        from .agreement_execution import AgreementExecution, FixedAgreementBackend, install_experimental_backend
+        adapter = self.diplomacy()
+        backend = FixedAgreementBackend(self, native, enabled=True)
+        install_experimental_backend(self.executor, backend)
+        self._agreement_execution = AgreementExecution(
+            self, adapter._ensure_service(), backend, enabled=True)
+        return {'enabled': True, 'experimental': True, 'release_registered': False}
+
     def _run_diplomacy_game_actions(self, country_id, *, date_synced=False):
         if (
             not date_synced
             or self._diplomacy is None
+            or (self._desktop_native and self._agreement_execution is None)
         ):
             return []
         try:
             self._require_current_autonomy()
-            result = self.diplomacy_war.tick(country_id)
+            result = self._agreement_execution.tick(country_id) if self._agreement_execution is not None else []
+            if not self._desktop_native:
+                result += self.diplomacy_war.tick(country_id)
             self.errors.pop(f"diplomacy_war/{country_id}", None)
             return result
         except Exception as error:  # noqa: BLE001 - preserve accepted mail and other domains
@@ -1929,6 +4107,9 @@ class PlatformService:
             return [{"status": "blocked", "verified": False, "error": str(error)}]
 
     def political_context(self, country_id):
+        if self.read_only_planning:
+            return {"status": "unavailable", "source": "galaxy_meeting",
+                    "unavailable": str(ReadOnlyPlanningDenied()), "observation_complete": False}
         try:
             return self.async_runtime.run(
                 self.diplomacy().political_context(country_id)
@@ -1947,11 +4128,12 @@ class PlatformService:
                 ),
             }
 
-    def _prepare_native_control(self):
+    def _prepare_native_control(self, country_id=None):
+        self.require_live_game()
         if not self.native_ports.adapters:
             return {}
         with self.native_ports.lock:
-            self._require_current_autonomy()
+            self._require_current_autonomy(country_id)
             countries = [empire["country_id"] for empire in self.empires()
                          if self.empire_enabled(empire["country_id"])
                          and self.execution_config(empire["country_id"]).get("execution_authorized")
@@ -1965,52 +4147,387 @@ class PlatformService:
                     self.errors.pop(f"native_ai_release/{country}", None)
             return result
 
+    def _monthly_autosave_ready(self, save_date):
+        identity = self._live_campaign_identity()
+        live_date = identity.get("date") if identity and identity.get("in_campaign") else None
+        return bool(live_date and live_date > save_date)
+
+    def _capture_model_observation(self, session_id, country):
+        from types import SimpleNamespace
+        from .automatic_snapshot import capture_department_snapshot
+
+        self.require_scope(session_id, country)
+        turn = self.automatic_turn
+        # The engine save belongs to the bound host session. Authority to
+        # request that save belongs to the department's own decision actor.
+        if country == self.bridge.require_player():
+            if not turn.settings(turn.scope(country))["enabled"]:
+                raise SessionWriteDenied("observation_snapshot_permission_required")
+        elif not self._managed_actor_ready(country):
+            raise SessionWriteDenied("observation_snapshot_permission_required")
+        if not self.execution_config(country)["execution_authorized"]:
+            raise SessionWriteDenied("observation_snapshot_permission_required")
+        if not self._current_autonomy_allowed(country):
+            raise SessionWriteDenied(self._autonomy_denial(country))
+        context = turn.context(country)
+        if context is None:
+            raise SessionWriteDenied("observation_snapshot_requires_current_paused_session")
+        batch = SimpleNamespace(session_id=session_id, country=country)
+        result = capture_department_snapshot(self, batch, *context, turn.transport, force=True)
+        return {key: value for key, value in result.items() if key != "path"}
+
+    @_locked
+    def follow_loaded_save(self, path):
+        """Rebuild bindings only after a confirmed exact-file load, even within one galaxy."""
+        self.gate.invalidate("save_timeline_reloaded")
+        self._windows_native_session = None
+        self._desktop_window = (0.0, None)
+        self._campaign_runtime_cache = (0.0, None, None)
+        self.save_settings({"save_directory": str(path.parent), "save_path": "",
+                            "observation_epoch": self.settings().get("observation_epoch", 0) + 1})
+        self.observations.follow_loaded_save(path)
+        self.observe()
+        self._poll_session()
+
+    def observe(self) -> bool:
+        """Read the bound save once: the step every tick starts with."""
+        previous_timeline = self.observations.timeline
+        binding = self._campaign_binding
+        monthly_ready = self._monthly_autosave_ready if (
+            self._desktop_native and binding["state"] == campaign_binding.BOUND and binding.get("source") == "runtime"
+        ) else None
+        changed = self.observations.update(self.settings(), self.session_id, monthly_ready=monthly_ready)
+        self.errors.pop("observation", None)
+        self.bridge._mark_observed(changed=changed)
+        if changed:
+            self.store.event(
+                self.session_id,
+                None,
+                "observation_changed",
+                {"game_date": self.observations.game_date},
+            )
+        if previous_timeline != self.observations.timeline:
+            self.gate.invalidate("save_timeline_reloaded")
+        self._check_saves_since_launch()
+        if changed and (self._desktop_native or not self._windows_native_bindings()
+                        or self._campaign_binding["state"] == campaign_binding.BOUND):
+            self._settle_native_receipts()
+        return changed
+
+    def _windows_fleet_observation(self, country_id):
+        from iag.stellaris.state.fleet_profiles import known_system_ids
+
+        self.require_scope(self.session_id, country_id)
+        if self._campaign_binding["state"] != campaign_binding.BOUND:
+            return None
+        snapshot = self.observations.snapshot
+        if snapshot is None:
+            return None
+        refusal = None
+        if getattr(self, "_desktop_native", False) and not self.read_only_planning:
+            try:
+                visible = self._military_world(country_id)
+            except SessionWriteDenied as error:
+                # Automatic review builds dated, tentative route inputs before
+                # acquiring a decision pause. This is not a current quote.
+                visible = self.visible(country_id)
+                refusal = {"status": "unavailable", "reason": str(error),
+                           "saved_source": {"source": "save", "snapshot_id": visible["snapshot_id"],
+                                            "game_date": visible["game_date"]}}
+        else:
+            visible = self.visible(country_id)
+        profiles = visible["domains"].get("military")
+        if profiles is None or visible["snapshot_id"] != snapshot.identity.sha256:
+            return None
+        index = snapshot.index
+        known = known_system_ids(index.numeric_map("country").get(country_id) or "",
+                                 owner=country_id, systems=index.numeric_map("galactic_object"))
+        known.update(system["system_id"] for system in profiles["systems"])
+        origins = {fleet["movement"].get("current_system_id") for fleet in profiles["fleets"]}
+        # The player's map can reveal a route before a fleet visits the destination.
+        # Supply only IDs and the saved edge here. The Bridge's object projection is unchanged.
+        routes = [
+            {"system_id": system["system_id"],
+             "hyperlane_neighbors": [neighbor for neighbor in system["hyperlane_neighbors"] if neighbor in known]}
+            for system in snapshot.fleet_profile(owner=country_id)["systems"]
+            if system["system_id"] in origins and system["system_id"] in known
+        ]
+        if visible.get("source") == "runtime_military_observation":
+            from .runtime_military_observation import fleet_quote_source
+
+            result = fleet_quote_source(visible)
+            edges = {row["system_id"]: row["hyperlane_neighbors"] for row in routes}
+            result["profiles"]["systems"] = [
+                {"system_id": system, "hyperlane_neighbors": edges.get(system, [])}
+                for system in sorted(known)]
+            return result
+        return {"game_date": visible["game_date"], "save_sha256": visible["snapshot_id"],
+                "profiles": {"fleets": profiles["fleets"], "systems": routes},
+                **({"runtime_observation": refusal} if refusal is not None else {})}
+
+    def _construction_queue_context(self, country_id):
+        """Construction queue counts from the currently observed save (cached per save and country)."""
+        from iag.stellaris.state.construction_queues import save_construction_queue_context
+
+        save = self.observations.original
+        if save is None:
+            return None
+        key = (str(save), self.observations.source_signature, country_id)
+        if getattr(self, "_queue_context_key", None) != key:
+            self._queue_context_key, self._queue_context = key, save_construction_queue_context(save, country_id)
+        return self._queue_context
+
+    def _windows_department_snapshot(self, country_id):
+        self.require_scope(self.session_id, country_id)
+        snapshot = self.observations.snapshot
+        if self._campaign_binding["state"] != campaign_binding.BOUND or snapshot is None:
+            return None
+        root = self.settings().get("game_root")
+        if not root:
+            return None
+        visible = self.visible(country_id)
+        rules = self._ready_rules()
+        if rules is None or rules.package.status != "ready" or visible.get("snapshot_id") != snapshot.identity.sha256:
+            return None
+        return rules.saved_department_actions.bind(snapshot, visible, Path(root), rules.package.game_version)
+
+    def _settle_native_receipts(self):
+        """A new save is the evidence for native requests without command capture
+        (Windows): settle each bound service's pending rows from it, never a final one."""
+        from iag.stellaris.execution.save_reconciliation import reconcile_observed_save
+
+        save = self.observations.original
+        if save is None:
+            return
+        if getattr(self, "_desktop_native", False):
+            if self._campaign_binding["state"] != campaign_binding.BOUND:
+                return
+            from .receipt_history import receipt_stores
+            stores = receipt_stores(self, self._desktop_receipt_stores())
+        else:
+            stores = ((key, service.store, service.provider.output)
+                      for key, service in list(self.native_composition.cache.items())) if self.native_composition else ()
+        for key, store, output in stores:
+            try:
+                options = ({"expected_sha256": self.observations.snapshot.identity.sha256}
+                           if getattr(self, "_desktop_native", False) else {})
+                settled = reconcile_observed_save(store, save, output / "save-reconciliation.json", **options)
+            except Exception as error:  # noqa: BLE001 - recorded per service; observation continues
+                self.store.event(self.session_id, None, "native_receipt_settlement_failed",
+                                 {"binding": list(key), "save": str(save), "error": str(error)[:500]})
+                continue
+            for response in settled:
+                if response is not None and response.outcome.value in {"confirmed", "failed"}:
+                    self.byoa.native_settled(response.request_id, store.path)
+                    self.store.event(self.session_id, None, "native_receipt_settled_by_save",
+                                     {"binding": list(key), "request_id": response.request_id,
+                                      "outcome": response.outcome.value, "save": str(save)})
+
+    def desktop_receipt_evidence(self, country, requests):
+        from .receipt_history import saved_receipts
+
+        edition = self._selected_edition()
+        if not self._desktop_native or not edition:
+            return {}
+        if self._campaign_binding["state"] != campaign_binding.BOUND:
+            return {}
+        return saved_receipts(self, country, requests, self._desktop_receipt_stores())
+
+    def _desktop_receipt_stores(self):
+        from iag.stellaris.execution.capability_provider import capability_context
+        from iag.stellaris.execution.native_capabilities import NativeCapabilityStore
+        from iag.stellaris.execution.native_windows import windows_sdk
+
+        if self.native_composition is None or not self._selected_edition() or self._windows_native_session is None:
+            return
+        launch_process = (self._session_launch or {}).get("process") or {}
+        current = self._windows_native_session
+        for key, binding in self.native_composition.bindings.items():
+            if key[0] != self.session_id:
+                continue
+            path = Path(binding.config["native_capability_session_path"])
+            ledger = Path(binding.config["native_capability_ledger_path"])
+            if not path.is_file() or not ledger.is_file():
+                continue
+            context = json.loads(path.read_text(encoding="utf-8"))
+            generation = (context.get("execution_scope") or {}).get("world_generation", context.get("world_generation", 0))
+            if ((context["pid"], context["start_ticks"], context["world_identity"]) != (
+                    launch_process.get("pid"), launch_process.get("process_creation_time"), current["world_identity"])
+                    or generation != current.get("world_generation", 0)
+                    or context["country_id"] != binding.country_id):
+                continue
+            native_context = capability_context(context, windows_sdk(context["build_id"]))
+            yield key, NativeCapabilityStore(ledger, native_context), Path(binding.config["native_capability_evidence_path"])
+
+    def _observed_galaxy_uuid(self):
+        original = self.observations.original
+        if original is not None and original.is_file():
+            return campaign_binding.read_save_galaxy_uuid(original)
+        save_path = self.settings().get("save_path")
+        if save_path:
+            candidate = Path(save_path).expanduser()
+            if candidate.is_file():
+                return campaign_binding.read_save_galaxy_uuid(candidate)
+        return None
+
+    def _saves_since_launch(self, bound):
+        launch = self._session_launch
+        if launch and bound is not None and bound.parent.is_dir():
+            return campaign_binding.saves_written_since(bound.parent, launch["loader_started_unix"])
+        return []
+
+    def _refresh_campaign_binding(self, *, saves=None, refresh_runtime=True, prepared=None):
+        if prepared is not None:
+            binding, runtime = prepared
+            self._campaign_runtime_cache = runtime or (0.0, None, None)
+            self._update_campaign_binding(binding)
+            return binding
+        launch = self._session_launch
+        bound = campaign_binding.bound_campaign_dir(self.settings())
+        if saves is None:
+            saves = self._saves_since_launch(bound)
+        runtime_identity = self._live_campaign_identity(refresh=refresh_runtime) if launch else None
+        binding = campaign_binding.binding_state(
+            bound,
+            saves,
+            game_started=bool(launch),
+            runtime_identity=runtime_identity,
+            observed_galaxy_uuid=self._observed_galaxy_uuid(),
+        )
+        self._update_campaign_binding(binding)
+        return binding
+
+    def _check_saves_since_launch(self):
+        """Saves the OGAS-launched game wrote, in every campaign directory under the save root:
+        the first one is the mod-set evidence; campaign identity queries the runtime first and
+        falls back to saves only when the runtime is unavailable or returns ``unknown``."""
+        bound = campaign_binding.bound_campaign_dir(self.settings())
+        saves = self._saves_since_launch(bound)
+        self._check_mod_consistency(saves)
+        self._refresh_campaign_binding(saves=saves, refresh_runtime=True)
+
+    def _update_campaign_binding(self, binding):
+        self._campaign_binding = binding
+        # Affirmative execution gate (T-070): ONLY state == "bound" releases the hold.
+        self.gate.hold(campaign_binding.denial_reason(binding))
+        mismatch = binding["state"] == campaign_binding.MISMATCH
+        pending = self._pending_campaign_mismatch
+        if mismatch:
+            self._pending_campaign_mismatch = binding
+
+        def _mismatch_key(item):
+            actual = item.get("actual") or {}
+            return (
+                item.get("source"),
+                item.get("reason"),
+                actual.get("campaign"),
+                actual.get("galaxy_uuid"),
+                actual.get("save_path"),
+            )
+
+        if mismatch and (pending is None or _mismatch_key(pending) != _mismatch_key(binding)):
+            self.store.event(
+                self.session_id,
+                None,
+                "campaign_mismatch",
+                {
+                    "source": binding.get("source"),
+                    "reason": binding.get("reason"),
+                    "bound": binding["bound"],
+                    "actual": binding["actual"],
+                },
+            )
+        elif binding["state"] == campaign_binding.BOUND and self._pending_campaign_mismatch:
+            mismatch_evidence = self._pending_campaign_mismatch
+            self._pending_campaign_mismatch = None
+            self.store.event(
+                self.session_id,
+                None,
+                "campaign_binding_restored",
+                {
+                    "source": binding.get("source"),
+                    "previous_bound": mismatch_evidence["bound"],
+                    "bound": binding["bound"],
+                    "actual": binding["actual"],
+                },
+            )
+        elif binding.get("reason") == "no_game_launched_by_ogas":
+            self._pending_campaign_mismatch = None
+
+    def observe_at_startup(self) -> dict:
+        """Observe before the backend announces readiness, so a persisted identity is
+        verifiable on the first GET identity instead of racing the scheduler's first tick."""
+        with self._tick_lock:
+            try:
+                return {"state": "observed", "changed": self.observe(), "game_date": self.observations.game_date}
+            except (OSError, ValueError, RuntimeError) as error:
+                self.errors["observation"] = str(error)
+                self.gate.invalidate("observation_unavailable")
+                return {"state": "observation_unavailable", "error": str(error)}
+
     def tick(self, *, run_models=True):
         if not self._tick_lock.acquire(blocking=False):
+            if self.automatic_turn.research_scope is not None:
+                self.automatic_turn.note_research_skip("scheduler_tick_busy")
             return {"state": "tick_running"}
         try:
-            previous_timeline = self.observations.timeline
-            changed = self.observations.update(self.settings(), self.session_id)
-            self.errors.pop("observation", None)
-            self.bridge._mark_observed(changed=changed)
-            if changed:
-                self.store.event(
-                    self.session_id,
-                    None,
-                    "observation_changed",
-                    {"game_date": self.observations.game_date},
-                )
-            if previous_timeline != self.observations.timeline:
-                self.gate.invalidate("save_timeline_reloaded")
+            changed = self.observe()
+            if self.read_only_planning:
+                return {"state": "read_only_planning", "changed": changed,
+                        "game_date": self.observations.game_date, "jobs": []}
             policy = self._poll_session()
-            if not self._current_autonomy_allowed():
-                return {"state": "autonomy_blocked", "reason": policy.reason, "changed": changed, "jobs": []}
-            self._prepare_native_control()
-            diplomacy_date_synced = self._sync_diplomacy_date()
+            rules_waiting = self._rules_waiting()
+            try:
+                turn = self.automatic_turn.step(run_models=run_models and not rules_waiting)
+            except (OSError, ValueError, RuntimeError):
+                self.errors["automatic_pause"] = "automatic_pause_unavailable"
+                turn = None
+            else:
+                self.errors.pop("automatic_pause", None)
+            if turn is not None:
+                return {**turn, "changed": changed, "game_date": self.observations.game_date}
+            if rules_waiting:
+                return {"state": "rules_pending", "reason": self._rule_index_status["stage"],
+                        "changed": changed, "jobs": []}
+            actor = None
+            if self._desktop_native and not self.empire_enabled(self.bridge.player_country_id()):
+                actor = next((c for c in desktop_managed.selected(self) if desktop_managed.participant(self, c)), None)
+            if not self._current_autonomy_allowed(actor):
+                return {"state": "autonomy_blocked",
+                        "reason": self._autonomy_denial(actor) if self._desktop_native else policy.reason,
+                        "changed": changed, "jobs": []}
+            self._prepare_native_control(actor)
+            diplomacy_date_synced = self._sync_diplomacy_date(actor)
             jobs = []
             for empire in self.empires():
-                if not self._current_autonomy_allowed():
-                    break
                 country = empire["country_id"]
                 if not self.empire_enabled(country):
+                    continue
+                if self.byoa.participants.owns_empire(self.session_id, country):
+                    continue
+                if self._desktop_native and not self.bridge.is_player(country):
+                    if (run_models and diplomacy_date_synced and self._diplomacy_dialogue_selected(country)
+                            and self._current_autonomy_allowed(self._dialogue_actor(country))
+                            and not any(job["kind"] == "ai_diplomacy" and job["session_id"] == self.session_id
+                                        and job["country_id"] == country and job["state"] in {"queued", "running"}
+                                        for job in list(self.jobs.values()))):
+                        pending = self.async_runtime.run(self._diplomacy.model_invocations(country))
+                        if pending:
+                            session = self.session_id
+                            self.queue_job("ai_diplomacy", country,
+                                           lambda c=country, s=session, triggers=pending:
+                                           self._run_ai_diplomacy(s, c, triggers))
+                    continue
+                if not self._current_autonomy_allowed(country):
+                    continue
+                if self._desktop_native and not self.execution_config(country)["execution_authorized"]:
                     continue
                 self._run_diplomacy_game_actions(
                     country, date_synced=diplomacy_date_synced
                 )
                 if self._military:
                     try:
-                        self.executor.broker.refresh_native_capabilities()
-                        self._military.capabilities = self.executor.broker.capabilities()
-                        world = self.visible(country)
-                        authority = self.military_authority(country)
-                        self._require_current_autonomy()
-                        self._military.tick(
-                            self.session_id,
-                            country,
-                            world=world,
-                            authority=authority,
-                            executor=self.executor.submit_prepared,
-                        )
+                        self._tick_military(country)
                     except (ValueError, RuntimeError) as error:
                         self.errors[f"military/{country}"] = str(error)
                 with self._lock:
@@ -2045,6 +4562,8 @@ class PlatformService:
                 "game_date": self.observations.game_date,
                 "jobs": jobs,
             }
+        except SessionWriteDenied as error:
+            return {"state": "autonomy_blocked", "reason": str(error), "jobs": []}
         except (OSError, ValueError, RuntimeError) as error:
             self.errors["observation"] = str(error)
             self.gate.invalidate("observation_unavailable")
@@ -2052,27 +4571,236 @@ class PlatformService:
         finally:
             self._tick_lock.release()
 
+    def _automatic_turn_roles(self, country_id):
+        from iag.harness.contracts import AgentRole
+
+        config = self.execution_config(country_id)
+        if not self.observations.game_date:
+            return frozenset()
+        delegates = self.byoa.participants.delegated_roles(self.session_id, country_id)
+        roles = ({AgentRole(role) for role in self._desktop_role_names(country_id, config["allowed_actions"])}
+                 if config["execution_authorized"] else set())
+        if not roles and not delegates:
+            return frozenset()
+        return self.harness(country_id).due_department_reviews(
+            self.session_id, str(country_id), self.observations.game_date, roles | delegates, delegates=delegates)
+
+    def _start_automatic_reviews(self, batch, roles, *, permit=None):
+        from iag.harness.context import normalize_observation
+        from iag.harness.contracts import AgentRole, PlanNodeState, StructuredPlan, TickResult
+        from .automatic_planning import PLANNING, SavedTargets, automatic_review_instruction, with_saved_fleet_routes
+
+        country = str(batch.country)
+        from .revalidation_feedback import current as current_feedback
+        batch.revalidation_feedback = current_feedback(self, batch)
+        session_id = batch.session_id
+        harness = self.harness(batch.country)
+        harness.configure_empire(session_id, country, metadata_patch=self._harness_player_context(batch.country, {}))
+        saved_view = with_saved_fleet_routes(batch.observation, batch.fleet_routes)
+        observation = normalize_observation(saved_view, session_id=session_id, country_id=country)
+        config = harness._config(session_id, country)
+        baseline = harness.contexts.observe(
+            observation, rebase_max_delta_chars=config.context_rebase_max_delta_chars,
+        )
+        current = GameDate.parse(observation.game_date)
+        cadence = harness._cadence(session_id, country, current, config)
+        granted = set(self.execution_config(batch.country)["allowed_actions"])
+
+        def run_role(role, actions):
+            if not batch.open():
+                return
+            from .automatic_turn import CURRENT_TURN
+            turn_context = CURRENT_TURN.set(permit) if permit is not None else None
+            started = time.monotonic()
+            from iag.stellaris.execution.windows_department import COMMANDS
+            saved = batch.department_candidates
+            if saved is None and set(actions) & COMMANDS.keys():
+                saved = self._windows_department_snapshot(batch.country)
+            def current_quote(action, target):
+                from iag.applications.native_discovery import query_native_actions
+                from iag.harness.native import EVENT_QUERY_DEPARTMENT
+                from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
+                planning_context = PLANNING.set(None)
+                department_context = EVENT_QUERY_DEPARTMENT.set(role.value)
+                try:
+                    application = PRODUCT_ACTIONS[action].application
+                    service = self.native_ports.adapters[application].service(session_id, batch.country)
+                    report = query_native_actions(service, action_type=action, target=target, limit=8, allow_pause=False)
+                    self.store.event(session_id, batch.country, "automatic_current_quote", {
+                        "batch_id": batch.id, "action_type": action, "target": target, "report": report})
+                    return report
+                finally:
+                    EVENT_QUERY_DEPARTMENT.reset(department_context)
+                    PLANNING.reset(planning_context)
+            saved_targets = SavedTargets(batch, frozenset(actions), saved,
+                                         current_quote if permit is not None else None, role.value)
+            context = PLANNING.set(saved_targets)
+            result = TickResult(session_id=session_id, country_id=country, game_date=str(current))
+
+            def persist(sid, cid, plan, *, current_date, partial=False):
+                prepared = harness.plan_book.prepare(sid, cid, plan)
+                previous = batch.plans.get(role)
+                if batch.refill_for is not None:
+                    # A parked research choice cannot replace or cancel current Economy work.
+                    if previous is None:
+                        tasks = [task for task in prepared.tasks if task.state == PlanNodeState.PLANNED
+                                 and not task.depends_on and task.due in (None, "immediate")]
+                        if tasks:
+                            batch.plans[role] = prepared.model_copy(update={"tasks": tasks[:1]})
+                    return
+                if previous:
+                    if previous.plan_id != prepared.plan_id:
+                        raise ValueError("The final plan changed the ready decisions' identity")
+                    if partial:
+                        prepared = prepared.model_copy(update={"tasks": previous.tasks + prepared.tasks})
+                harness.store.replace_plan(sid, cid, prepared, current_date=current_date,
+                                           append_tasks=previous is not None)
+                batch.plans[role] = prepared
+
+            def publish(ready):
+                if (ready.session_id, ready.country_id, ready.snapshot_id, ready.game_date, ready.role) != (
+                        session_id, country, observation.snapshot_id, observation.game_date, role):
+                    raise ValueError("Ready decision belongs to another review")
+                handle = ready.task.action.arguments["instance_id"]
+                if batch.offers.get(handle) != (ready.task.action.action_type, ready.offer_parameters):
+                    raise ValueError("Ready decision differs from the issued saved target")
+                plan = StructuredPlan(plan_id=ready.plan_id, role=role, title=ready.task.title,
+                                      objective=ready.task.objective, tasks=[ready.task])
+                with harness._state_lock:
+                    harness._check_autonomy()
+                    persist(session_id, country, plan, current_date=current, partial=True)
+                self.store.event(session_id, batch.country, "automatic_task_ready", {
+                    "batch_id": batch.id, "game_date": observation.game_date, "role": role.value,
+                    "plan_id": ready.plan_id, "node_id": ready.task.node_id,
+                    "action_type": ready.task.action.action_type,
+                })
+
+            finished = False
+            try:
+                if role == AgentRole.SUPREME:
+                    finished = harness._run_leader(session_id=session_id, country_id=country,
+                        observation=observation, baseline=baseline, config=config, current=current,
+                        cadence=dict(cadence), result=result, event_payload=None, parallel=True)
+                else:
+                    finished = harness._run_department(role=role, session_id=session_id, country_id=country,
+                        observation=observation, baseline=baseline, config=config, current=current,
+                        cadence=dict(cadence), result=result, persist_plan=persist, on_task_ready=publish,
+                        advance_periodic_review=batch.trigger_actions is None,
+                        planning_instruction=automatic_review_instruction(batch, role, saved_targets=saved_targets))
+                self.store.event(session_id, batch.country, "harness_tick", public_value(result))
+            except SessionWriteDenied as error:
+                result.errors.append(str(error))
+            finally:
+                self.store.event(session_id, batch.country, "automatic_review", {
+                    "batch_id": batch.id, "role": role.value, "actions": sorted(actions),
+                    "triggered": batch.trigger_actions is not None,
+                    "game_date": str(current), "seconds": round(time.monotonic() - started, 3),
+                    "finalized": finished, "errors": result.errors,
+                    "limit": result.department_review_limits.get(role),
+                })
+                PLANNING.reset(context)
+                if turn_context is not None:
+                    CURRENT_TURN.reset(turn_context)
+
+        if batch.trigger_actions is not None:
+            granted &= batch.trigger_actions
+        if (batch.trigger_actions is None and config.role(AgentRole.SUPREME) is not None
+                and current >= GameDate.parse(cadence["leader_next"])):
+            batch.futures.append(self.pool.submit(run_role, AgentRole.SUPREME, ()))
+        delegates = self.byoa.participants.delegated_roles(session_id, batch.country)
+        for role in (AgentRole.ECONOMY, AgentRole.MILITARY, AgentRole.DIPLOMACY):
+            actions = self._desktop_actions_for_role(batch.country, role.value, granted)
+            if role in roles and (actions or role in delegates):
+                batch.futures.append(self.pool.submit(run_role, role, actions))
+
+    @staticmethod
+    def _automatic_task(batch, item):
+        return item["action"]["arguments"].get("automatic_batch") == batch.id
+
+    def _automatic_ready(self, batch):
+        date = GameDate.parse(self.observations.game_date)
+        harness = self.harness(batch.country)
+        grants = set(self.execution_config(batch.country)["allowed_actions"])
+        return [item for item in harness.store.due_tasks(batch.session_id, str(batch.country), date)
+                if self._automatic_task(batch, item) and item["action"]["action_type"] in grants]
+
+    def _dispatch_automatic_review(self, batch, ready, refills=()):
+        from iag.harness.contracts import AgentRole, TickResult
+
+        date = GameDate.parse(self.observations.game_date)
+        result = TickResult(session_id=batch.session_id, country_id=str(batch.country), game_date=str(date))
+        if not ready and not refills:
+            return public_value(result)
+        harness = self.harness(batch.country)
+        for refill in refills:
+            plan = refill.plans[AgentRole.ECONOMY]
+            harness.store.replace_plan(refill.session_id, str(refill.country), plan, current_date=date,
+                                       append_tasks=True, preserve_current=True)
+            harness._dispatch_due(batch.session_id, str(batch.country), date, result,
+                                  refill_plan_id=plan.plan_id)
+        keys = {task["schedule_key"] for task in ready}
+        harness._dispatch_due(batch.session_id, str(batch.country), date, result,
+                              include=lambda item: item["schedule_key"] in keys)
+        return public_value(result)
+
+    def prepare_shutdown(self):
+        self._stop.set()
+        test_instance = (self._session_launch or {}).get("test_instance")
+        if test_instance or (self._desktop_native and self._session_launch):
+            countries = [int(key) for key, row in self.store.items("managed_empires/" + self.session_id).items()
+                         if row.get("desired") and row.get("state") == "active" and not row.get("pending_operation")
+                         and (test_instance or row.get("desktop_selected"))]
+            if countries:
+                try:
+                    controller = self._managed_controller()
+                    active = controller.active_countries()
+                    for country in countries:
+                        if country in active:
+                            controller.change(country, "pause", galaxy_uuid=self._observed_galaxy_uuid())
+                except (PermissionError, ValueError, RuntimeError, OSError) as error:
+                    self.errors["managed_shutdown"] = str(error)
+        return {"automatic_pause_cleanup_finished": self.automatic_turn.shutdown(55)}
+
     def status(self):
         session = public_value(self.gate.status())
+        if self.read_only_planning:
+            session.update(reason=str(ReadOnlyPlanningDenied()))
+        player = self.bridge.player_country_id()
         session.update(
+            desktop_execution=self.desktop_execution(player) if self._desktop_native and player is not None else None,
+            read_only_planning=self.read_only_planning,
+            planning_mode=self.planning_mode(),
+            mod_consistency=(self._session_launch or {}).get("mod_consistency"),
+            campaign_binding=self._campaign_binding,
+            autonomy_revocation_reason=self._autonomy_revocation_reason(),
+            multiplayer_guard=self._live_multiplayer_guard(refresh=False),
             session_id=self.session_id,
             game_date=self.observations.game_date,
+            save_name=self.observations.original.name if self.observations.original else None,
+            save_path=str(self.observations.original) if self.observations.original else None,
             snapshot_id=self.observations.snapshot.identity.sha256
             if self.observations.snapshot
             else None,
         )
+        countries = self.observations.countries()
+        names = {c["country_id"]: c for c in countries}
         return {
             "version": PLATFORM_VERSION,
+            "rules_index": dict(self._rule_index_status),
             "session": session,
-            "empires": self.empires(),
-            "available_countries": self.observations.countries(),
+            "empires": [
+                {**empire, "name": names[empire["country_id"]]["name"]}
+                if empire["country_id"] in names else empire
+                for empire in self.empires()
+            ],
+            "available_countries": countries,
             "empire_selection": self.empire_selection(),
             "jobs": [
                 job
                 for job in list(self.jobs.values())
-                if job.get("session_id") == self.session_id
+                if job.get("session_id") == self.session_id and job["kind"] != "ai_diplomacy"
             ][-100:],
-            "errors": dict(self.errors),
+            "errors": {**self.errors, **({"game_names": self.observations.name_error} if self.observations.name_error else {})},
             "services": {
                 "backend": "running",
                 "scheduler": "running" if self._thread else "manual",
@@ -2082,18 +4810,23 @@ class PlatformService:
         }
 
     def start(self):
+        self.warm_rules()
+
         def loop():
             while not self._stop.is_set():
                 self.tick()
-                self._stop.wait(
-                    max(1, min(float(self.settings().get("poll_seconds", 3)), 60))
-                )
+                interval = max(1, min(float(self.settings().get("poll_seconds", 3)), 60))
+                if self.automatic_turn.research_scope is not None:
+                    from .automatic_turn import RESEARCH_POLL_SECONDS
+
+                    interval = min(interval, RESEARCH_POLL_SECONDS)
+                self._stop.wait(interval)
 
         self._thread = threading.Thread(target=loop, name="ogas-game-date", daemon=True)
         self._thread.start()
 
     def close(self):
-        self._stop.set()
+        self.prepare_shutdown()
         if self._thread:
             self._thread.join()
         self.pool.shutdown(wait=True, cancel_futures=True)

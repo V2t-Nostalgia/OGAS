@@ -20,11 +20,18 @@ const DEFAULT_SETTINGS = Object.freeze({
     model: "",
     provider: "openai",
     transport: "responses",
+    model_context_window_tokens: null,
+    max_input_tokens: null,
+    max_output_tokens: null,
   },
 });
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+function validTokenBudget(value) {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
 function cleanString(value, max = 4096) {
@@ -78,8 +85,11 @@ class SettingsStore {
       for (const group of ["session", "model"]) {
         if (!raw[group] || typeof raw[group] !== "object") continue;
         for (const key of Object.keys(DEFAULT_SETTINGS[group])) {
-          if (typeof raw[group][key] === "string") {
-            this.settings[group][key] = cleanString(raw[group][key]);
+          const value = raw[group][key];
+          if (DEFAULT_SETTINGS[group][key] === null) {
+            if (validTokenBudget(value)) this.settings[group][key] = value;
+          } else if (typeof value === "string") {
+            this.settings[group][key] = cleanString(value);
           }
         }
       }
@@ -122,7 +132,14 @@ class SettingsStore {
       if (session[key] !== undefined) next.session[key] = cleanString(session[key]);
     }
     for (const key of Object.keys(DEFAULT_SETTINGS.model)) {
-      if (model[key] !== undefined) next.model[key] = cleanString(model[key]);
+      const value = model[key];
+      if (value === undefined) continue;
+      if (DEFAULT_SETTINGS.model[key] === null) {
+        if (value !== null && !validTokenBudget(value)) throw new Error(t("desktop.model_budget_invalid"));
+        next.model[key] = value;
+      } else {
+        next.model[key] = cleanString(value);
+      }
     }
     next.model.base_url = validateUrl(next.model.base_url, t("desktop.model_endpoint"));
     next.session.native_endpoint = validateNativeEndpoint(next.session.native_endpoint);

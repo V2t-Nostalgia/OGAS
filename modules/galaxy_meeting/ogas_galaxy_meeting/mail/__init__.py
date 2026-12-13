@@ -1,1 +1,1 @@
-"""Diplomatic mail models retained from astrbotStellaris."""
+"""Galaxy Meeting diplomatic mail."""

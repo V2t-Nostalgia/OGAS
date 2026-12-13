@@ -196,8 +196,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                             "room_id": lobby,
                             "event_id": "$adapter-inbound",
                             "sender": "@c:test",
-                            "type": "m.room.message",
-                            "content": {"msgtype": "m.text", "body": "Tick-driven inbound"},
+                            "type": "message",
+                            "content": {"msgtype": "text", "body": "Tick-driven inbound"},
                         }
                     ],
                 }
@@ -209,7 +209,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["next_batch"], "adapter-sync-1")
         self.assertEqual(transport.sent, 0)
 
-    async def test_matrix_http_start_owns_polling_lifecycle(self):
+    async def test_background_poll_start_owns_polling_lifecycle(self):
         class FakeSyncTransport:
             identity = "fake-sync"
 
@@ -222,13 +222,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
         transport = FakeSyncTransport()
         adapter = DiplomacyAdapter(
-            Path(self.temp.name) / "matrix.sqlite3", transport_mode="matrix_http"
+            Path(self.temp.name) / "polling.sqlite3", transport_mode="memory"
         )
         adapter._ensure_service = lambda: self.adapter._service
         self.adapter._service.transport = transport
         await adapter.configure_session(self.config)
         adapter._service = self.adapter._service
-        await adapter.start(poll_interval_seconds=0.01)
+        await adapter.start(background_poll=True, poll_interval_seconds=0.01)
         await asyncio.sleep(0.03)
         await adapter.close()
         self.assertGreaterEqual(transport.calls, 1)
@@ -236,7 +236,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-    def test_external_bot_modes_are_rejected(self):
-        for mode in ("astrbot_service", "astrbot_bridge"):
+    def test_external_transport_modes_are_rejected(self):
+        for mode in ("astrbot_service", "astrbot_bridge", "matrix_http"):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 DiplomacyAdapter("unused.sqlite3", transport_mode=mode)

@@ -459,7 +459,7 @@ class ConversationStore:
         )
         if role == "assistant" and tool_calls:
             message["tool_calls"] = tool_calls
-            # DeepSeek requires this field to be replayed for tool-call turns.
+            # Providers may require replay of reasoning content across tool-call turns.
             if row["reasoning_content"] is not None:
                 message["reasoning_content"] = str(row["reasoning_content"])
         metadata = ConversationStore._json_value(row["metadata_json"], {})

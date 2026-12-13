@@ -2,7 +2,51 @@ from __future__ import annotations
 
 from typing import Any
 
+from iag.military.broker import (
+    CurrentMoveOffer,
+    MovementPort,
+    MoveQualification,
+    NativeBrokerAdapter,
+)
+from iag.stellaris.execution.action_registry import MoveFleetTarget
+from iag.stellaris.execution.broker import CandidateIdentity, PreparedAction
+
 SNAPSHOT = "a" * 64
+
+
+def synthetic_movement_port(executor) -> MovementPort:
+    """Explicit test-only IsValid provider; never inferred from save callability."""
+
+    def quote(world, *, fleet_id, destination_system_id, authority):
+        target = MoveFleetTarget(
+            fleet_id=fleet_id, destination_system_id=destination_system_id
+        )
+        source = NativeBrokerAdapter.source_snapshot(world)
+        action = PreparedAction(
+            request_id="synthetic-offer",
+            action_intent_id="synthetic-offer",
+            application_id="fleet_operations",
+            action_type="move_fleet",
+            target=target,
+            candidate=CandidateIdentity.for_target(
+                "explicit-test-current-offer", target
+            ),
+            source_snapshot=source,
+            authority=authority,
+        )
+        offer = CurrentMoveOffer(
+            "explicit-test-offer",
+            source,
+            action,
+            authority,
+            {"native_is_valid": True, "submitted": False, "test_double": True},
+        )
+        return MoveQualification("qualified", "explicit_test_native_verdict", offer)
+
+    def submit(offer, *, request_id, intent_id):
+        return executor(offer.action.model_copy(update={"request_id": request_id}))
+
+    return MovementPort(quote, submit)
 
 
 def system(
@@ -38,6 +82,9 @@ def fleet(
         "fleet_id": fleet_id,
         "display_name_hint": f"Fleet {fleet_id}",
         "ship_count": ship_count,
+        "ship_class": "shipclass_military",
+        "mobile": True,
+        "valid_for_combat": True,
         "military_power": power,
         "availability": "AVAILABLE" if available else "BUSY",
         "callable_capabilities": {

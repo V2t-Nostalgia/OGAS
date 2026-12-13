@@ -8,6 +8,7 @@ from iag.harness.context import BaselineResult, ContextAssembler, StateChange
 from iag.harness.contracts import AgentRole, ToolDefinition
 from iag.harness.military_state import (
     DESCRIBE,
+    PATH,
     QUERY,
     VARIABLES,
     MilitaryBinding,
@@ -212,6 +213,28 @@ def test_pinned_query_filter_unknown_aggregate_and_monty(obs):
     assert computed["result"] == 4
 
 
+def test_expanded_sandbox_budget_keeps_military_query_ceiling(obs):
+    binding, provider, tools = session(obs)
+    tools.sandbox.max_output_chars = 65_536
+    composition = [{"design_id": index, "current_count": 2} for index in range(100)]
+    provider.rows["military.fleets"] = [
+        ({"fleet_id": index, "fleet_composition": composition}, f"/fleets/{index}")
+        for index in range(10)
+    ]
+    query = {"variable": "$MILITARY_FLEETS", "select": ["fleet_id", "fleet_composition"]}
+    args = {"binding": binding.ref, "queries": [query]}
+    raw = provider.invoke(session_id="s", country_id="c", name=QUERY, arguments=args)
+    assert len(json.dumps(raw)) > 24_000
+    page = tools.handle(QUERY, args)["result"]
+    assert len(json.dumps(page)) < 24_000
+    rows = page["results"][0]["rows"]
+    assert rows and rows == raw["results"][0]["rows"][:len(rows)]
+    omitted, = page["continuation"]["remaining_batches"]
+    assert omitted["omitted_count"] == 10 - len(rows)
+    assert omitted["window"] == {"offset": len(rows), "limit": 10 - len(rows)}
+    assert tools.evidence()[-1]["result"] == page
+
+
 @pytest.mark.parametrize("variable", ["$MILITARY_OPERATIONS", "$MILITARY_CONTACTS", "$MILITARY_LOGISTICS"])
 @pytest.mark.parametrize("field", ["*", "not_a_registered_field"])
 def test_invalid_select_feedback_is_not_permission_denial(obs, variable, field):
@@ -242,6 +265,8 @@ def test_role_grant_and_snapshot_isolation(obs, tmp_path):
     binding, provider, tools = session(obs, base, store=store)
     request = {"binding": binding.ref, "queries": [{"variable": "$MILITARY_FLEETS"}]}
     assert tools.handle(QUERY, request)["result"]["binding"] == binding.ref
+    route = {"binding": binding.ref, "pairs": [{"source_system_id": 1, "target_system_id": 3}]}
+    assert tools.handle(PATH, route)["result"]["paths"][0]["path"] == [1, 2, 3]
     for role in (AgentRole.ECONOMY, AgentRole.DIPLOMACY, AgentRole.SUPREME):
         other = ModelToolSession(
             LazyToolRegistry(provider), session_id="s", country_id="c", role=role
@@ -249,6 +274,8 @@ def test_role_grant_and_snapshot_isolation(obs, tmp_path):
         assert QUERY not in json.dumps(other.schemas())
         with pytest.raises(ToolRegistryError):
             other.handle(QUERY, request)
+        with pytest.raises(ToolRegistryError):
+            other.handle(PATH, route)
     with pytest.raises(ValueError):
         provider.invoke(
             session_id="s", country_id="foreign", name=QUERY, arguments=request
@@ -263,12 +290,16 @@ def test_role_grant_and_snapshot_isolation(obs, tmp_path):
         assert second.ref != binding.ref
         with pytest.raises(ValueError, match="Binding mismatch"):
             other.invoke(session_id="s", country_id="c", name=QUERY, arguments=request)
+        with pytest.raises(ValueError, match="Binding mismatch"):
+            other.invoke(session_id="s", country_id="c", name=PATH, arguments=route)
     raw = binding.presentation.resolve(binding.evidence_ref, scope=binding.scope)
     assert raw["state"]["fleets"][-1]["name_key"] == "RESEARCH_PRIVATE_MARKER"
     assert store.get_state("s", "c", f"semantic_evidence.{binding.presentation.serial}")
     base.granted = False
     with pytest.raises(ValueError, match="authority"):
         tools.handle(QUERY, request)
+    with pytest.raises(ValueError, match="authority"):
+        tools.handle(PATH, route)
 
 
 def test_no_infrastructure_query_or_raw_state_backdoor(obs):

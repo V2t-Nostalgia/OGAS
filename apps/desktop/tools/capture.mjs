@@ -164,6 +164,9 @@ try {
 } finally {
   socket.close();
   browser.kill("SIGKILL");
-  fs.rmSync(profile, { recursive: true, force: true });
+  // Windows keeps the profile locked until Chromium has fully exited.
+  await new Promise((resolve) => (browser.exitCode !== null ? resolve() : browser.once("exit", resolve)));
+  try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
+  catch (error) { console.log(JSON.stringify({ warning: `profile not removed: ${error.code}`, profile })); }
 }
 process.exit(failed ? 1 : 0);

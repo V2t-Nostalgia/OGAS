@@ -1,8 +1,13 @@
 """Trusted Stellaris content layers with ``replace_path`` resolution.
 
-The launcher remains the authority for which mods are enabled and in which
-order.  This module accepts that exact order, validates descriptors, and keeps
-shadowing evidence.  It never sorts enabled mods into an invented load order.
+When the session's game was started by OGAS, the playset OGAS materialized for
+that launch is the authority for which mods are enabled and in which order
+(:class:`PlaysetOrder`).  Otherwise the Paradox Launcher's ``dlc_load.json`` (or
+an explicit configured list) remains the authority.  This module accepts that
+exact order, validates descriptors, and keeps shadowing evidence.  It never sorts
+enabled mods into an invented load order.  Order semantics were measured on
+Stellaris 4.5.4 (T-033): ``enabled_mods`` order is the load order and a later
+layer overrides an earlier one for the same relative path.
 """
 
 from __future__ import annotations
@@ -19,10 +24,36 @@ from .parser import ParseError, ScriptParser
 
 CONTENT_ROOTS = ("common", "events", "decisions", "missions")
 TEXT_SUFFIXES = frozenset({".txt"})
+# These shipped files contain prose and script examples. Keep indexing any
+# other content that happens to use the same relative paths.
+VANILLA_SCRIPT_DOCUMENTATION = {
+    "common/HOW_TO_MAKE_NEW_SHIPS.txt": "f8d6c798bf207c93fb5a645d557d83cfb50658e70d6cb5613579a1c921170e28",
+    "common/edicts/99_README_EDICTS.txt": "fb8472d680331369ab9e1f5847002992989886b7f2a07cf2ec5623634ea7497e",
+}
 
 
 class LoadOrderError(ValueError):
     """The configured load plan is incomplete or internally inconsistent."""
+
+
+class ContentPathOutsideLayerError(LoadOrderError):
+    """A linked rule file resolves outside its configured content layer."""
+
+
+@dataclass(frozen=True)
+class PlaysetOrder:
+    """The ordered registry descriptors OGAS wrote to ``dlc_load.json`` for this session."""
+
+    playset_id: str
+    revision: int
+    dlc_load_sha256: str
+    user_data_dir: str | Path
+    entries: tuple[str, ...]
+
+    @property
+    def order_source(self) -> str:
+        return (f"ogas_playset:{self.playset_id}@r{self.revision}"
+                f"#dlc_load_sha256={self.dlc_load_sha256}")
 
 
 @dataclass(frozen=True)
@@ -317,7 +348,7 @@ def _layer_files(root: Path) -> tuple[list[tuple[str, Path]], list[str]]:
                 warnings.append(f"Skipped unreadable content file: {path}")
                 continue
             if not resolved.is_relative_to(root):
-                raise LoadOrderError(f"Content symlink escapes layer root: {path}")
+                raise ContentPathOutsideLayerError(f"Content symlink escapes layer root: {path}")
             relative = resolved.relative_to(root).as_posix()
             files.append((relative, resolved))
     return files, warnings
@@ -333,8 +364,19 @@ def build_load_plan(
     user_data_dir: str | Path | None = None,
     dlc_load_path: str | Path | None = None,
     read_launcher_order: bool = True,
+    playset: PlaysetOrder | None = None,
 ) -> LoadPlan:
     """Validate and fingerprint the exact ordered content layers."""
+
+    if playset is not None:
+        if enabled_mods and list(enabled_mods) != list(playset.entries):
+            raise LoadOrderError(
+                "Configured enabled_mods disagree with the session's OGAS playset"
+            )
+        enabled_mods = playset.entries
+        order_source = playset.order_source
+        user_data_dir = playset.user_data_dir
+        read_launcher_order = False
 
     base_root = Path(game_root).expanduser().resolve(strict=True)
     if not base_root.is_dir():
@@ -372,6 +414,10 @@ def build_load_plan(
                 "Enabled mod order was read from the launcher's dlc_load.json "
                 "enabled_mods list; entries and dependencies were validated."
             )
+    if playset is not None:
+        warnings.append(
+            "Enabled mod order is the OGAS playset materialized for this game launch."
+        )
     if not enabled_mods:
         if order_source == "configured":
             order_source = "base_game_only"
@@ -440,6 +486,10 @@ def build_load_plan(
         files, layer_warnings = _layer_files(layer.root)
         warnings.extend(layer_warnings)
         for relative, path in files:
+            raw = path.read_bytes()
+            sha256 = hashlib.sha256(raw).hexdigest()
+            if layer.ordinal == 0 and VANILLA_SCRIPT_DOCUMENTATION.get(relative) == sha256:
+                continue
             previous = selected.get(relative)
             if previous is not None:
                 shadows.append(
@@ -450,13 +500,12 @@ def build_load_plan(
                         reason="same_relative_path",
                     )
                 )
-            raw = path.read_bytes()
             selected[relative] = EffectiveFile(
                 layer_ordinal=layer.ordinal,
                 layer_name=layer.name,
                 relative_path=relative,
                 absolute_path=path,
-                sha256=hashlib.sha256(raw).hexdigest(),
+                sha256=sha256,
                 size=len(raw),
             )
     if not selected:

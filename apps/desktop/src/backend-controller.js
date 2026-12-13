@@ -75,6 +75,8 @@ function parseReadiness(line) {
     port,
     token: value.token,
     version: typeof value.version === "string" ? value.version : null,
+    ...(typeof value.desktop_build === "string" ? { desktopBuild: value.desktop_build } : {}),
+    ...(value.automatic_pause_cleanup === true ? { automaticPauseCleanup: true } : {}),
   };
 }
 
@@ -142,7 +144,7 @@ class BackendController extends EventEmitter {
   }
 
   publicState() {
-    return { ...this.state };
+    return { ...this.state, byoaBaseUrl: this.state.phase === "ready" ? this.origin : null };
   }
 
   publicLogs() {
@@ -225,8 +227,9 @@ class BackendController extends EventEmitter {
         if (!ready || this.origin) continue;
         this.token = ready.token;
         this.origin = `http://127.0.0.1:${ready.port}`;
+        this.automaticPauseCleanup = ready.automaticPauseCleanup === true;
         this.restartAttempt = 0;
-        this._publish("ready", t("desktop.ready"), { version: ready.version });
+        this._publish("ready", t("desktop.ready"), { version: ready.version, desktopBuild: ready.desktopBuild ?? null });
         this.readyResolve?.(this.publicState());
         this.readyResolve = null;
         this.readyReject = null;
@@ -300,10 +303,12 @@ class BackendController extends EventEmitter {
       throw new BackendUnavailableError();
     }
     const method = String(options.method || "GET").toUpperCase();
-    if (!['GET', 'POST'].includes(method)) {
+    const safePath = assertApiPath(path);
+    const byoaRevocation = method === "DELETE" &&
+      /^\/api\/platform\/byoa\/(tokens|registrations)\/[0-9a-f]{32}$/.test(safePath);
+    if (!["GET", "POST"].includes(method) && !byoaRevocation) {
       throw new Error(t("desktop.method"));
     }
-    const safePath = assertApiPath(path);
     const controller = new AbortController();
     const timeoutMs = Math.min(180_000, Math.max(1_000, Number(options.timeoutMs) || this.requestTimeoutMs));
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -388,6 +393,18 @@ class BackendController extends EventEmitter {
       return;
     }
     this._publish("stopping", t("desktop.stopping"));
+    if (this.automaticPauseCleanup && this.origin && this.token) {
+      try {
+        await this.fetchImpl(this.origin + "/internal/prepare-shutdown", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${this.token}` },
+          signal: AbortSignal.timeout(58_000),
+          redirect: "error",
+        });
+      } catch {
+        // The platform's persisted window reports an interrupted pause after a crash.
+      }
+    }
     await this._terminateChild(child);
     this.stopping = false;
     if (this.child === child) {

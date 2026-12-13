@@ -85,6 +85,7 @@ dialog.modal::backdrop { background: color-mix(in srgb, var(--void) 62%, transpa
 .gov-summary { margin-top: .9rem; padding-top: .7rem; border-top: 1px solid var(--edge); display: flex; flex-direction: column; gap: .45rem; align-items: flex-start; }
 .gov-summary p { margin: 0; }
 .plan-card.past { opacity: .72; }
+.plan-card.advisory { border-style: dashed; }
 .plan-card header { margin-bottom: .3rem; }
 .plan-card .tasks { margin-top: .45rem; }
 .task .due { font-family: var(--font-mono); font-size: .7rem; color: var(--ink-3); white-space: nowrap; }

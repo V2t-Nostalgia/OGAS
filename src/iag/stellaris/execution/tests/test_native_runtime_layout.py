@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -66,6 +68,7 @@ class NativeRuntimeLayoutTests(unittest.TestCase):
             "stellaris_4_5_2.cpp",
             "stellaris_4_5_2_windows.cpp",
             "stellaris_4_5_4.cpp",
+            "stellaris_4_5_4_windows.cpp",
         )
         historical_profiles = (
             "stellaris_4_4_6.cpp",
@@ -78,7 +81,10 @@ class NativeRuntimeLayoutTests(unittest.TestCase):
 
         verifier = RUNTIME_ROOT / "tools" / "version_profile" / "verify_binary.py"
         self.assertTrue(verifier.is_file())
-        for version, platform in (("4_5_2", "linux"), ("4_5_2", "windows"), ("4_5_4", "linux")):
+        for version, platform in (
+            ("4_5_2", "linux"), ("4_5_2", "windows"),
+            ("4_5_4", "linux"), ("4_5_4", "windows"),
+        ):
             manifest_path = (
                 RUNTIME_ROOT
                 / "versions"
@@ -104,9 +110,30 @@ class NativeRuntimeLayoutTests(unittest.TestCase):
         agent_builder = (
             ROOT / "scripts" / "build" / "Build-IAGWindowsAgent.ps1"
         ).read_text(encoding="utf-8")
-        self.assertIn('Get-ChildItem -LiteralPath $ActionsRoot -Filter "*.cpp"', builder)
+        self.assertIn('tools/version_profile/verify_binary.py', builder)
+        self.assertIn('-DIAG_NATIVE_RUNTIME_BUILD_TESTS=ON', builder)
         self.assertIn("iag_native_runtime_action_contract_test", builder)
         self.assertIn("_internal\\native_runtime", agent_builder)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PE packager uses Windows PowerShell")
+    def test_windows_packager_refuses_unknown_pe_without_producing_artifacts(self) -> None:
+        builder = ROOT / "scripts" / "build" / "Build-StellarisNativeRuntime.ps1"
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "dist"
+            build = Path(temporary) / "build"
+            result = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                    "Bypass", "-File", str(builder), "-StellarisExe", sys.executable,
+                    "-OutputRoot", str(output), "-BuildRoot", str(build),
+                ],
+                capture_output=True, text=True, errors="replace", timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("No unique supported Windows Stellaris PE matches SHA-256", result.stderr)
+            self.assertFalse(output.exists())
+            self.assertFalse(build.exists())
 
     def test_external_action_example_uses_etc_and_declares_parameters(self) -> None:
         example = (

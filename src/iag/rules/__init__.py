@@ -23,6 +23,7 @@ from .load_order import (
     FileShadow,
     LoadOrderError,
     LoadPlan,
+    PlaysetOrder,
     build_load_plan,
     plan_from_config,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "FileShadow",
     "LoadOrderError",
     "LoadPlan",
+    "PlaysetOrder",
     "NativeCandidateEvidence",
     "NativeConstraintValidator",
     "NativeValidationUnavailable",

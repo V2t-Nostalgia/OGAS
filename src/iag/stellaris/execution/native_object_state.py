@@ -51,7 +51,10 @@ class NativeQualifiedAccessor(FrozenContract):
                       'has_branch_office', 'branch_office_owner_ref', 'nearest_shipyard_queue_ref']
     value: int = Field(ge=0, le=0xffffffff)
     value_type: Literal['CCountry_ref', 'CConstructionQueue_ref', 'bool']
-    function_rva: int = Field(gt=0)
+    function_rva: int | None = Field(default=None, gt=0)
+    member_name: Literal['native_object_owner_ref'] | None = None
+    member_offset: int | None = Field(default=None, ge=0)
+    member_width: Literal[4] | None = None
 
     @model_validator(mode='after')
     def verify_type(self):
@@ -61,6 +64,14 @@ class NativeQualifiedAccessor(FrozenContract):
         if (self.value_type != expected
                 or predicate and self.value not in (0,1)):
             raise ValueError('Qualified getter result differs from its native return type')
+        member_fields = (self.member_name, self.member_offset, self.member_width)
+        if any(value is not None for value in member_fields):
+            if (self.accessor != 'owner_ref' or self.value_type != 'CCountry_ref'
+                    or self.function_rva is not None
+                    or any(value is None for value in member_fields)):
+                raise ValueError('Invalid recovered owner member provenance')
+        elif self.function_rva is None:
+            raise ValueError('Qualified getter requires its function RVA')
         return self
 
 
@@ -148,6 +159,9 @@ class NativeObjectState(FrozenContract):
         if (self.qualified_accessors and self.operation != 'serialize'
                 or len({a.accessor for a in self.qualified_accessors}) != len(self.qualified_accessors)):
             raise ValueError('Qualified getters must be distinct and tied to a serialization snapshot')
+        if (self.native_type != 'CFleet'
+                and any(a.member_name is not None for a in self.qualified_accessors)):
+            raise ValueError('Recovered owner member requires CFleet')
         if self.parameter_selectors and (
                 self.operation != 'serialize' or self.schema_version != 'ogas.native_object.v2'
                 or self.frozen_date_required is not True
@@ -402,15 +416,25 @@ class NativeMemberDecoder:
         names: dict[int, str] = {}
         source = sdk.get('token_name_source')
         if source == 'current_matching_windows_token_registry':
-            # Population fields may contain binding aliases, not registry labels.
-            for command in sdk.get('commands', []):
-                for field in [command, *command.get('fields', [])]:
-                    token = field.get('token')
-                    name = field.get('token_name', field.get('name'))
-                    if type(token) is int and 4 < token <= 65535 and isinstance(name, str) and name:
-                        if token in names and names[token] != name:
-                            raise ValueError('Conflicting SDK token labels')
-                        names[token] = name
+            registry = sdk.get('native_object_query_tokens')
+            if registry is not None:
+                # Labels are the actual matching Windows registry, including
+                # entity tokens absent from command/population metadata.
+                for raw_token, name in registry.items():
+                    token = int(raw_token)
+                    if not 4 < token <= 65535 or not isinstance(name, str) or not name:
+                        raise ValueError('Invalid native object registry label')
+                    names[token] = name
+            else:
+                # Population fields may contain binding aliases, not registry labels.
+                for command in sdk.get('commands', []):
+                    for field in [command, *command.get('fields', [])]:
+                        token = field.get('token')
+                        name = field.get('token_name', field.get('name'))
+                        if type(token) is int and 4 < token <= 65535 and isinstance(name, str) and name:
+                            if token in names and names[token] != name:
+                                raise ValueError('Conflicting SDK token labels')
+                            names[token] = name
         return cls(catalog_fingerprint(sdk), source, MappingProxyType(names))
 
     def decode(self, state: NativeObjectState) -> dict:

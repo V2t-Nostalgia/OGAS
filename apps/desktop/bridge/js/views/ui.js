@@ -1,5 +1,5 @@
 // Shared bridge components: consoles, honest states, tier chips, form widgets.
-import { h } from '../core/dom.js';
+import { h, mount } from '../core/dom.js';
 import { TIER_GLYPH } from '../logic/execution.js';
 import { parseGameDate, DAYS_PER_MONTH, MONTHS_PER_YEAR } from '../core/gamedate.js';
 
@@ -65,9 +65,9 @@ export function select(options, value, onChange, attrs = {}) {
   return el;
 }
 
-export function check(label, checked, onChange, { disabled = false, help = null } = {}) {
+export function check(label, checked, onChange, { disabled = false, help = null, name = null } = {}) {
   return h('label', { class: `check${disabled ? ' disabled' : ''}` },
-    h('input', { type: 'checkbox', checked: !!checked, disabled, on: { change: (e) => onChange(e.target.checked) } }),
+    h('input', { type: 'checkbox', name, checked: !!checked, disabled, on: { change: (e) => onChange(e.target.checked) } }),
     h('span', null, label, help ? h('span', { class: 'dim small' }, ` — ${help}`) : null));
 }
 
@@ -146,7 +146,10 @@ export function emblem(name, hueSeed) {
   return h('span', { class: 'emblem', style: { background: `hsl(${hsh % 360} 55% 62%)` }, 'aria-hidden': 'true' }, initials);
 }
 
-export function roleLabel(t, role) { return ['supreme_leader', 'economy', 'military', 'diplomacy'].includes(role) ? t(`role.${role}`) : String(role || ''); }
+export function roleLabel(t, role) {
+  const label = role === 'supreme' ? 'supreme_leader' : role;
+  return ['supreme_leader', 'economy', 'military', 'diplomacy'].includes(label) ? t(`role.${label}`) : String(label || '');
+}
 
 // ---------------------------------------------------------------------------
 // Page scaffolding
@@ -189,7 +192,8 @@ export function actionButton(ctx, opts) {
   const wrap = h('div', { class: `act ${opts.wrapCls || ''}` }, btn, status);
 
   function gateReason() {
-    if (opts.disabled) return typeof opts.disabled === 'function' ? opts.disabled() : opts.disabled;
+    const disabled = typeof opts.disabled === 'function' ? opts.disabled() : opts.disabled;
+    if (disabled) return disabled;
     if (opts.kind) { const g = ctx.can(opts.kind); if (!g.ok) return g.reason; }
     return null;
   }
@@ -228,7 +232,7 @@ export function actionButton(ctx, opts) {
       const c = (opts.classify && opts.classify(res.data)) || { tier: 'recorded', labelKey: 'tier.recorded' };
       ctx.sound.play('confirm');
       status.className = `act-status done t-${c.tier}`;
-      status.replaceChildren(
+      mount(status,
         tierChip(t, c.tier, c.labelKey),
         c.note ? h('span', { class: 'tiny dim' }, c.note) : null,
         opts.detail === false || res.data === undefined ? null : detailToggle(t, res.data));
@@ -249,7 +253,7 @@ export function actionButton(ctx, opts) {
   return wrap;
 }
 
-function detailToggle(t, data) {
+export function detailToggle(t, data) {
   const d = h('details', { class: 'more inline' }, h('summary', null, t('act.details')), jsonBlock(data));
   return d;
 }

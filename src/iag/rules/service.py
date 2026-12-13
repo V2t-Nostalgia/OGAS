@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 from typing import Any, Self
 
@@ -23,7 +26,13 @@ from .candidates import (
     validate_native_candidate,
 )
 from .constraints import Evaluator, ObjectRef, Scope, Truth, conjunction
-from .load_order import LoadOrderError, LoadPlan, build_load_plan, plan_from_config
+from .load_order import (
+    LoadOrderError,
+    LoadPlan,
+    PlaysetOrder,
+    build_load_plan,
+    plan_from_config,
+)
 from .parser import ScriptParser, make_parser
 from .store import (
     ConditionView,
@@ -53,12 +62,20 @@ class RuleService:
         user_data_dir: str | Path | None = None,
         dlc_load_path: str | Path | None = None,
         read_launcher_order: bool = True,
+        playset: PlaysetOrder | None = None,
         parser: ScriptParser | Path | str | None = None,
         database_path: str | Path | None = None,
+        cache_directory: str | Path | None = None,
+        game_executable: str | Path | None = None,
+        prebuilt_directory: str | Path | None = None,
+        parser_workers: int = 3,
+        progress=None,
         capability_registry: Any = None,
         native_validators: Mapping[str, NativeValidator | NativeValidatorCallback]
         | None = None,
     ) -> None:
+        if progress:
+            progress("scanning", None, None, None)
         selected_parser = make_parser(parser)
         owns_parser = selected_parser is not parser
         try:
@@ -71,12 +88,14 @@ class RuleService:
                 user_data_dir=user_data_dir,
                 dlc_load_path=dlc_load_path,
                 read_launcher_order=read_launcher_order,
+                playset=playset,
             )
             self._load_plan = load_plan
             self._index = RuleIndex(
                 load_plan=load_plan,
                 parser=selected_parser,
-                database_path=database_path,
+                database_path=database_path, cache_directory=cache_directory, game_executable=game_executable,
+                prebuilt_directory=prebuilt_directory, parser_workers=parser_workers, progress=progress,
             )
         finally:
             if owns_parser:
@@ -134,6 +153,14 @@ class RuleService:
         service._candidate_cache = OrderedDict()
         return service
 
+    @property
+    def index_cache(self) -> dict:
+        return {"key": self._index.cache_key, "hit": self._index.cache_hit}
+
+    @property
+    def index_source(self) -> str:
+        return self._index.cache_source
+
     def close(self) -> None:
         self._index.close()
         with self._candidate_lock:
@@ -155,8 +182,30 @@ class RuleService:
 
     def definition_facts(self, key, family, **binding):
         """Presentation facts from this service's existing immutable index."""
+        return deepcopy(self._definition_facts(key, family, **binding))
+
+    @cached_property
+    def _definition_facts(self):
         from .semantic_facts import compile_definition_facts
-        return compile_definition_facts(self._index, key, family, **binding)
+
+        return lru_cache(maxsize=2048)(partial(compile_definition_facts, self._index))
+
+    @cached_property
+    def _construction_definitions(self):
+        from iag.stellaris.execution.construction_search import classify_building
+
+        @lru_cache(maxsize=2048)
+        def classify(key, resources, package, version):
+            return classify_building(self, key, resources, facts_for=self._definition_facts, recorded_binding={
+                "rule_package_fingerprint": package, "game_version": version,
+            })
+
+        return classify
+
+    def construction_definition(self, key, resources, binding):
+        """Shared definition-only evidence. Search must copy any rows it publishes."""
+        binding = binding or {}
+        return self._construction_definitions(key, resources, binding.get("rule_package_fingerprint"), binding.get("game_version"))
 
     def definition_nodes(self, key, family):
         """Effective parsed nodes for deterministic definition consumers."""
@@ -164,6 +213,78 @@ class RuleService:
         if len(definitions) != 1:
             return ()
         return self._index.definition_nodes(definitions[0].definition_id)
+
+    @cached_property
+    def saved_construction(self):
+        from .saved_construction import SavedConstruction
+
+        return SavedConstruction(self._index)
+
+    @cached_property
+    def saved_department_actions(self):
+        from .saved_department_actions import SavedDepartmentRules
+
+        return SavedDepartmentRules(self._index)
+
+    @cached_property
+    def event_choices(self):
+        from .event_choices import EventChoiceRules
+
+        return EventChoiceRules(self._index)
+
+    @cached_property
+    def war_goal_keys(self):
+        return tuple(sorted({node.key for _, node in self._index.effective_roots("war_goals")
+                             if node.key and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", node.key)}))
+
+    @cached_property
+    def federation_law_keys(self):
+        return tuple(sorted({node.key for _, node in self._index.effective_roots("federation_laws")
+                             if node.key and re.fullmatch(r"[A-Za-z0-9_]{1,64}", node.key)}))
+
+    @cached_property
+    def untargeted_resolution_keys(self):
+        """Only definitions that explicitly declare a targetless resolution."""
+        return tuple(sorted({
+            node.key for _, node in self._index.effective_roots("resolutions")
+            if node.key and re.fullmatch(r"resolution_[A-Za-z0-9_]{1,53}", node.key)
+            and node.scalar("target") == "no"
+            and not (node.all("valid_target") or node.all("valid_ideology_target"))
+        }))
+
+    @cached_property
+    def targeted_resolution_keys(self):
+        """Definitions that explicitly declare one kind of target in effective rules."""
+        choices = {"country": [], "ideology": []}
+        for _, node in self._index.effective_roots("resolutions"):
+            if not node.key or not re.fullmatch(r"resolution_[A-Za-z0-9_]{1,53}", node.key) or node.scalar("target") != "yes":
+                continue
+            # In 4.6.2 both kinds use valid_target. The top-level flag selects the union tag.
+            flag = node.scalar("is_target_ideology")
+            if node.all("is_target_ideology") and flag not in ("yes", "no"):
+                continue
+            generic = bool(node.all("valid_target"))
+            explicit = bool(node.all("valid_ideology_target"))
+            if generic and not explicit:
+                choices["ideology" if flag == "yes" else "country"].append(node.key)
+            elif explicit and not generic and flag != "no":
+                choices["ideology"].append(node.key)
+        return {kind: tuple(sorted(set(keys))) for kind, keys in choices.items()}
+
+    @cached_property
+    def ideology_advocate_rules(self):
+        """Expose literal role flags from this effective rule order."""
+        classes = {}
+        for source, node in self._index.effective_roots("leader_classes"):
+            allows = {"yes": True, "no": False}.get(node.scalar("can_be_ideology_advocate"))
+            if allows is not None:
+                classes[node.key] = {"allows": allows, "source": f"{source.relative_path}:{node.line}"}
+        ruler = None
+        for definition in self.lookup("ruler_can_be_ideology_advocate", family="game_rules"):
+            nodes = self._index.definition_nodes(definition.definition_id)
+            if len(nodes) == 1 and len(nodes[0].children or ()) == 1 and nodes[0].scalar("always") == "no":
+                ruler = {"allows": False, "source": f"{definition.source.relative_path}:{definition.source.line}"}
+        return {"game_version": self._load_plan.game_version, "classes": classes, "ruler": ruler}
 
     def lookup(
         self,

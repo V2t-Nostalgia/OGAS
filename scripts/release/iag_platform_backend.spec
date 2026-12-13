@@ -2,6 +2,8 @@
 """Bundle the authenticated platform backend for the OGAS desktop installer."""
 
 from pathlib import Path
+import json
+import os
 import sys
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
@@ -11,6 +13,19 @@ SPEC_ROOT = Path(SPECPATH).resolve()
 PROJECT_ROOT = SPEC_ROOT.parents[1]
 SRC_ROOT = PROJECT_ROOT / "src"
 ENTRYPOINT = PROJECT_ROOT / "apps" / "platform_backend" / "__main__.py"
+bootstraps = globals().get("BACKEND_BOOTSTRAPS", [])
+if candidate_file := os.environ.get("OGAS_ACCEPTANCE_CANDIDATE"):
+    # Freeze the selected action set into the executable, never read it from a
+    # player's environment or the writable runtime directory at launch.
+    candidate = json.loads(Path(candidate_file).read_text(encoding="utf-8"))
+    if (candidate["build_id"] != os.environ["OGAS_DESKTOP_BUILD_ID"]
+            or not candidate["actions"] or not candidate["runtime"]):
+        raise SystemExit("Incomplete acceptance candidate or mismatched desktop build")
+    bootstrap = Path(workpath) / "ogas_acceptance_build.py"
+    bootstrap.write_text(
+        "from iag.platform import native_editions as _editions\n"
+        f"_editions.ACCEPTANCE_BUILD = {candidate!r}\n", encoding="utf-8")
+    bootstraps = [*bootstraps, str(bootstrap)]
 sys.path.insert(0, str(PROJECT_ROOT / "modules" / "galaxy_meeting"))
 
 if not ENTRYPOINT.is_file():
@@ -33,6 +48,7 @@ for package in (
     "iag.diplomacy",
     "iag.rules",
     "iag.applications",
+    "iag.stellaris.execution",
     "ogas_galaxy_meeting",
 ):
     # iag.military.research contains the production allocation, stability,
@@ -67,7 +83,7 @@ except Exception:
     pass
 
 a = Analysis(
-    [str(ENTRYPOINT)],
+    [*bootstraps, str(ENTRYPOINT)],
     pathex=[str(PROJECT_ROOT), str(SRC_ROOT), str(PROJECT_ROOT / "modules" / "galaxy_meeting")],
     binaries=pydivert_binaries,
     datas=datas,

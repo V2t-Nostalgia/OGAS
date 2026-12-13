@@ -137,9 +137,9 @@ do not throw for backend errors.
 
 | Method | Result |
 |---|---|
-| `state()` | `{phase, message, version, restartAttempt}`; `phase ∈ stopped, starting, ready, error, restarting, stopping` |
+| `state()` | `{phase, message, version, restartAttempt, byoaBaseUrl}`; `phase ∈ stopped, starting, ready, error, restarting, stopping`. The BYOA address is a loopback origin when ready. |
 | `onStateChanged(fn)` | subscribe; returns unsubscribe fn |
-| `request({path, method?, body?, timeoutMs?})` | `{ok, data}`; `path` must start with `/api/platform/`; `method ∈ GET, POST` |
+| `request({path, method?, body?, timeoutMs?})` | `{ok, data}`; `path` must start with `/api/platform/`; GET and POST are supported. DELETE is limited to individual BYOA token and registration routes. |
 | `restart()` | `{ok, data: state}` |
 | `logs()` | array of sanitized backend log lines (`"[stdout] ..."`) — real process output, usable in the startup terminal and Developer Mode |
 
@@ -149,9 +149,10 @@ crash (bounded attempts).
 
 ### 4.2 `settings` [live] — desktop-local defaults
 
-`get()` → `{ok, data: {setupComplete, session:{session_id,name,save_path,save_directory,game_root,native_endpoint}, model:{base_url, model, provider, transport}, hasModelApiKey, loadError}}`;
+`get()` → `{ok, data: {setupComplete, session:{session_id,name,save_path,save_directory,game_root,native_endpoint}, model:{base_url, model, provider, transport, model_context_window_tokens, max_input_tokens, max_output_tokens}, hasModelApiKey, loadError}}`;
 `set(value)` with the same groups (+ optional `modelApiKey` string, stored
-encrypted by the OS keychain; empty string clears it).
+encrypted by the OS keychain; empty string clears it). The optional token fields
+are numbers or null and copy into the department model drafts when applying defaults.
 
 ### 4.3 `preferences` [parent] — bridge UI preferences
 
@@ -227,7 +228,7 @@ timers, pause animation when collapsed.
 
 ### 4.7 `app` [live + parent]
 
-`info()` → `{version, packaged, platform, arch, userData}`;
+`info()` → `{ok, data: {version, buildId, channel, appId, productName, packaged, platform, arch, userData, channelUserData}}`;
 `onWindowState(fn)` [parent] → `{focused, minimized, visible, fullscreen}`;
 `onPowerState(fn)` [parent] → `{suspended, onBattery}`;
 `focusMain(route?)` [parent]. Also use `document.visibilityState`.
@@ -249,9 +250,37 @@ completed, failed`, plus `result` or `error`.
 
 ### 5.1 Status [live]
 
+During multiplayer observation, `session.multiplayer_guard` and launch preflight's
+`multiplayer_guard` may carry these fields in `ogas.multiplayer_guard.v1`.
+
+| Field | Meaning |
+| --- | --- |
+| `room_state`, `room_route`, `room_reason` | `controlled / uncontrolled / unknown`, `host / list / direct / unknown`, and a localized reason key such as `too_short` or `no_challenge` |
+| `room_generation`, `room_sequence` | Process-local connection generation and observation sequence |
+| `room_rejected_event`, `room_same_server_probe`, `room_submitted_event`, `room_accepted_event` | Ordered events for this attempt. Zero or an omitted field means absent. The optional same-server probe does not qualify as a rejection or acceptance. |
+| `room_row_protected`, `room_digest_equal`, `room_target_equal`, `room_route_equal`, `room_lobby_equal`, `room_peer_equal` | Positive evidence only. False also covers unavailable data and inapplicable comparisons. The peer comparison uses the resolved server ID for a list entry. |
+
+The private T-407 C build can report `single_player=false` together with
+`room_state=controlled`, `room_reason=verified`, and `write_allowed=true`.
+This admits only the current local player seat (`live_player_country_id`) to
+the ordinary authorized player path. The multiplayer verdict alone grants
+nothing. A lobby, loss of evidence or a room change can still show
+`write_allowed=false`. Refresh the current status and display the lock in
+that case. Keep managed empires and finance disabled. Only `uncontrolled`
+adds a persistent room lock. Existing revocations and integrity failures remain binding.
+Older guards omit these fields. Use their existing lock semantics. Display the
+specific reason and the direct-join instructions in both languages. Never ask
+for the game password in Bridge. No secret, checksum value or server ID is exposed.
+
+For controlled clients, an execution with `phase=verified`,
+`raw_state=confirmed_by_live_read`, `verification_tier=live_read` is
+“Confirmed by live read” / “已由实时读数确认”. Only the backend can
+confirm it. The host continues to use save confirmation. Pending acceptance
+does not confirm the declared effect.
+
 `GET status` →
 ```json
-{ "version": "0.7.0a1",
+{ "version": "0.6.0a5",
   "session": { "mode": "unknown|single_player|multiplayer",
                "write_allowed": false, "reason": "...",
                "authorized_country_ids": [], "session_id": "...",
@@ -289,13 +318,18 @@ extracts only what the scene needs and caches per observation revision).
 Every section has `available: bool` and `error: string|null`; any individual
 field may be `null` when the save does not provide it — show that honestly.
 
-`GET bridge/overview` →
+`GET bridge/overview?locale=en` (also accepts `zh-CN`) →
 ```json
 { "schema": "ogas.bridge.overview.v1",
   "identity": {...}, "observation": {"game_date","revision","timeline",
      "snapshot_id","observed_at","checked_at","error"},
   "posture": "peace|war|unknown",
   "wars": [{"war_id","opponents":[{"country_id","name"}]}],
+  "player_events": {"available","error","game_date","truncated",
+     "items":[{"event_key","saved_event_id","title","department","source":"save",
+        "status":"scheduled|readiness_unknown","date",
+        "options":[{"definition_ordinal","labels":[{"key","text"}],"available":null}],
+        "options_truncated":false}]},
   "economy": {"available","error",
      "resources":[{"key":"energy","stockpile":1234.5,"net_monthly":12.3}],
      "colonies": 7, "pops": 143, "notes": []},
@@ -315,6 +349,12 @@ field may be `null` when the save does not provide it — show that honestly.
      "execution_authorized": false, "allowed_actions": []},
   "diplomacy": {"available": true, "reason": null, "counterparts": 3} }
 ```
+Player event records are dated save evidence. An option with `available:null`
+has unknown availability, and the renderer should display the supplied
+localized text or stable key. A future current Runtime item uses
+`source:"runtime"`, `status:"waiting_for_player"`, `open_event_id`, and Boolean
+option availability. Both sources are read-only in Command → Plans.
+
 Resource keys you may see: `energy, minerals, food, consumer_goods, alloys,
 influence, unity, physics_research, society_research, engineering_research,
 volatile_motes, exotic_gases, rare_crystals, sr_*` (strategic). Unknown keys
@@ -405,13 +445,19 @@ private activity. Poll every few seconds (no push channel exists). `read` and
   ```
   `POST empires/{id}/config` with a partial patch (roles merge per role). To
   set a key send `roles.<role>.model.api_key`; it is moved to the secret store.
+  The model's optional token budgets are positive integers or null to use the
+  endpoint preset. The top-level `max_tool_schemas` sets the optional tool
+  definitions budget for this empire (1–32 or null to restore the default).
   Validation errors come back as 400. Experts are optional advisers, not model
   departments: default consultation count is zero. A fresh Supreme Leader grant
   may authorize at most two for one specific event/department/discussion and
   current snapshot. Urgency alone does not grant consultation permission.
 - `GET empires/{id}/health` [parent] → `{enabled, governed, config_setup_errors:
-  ["model_not_configured:economy", ...], roles:{role:{configured, has_api_key}}}`
-  — safe for any managed empire.
+  ["model_not_configured:economy", ...], max_tool_schemas,
+  roles:{role:{configured, has_api_key, model_budget?}}}`
+  — safe for any managed empire. Configured roles expose the effective
+  `model_context_window_tokens`, `max_input_tokens` and `max_output_tokens`
+  under `model_budget`.
 - Private routes — `empires/{id}/chat`, `empires/{id}/plans`,
   `empires/{id}/state`, `military/{id}`, `diplomacy/{id}`,
   `execution?country_id=` — are **only for the player's confirmed empire**
@@ -429,10 +475,16 @@ runtime in the dev environment; expect a failure message].
 
 ### 5.6 Conversations with departments [live]
 
-- `GET empires/{id}/chat?role=<role>` → `{messages:[{id, role, speaker:"user"|"assistant"|"system", text, created_at}]}`; without `role`, all roles interleaved.
+- `GET empires/{id}/chat?role=<role>` → `{messages, jobs}`; without `role`, all roles interleaved.
+  Message rows have `id, role, speaker, text, created_at`. Correlated rows add
+  `job_id`; the user row can include `client_message_id` and the reply has `reply_to`.
+  History before this contract has no inferred job link.
 - `POST empires/{id}/chat {role, message}` (1–12000 chars; `role ∈
   supreme_leader, economy, diplomacy, military`) →
-  `{job, messages}`. The job runs one governance tick for that empire with the
+  `{job, messages, user_message}`. An optional `client_message_id` associates the immediate
+  desktop echo with the saved user row. Each accepted request gets its own job
+  and joins the empire FIFO. Jobs expose the user message ID, state and any reply
+  ID and timestamps. The job runs one governance tick for that empire with the
   player's message as an event; on completion the department's reply is
   appended as an `assistant` message (or a `system` message describing why no
   reply was possible — e.g. empire not delegated, model not configured).
@@ -448,8 +500,9 @@ runtime in the dev environment; expect a failure message].
   (`manage_player=true` in empire selection) and that the role has a model.
   Otherwise show the real reason and a path to Settings.
 - The full AI Command workspace and the summonable side drawer are two views
-  of **the same** message store and the same job; keep them in sync (one client
-  state module, polling `chat` while a job is active).
+  of **the same** message store and queue. Keep individual message nodes stable
+  and update their states during polls. The overlay reads the same API. A job
+  interrupted before its result is known is not replayed automatically.
 
 ### 5.7 Plans and scheduling [live]
 
@@ -537,18 +590,19 @@ The military map uses the same real galaxy as section 5.3 (prefer
 
 ### 5.9 Diplomacy — first-class OGAS Galaxy Meeting [live]
 
-No AstrBot. No Matrix requirement (a direct Matrix transport exists as an
-optional advanced transport only). Default transport: `local` (durable rooms
-inside OGAS).
+Galaxy Meeting uses durable local rooms inside OGAS. Participants need no
+external accounts. The persistent `mxid` field identifies a local participant.
+Global diplomacy settings accept `countries`, `claimable_countries`, `policies` and
+`start_date`. Delivery is fixed and has no settings.
 
 `GET diplomacy/{player_id}` →
 ```json
-{ "mode", "transport_identity", "status": "active|unconfigured|ended",
+{ "mode": "local", "status": "active|unconfigured|ended",
   "session_id", "settings": {...}, "lobby_room_id", "game_date": {"year","month","day"}|null,
   "paused": false,
   "country": Identity, "identities": [Identity],
   "meetings": [Meeting], "drafts": [Draft], "rooms": [{"room_id","kind":"lobby|private|meeting","members":[mxid],"dissolved"?,"closing"?}],
-  "archives": [...], "room_archives": [...],
+  "archives": [{"room_events": [...], ...}], "room_archives": [{"room_events": [...], ...}],
   "notes": [{"mail": Note, "status": "pending|sending|sent|local|failed|uncertain", "event_id"}],
   "messages": [{"room_id","sender","body","event_id","ts"...}],
   "commitments": [...], "relations": [...], "signed_documents": [...],
@@ -615,7 +669,7 @@ remain in the existing PlanBook/GameDate views. Domain receipts retain
 not be described as a verified game effect.
 
 Delivery states to show per note: `pending` → `sending` → `sent` (delivered,
-has `event_id`) | `local` (filed locally, no transport) | `failed` |
+has `event_id`) | `local` (filed locally without delivery) | `failed` |
 `uncertain` (needs reconcile via `mail_retry`). Formal decisions
 (`ultimatum`, `response`, `declaration`) require a synchronized game date;
 otherwise the backend refuses with a clear error. War-related notes may also
@@ -681,6 +735,12 @@ elegantly *into* the event center. Expiry/auto-retraction never marks read,
 acknowledged, approved or executed. Hovering pauses the countdown. Critical
 events persist until handled. Rate-limit toasts.
 
+The event center renders `automatic_external_pause` from the verified player
+feed using the current interface language. It advises the player to return to
+Stellaris and shows `automatic_pause.waiting` when there are ready actions.
+Use the existing event detail and acknowledgment behavior. Acknowledging this
+notice does not change the game's pause state.
+
 ## 8. Rendering budget
 
 Animated ambience must drop to near-zero cost when the window is hidden,
@@ -691,6 +751,25 @@ never slows polling of backend state, jobs or events (keep data polling on
 timers independent of animation frames, and reduce poll rates only modestly
 when hidden — backend work continues regardless).
 
+DOM stability is part of the rendering budget: a poll tick or timer that
+brings no visible change must not insert or remove elements, because CSS entry
+animations (message fade-ins, console sheens, lamp pulses, scanlines) restart
+whenever their nodes are rebuilt. Subscribers therefore compare content
+signatures before rebuilding (unchanged data is a no-op), lists reconcile by
+stable keys so only genuinely new rows mount, and time-dependent text (relative
+times, elapsed seconds) rewrites in place. Exceptions are limited to registered
+clock-type text updates. This is enforced by `bridge/tests/render-stability.test.mjs`
+and the real-window probe `npm run test:stability` in `apps/desktop`.
+
+
+A view's update signature accounts for every value it draws and its subscriptions
+cover each source of those values. Test both a single displayed field changing
+and an identical notification leaving element nodes in place. Inputs update their
+validated controls in place. Submit handlers resolve the current draft and
+availability at click time. If a confirmed document or selected scope changed,
+ask the player to review the new version before using it.
+
+
 ## 9. Known gaps you must represent honestly
 
 - **[gap] Live native runtime / game writes.** Not attached in the dev
@@ -700,7 +779,6 @@ when hidden — backend work continues regardless).
   clearly labelled synthetic fixture save that goes through the real parsers.
   It is a fixture, not a game.
 - **[gap] Installer acceptance** (NSIS build on Windows) unverified here.
-- **[gap] External Matrix delivery** not exercised.
 - Model calls need real provider credentials; without them departments report
   `model_not_configured:*` — show setup guidance.
 

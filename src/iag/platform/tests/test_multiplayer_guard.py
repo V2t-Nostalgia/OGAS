@@ -45,7 +45,8 @@ def test_guard_refresh_after_long_model_call_does_not_expand_authority():
     value = status(pid=918276)
     gate.observe_native_guard(value["multiplayer_guard"])
     gate._guard_observed_at = 0
-    service = SimpleNamespace(gate=gate, executor=SimpleNamespace(native_status=Mock(return_value=value)))
+    service = SimpleNamespace(gate=gate, read_only_planning=False,
+                              executor=SimpleNamespace(native_status=Mock(return_value=value)))
     assert PlatformService._current_autonomy_allowed(service)
     assert not gate.status().write_allowed  # Guard health does not grant country rights.
     service.executor.native_status.assert_called_once()

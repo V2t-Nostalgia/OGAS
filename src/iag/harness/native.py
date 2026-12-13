@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+from contextvars import ContextVar
+
+# Set only by the Harness tool registry after its department visibility check.
+EVENT_QUERY_DEPARTMENT = ContextVar("event_query_department", default=None)
+CAPTURE_OBSERVATION = "capture_current_observation"
 
 from iag.applications.native_tools import (
     INSPECT,
@@ -19,6 +24,7 @@ from iag.harness.contracts import (
     ToolDefinition,
     VerificationResult,
 )
+from iag.stellaris.execution.department_actions import DEPARTMENT_ACTIONS
 
 
 class NativeHarnessAdapter:
@@ -56,16 +62,95 @@ class NativeHarnessAdapter:
                            *([construction] if construction else []), *([market] if market else []),
                            *([navigation] if navigation else []))]
         actions = [self._action_definition(tool) for tool in capabilities]
+        if self.application_id == 'event_choices':
+            from iag.stellaris.execution.event_product import CATEGORIES
+            categories = service.event_categories_source(int(country_id))
+            departments = sorted({CATEGORIES[key].department for key in categories})
+            queries = [tool.model_copy(update={'tags': [*tool.tags, *('event_department:'+role for role in departments)]})
+                       for tool in queries]
+            actions = [tool.model_copy(update={'tags': [*tool.tags, *('event_department:'+role for role in departments)]})
+                       for tool in actions]
+        saved_actions = self._saved_actions(service, capabilities)
+        if saved_actions:
+            queries.append(ToolDefinition(name="inspect_saved_action_candidates", domain=self.domain,
+                application_id=self.application_id, tags=[self.domain, "native_capability_discovery"],
+                description="Read a bounded list of same-version saved targets when a specific fact about a target is needed. These rows carry no offer handles. Use the current Native query to obtain an offer.",
+                parameters={"type": "object", "additionalProperties": False, "required": ["action_type"],
+                            "properties": {"action_type": {"type": "string", "enum": saved_actions},
+                                           "limit": {"type": "integer", "minimum": 1, "maximum": 16},
+                                           "target": {"type": "object", "description": "Optional exact semantic target; filter the saved domain before the limit."},
+                                           "definition_key": {"type": "string", "minLength": 1, "maxLength": 160,
+                                               "description": "Optional exact tradition or planet-decision key; filters before the bounded result limit."}}}))
+        if self.domain != "general" and getattr(self.services, "observation_capture", None):
+            queries.append(ToolDefinition(name=CAPTURE_OBSERVATION, domain=self.domain,
+                application_id=self.application_id, tags=[self.domain],
+                description="Refresh the department's observed save from the current paused campaign. "
+                            "Creates an OGAS-owned save, requires the player's live permission, and issues no game order. "
+                            "Use when current facts are needed before quoting or when a fresh save can verify an order.",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False}))
+        if self.application_id == "etc" and self.domain == "diplomacy":
+            from iag.stellaris.execution.diplomatic_menu import supported
+            if supported(service):
+                queries.append(ToolDefinition(name="inspect_player_topbar", domain=self.domain,
+                    application_id=self.application_id, tags=[self.domain, "observation_detail"], read_only=True,
+                    description="Read this paused player's notification queue with icon attachment flags and "
+                                "active alert icons from the original UI cache. Keys only. No clicks. "
+                                "Widget attachment does not guarantee on-screen visibility.",
+                    parameters={"type": "object", "additionalProperties": False, "properties": {}}))
+                queries.append(ToolDefinition(name="inspect_diplomatic_menu", domain=self.domain,
+                    application_id=self.application_id, tags=[self.domain, "observation_detail"], read_only=True,
+                    description="Read the paused game's diplomacy menu for one observed contact, including disabled "
+                                "choices and original reasons. Menu eligibility ignores cost. An enabled choice "
+                                "still needs its own parameters, authorization and live quote before submission.",
+                    parameters={"type": "object", "additionalProperties": False, "required": ["target_country_id"],
+                                "properties": {"target_country_id": {"type": "integer", "minimum": 0,
+                                                                       "maximum": 4294967294}}}))
         return queries+actions
+
+    def _saved_actions(self, service, capabilities):
+        if not getattr(service, "department_snapshot_source", None):
+            return []
+        return [name for tool in capabilities if (name := tool["action_type"]) in DEPARTMENT_ACTIONS
+                and DEPARTMENT_ACTIONS[name].role == self.domain]
 
     def _action_definition(self, tool):
         return ToolDefinition(name=tool['action_type'], description=tool['description'],
             parameters=native_action_parameters(tool['action_type']),
+            native_target_fields={p['name']: p.get('parameter_type', p.get('type', 'unknown'))
+                                  for p in tool.get('parameters') or ()},
             domain=self.domain, application_id=self.application_id, read_only=False,
             tags=['native_session_post', 'select_current_server_issued_instance'])
 
     def invoke(self, *, session_id, country_id, name, arguments):
         service = self.service(session_id, country_id)
+        if name == CAPTURE_OBSERVATION and not arguments and self.domain != "general":
+            capture = getattr(self.services, "observation_capture", None)
+            if capture is not None:
+                return capture(session_id, int(country_id))
+        if self.application_id == "etc" and self.domain == "diplomacy" and name == "inspect_player_topbar":
+            if arguments != {}:
+                raise ValueError("Player top bar takes no arguments")
+            from iag.stellaris.execution.diplomatic_menu import observe_topbar
+            return observe_topbar(service)
+        if (self.application_id == "etc" and self.domain == "diplomacy" and name == "inspect_diplomatic_menu"
+                and set(arguments) == {"target_country_id"}):
+            from iag.stellaris.execution.diplomatic_menu import observe
+            return observe(service, **arguments)
+        if name == "inspect_saved_action_candidates" and not set(arguments) - {"action_type", "limit", "definition_key", "target"}:
+            action = arguments.get("action_type")
+            if action not in self._saved_actions(service, service.capabilities()):
+                raise ValueError("Action outside this department's application")
+            saved = service.department_snapshot_source(int(country_id))
+            if saved is None:
+                return {"schema": "saved_department_candidates.v1", "action_type": action,
+                        "status": "synchronized_save_unavailable", "candidates": []}
+            from iag.stellaris.execution.product_actions import department_actions, hook
+            entries = department_actions()
+            kwargs = {"limit": arguments.get("limit", 8),
+                      **({"target": arguments["target"]} if "target" in arguments else {}),
+                      **({"definition_key": arguments["definition_key"]} if "definition_key" in arguments else {})}
+            return (hook(entries[action].candidate_source)(action, saved, **kwargs) if action in entries
+                    else saved.query(action, **kwargs))
         if name == 'inspect_native_capabilities' and not arguments:
             capabilities = service.capabilities()
             return {'capabilities': capabilities, 'plan_actions': [
@@ -94,7 +179,7 @@ class NativeHarnessAdapter:
             return receipt_payload(service.inspect_receipt(**arguments))
         raise ValueError('Harness query path cannot execute native writes or change grants')
 
-    def submit(self, request):
+    def submit(self, request, *, execution_scope=None):
         service = self.service(request.session_id, request.country_id)
         if request.application_id != self.application_id or set(request.arguments) != {'instance_id'}:
             raise ValueError('Native Harness actions require one resolved offer and the assigned Application')
@@ -120,18 +205,23 @@ class NativeHarnessAdapter:
             return SubmissionReceipt(accepted=False, verified=False, run_id=request_id,
                 error='Harness action type does not match the current offer',
                 evidence={'outcome_tier': 'rejected_before_post'})
-        outcome = service.execute_instance(handle, request_id=request_id)
+        outcome = (service.execute_instance(handle, request_id=request_id, execution_scope=execution_scope)
+                   if execution_scope is not None else service.execute_instance(handle, request_id=request_id))
         tier = outcome.outcome_tier
-        if tier == 'indeterminate':
+        if tier == 'indeterminate' and execution_scope is None:
             # The existing Harness marks ambiguous submissions uncertain and
             # never resends them. Native request truth stays in the same Store.
             raise RuntimeError('Native result indeterminate; inspect '+request_id+' without replay')
-        return SubmissionReceipt(accepted=tier in {'accepted_unverified', 'dispatched', 'effect_verified'},
+        parameters = getattr(action, "target", None)
+        if hasattr(parameters, "model_dump"):
+            parameters = parameters.model_dump(mode="json")
+        return SubmissionReceipt(accepted=tier in {'accepted_unverified', 'dispatched', 'consumption_verified', 'effect_verified'},
             verified=tier == 'effect_verified', run_id=outcome.run_id,
             error=outcome.evidence.get('error') if tier == 'rejected_before_post' else None,
-            evidence={'outcome_tier': tier, 'instance_id': handle, 'native_result': outcome.model_dump(mode='json')})
+            evidence={'outcome_tier': tier, 'instance_id': handle, 'native_result': outcome.model_dump(mode='json'),
+                      **({"offered_parameters": dict(parameters)} if isinstance(parameters, dict) else {})})
 
-    def prepare_action(self, session_id, country_id, action):
+    def prepare_action(self, session_id, country_id, action, *, resolve_construction_zone=False):
         """Compile a semantic plan input to an offer before persisting its intent.
 
         This preserves Economy's semantic research targets through plan compilation.
@@ -139,6 +229,23 @@ class NativeHarnessAdapter:
         Once persisted, this handle is immutable across recovery and retries.
         """
         service = self.service(session_id, country_id)
+        if resolve_construction_zone:
+            from iag.applications.native_discovery import quote_automatic_construction
+            from iag.stellaris.execution.capability_provider import NativeRuleRejected
+
+            if action.action_type != 'build_building':
+                raise ValueError('Only automatic construction can select a live zone')
+            result = quote_automatic_construction(service, action.arguments)
+            if result['status'] == 'rule_not_satisfied':
+                raise NativeRuleRejected(result['reason'])
+            if result['status'] != 'native_valid':
+                raise ValueError('Automatic construction not offered: ' + result['reason'])
+            offer, = result['instances']
+            current = service._offer_action(offer['instance_id'])
+            if (current.action_type != action.action_type
+                    or current.target.model_dump(mode='json') != offer['parameters']):
+                raise ValueError('Automatic construction offer differs from the live target')
+            return action.model_copy(update={'arguments': {'instance_id': offer['instance_id']}})
         if set(action.arguments) == {'instance_id'}:
             handle = action.arguments['instance_id']
             if isinstance(handle,str) and handle.startswith('B'):
@@ -164,6 +271,10 @@ class NativeHarnessAdapter:
                 direction='buy' if action.action_type == 'market_buy_resource' else 'sell',
                 resource=target['resource_key'], lots=target['lots'])
             if result.get('status') != 'native_valid' or len(result.get('instances', ())) != 1:
+                from iag.stellaris.execution.capability_provider import NativeRuleRejected
+                for rejected in result.get('rejected', ()):
+                    if rejected.get('target') == target and rejected.get('native_rule_false') is True:
+                        raise NativeRuleRejected(rejected['reason'])
                 raise ValueError('Market intent not offered: '+str(result.get('reason', result.get('status'))))
             handle = result['instances'][0]['instance_id']
             current = service._offer_action(handle)
@@ -174,6 +285,11 @@ class NativeHarnessAdapter:
         from iag.applications.native_discovery import query_native_actions
         result = query_native_actions(service, action_type=action.action_type, target=target)
         if result.get('status') != 'native_valid' or len(result.get('instances', ())) != 1:
+            from iag.stellaris.execution.capability_provider import NativeRuleRejected
+
+            for rejected in result.get('rejected', ()):
+                if rejected.get('target') == target and rejected.get('native_rule_false') is True:
+                    raise NativeRuleRejected(rejected["reason"])
             raise ValueError('Exact action not offered: '+str(result.get('reason', result.get('status'))))
         handle = result['instances'][0]['instance_id']
         current = service._offer_action(handle)
@@ -216,9 +332,17 @@ class NativeHarnessAdapter:
                     evidence={'movement': movement, 'outcome_tier':
                               'effect_verified' if movement['verified'] else 'dispatched'})
         outcome = service.execute_recorded_instance(receipt.evidence['instance_id'], request_id=receipt.run_id)
+        if outcome.outcome_tier == 'consumption_verified':
+            # Terminal consumption, never an effect claim: the original offer,
+            # tier and save evidence pass through; verification adds nothing.
+            return VerificationResult(verified=False, state='consumed',
+                evidence={'outcome_tier': 'consumption_verified',
+                          'native_result': outcome.model_dump(mode='json')})
+        failed = (outcome.outcome_tier == 'rejected_before_post'
+                  or outcome.evidence.get('backend_evidence', {}).get('execution_outcome') == 'effect_refuted_by_save')
         return VerificationResult(verified=outcome.outcome_tier == 'effect_verified',
-            state='verified' if outcome.outcome_tier == 'effect_verified' else
-                  'failed' if outcome.outcome_tier == 'rejected_before_post' else 'pending',
+            state='verified' if outcome.outcome_tier == 'effect_verified' else 'failed' if failed else 'pending',
+            error=outcome.evidence.get('error') if failed else None,
             evidence={'outcome_tier': outcome.outcome_tier, 'native_result': outcome.model_dump(mode='json')})
 
     def reconcile(self, request):
@@ -241,9 +365,14 @@ class NativeHarnessAdapter:
                     continue
                 raise
             tier = outcome.outcome_tier
+            if outcome.evidence.get('backend_evidence', {}).get('execution_outcome') == 'effect_refuted_by_save':
+                # Let verification record the failed effect, distinct from a rejected Post.
+                return SubmissionReceipt(accepted=True, verified=False, run_id=outcome.run_id,
+                    evidence={'outcome_tier': 'accepted_unverified', 'instance_id': handle,
+                              'native_result': outcome.model_dump(mode='json'), 'reconciled_read_only': True})
             if tier == 'indeterminate':
                 return None
-            return SubmissionReceipt(accepted=tier in {'accepted_unverified', 'dispatched', 'effect_verified'},
+            return SubmissionReceipt(accepted=tier in {'accepted_unverified', 'dispatched', 'consumption_verified', 'effect_verified'},
                 verified=tier == 'effect_verified', run_id=outcome.run_id,
                 error=outcome.evidence.get('error') if tier == 'rejected_before_post' else None,
                 evidence={'outcome_tier': tier, 'instance_id': handle,

@@ -72,6 +72,30 @@ def rules(tmp_path):
     service._index.close()
 
 
+def test_construction_reuses_definition_work_without_caching_native_offers(rules, monkeypatch):
+    from iag.stellaris.execution import construction_search
+
+    compile_building = Mock(wraps=construction_search.classify_building)
+    monkeypatch.setattr(construction_search, "classify_building", compile_building)
+    args = {"resource": "minerals", "objective": "balanced", "limit": 4,
+            "resources": {"minerals", "energy"}, "rules": rules,
+            "positions": [{"index": 0, "colony": 1, "planet": 3, "building": "factory"}]}
+    basis = {"parameters": {"colony_id": 1, "zone_id": 2, "building_id": "factory"},
+             "native_validation": {"native_is_valid": True}}
+    validate = Mock(side_effect=[{"instances": [{**basis, "instance_id": handle}]}
+                                  for handle in ("first", "second")])
+    first = construction_search.search_candidates(**args, validate=validate)
+    first["instances"][0]["evidence"]["binding"]["resolution"] = "mutated"
+    second = construction_search.search_candidates(**args, validate=validate)
+    assert validate.call_count == 2
+    assert compile_building.call_count == 1
+    assert second["instances"][0]["instance_id"] == "second"
+    assert second["instances"][0]["evidence"]["binding"]["resolution"] == "resolved"
+    conflict = construction_search.search_candidates(**args, validate=lambda _: {"instances": []},
+        recorded_binding={"game_version": "4.6.0"})
+    assert compile_building.call_count == 2 and conflict["instances"] == []
+
+
 def offer():
     frame = {
         "batch_id": "b",

@@ -76,7 +76,11 @@ class ContextProvenanceTests(unittest.TestCase):
             self.assertEqual(current["baseline"]["game_date"], "2200.06.08")
             self.assertTrue(current["baseline_state_retained_in_storage"])
             self.assertEqual(harness.store.baseline("s", "c")["state"], first.state)
-            self.assertIn("/domains/economy/removed", [c["path"] for c in current["changes_since_baseline"]])
+            # Byte-identical overlap is shown once in recent_changes with a count marker;
+            # without overlap the entry stays in changes_since_baseline.
+            delta_paths = [c["path"] for c in current["changes_since_baseline"]]
+            delta_paths += [c["path"] for c in current["recent_changes"]]
+            self.assertIn("/domains/economy/removed", delta_paths)
             self.assertEqual(result.layers[4].content, "operator direction")
             self.assertEqual(json.loads(result.layers[1].content)["model_leader_guidance"]["objectives"], ["model goal"])
 

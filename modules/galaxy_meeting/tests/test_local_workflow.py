@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from uuid import UUID
 
 from .test_workflow import WorkflowTests
@@ -76,5 +77,55 @@ class LocalWorkflowTests(WorkflowTests):
         result = await self.service.end_session()
         self.assertEqual(result["status"], "ended")
         self.assertGreater(self.service.db.execute("SELECT COUNT(*) FROM archives").fetchone()[0], 0)
+        view = self.service.view("1")
+        self.assertIn("room_events", view["archives"][0])
+        self.assertIn("room_events", view["room_archives"][0])
         with self.assertRaises(ValueError):
             await self.service.execute_action("1", {"action": "mail_send", "recipients": ["2"], "content": "late"})
+
+    async def test_legacy_matrix_shaped_history_remains_readable(self):
+        """Rooms, mail and archives recorded with Matrix-shaped identifiers stay
+        readable under the embedded transport; the identifiers are data, not a
+        protocol dependency."""
+        await self.active_meeting()
+        await self.service.end_session()
+        legacy_room = "!legacy-room:matrix.example.org"
+        legacy_event = "$legacy-event:matrix.example.org"
+        self.service.room_records[legacy_room] = {
+            "game_session_id": self.service.session_id,
+            "kind": "private",
+            "name": "Legacy private channel",
+            "members": ["@a:test", "@b:test"],
+        }
+        raw_event = {
+            "room_id": legacy_room,
+            "event_id": legacy_event,
+            "sender": "@b:test",
+            "type": "m.room.message",
+            "content": {"msgtype": "m.text", "body": "legacy inbound"},
+        }
+        self.service.db.execute(
+            "INSERT OR IGNORE INTO messages(session_id,room_id,event_id,content) VALUES (?,?,?,?)",
+            (self.service.session_id, legacy_room, legacy_event, json.dumps(raw_event, ensure_ascii=False)),
+        )
+        self.service.db.execute(
+            "INSERT OR REPLACE INTO archives VALUES (?,?,?)",
+            ("room:legacy-archive", self.service.session_id, json.dumps(
+                {"room": {"room_id": legacy_room, "members": ["@a:test", "@b:test"]}, "raw_matrix": [raw_event]},
+                ensure_ascii=False)),
+        )
+        self.service.save()
+        self.service.close()
+        self.transport.close()
+        self.transport = LocalTransport(self.db_path.with_suffix(".rooms.sqlite3"))
+        self.service = create_service(self.db_path, transport=self.transport)
+        view = self.service.view("1")
+        self.assertEqual(view["status"], "ended")
+        legacy_rooms = [room for room in view["rooms"] if room["room_id"] == legacy_room]
+        self.assertEqual(len(legacy_rooms), 1)
+        legacy_messages = [item for item in view["messages"] if item.get("event_id") == legacy_event]
+        self.assertEqual(len(legacy_messages), 1)
+        self.assertEqual(legacy_messages[0]["content"]["body"], "legacy inbound")
+        room_archives = [doc for doc in view["room_archives"] if doc["room"]["room_id"] == legacy_room]
+        self.assertEqual(len(room_archives), 1)
+        self.assertEqual(room_archives[0]["raw_matrix"][0]["event_id"], legacy_event)

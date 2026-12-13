@@ -39,7 +39,7 @@ workflow and separately authorized game execution; expiry alone does not declare
 Use diplomacy_action with a discovered action/payload for political operations, and
 Native tools for game changes. Discover payload contracts with inspect_diplomacy_actions.
 Recipients, signatories and counterparties are country_id strings from $POLITICAL_ACTORS;
-Matrix MXIDs identify communications accounts, not action country parameters.
+MXID-shaped handles identify communication identities, not action country parameters.
 Fixed runtime variables (not string interpolation): $GAME_DIPLOMACY, $POLITICAL_ACTORS,
 $DIPLOMATIC_MAIL, $DIPLOMATIC_MESSAGES, $POLITICAL_COMMITMENTS, $POLITICAL_RELATIONS,
 $DIPLOMATIC_MEETINGS, $DIPLOMATIC_CHAINS, $JOINT_DOCUMENTS, $SIGNED_DOCUMENTS,

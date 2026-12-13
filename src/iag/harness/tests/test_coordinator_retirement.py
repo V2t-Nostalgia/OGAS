@@ -8,7 +8,10 @@ from pydantic import ValidationError
 
 from iag.core.research_ownership import require_current_config
 from iag.harness.contracts import AgentRole, HarnessConfig, HarnessEvent
-from iag.harness.profiles import deepseek_platform_profile, qwopus_platform_profile
+from iag.harness.experiment_deployments import (
+    hosted_single_model_platform_config,
+    local_multi_instance_platform_config,
+)
 from iag.harness.runtime import AgentHarness
 from iag.harness.storage import HarnessStore
 from iag.harness.tests._fixtures import full_config, observation
@@ -24,7 +27,7 @@ from scripts.migration.retire_coordinator import (
 def test_no_configurable_or_callable_role():
     assert "coordinator" not in {role.value for role in AgentRole}
     assert "coordinator" not in HarnessConfig.model_fields
-    for profile in (deepseek_platform_profile(), qwopus_platform_profile()):
+    for profile in (hosted_single_model_platform_config(), local_multi_instance_platform_config()):
         assert set(profile["roles"]) == {
             "supreme_leader",
             "economy",

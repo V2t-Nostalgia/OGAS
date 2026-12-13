@@ -28,6 +28,20 @@ test('accepted is never an effect; domain_state is "recorded", not an in-game ef
   assert.equal(classifyExecution({ phase: 'weird' }).phase, 'unknown');
 });
 
+test('manual diplomacy distinguishes save confirmation, sending, response and consumption', () => {
+  const manual = { action_type: 'set_galactic_proposal_stance', raw_state: 'confirmed_by_save',
+    phase: 'verified', verification_tier: 'save', save_evidence: { verified: true } };
+  assert.equal(classifyExecution(manual).labelKey, 'execution.receipt.confirmed_by_save');
+  for (const status of ['sent', 'accepted', 'rejected', 'consumed']) {
+    const consumed = status === 'consumed';
+    const projected = classifyExecution({ ...manual, phase: consumed ? 'accepted' : 'verified',
+      raw_state: consumed ? 'provisional_pending_save' : manual.raw_state,
+      save_evidence: { response_status: status } });
+    assert.equal(projected.labelKey, 'gdip.receipt_status.' + status);
+    if (consumed) assert.equal(projected.effect, false);
+  }
+});
+
 test('military command ladder', () => {
   assert.equal(classifyCommand('DESIRED'), 'planned');
   assert.equal(classifyCommand('RESERVED'), 'planned');

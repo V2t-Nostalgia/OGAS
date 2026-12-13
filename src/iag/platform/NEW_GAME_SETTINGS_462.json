@@ -1,0 +1,2344 @@
+{
+  "schema": "ogas.single_player.setup.v1",
+  "sha256": "acacab222b23eac42b350ce6f0eb951b036cde3c6f282625dee33b2b3e710f38",
+  "settings": [
+    {
+      "key": "difficulty",
+      "tab": 0,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "difficulty",
+        "save_key": "difficulty"
+      },
+      "control": "gamesetup_spinner_entry",
+      "label_key": "FE_DIFFICULTY",
+      "label": {
+        "en": "Difficulty",
+        "zh-CN": "难度"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "General Settings",
+        "zh-CN": "通用设置"
+      },
+      "type": "enum",
+      "values": [
+        "DIFFICULTY_CIVILIAN",
+        "DIFFICULTY_CADET",
+        "DIFFICULTY_ENSIGN",
+        "DIFFICULTY_CAPTAIN",
+        "DIFFICULTY_COMMODORE",
+        "DIFFICULTY_ADMIRAL",
+        "DIFFICULTY_GRAND_ADMIRAL"
+      ],
+      "default": "DIFFICULTY_ENSIGN",
+      "wire_values": [
+        "civilian",
+        "cadet",
+        "ensign",
+        "captain",
+        "commodore",
+        "admiral",
+        "grand_admiral"
+      ],
+      "option_labels": {
+        "DIFFICULTY_CIVILIAN": {
+          "en": "Civilian",
+          "zh-CN": "平民"
+        },
+        "DIFFICULTY_CADET": {
+          "en": "Cadet",
+          "zh-CN": "学员"
+        },
+        "DIFFICULTY_ENSIGN": {
+          "en": "Ensign",
+          "zh-CN": "尉官"
+        },
+        "DIFFICULTY_CAPTAIN": {
+          "en": "Captain",
+          "zh-CN": "校官"
+        },
+        "DIFFICULTY_COMMODORE": {
+          "en": "Commodore",
+          "zh-CN": "准将"
+        },
+        "DIFFICULTY_ADMIRAL": {
+          "en": "Admiral",
+          "zh-CN": "上将"
+        },
+        "DIFFICULTY_GRAND_ADMIRAL": {
+          "en": "Grand Admiral",
+          "zh-CN": "大将"
+        }
+      }
+    },
+    {
+      "key": "ironman",
+      "tab": 0,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "ironman",
+        "save_key": "ironman"
+      },
+      "control": "gamesetup_checkbox_entry",
+      "label_key": "FE_IRONMAN",
+      "label": {
+        "en": "Ironman Mode",
+        "zh-CN": "铁人模式"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "General Settings",
+        "zh-CN": "通用设置"
+      },
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "key": "galaxy_size",
+      "tab": 0,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "template",
+        "save_key": "template"
+      },
+      "control": "gamesetup_spinner_entry",
+      "label_key": "GALAXY_SIZE",
+      "label": {
+        "en": "Galaxy Size",
+        "zh-CN": "星系尺寸"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "General Settings",
+        "zh-CN": "通用设置"
+      },
+      "type": "enum",
+      "values": [
+        "tiny",
+        "small",
+        "medium",
+        "large",
+        "huge"
+      ],
+      "default": "medium",
+      "option_labels": {
+        "tiny": {
+          "en": "Tiny",
+          "zh-CN": "袖珍"
+        },
+        "small": {
+          "en": "Small",
+          "zh-CN": "小型"
+        },
+        "medium": {
+          "en": "Medium",
+          "zh-CN": "中型"
+        },
+        "large": {
+          "en": "Large",
+          "zh-CN": "大型"
+        },
+        "huge": {
+          "en": "Huge",
+          "zh-CN": "巨型"
+        }
+      }
+    },
+    {
+      "key": "galaxy_shape",
+      "tab": 0,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "shape",
+        "save_key": "shape"
+      },
+      "control": "gamesetup_icon_picker_entry",
+      "label_key": "GALAXY_SHAPE",
+      "label": {
+        "en": "Galaxy Shape",
+        "zh-CN": "星系形状"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "General Settings",
+        "zh-CN": "通用设置"
+      },
+      "type": "enum",
+      "by_size": {
+        "tiny": {
+          "values": [
+            "elliptical",
+            "spiral_2",
+            "ring",
+            "bar"
+          ],
+          "default": "spiral_2"
+        },
+        "small": {
+          "values": [
+            "elliptical",
+            "spiral_2",
+            "spiral_3",
+            "ring",
+            "bar"
+          ],
+          "default": "spiral_2"
+        },
+        "medium": {
+          "values": [
+            "elliptical",
+            "spiral_2",
+            "spiral_3",
+            "spiral_4",
+            "ring",
+            "bar",
+            "starburst",
+            "cartwheel",
+            "spoked"
+          ],
+          "default": "spiral_2"
+        },
+        "large": {
+          "values": [
+            "elliptical",
+            "spiral_2",
+            "spiral_3",
+            "spiral_4",
+            "spiral_6",
+            "ring",
+            "bar",
+            "starburst",
+            "cartwheel",
+            "spoked"
+          ],
+          "default": "spiral_2"
+        },
+        "huge": {
+          "values": [
+            "elliptical",
+            "spiral_2",
+            "spiral_3",
+            "spiral_4",
+            "spiral_6",
+            "ring",
+            "bar",
+            "starburst",
+            "cartwheel",
+            "spoked"
+          ],
+          "default": "spiral_2"
+        }
+      },
+      "values": [
+        "elliptical",
+        "spiral_2",
+        "spiral_3",
+        "spiral_4",
+        "ring",
+        "bar",
+        "starburst",
+        "cartwheel",
+        "spoked"
+      ],
+      "default": "spiral_2",
+      "option_labels": {
+        "elliptical": {
+          "en": "Elliptical",
+          "zh-CN": "椭圆型"
+        },
+        "spiral_2": {
+          "en": "Spiral (2 Arms)",
+          "zh-CN": "旋涡型（双旋臂）"
+        },
+        "ring": {
+          "en": "Ring",
+          "zh-CN": "圆环型"
+        },
+        "bar": {
+          "en": "Barred Spiral",
+          "zh-CN": "棒旋型"
+        },
+        "spiral_3": {
+          "en": "Spiral (3 Arms)",
+          "zh-CN": "旋涡型（三旋臂）"
+        },
+        "spiral_4": {
+          "en": "Spiral (4 Arms)",
+          "zh-CN": "旋涡型（四旋臂）"
+        },
+        "starburst": {
+          "en": "Starburst",
+          "zh-CN": "星暴型"
+        },
+        "cartwheel": {
+          "en": "Cartwheel",
+          "zh-CN": "车轮型"
+        },
+        "spoked": {
+          "en": "Spoked",
+          "zh-CN": "辐条型"
+        },
+        "spiral_6": {
+          "en": "Spiral (6 Arms)",
+          "zh-CN": "旋涡型（六旋臂）"
+        }
+      }
+    },
+    {
+      "key": "num_hyperlanes",
+      "tab": 0,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_hyperlanes",
+        "save_key": "num_hyperlanes"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_HYPERLANES",
+      "label": {
+        "en": "Hyperlane Density",
+        "zh-CN": "超空间航路密度"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "General Settings",
+        "zh-CN": "通用设置"
+      },
+      "type": "number",
+      "min": 0.5,
+      "max": 3.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "num_empires",
+      "tab": 0,
+      "category": "GALAXY_SETTINGS_CATEGORY_EMPIRES",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_empires",
+        "save_key": "num_empires",
+        "randomize_key": "random_empires"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_EMPIRES",
+      "label": {
+        "en": "AI Empires",
+        "zh-CN": "电脑帝国"
+      },
+      "group_label": {
+        "en": "Empires",
+        "zh-CN": "帝国"
+      },
+      "tab_label": {
+        "en": "General Settings",
+        "zh-CN": "通用设置"
+      },
+      "type": "integer",
+      "min": 0.0,
+      "max": 18.0,
+      "step": 1,
+      "default": 9.0,
+      "by_size": {
+        "tiny": {
+          "min": 0.0,
+          "max": 6.0,
+          "step": 1,
+          "default": 3.0
+        },
+        "small": {
+          "min": 0.0,
+          "max": 12.0,
+          "step": 1,
+          "default": 6.0
+        },
+        "medium": {
+          "min": 0.0,
+          "max": 18.0,
+          "step": 1,
+          "default": 9.0
+        },
+        "large": {
+          "min": 0.0,
+          "max": 24.0,
+          "step": 1,
+          "default": 12.0
+        },
+        "huge": {
+          "min": 0.0,
+          "max": 30.0,
+          "step": 1,
+          "default": 15.0
+        }
+      }
+    },
+    {
+      "key": "num_advanced_empires",
+      "tab": 0,
+      "category": "GALAXY_SETTINGS_CATEGORY_EMPIRES",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_advanced_empires",
+        "save_key": "num_advanced_empires",
+        "randomize_key": "random_advanced_empires"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_ADVANCED_EMPIRES",
+      "label": {
+        "en": "Advanced AI Starts",
+        "zh-CN": "高级电脑帝国"
+      },
+      "group_label": {
+        "en": "Empires",
+        "zh-CN": "帝国"
+      },
+      "tab_label": {
+        "en": "General Settings",
+        "zh-CN": "通用设置"
+      },
+      "type": "integer",
+      "min": 0,
+      "max": 18,
+      "step": 1,
+      "default": 2,
+      "by_size": {
+        "tiny": {
+          "min": 0,
+          "max": 6,
+          "step": 1,
+          "default": 0
+        },
+        "small": {
+          "min": 0,
+          "max": 12,
+          "step": 1,
+          "default": 1
+        },
+        "medium": {
+          "min": 0,
+          "max": 18,
+          "step": 1,
+          "default": 2
+        },
+        "large": {
+          "min": 0,
+          "max": 24,
+          "step": 1,
+          "default": 3
+        },
+        "huge": {
+          "min": 0,
+          "max": 30,
+          "step": 1,
+          "default": 4
+        }
+      },
+      "max_key": "num_empires"
+    },
+    {
+      "key": "num_fallen_empires",
+      "tab": 0,
+      "category": "GALAXY_SETTINGS_CATEGORY_EMPIRES",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_fallen_empires",
+        "save_key": "num_fallen_empires",
+        "randomize_key": "random_fallen_empires"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_FALLEN_EMPIRES",
+      "label": {
+        "en": "Fallen Empires",
+        "zh-CN": "失落帝国"
+      },
+      "group_label": {
+        "en": "Empires",
+        "zh-CN": "帝国"
+      },
+      "tab_label": {
+        "en": "General Settings",
+        "zh-CN": "通用设置"
+      },
+      "type": "integer",
+      "min": 0,
+      "max": 3,
+      "step": 1,
+      "default": 2,
+      "by_size": {
+        "tiny": {
+          "min": 0,
+          "max": 1,
+          "step": 1,
+          "default": 0
+        },
+        "small": {
+          "min": 0,
+          "max": 2,
+          "step": 1,
+          "default": 1
+        },
+        "medium": {
+          "min": 0,
+          "max": 3,
+          "step": 1,
+          "default": 2
+        },
+        "large": {
+          "min": 0,
+          "max": 4,
+          "step": 1,
+          "default": 3
+        },
+        "huge": {
+          "min": 0,
+          "max": 6,
+          "step": 1,
+          "default": 4
+        }
+      }
+    },
+    {
+      "key": "crisis_type",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "crisis_type",
+        "save_key": "crisis_type"
+      },
+      "control": "gamesetup_spinner_entry",
+      "label_key": "CRISIS_TYPE_LABEL",
+      "label": {
+        "en": "Crisis Type",
+        "zh-CN": "危机种类"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "enum",
+      "values": [
+        "CRISIS_TYPE_ANY",
+        "CRISIS_TYPE_PRETHORYN",
+        "CRISIS_TYPE_UNBIDDEN",
+        "CRISIS_TYPE_CONTINGENCY",
+        "CRISIS_TYPE_SYNTH_QUEEN",
+        "CRISIS_TYPE_ALL"
+      ],
+      "default": "CRISIS_TYPE_ANY",
+      "wire_values": [
+        "any",
+        "prethoryn",
+        "unbidden",
+        "contingency",
+        "synth_queen",
+        "all"
+      ],
+      "dlc_by_value": {
+        "CRISIS_TYPE_SYNTH_QUEEN": [
+          "The Machine Age"
+        ]
+      },
+      "option_labels": {
+        "CRISIS_TYPE_ANY": {
+          "en": "Random",
+          "zh-CN": "随机"
+        },
+        "CRISIS_TYPE_PRETHORYN": {
+          "en": "Prethoryn Scourge",
+          "zh-CN": "虫群天灾"
+        },
+        "CRISIS_TYPE_UNBIDDEN": {
+          "en": "Extradimensional Invaders",
+          "zh-CN": "异次元入侵者"
+        },
+        "CRISIS_TYPE_CONTINGENCY": {
+          "en": "Contingency",
+          "zh-CN": "肃正协议"
+        },
+        "CRISIS_TYPE_SYNTH_QUEEN": {
+          "en": "The Synthetic Queen",
+          "zh-CN": "合成女王"
+        },
+        "CRISIS_TYPE_ALL": {
+          "en": "All",
+          "zh-CN": "全部"
+        }
+      }
+    },
+    {
+      "key": "crises",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "crises",
+        "save_key": "crises"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_CRISES",
+      "label": {
+        "en": "Crisis Strength",
+        "zh-CN": "危机强度"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0,
+      "extra": [
+        10.0,
+        25.0
+      ],
+      "by_size": {
+        "tiny": {
+          "min": 0,
+          "max": 5.0,
+          "step": 0.25,
+          "default": 0.5,
+          "extra": [
+            10.0,
+            25.0
+          ]
+        },
+        "small": {
+          "min": 0,
+          "max": 5.0,
+          "step": 0.25,
+          "default": 0.75,
+          "extra": [
+            10.0,
+            25.0
+          ]
+        },
+        "medium": {
+          "min": 0,
+          "max": 5.0,
+          "step": 0.25,
+          "default": 1.0,
+          "extra": [
+            10.0,
+            25.0
+          ]
+        },
+        "large": {
+          "min": 0,
+          "max": 5.0,
+          "step": 0.25,
+          "default": 1.25,
+          "extra": [
+            10.0,
+            25.0
+          ]
+        },
+        "huge": {
+          "min": 0,
+          "max": 5.0,
+          "step": 0.25,
+          "default": 1.5,
+          "extra": [
+            10.0,
+            25.0
+          ]
+        }
+      }
+    },
+    {
+      "key": "scaling",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "scaling",
+        "save_key": "scaling"
+      },
+      "control": "gamesetup_spinner_entry",
+      "label_key": "FE_SCALING_DIFFICULTY",
+      "label": {
+        "en": "Scaling Difficulty",
+        "zh-CN": "递增难度"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "enum",
+      "values": [
+        "SCALING_OFF",
+        "SCALING_MID",
+        "SCALING_LATE"
+      ],
+      "default": "SCALING_OFF",
+      "wire_values": [
+        "scaling_off",
+        "scaling_mid",
+        "scaling_late"
+      ],
+      "option_labels": {
+        "SCALING_OFF": {
+          "en": "Off",
+          "zh-CN": "关"
+        },
+        "SCALING_MID": {
+          "en": "Mid Game",
+          "zh-CN": "游戏中期"
+        },
+        "SCALING_LATE": {
+          "en": "Late Game",
+          "zh-CN": "游戏末期"
+        }
+      }
+    },
+    {
+      "key": "fallen_empire_strength_scale",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "fallen_empire_strength_scale",
+        "save_key": "fallen_empire_strength_scale"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FALLEN_EMPIRE_STRENGTH_LABEL",
+      "label": {
+        "en": "Fallen Empire Strength",
+        "zh-CN": "失落帝国强度"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.25,
+      "max": 5.0,
+      "step": 0.05,
+      "default": 1.0
+    },
+    {
+      "key": "difficulty_adjusted_ai_modifiers",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "difficulty_adjusted_ai_modifiers",
+        "save_key": "difficulty_adjusted_ai_modifiers"
+      },
+      "control": "gamesetup_checkbox_entry",
+      "label_key": "DIFFICULTY_ADJUSTED_AI_MODIFIERS",
+      "label": {
+        "en": "Difficulty Adjusted AI Modifiers",
+        "zh-CN": "难度调整电脑修正"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "key": "aggressiveness",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "aggressiveness",
+        "save_key": "aggressiveness"
+      },
+      "control": "gamesetup_spinner_entry",
+      "label_key": "FE_AGGRESSIVENESS",
+      "label": {
+        "en": "AI Aggressiveness",
+        "zh-CN": "电脑侵略性"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "enum",
+      "values": [
+        "AGGRESSIVENESS_NORMAL",
+        "AGGRESSIVENESS_HIGH",
+        "AGGRESSIVENESS_LOW"
+      ],
+      "default": "AGGRESSIVENESS_NORMAL",
+      "wire_values": [
+        "normal",
+        "high",
+        "low"
+      ],
+      "option_labels": {
+        "AGGRESSIVENESS_NORMAL": {
+          "en": "Normal",
+          "zh-CN": "正常"
+        },
+        "AGGRESSIVENESS_HIGH": {
+          "en": "High",
+          "zh-CN": "高"
+        },
+        "AGGRESSIVENESS_LOW": {
+          "en": "Low",
+          "zh-CN": "低"
+        }
+      }
+    },
+    {
+      "key": "logistic_ceiling",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "logistic_ceiling_v2",
+        "save_key": "logistic_ceiling_v2"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_LOGISTIC_CEILING",
+      "label": {
+        "en": "Logistic Growth Ceiling",
+        "zh-CN": "S型增长上限"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 1,
+      "max": 10,
+      "step": 0.5,
+      "default": 5
+    },
+    {
+      "key": "growth_scale",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "growth_scale",
+        "save_key": "growth_scale"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_GROWTH_SCALE",
+      "label": {
+        "en": "Growth Required Scaling",
+        "zh-CN": "增长需求倍率"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "default": 0.25
+    },
+    {
+      "key": "technology",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "technology",
+        "save_key": "technology"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_TECH_SPEED",
+      "label": {
+        "en": "Technology Cost",
+        "zh-CN": "科技花费"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.25,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "traditions",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "traditions",
+        "save_key": "traditions"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_TRADITION_SPEED",
+      "label": {
+        "en": "Tradition Cost",
+        "zh-CN": "传统花费"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.25,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "technology_difficulty_scale",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "technology_difficulty_scale",
+        "save_key": "technology_difficulty_scale"
+      },
+      "control": "gamesetup_spinner_entry",
+      "label_key": "FE_TECH_SPEED_DIFFICULTY_SCALE",
+      "label": {
+        "en": "Difficulty Adjusted Technology Costs",
+        "zh-CN": "难度调整科技花费"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "enum",
+      "values": [
+        "DIFF_TECH_SCALING_OFF",
+        "DIFF_TECH_SCALING_LOW",
+        "DIFF_TECH_SCALING_NORMAL",
+        "DIFF_TECH_SCALING_HIGH",
+        "DIFF_TECH_SCALING_EXTREME"
+      ],
+      "default": "DIFF_TECH_SCALING_NORMAL",
+      "wire_values": [
+        "scaling_off",
+        "scaling_low",
+        "scaling_normal",
+        "scaling_high",
+        "scaling_extreme"
+      ],
+      "option_labels": {
+        "DIFF_TECH_SCALING_OFF": {
+          "en": "Off",
+          "zh-CN": "关闭"
+        },
+        "DIFF_TECH_SCALING_LOW": {
+          "en": "Low",
+          "zh-CN": "低"
+        },
+        "DIFF_TECH_SCALING_NORMAL": {
+          "en": "Normal",
+          "zh-CN": "中"
+        },
+        "DIFF_TECH_SCALING_HIGH": {
+          "en": "High",
+          "zh-CN": "高"
+        },
+        "DIFF_TECH_SCALING_EXTREME": {
+          "en": "Extreme",
+          "zh-CN": "极高"
+        }
+      }
+    },
+    {
+      "key": "naval_capacity_mult",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "naval_capacity_mult",
+        "save_key": "naval_capacity_mult"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_NAVAL_CAPACITY_MULT",
+      "label": {
+        "en": "Naval Capacity",
+        "zh-CN": "海军容量"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.5,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "command_limit_galaxy_mult",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "command_limit_galaxy_mult",
+        "save_key": "command_limit_galaxy_mult"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_COMMAND_LIMIT_MULT",
+      "label": {
+        "en": "Command Limit",
+        "zh-CN": "指挥上限"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.5,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "logistics_fleet_upkeep_costs",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "logistics_fleet_upkeep_costs",
+        "save_key": "logistics_fleet_upkeep_costs"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_LOGISTICS_FLEET_UPKEEP",
+      "label": {
+        "en": "Fleet Upkeep Logistics Costs",
+        "zh-CN": "舰队维护后勤花费"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.0,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "logistics_planet_deficit_costs",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "logistics_planet_deficit_costs",
+        "save_key": "logistics_planet_deficit_costs"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_LOGISTICS_PLANET_DEFICIT",
+      "label": {
+        "en": "Planetary Deficit Logistics Costs",
+        "zh-CN": "行星赤字后勤花费"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.0,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "transfer_speed",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAMEPLAY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": null,
+        "key": "transfer_speed",
+        "save_key": null
+      },
+      "control": "gamesetup_spinner_entry",
+      "label_key": "TRANSFER_SPEED",
+      "label": {
+        "en": "Transfer Speed",
+        "zh-CN": "存档传送速度"
+      },
+      "group_label": {
+        "en": "Gameplay",
+        "zh-CN": "游戏"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "enum",
+      "values": [
+        "TRANSFER_SPEED_COMPAT",
+        "TRANSFER_SPEED_FAST"
+      ],
+      "default": "TRANSFER_SPEED_FAST",
+      "wire_values": [
+        "compatibility",
+        "fast"
+      ],
+      "option_labels": {
+        "TRANSFER_SPEED_COMPAT": {
+          "en": "Compatibility",
+          "zh-CN": "兼容"
+        },
+        "TRANSFER_SPEED_FAST": {
+          "en": "Fast",
+          "zh-CN": "快速"
+        }
+      }
+    },
+    {
+      "key": "colonizable_planet_odds",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "colonizable_planet_odds",
+        "save_key": "habitability"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_HABITABLE_WORLDS",
+      "label": {
+        "en": "Habitable Worlds",
+        "zh-CN": "宜居星球"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "primitive_odds",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "primitive_odds",
+        "save_key": "primitive"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_PRIMITIVE_WORLDS",
+      "label": {
+        "en": "Pre-FTL Civilizations and Pre-Sapient Species",
+        "zh-CN": "前超光速文明和未开智物种"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "clustered",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "clustered",
+        "save_key": "clustered"
+      },
+      "control": "gamesetup_spinner_entry",
+      "label_key": "FE_CLUSTERED_STARTS",
+      "label": {
+        "en": "Empire Placement",
+        "zh-CN": "开局位置"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "checked_label": {
+        "zh-CN": "集群分布",
+        "en": "Clustered starts"
+      },
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "advanced_starts_near_player",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "advanced_starts_near_player",
+        "save_key": "advanced_starts_near_player"
+      },
+      "control": "gamesetup_checkbox_entry",
+      "label_key": "FE_ADVANCED_NEAR_PLAYER",
+      "label": {
+        "en": "Advanced Neighbors",
+        "zh-CN": "高级文明邻居"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "key": "num_gateways",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_gateways",
+        "save_key": "num_gateways"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_GATEWAYS",
+      "label": {
+        "en": "Abandoned Gateways",
+        "zh-CN": "废弃星门"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.0,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "num_wormhole_pairs",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_wormhole_pairs",
+        "save_key": "num_wormhole_pairs"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_WORMHOLES",
+      "label": {
+        "en": "Wormhole Pairs",
+        "zh-CN": "虫洞对的数量"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.0,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "num_guaranteed_colonies",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_guaranteed_colonies",
+        "save_key": "num_guaranteed_colonies"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_GUARANTEED_COLONIES",
+      "label": {
+        "en": "Guaranteed Habitable Worlds",
+        "zh-CN": "确保宜居星球"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 0,
+      "max": 2,
+      "step": 1,
+      "default": 2
+    },
+    {
+      "key": "resource_abundance",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GALAXY",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "resource_abundance",
+        "save_key": "resource_abundance"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "RESOURCE_ABUNDANCE",
+      "label": {
+        "en": "Resource Abundance",
+        "zh-CN": "资源丰富度"
+      },
+      "group_label": {
+        "en": "Galaxy",
+        "zh-CN": "星系"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0,
+      "max": 5,
+      "step": 0.25,
+      "default": 2
+    },
+    {
+      "key": "disabled_precursors",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_PRECURSORS",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "disabled_precursors",
+        "save_key": "disabled_precursors"
+      },
+      "control": "gamesetup_precursor_entry",
+      "label_key": "PRECURSOR_SELECTION",
+      "label": {
+        "en": "Precursor Selection",
+        "zh-CN": "先驱者选择"
+      },
+      "group_label": {
+        "en": "Precursors",
+        "zh-CN": "先驱者"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "selection": "exclude",
+      "type": "set",
+      "values": [
+        "precursor_1",
+        "precursor_2",
+        "precursor_3",
+        "precursor_4",
+        "precursor_5",
+        "precursor_baol_1",
+        "precursor_zroni_1",
+        "precursor_inetian",
+        "precursor_adakkaria"
+      ],
+      "dlc_by_value": {
+        "precursor_1": [],
+        "precursor_2": [],
+        "precursor_3": [],
+        "precursor_4": [],
+        "precursor_5": [],
+        "precursor_baol_1": [
+          "Ancient Relics Story Pack"
+        ],
+        "precursor_zroni_1": [
+          "Ancient Relics Story Pack"
+        ],
+        "precursor_inetian": [
+          "Cosmic Storms"
+        ],
+        "precursor_adakkaria": [
+          "Cosmic Storms"
+        ]
+      },
+      "default": [],
+      "option_labels": {
+        "precursor_1": {
+          "en": "Vultaum",
+          "zh-CN": "沃陶姆"
+        },
+        "precursor_2": {
+          "en": "Yuht",
+          "zh-CN": "尤特"
+        },
+        "precursor_3": {
+          "en": "First League",
+          "zh-CN": "第一联盟"
+        },
+        "precursor_4": {
+          "en": "Irassian",
+          "zh-CN": "伊拉斯人"
+        },
+        "precursor_5": {
+          "en": "Cybrex",
+          "zh-CN": "赛博勒克斯"
+        },
+        "precursor_baol_1": {
+          "en": "Baol",
+          "zh-CN": "巴奥"
+        },
+        "precursor_zroni_1": {
+          "en": "Zroni",
+          "zh-CN": "泽珞族"
+        },
+        "precursor_inetian": {
+          "en": "Inetian Traders",
+          "zh-CN": "因内特贸易体"
+        },
+        "precursor_adakkaria": {
+          "en": "adAkkaria",
+          "zh-CN": "阿达卡利亚"
+        }
+      }
+    },
+    {
+      "key": "mid_game_start",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAME_LENGTH",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "mid_game_start",
+        "save_key": "mid_game_start"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_MID_GAME",
+      "label": {
+        "en": "Mid-Game Start Year",
+        "zh-CN": "中期事件起始"
+      },
+      "group_label": {
+        "en": "Game Length",
+        "zh-CN": "游戏长度"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 25,
+      "max": 400,
+      "step": 25,
+      "default": 100,
+      "year_origin": 2200
+    },
+    {
+      "key": "end_game_start",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAME_LENGTH",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "end_game_start",
+        "save_key": "end_game_start"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_END_GAME",
+      "label": {
+        "en": "End-Game Start Year",
+        "zh-CN": "末期事件起始"
+      },
+      "group_label": {
+        "en": "Game Length",
+        "zh-CN": "游戏长度"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 50,
+      "max": 800,
+      "step": 25,
+      "default": 200,
+      "year_origin": 2200,
+      "after": "mid_game_start"
+    },
+    {
+      "key": "victory_year",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_GAME_LENGTH",
+      "dlc_any": [],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "victory_year",
+        "save_key": "victory_year"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_VICTORY",
+      "label": {
+        "en": "Victory Year",
+        "zh-CN": "胜利年份"
+      },
+      "group_label": {
+        "en": "Game Length",
+        "zh-CN": "游戏长度"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 100,
+      "max": 1050,
+      "step": 50,
+      "default": 300,
+      "year_origin": 2200,
+      "off": 1050,
+      "after": "end_game_start"
+    },
+    {
+      "key": "num_marauder_empires",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Apocalypse",
+        "Nomads"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_marauder_empires",
+        "save_key": "num_marauder_empires",
+        "randomize_key": "random_marauder_empires"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_MARAUDER_EMPIRES",
+      "label": {
+        "en": "Marauder Empires",
+        "zh-CN": "掠夺者帝国"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 0,
+      "max": 2,
+      "step": 1,
+      "default": 2,
+      "by_size": {
+        "tiny": {
+          "min": 0,
+          "max": 1,
+          "step": 1,
+          "default": 1
+        },
+        "small": {
+          "min": 0,
+          "max": 2,
+          "step": 1,
+          "default": 1
+        },
+        "medium": {
+          "min": 0,
+          "max": 2,
+          "step": 1,
+          "default": 2
+        },
+        "large": {
+          "min": 0,
+          "max": 3,
+          "step": 1,
+          "default": 2
+        },
+        "huge": {
+          "min": 0,
+          "max": 3,
+          "step": 1,
+          "default": 3
+        }
+      }
+    },
+    {
+      "key": "num_nomad_empires",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Nomads"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "num_nomad_empires",
+        "save_key": "num_nomad_empires",
+        "randomize_key": "random_nomad_empires"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "NUM_NOMAD_EMPIRES",
+      "label": {
+        "en": "Randomized Nomadic Empires",
+        "zh-CN": "随机化游牧帝国"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 0,
+      "max": 6,
+      "step": 1,
+      "default": 2,
+      "by_size": {
+        "tiny": {
+          "min": 0,
+          "max": 2,
+          "step": 1,
+          "default": 0
+        },
+        "small": {
+          "min": 0,
+          "max": 4,
+          "step": 1,
+          "default": 1
+        },
+        "medium": {
+          "min": 0,
+          "max": 6,
+          "step": 1,
+          "default": 2
+        },
+        "large": {
+          "min": 0,
+          "max": 8,
+          "step": 1,
+          "default": 2
+        },
+        "huge": {
+          "min": 0,
+          "max": 10,
+          "step": 1,
+          "default": 3
+        }
+      }
+    },
+    {
+      "key": "lgate_enabled",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Distant Stars Story Pack"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "lgate_enabled",
+        "save_key": "lgate_enabled"
+      },
+      "control": "gamesetup_checkbox_entry",
+      "label_key": "LGATE_LABEL",
+      "label": {
+        "en": "L-Gates",
+        "zh-CN": "L-星门"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "caravaneers_enabled",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Megacorp"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "caravaneers_enabled",
+        "save_key": "caravaneers_enabled"
+      },
+      "control": "gamesetup_checkbox_entry",
+      "label_key": "CARAVANEERS_LABEL",
+      "label": {
+        "en": "Caravaneers",
+        "zh-CN": "行商"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "ideologies_enabled",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Willpower"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "ideologies_enabled",
+        "save_key": "ideologies_enabled"
+      },
+      "control": "gamesetup_checkbox_entry",
+      "label_key": "IDEOLOGIES_LABEL",
+      "label": {
+        "en": "Ideologies",
+        "zh-CN": "意识形态"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "ideology_reach_scaling",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Willpower"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "ideology_reach_scaling",
+        "save_key": "ideology_reach_scaling"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "IDEOLOGIES_REACH_LABEL",
+      "label": {
+        "en": "Ideological Reach Strength",
+        "zh-CN": "意识形态场域强度"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.1,
+      "max": 1.5,
+      "step": 0.1,
+      "default": 1.0
+    },
+    {
+      "key": "cosmic_storm_early_game_spawn_chance_scale",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Cosmic Storms"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cosmic_storm_early_game_spawn_chance_scale",
+        "save_key": "cosmic_storm_early_game_spawn_chance_scale"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_COSMIC_STORM_EARLY_GAME_SPAWN_CHANCE_SCALE",
+      "label": {
+        "en": "Storm Chance: Early-Game",
+        "zh-CN": "风暴概率：前期"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0,
+      "max": 10,
+      "step": 0.1,
+      "default": 1
+    },
+    {
+      "key": "cosmic_storm_mid_game_spawn_chance_scale",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Cosmic Storms"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cosmic_storm_mid_game_spawn_chance_scale",
+        "save_key": "cosmic_storm_mid_game_spawn_chance_scale"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_COSMIC_STORM_MID_GAME_SPAWN_CHANCE_SCALE",
+      "label": {
+        "en": "Storm Chance: Mid-Game",
+        "zh-CN": "风暴概率：中期"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0,
+      "max": 10,
+      "step": 0.1,
+      "default": 1
+    },
+    {
+      "key": "cosmic_storm_late_game_spawn_chance_scale",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Cosmic Storms"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cosmic_storm_late_game_spawn_chance_scale",
+        "save_key": "cosmic_storm_late_game_spawn_chance_scale"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_COSMIC_STORM_LATE_GAME_SPAWN_CHANCE_SCALE",
+      "label": {
+        "en": "Storm Chance: End-Game",
+        "zh-CN": "风暴概率：末期"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0,
+      "max": 10,
+      "step": 0.1,
+      "default": 1
+    },
+    {
+      "key": "cosmic_storm_early_game_spawn_max_cap",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Cosmic Storms"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cosmic_storm_early_game_spawn_max_cap",
+        "save_key": "cosmic_storm_early_game_spawn_max_cap"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_COSMIC_STORM_EARLY_GAME_SPAWN_MAX_CAP",
+      "label": {
+        "en": "Storm Maximum: Early-Game",
+        "zh-CN": "风暴上限：前期"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 1,
+      "max": 20,
+      "step": 1,
+      "default": 2,
+      "by_size": {
+        "tiny": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 1
+        },
+        "small": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 1
+        },
+        "medium": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 2
+        },
+        "large": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 3
+        },
+        "huge": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 4
+        }
+      }
+    },
+    {
+      "key": "cosmic_storm_mid_game_spawn_max_cap",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Cosmic Storms"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cosmic_storm_mid_game_spawn_max_cap",
+        "save_key": "cosmic_storm_mid_game_spawn_max_cap"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_COSMIC_STORM_MID_GAME_SPAWN_MAX_CAP",
+      "label": {
+        "en": "Storm Maximum: Mid-Game",
+        "zh-CN": "风暴上限：中期"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 1,
+      "max": 20,
+      "step": 1,
+      "default": 5,
+      "by_size": {
+        "tiny": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 2
+        },
+        "small": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 3
+        },
+        "medium": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 5
+        },
+        "large": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 6
+        },
+        "huge": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 8
+        }
+      }
+    },
+    {
+      "key": "cosmic_storm_late_game_spawn_max_cap",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Cosmic Storms"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cosmic_storm_late_game_spawn_max_cap",
+        "save_key": "cosmic_storm_late_game_spawn_max_cap"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_COSMIC_STORM_LATE_GAME_SPAWN_MAX_CAP",
+      "label": {
+        "en": "Storm Maximum: End-Game",
+        "zh-CN": "风暴上限：末期"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "integer",
+      "min": 1,
+      "max": 20,
+      "step": 1,
+      "default": 8,
+      "by_size": {
+        "tiny": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 3
+        },
+        "small": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 5
+        },
+        "medium": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 8
+        },
+        "large": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 10
+        },
+        "huge": {
+          "min": 1,
+          "max": 20,
+          "step": 1,
+          "default": 14
+        }
+      }
+    },
+    {
+      "key": "cosmic_storm_spawn_cooldown_scale",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Cosmic Storms"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cosmic_storm_spawn_cooldown_scale",
+        "save_key": "cosmic_storm_spawn_cooldown_scale"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "FE_COSMIC_STORM_SPAWN_COOLDOWN_SCALE",
+      "label": {
+        "en": "Storm Cooldown",
+        "zh-CN": "风暴冷却"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.1,
+      "max": 5,
+      "step": 0.1,
+      "default": 1
+    },
+    {
+      "key": "cosmic_storm_devastation",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Cosmic Storms"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cosmic_storm_devastation",
+        "save_key": "cosmic_storm_devastation"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "STORM_DEVASTATION",
+      "label": {
+        "en": "Storm Devastation",
+        "zh-CN": "风暴荒废度"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.0,
+      "max": 5.0,
+      "step": 0.25,
+      "default": 1.0
+    },
+    {
+      "key": "voidworms_scaling",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Grand Archive"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "voidworms_scaling",
+        "save_key": "voidworms_scaling"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "VOIDWORMS_LABEL",
+      "label": {
+        "en": "Voidworms",
+        "zh-CN": "虚空虫"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.0,
+      "max": 3.0,
+      "step": 0.5,
+      "default": 1.0
+    },
+    {
+      "key": "cutholoids_scaling",
+      "tab": 1,
+      "category": "GALAXY_SETTINGS_CATEGORY_DLC",
+      "dlc_any": [
+        "Grand Archive"
+      ],
+      "storage": {
+        "file": "settings.txt",
+        "section": "galaxy_config_sp",
+        "key": "cutholoids_scaling",
+        "save_key": "cutholoids_scaling"
+      },
+      "control": "gamesetup_scrollbar_entry",
+      "label_key": "CUTHOLOIDS_LABEL",
+      "label": {
+        "en": "Cutholoids",
+        "zh-CN": "岩居兽"
+      },
+      "group_label": {
+        "en": "DLC",
+        "zh-CN": "DLC"
+      },
+      "tab_label": {
+        "en": "Advanced Settings",
+        "zh-CN": "高级设置"
+      },
+      "type": "number",
+      "min": 0.0,
+      "max": 3.0,
+      "step": 0.5,
+      "default": 1.0
+    }
+  ]
+}

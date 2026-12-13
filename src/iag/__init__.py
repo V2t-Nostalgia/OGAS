@@ -4,4 +4,7 @@
 各自子包访问，避免重新形成旧版运行目录中的隐式耦合。
 """
 
-__version__ = "0.6.0a1"
+# The single release version (PEP 440).  Derived from it: pyproject metadata, the platform
+# API version, the diplomacy mod descriptor; apps/desktop/package.json carries the same
+# version in npm form and a desktop test keeps the two equal (`iag.version.semver`).
+__version__ = "0.6.0a7"

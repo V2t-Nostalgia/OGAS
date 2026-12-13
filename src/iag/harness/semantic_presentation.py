@@ -59,6 +59,9 @@ PROTOCOL = (
     " Observation tables align values with columns; missing quality entries mean known. "
     "Table values already use the declared units (do not apply divisors again). Unlisted "
     "resource keys have unknown values. A table citation preserves its cell-level unknowns."
+    " Construction rows carry exact location and offer IDs. Read definition and condition references "
+    "in the dictionary for costs, target-resource effects and uncertainties. Other resource channels "
+    "are listed by key; use only the stated target-resource operands for comparisons."
 )
 
 
@@ -341,6 +344,12 @@ class SemanticPresentation:
                 ),
                 "definition_status": item.get("status", "unknown"),
             }
+            if offer["action_type"] == "respond_to_diplomatic_action" and "pending_proposal" in offer:
+                row["pending_proposal"] = self.project(offer["pending_proposal"])
+            if "intent_evidence_ref" in offer:
+                row["intent_evidence_ref"] = offer["intent_evidence_ref"]
+            if "supported_research_intents" in offer:
+                row["supported_research_intents"] = offer["supported_research_intents"]
             if native_research:
                 row['decision_owner'] = 'Economy Department'
             if bundle:
@@ -382,6 +391,49 @@ class SemanticPresentation:
             result["rejected_diagnostics"] = self.project(page["rejected"])
         return result
 
+    def _construction_page(self, page):
+        definition_keys = {
+            "effects", "job_inputs", "construction_cost", "monthly_upkeep", "declared_cost",
+            "declared_upkeep", "conditional_cost_vectors", "source_correspondence", "limitations",
+            "job_unit_basis", "declared_channels",
+            "cost_assessment",
+        }
+
+        def factor_conditions(value):
+            if isinstance(value, dict):
+                return {
+                    key: self._record(child, self.project(child), kind="construction_condition")
+                    if key in {"condition", "when"} and isinstance(child, str) and len(child) > 120
+                    else factor_conditions(child) for key, child in value.items()
+                }
+            if isinstance(value, list):
+                return [factor_conditions(child) for child in value]
+            return self.project(value)
+
+        result = self.project({k: v for k, v in page.items() if k not in {"instances", "semantics"}})
+        if "semantics" in page:
+            result["semantics"] = self._record(page["semantics"], page["semantics"], kind="construction_semantics")
+        result["instances"] = []
+        for row in page["instances"]:
+            identity = {k: v for k, v in row.items() if k not in definition_keys and k != "candidate_ref"}
+            if isinstance(identity.get("instance_id"), str):
+                identity["instance_id"] = self._handle(identity["instance_id"])
+            entry = self.project(identity)
+            definition = {k: v for k, v in row.items() if k in definition_keys}
+            focus = row.get("resource")
+            if focus and "effects" in definition:
+                target_effects = []
+                for effect in definition["effects"]:
+                    if effect.get("resource") == focus:
+                        target_effects.append(effect)
+                    elif outputs := [branch for branch in effect.get("outputs", []) if branch.get("resource") == focus]:
+                        target_effects.append({**effect, "outputs": outputs})
+                definition["effects"] = target_effects
+            if definition:
+                entry["definition"] = self._record(definition, factor_conditions(definition), kind="construction_definition")
+            result["instances"].append(entry)
+        return result
+
     def project(self, value):
         if isinstance(value, dict):
             if self.scope.get("role") == "diplomacy" and value.get("type") == "string" and value.get("format") == "uuid":
@@ -391,11 +443,13 @@ class SemanticPresentation:
                 return self.project(schema)
             if self._register and value.get("role") == "assistant":
                 return self._untrusted(value)
+            if self._register and value.get("schema") == "construction_search.v2" and isinstance(value.get("instances"), list):
+                return self._construction_page(value)
             if (
                 self._register
                 and isinstance(value.get("instances"), list)
                 and ("candidate_evidence" in value or "domain_complete" in value
-                     or value.get('schema') in {'market_intent.v1', 'native_action_query.v1'})
+                     or value.get('schema') in {'market_intent.v1', 'native_action_query.v1', 'automatic_saved_targets.v1'})
             ):
                 return self._page(value)
             if (
@@ -412,6 +466,7 @@ class SemanticPresentation:
                 return {"fact": self._fact(value)}
             if (
                 self._register
+                and isinstance(value.get("schema"), str)
                 and value.get("schema")
                 in {"economic_evidence.v1", "research_evidence.v1"}
                 and "binding" in value
@@ -608,6 +663,7 @@ class SemanticPresentation:
         schemas = self.project(tools)
         # Every request carries one accessible dictionary, even after context compaction.
         # Dependencies are retained on repeated references, not re-registered per message.
+        projected_text = json.dumps(projected)
         changed = True
         while changed:
             before = len(self._used)
@@ -616,7 +672,7 @@ class SemanticPresentation:
                 self._used.update(r for r in self.records if f'"{r}"' in encoded)
             for ref in self.records:
                 if re.search(
-                    r"(?<![\w.])" + re.escape(ref) + r"(?![\w.])", json.dumps(projected)
+                    r"(?<![\w.])" + re.escape(ref) + r"(?![\w.])", projected_text
                 ):
                     self._used.add(ref)
             changed = len(self._used) != before

@@ -39,6 +39,40 @@ export function append(el, children) {
 
 export function mount(el, ...children) { el.replaceChildren(); append(el, children); return el; }
 
+// Keyed list reconciliation for live-updating lists (conversation threads).
+// Rows are {key, create, refresh?}: nodes that already exist in the container are
+// reused untouched (CSS entry animations do not replay), only new keys are created,
+// only vanished keys are removed. `refresh(node)` runs on reused rows for cheap
+// in-place updates (e.g. relative-time text) without touching structure.
+// Returns true when the child structure changed (nodes added or removed).
+export function patchList(container, rows, ns = '') {
+  const state = container.__patchState && container.__patchState.ns === ns
+    ? container.__patchState
+    : { ns, nodes: new Map(), keys: new Set() };
+  let changed = false;
+  const nextKeys = new Set(rows.map((r) => r.key));
+  for (const [key, node] of state.nodes) {
+    if (!nextKeys.has(key)) {
+      if (node.parentNode === container) { container.removeChild(node); changed = true; }
+      state.nodes.delete(key);
+    }
+  }
+  const nextNodes = new Map();
+  let cursor = null;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    let node = state.nodes.get(row.key);
+    if (!node) { node = row.create(); changed = true; }
+    if (row.refresh) row.refresh(node);
+    const inPlace = node.parentNode === container && node.nextSibling === cursor;
+    if (!inPlace) { container.insertBefore(node, cursor); changed = true; }
+    cursor = node;
+    nextNodes.set(row.key, node);
+  }
+  container.__patchState = { ns, nodes: nextNodes, keys: nextKeys };
+  return changed;
+}
+
 export function $(sel, root = document) { return root.querySelector(sel); }
 
 export function setVars(el, vars) { for (const [k, v] of Object.entries(vars)) el.style.setProperty(k, v); }

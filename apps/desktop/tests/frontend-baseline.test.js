@@ -9,8 +9,10 @@ test("Bridge is the only desktop web root and packaging surface", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json")));
   const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json")));
   assert.deepEqual(manifest.devDependencies, lock.packages[""].devDependencies);
-  assert.ok(manifest.build.files.includes("bridge/**/*"));
-  assert.ok(!manifest.build.files.some((entry) => entry.includes("renderer")));
+  assert.equal(manifest.build, undefined, "packaging configuration lives in electron-builder.config.cjs");
+  const builder = require(path.join(root, "electron-builder.config.cjs"));
+  assert.ok(builder.files.includes("bridge/**/*"));
+  assert.ok(!builder.files.some((entry) => entry.includes("renderer")));
   const main = fs.readFileSync(path.join(root, "src/main.js"), "utf8");
   assert.match(main, /BRIDGE_ROOT = path.join\(DESKTOP_ROOT, "bridge"\)/);
   assert.match(main, /webRoot: BRIDGE_ROOT/);

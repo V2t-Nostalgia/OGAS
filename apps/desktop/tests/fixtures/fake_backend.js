@@ -50,7 +50,7 @@ const empires = [
 
 function status() {
   return {
-    version: "0.7.0-test",
+    version: "0.6.0a5-test",
     session,
     empires,
     available_countries: [
@@ -258,12 +258,12 @@ const server = http.createServer((request, response) => {
         if (body.action === "install") moduleChecksum = String(body.sha256 || "").toLowerCase();
         return send(200, { job: { job_id: "module-job", state: "queued" } });
       }
-      return send(200, { modules: [{ module_id: "galaxy_meeting", version: "0.7.0a1", installed: true, enabled: false, loaded: false, restart_required: true, sha256: "a".repeat(64) }] });
+      return send(200, { modules: [{ module_id: "galaxy_meeting", version: "0.6.0a5", installed: true, enabled: false, loaded: false, restart_required: true, sha256: "a".repeat(64) }] });
     }
     if (request.method === "GET" && path === "jobs/module-job") return send(200, {
       job_id: "module-job",
       state: "completed",
-      result: { version: "0.7.0a1", sha256: moduleChecksum || "b".repeat(64), enabled: true, restart_required: true },
+      result: { version: "0.6.0a5", sha256: moduleChecksum || "b".repeat(64), enabled: true, restart_required: true },
     });
     if (request.method === "GET" && path === "settings") return send(200, { ...session, poll_seconds: 3, autonomy_enabled: false, api_key: "never-render-this" });
     if (request.method === "GET" && path === "execution") return send(200, { executions: [] });
@@ -274,6 +274,9 @@ const server = http.createServer((request, response) => {
 });
 
 server.listen(Number(argument("--port")) || 0, "127.0.0.1", () => {
+  if (process.env.OGAS_FAKE_BACKEND_PID_FILE) {
+    require("node:fs").writeFileSync(process.env.OGAS_FAKE_BACKEND_PID_FILE, String(process.pid), "utf8");
+  }
   const address = server.address();
   process.stdout.write(`${JSON.stringify({ event: "ready", host: "127.0.0.1", port: address.port, token })}\n`);
 });

@@ -9,16 +9,22 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
+from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cached_property, lru_cache
 from pathlib import Path
+from itertools import count
 from typing import Any, Self
 
 from .load_order import LoadPlan
 from .parser import Node, ParseError, ScriptParser, nodes_from_json, nodes_to_json
 
-SCHEMA_VERSION = "iag.rules.db.v2"
+SCHEMA_VERSION = "iag.rules.db.v3"
 DEFINITION_POLICY = "later_loaded_definition_wins"
 CONDITION_CONTAINERS = frozenset(
     {
@@ -286,6 +292,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
           size INTEGER NOT NULL,
           UNIQUE(layer_ordinal, relative_path)
         );
+        CREATE TABLE file_ast (file_id INTEGER PRIMARY KEY REFERENCES files(file_id), nodes_json TEXT NOT NULL);
         CREATE TABLE definitions (
           definition_id INTEGER PRIMARY KEY,
           family TEXT NOT NULL,
@@ -299,8 +306,6 @@ def _create_schema(connection: sqlite3.Connection) -> None:
           effective INTEGER NOT NULL CHECK(effective IN (0,1)),
           override_certainty TEXT NOT NULL
         );
-        CREATE INDEX definitions_key ON definitions(family, key, effective);
-        CREATE INDEX definitions_file ON definitions(file_id);
         CREATE TABLE nodes (
           node_id INTEGER PRIMARY KEY,
           definition_id INTEGER NOT NULL REFERENCES definitions(definition_id),
@@ -312,8 +317,6 @@ def _create_schema(connection: sqlite3.Connection) -> None:
           line INTEGER NOT NULL,
           column INTEGER NOT NULL
         );
-        CREATE INDEX nodes_key ON nodes(key, value);
-        CREATE INDEX nodes_path ON nodes(path);
         CREATE TABLE overrides (
           winner_id INTEGER NOT NULL REFERENCES definitions(definition_id),
           shadowed_id INTEGER NOT NULL REFERENCES definitions(definition_id),
@@ -355,38 +358,53 @@ def _insert_nodes(
     definition_id: int,
     nodes: Sequence[Node],
     *,
-    parent_id: int | None = None,
-    parent_path: tuple[str, ...] = (),
+    node_ids,
     root_component: str | None = None,
 ) -> None:
-    for index, node in enumerate(nodes):
-        component = (
-            root_component if index == 0 and root_component else node.key or "[]"
-        )
-        path = parent_path + (component,)
-        cursor = connection.execute(
-            """INSERT INTO nodes(
-              definition_id,parent_id,path,key,operator,value,line,column
-            ) VALUES (?,?,?,?,?,?,?,?)""",
-            (
-                definition_id,
-                parent_id,
-                ".".join(path),
-                node.key,
-                node.operator,
-                node.value,
-                node.line,
-                node.column,
-            ),
-        )
-        if node.children:
-            _insert_nodes(
-                connection,
-                definition_id,
-                node.children,
-                parent_id=int(cursor.lastrowid),
-                parent_path=path,
-            )
+    def rows(branch, parent_id, parent_path):
+        for index, node in enumerate(branch):
+            component = root_component if parent_id is None and index == 0 and root_component else node.key or "[]"
+            path = parent_path + (component,)
+            node_id = next(node_ids)
+            yield node_id, definition_id, parent_id, ".".join(path), node.key, node.operator, node.value, node.line, node.column
+            if node.children:
+                yield from rows(node.children, node_id, path)
+
+    connection.executemany(
+        """INSERT INTO nodes(node_id,definition_id,parent_id,path,key,operator,value,line,column)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        rows(nodes, None, ()),
+    )
+
+
+def _parse_file(parser, file):
+    try:
+        raw = file.absolute_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != file.sha256:
+            raise SourceChangedError(f"Indexed source changed: {file.relative_path}")
+        text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        return file, parser.parse(text, file.relative_path), None
+    except (OSError, UnicodeError, ParseError) as error:
+        return file, (), str(error)
+
+
+def _parse_files(files, parser, workers):
+    workers = min(workers, len(files))
+    if workers <= 1 or not hasattr(parser, "spawn"):
+        yield from (_parse_file(parser, file) for file in files)
+        return
+    with ExitStack() as resources:
+        parsers = [parser] + [resources.enter_context(parser.spawn()) for _ in range(workers - 1)]
+        pool = resources.enter_context(ThreadPoolExecutor(max_workers=workers))
+        inputs = iter(files)
+        queue = deque((worker, pool.submit(_parse_file, worker, next(inputs))) for worker in parsers)
+        while queue:
+            worker, future = queue.popleft()
+            result = future.result()
+            file = next(inputs, None)
+            if file is not None:
+                queue.append((worker, pool.submit(_parse_file, worker, file)))
+            yield result
 
 
 def _definition_identity(
@@ -453,14 +471,71 @@ class RuleIndex:
         load_plan: LoadPlan,
         parser: ScriptParser,
         database_path: str | Path | None = None,
+        cache_directory: str | Path | None = None,
+        game_executable: str | Path | None = None,
+        prebuilt_directory: str | Path | None = None,
+        parser_workers: int = 3,
+        progress=None,
     ) -> None:
         self.load_plan = load_plan
         self.parser_identity = parser.identity
         self._variables = []
         self._file_nodes = {}
+        self._files = {file.relative_path: file for file in load_plan.files}
+        self._progress = progress
+        self._parser_workers = parser_workers
         self._lock = threading.RLock()
+        # Lookup and parameter resolution read the same immutable definition.
+        # Keep decoded trees local to this index, including prebuilt indexes.
+        self._decode_definition = lru_cache(maxsize=256)(nodes_from_json)
+        self._lookup = lru_cache(maxsize=512)(self._lookup_uncached)
         self._database_path = Path(database_path) if database_path is not None else None
         self._temporary: Path | None = None
+        self._cache_executable = Path(game_executable) if game_executable else None
+        self._report("checking_cache")
+        self.cache_key = self._cache_key(parser, self._cache_executable) if cache_directory and game_executable else None
+        self.cache_hit = False
+        self.cache_source = "built"
+        self.portable_identity = None
+        if self.cache_key:
+            from .prebuilt import portable_identity
+
+            self.portable_identity = portable_identity(self.load_plan, parser, self._cache_executable)
+            self._database_path = Path(cache_directory) / (self.cache_key + ".sqlite3")
+            shared = os.environ.get("IAG_RULES_SHARED_CACHE")
+            if shared and not self._database_path.is_file():
+                name = self.cache_key
+                if self.portable_identity:
+                    from .prebuilt import file_digest
+
+                    # Vanilla can travel between installations. Modded plans
+                    # keep their full local identity, including provenance.
+                    manifest = self.load_plan.layers[0].root / "checksum_manifest.txt"
+                    name = f"{self.portable_identity}-{file_digest(manifest)}"
+                self._database_path = Path(shared) / (name + ".sqlite3")
+                if not self._database_path.is_file():
+                    self._database_path.parent.mkdir(parents=True, exist_ok=True)
+                    # SQLite releases this per-content writer lock on process exit.
+                    lock = sqlite3.connect(self._database_path.with_suffix(".lock"), timeout=1800)
+                    try:
+                        lock.execute("BEGIN IMMEDIATE")
+                        self._load_or_build(parser, prebuilt_directory)
+                    finally:
+                        lock.close()
+                    return
+        self._load_or_build(parser, prebuilt_directory)
+
+    def _load_or_build(self, parser, prebuilt_directory):
+        if self.cache_key:
+            if self._database_path.is_file():
+                self._open_cached()
+                self.cache_hit = True
+                self.cache_source = "local"
+                return
+            if prebuilt_directory and self.portable_identity and self._install_prebuilt(Path(prebuilt_directory)):
+                self.cache_hit = True
+                self.cache_source = "prebuilt"
+                return
         target = self._build_target()
         try:
             self._connection = sqlite3.connect(
@@ -471,9 +546,84 @@ class RuleIndex:
         except BaseException:
             try:
                 self._connection.close()
-            except sqlite3.Error:
+            except (AttributeError, sqlite3.Error):
                 pass
+            if self._temporary is not None:
+                self._temporary.unlink(missing_ok=True)
             raise
+
+    def _report(self, stage, processed=None, eta=None):
+        if self._progress is not None:
+            self._progress(stage, processed, len(self.load_plan.files), eta)
+
+    def _install_prebuilt(self, directory):
+        from .prebuilt import matching_bundle, unpack_bundle
+
+        for bundle in matching_bundle(directory, self.portable_identity, self._cache_executable):
+            self._report("loading_prebuilt")
+            target = self._build_target()
+            try:
+                unpack_bundle(bundle, target)
+                self._open_cached(target, require_portable=True)
+                self._connection.close()
+            except (OSError, ValueError, KeyError, TypeError, EOFError, sqlite3.Error, RuleIndexError):
+                target.unlink(missing_ok=True)
+                self._temporary = None
+                self._variables.clear()
+                self._file_nodes.clear()
+                continue
+            self._publish_cached()
+            self._open_cached()
+            return True
+        return False
+
+    def _cache_key(self, parser, executable):
+        manifest = self.load_plan.layers[0].root / "checksum_manifest.txt"
+        if not executable.is_file() or not manifest.is_file():
+            return None
+
+        def digest(path):
+            with Path(path).open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+
+        bridge = getattr(parser, "bridge", None)
+        identity = (SCHEMA_VERSION, self.load_plan.fingerprint, self.parser_identity,
+                    digest(executable), digest(manifest), digest(bridge) if bridge else None)
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def _open_cached(self, path=None, *, require_portable=False):
+        self._variables.clear()
+        self._file_nodes.clear()
+        connection = sqlite3.connect((path or self._database_path).resolve().as_uri() + "?mode=ro",
+                                     uri=True, check_same_thread=False, timeout=30)
+        connection.row_factory = sqlite3.Row
+        try:
+            metadata = {row["key"]: json.loads(row["value"]) for row in connection.execute("SELECT * FROM meta")}
+            portable = self.portable_identity and metadata.get("portable_identity") == self.portable_identity
+            if (metadata["schema_version"] != SCHEMA_VERSION
+                    or ((require_portable or metadata["cache_key"] != self.cache_key) and not portable)):
+                raise RuleIndexError("Rules cache identity differs from its file name")
+            files = {row["relative_path"]: (row["layer_ordinal"], row["sha256"], row["size"])
+                     for row in connection.execute("SELECT relative_path,layer_ordinal,sha256,size FROM files")}
+            if files != {p: (f.layer_ordinal, f.sha256, f.size) for p, f in self._files.items()}:
+                raise RuleIndexError("Indexed files differ from the effective load plan")
+            self._fingerprint = self.load_plan.fingerprint
+            self._ast_fingerprint = metadata["ast_fingerprint"]
+            self._warnings = tuple(dict.fromkeys((*metadata["warnings"], *self.load_plan.warnings)))
+            connection.execute("SELECT 1 FROM definitions LIMIT 1").fetchone()
+            connection.execute("SELECT 1 FROM nodes LIMIT 1").fetchone()
+            self._parse_errors = tuple(dict(row) for row in connection.execute(
+                "SELECT * FROM parse_errors ORDER BY rowid"))
+            for row in connection.execute("SELECT relative_path,nodes_json FROM file_ast JOIN files USING(file_id)"):
+                file = self._files[row["relative_path"]]
+                nodes = nodes_from_json(row["nodes_json"])
+                if _family(file.relative_path) == "inline_scripts":
+                    self._file_nodes[file.relative_path] = file, nodes
+                self._variables.extend((file, node) for node in nodes if node.key and node.key.startswith("@"))
+        except BaseException:
+            connection.close()
+            raise
+        self._connection = connection
 
     def _build_target(self) -> Path | str:
         if self._database_path is None:
@@ -489,7 +639,21 @@ class RuleIndex:
             self._temporary = Path(handle.name)
         return self._temporary
 
+    def _publish_cached(self):
+        try:
+            os.link(self._temporary, self._database_path)
+        except FileExistsError:
+            # Another builder published the same content-addressed index.
+            pass
+        self._temporary.unlink()
+        self._temporary = None
+
     def _build(self, parser: ScriptParser) -> None:
+        self._report("building", 0)
+        with closing(_parse_files(self.load_plan.files, parser, self._parser_workers)) as parsed:
+            self._write_index(parser, parsed)
+
+    def _write_index(self, parser, parsed):
         connection = self._connection
         _create_schema(connection)
         for layer in self.load_plan.layers:
@@ -501,7 +665,7 @@ class RuleIndex:
                 (
                     layer.ordinal,
                     layer.name,
-                    str(layer.root),
+                    "" if self.portable_identity else str(layer.root),
                     str(layer.descriptor_path) if layer.descriptor_path else None,
                     layer.descriptor_sha256,
                     json.dumps(layer.replace_paths),
@@ -520,7 +684,7 @@ class RuleIndex:
                     file.layer_ordinal,
                     file.layer_name,
                     file.relative_path,
-                    str(file.absolute_path),
+                    file.relative_path if self.portable_identity else str(file.absolute_path),
                     file.sha256,
                     file.size,
                 ),
@@ -545,38 +709,48 @@ class RuleIndex:
         by_identity: dict[tuple[str, str], list[int]] = {}
         definition_rows: dict[int, dict[str, Any]] = {}
         ast_digest = hashlib.sha256()
-        for file in self.load_plan.files:
-            try:
-                text = file.absolute_path.read_text(encoding="utf-8-sig")
-                nodes = parser.parse(text, str(file.absolute_path))
-            except (OSError, UnicodeError, ParseError) as error:
+        node_ids = count(1)
+        # The later event files are much larger than most entries in common.
+        # Weight bytes and a fixed per-file cost for parsing and writing.
+        work_total = sum(file.size + 4096 for file in self.load_plan.files)
+        work_done = 0
+        started = time.monotonic()
+        for i, (file, nodes, error) in enumerate(parsed):
+            eta = round((time.monotonic() - started) * (work_total - work_done) / work_done) if work_done else None
+            self._report("building", i, eta)
+            work_done += file.size + 4096
+            if error is not None:
                 parse_errors.append(
                     {
                         "layer_ordinal": file.layer_ordinal,
                         "relative_path": file.relative_path,
                         "sha256": file.sha256,
-                        "error": str(error),
+                        "error": error,
                     }
                 )
                 connection.execute(
                     """INSERT INTO parse_errors(
                       layer_ordinal,relative_path,sha256,error
                     ) VALUES (?,?,?,?)""",
-                    (file.layer_ordinal, file.relative_path, file.sha256, str(error)),
+                    (file.layer_ordinal, file.relative_path, file.sha256, error),
                 )
                 continue
             family = _family(file.relative_path)
-            self._file_nodes[file.relative_path] = (file, nodes)
-            self._variables.extend(
-                (file, node) for node in nodes
-                if node.key and node.key.startswith("@")
-            )
+            variables = tuple(node for node in nodes if node.key and node.key.startswith("@"))
+            self._variables.extend((file, node) for node in variables)
             file_id = file_ids[(file.layer_ordinal, file.relative_path)]
+            inline = family == "inline_scripts"
+            if inline:
+                self._file_nodes[file.relative_path] = file, nodes
+            if self.cache_key and (inline or variables):
+                connection.execute("INSERT INTO file_ast VALUES(?,?)",
+                                   (file_id, nodes_to_json(nodes if inline else variables)))
             for ordinal, node in enumerate(nodes):
                 if not node.key or node.key.startswith("@") or node.children is None:
                     continue
                 ast_json = nodes_to_json((node,))
                 ast_sha = hashlib.sha256(ast_json.encode("utf-8")).hexdigest()
+                body = _flat_text((node,))
                 definition_key, identity_error = _definition_identity(
                     node, family, ordinal, file.relative_path
                 )
@@ -599,12 +773,12 @@ class RuleIndex:
                         file_id,
                         ordinal,
                         ast_json,
-                        _flat_text((node,)),
+                        body,
                         ast_sha,
                         1,
                         "identity_unresolved"
                         if identity_error is not None
-                        else "winner_unresolved",
+                        else "winner",
                     ),
                 )
                 definition_id = int(cursor.lastrowid)
@@ -624,6 +798,7 @@ class RuleIndex:
                     connection,
                     definition_id,
                     (node,),
+                    node_ids=node_ids,
                     root_component=definition_key,
                 )
                 connection.execute(
@@ -633,12 +808,24 @@ class RuleIndex:
                         definition_id,
                         definition_key,
                         family,
-                        _flat_text((node,)),
+                        body,
                         file.relative_path,
                     ),
                 )
 
+        self._report("indexing", len(self.load_plan.files))
+        # Build secondary trees after bulk inserts. The indexes and row identities
+        # are identical to those used by the query path.
+        for statement in (
+            "CREATE INDEX definitions_key ON definitions(family, key, effective)",
+            "CREATE INDEX definitions_file ON definitions(file_id)",
+            "CREATE INDEX nodes_key ON nodes(key, value)",
+            "CREATE INDEX nodes_path ON nodes(path)",
+        ):
+            connection.execute(statement)
         for (family, key), ids in by_identity.items():
+            if len(ids) == 1:
+                continue
             ids.sort(
                 key=lambda definition_id: (
                     definition_rows[definition_id]["layer"],
@@ -726,10 +913,22 @@ class RuleIndex:
             "indexed_at",
             datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
+        if self.cache_key:
+            if self._cache_key(parser, self._cache_executable) != self.cache_key:
+                raise SourceChangedError("Game executable, checksum manifest or parser changed during rule indexing")
+            _insert_meta(connection, "cache_key", self.cache_key)
+            _insert_meta(connection, "warnings", self._warnings)
+            if self.portable_identity:
+                _insert_meta(connection, "portable_identity", self.portable_identity)
+        self._report("writing", len(self.load_plan.files))
         connection.commit()
         if self._temporary is not None:
             connection.close()
             assert self._database_path is not None
+            if self.cache_key:
+                self._publish_cached()
+                self._open_cached()
+                return
             os.replace(self._temporary, self._database_path)
             self._temporary = None
             self._connection = sqlite3.connect(
@@ -743,6 +942,8 @@ class RuleIndex:
             if connection is not None:
                 connection.close()
                 self._connection = None
+                self._decode_definition.cache_clear()
+                self._lookup.cache_clear()
 
     def __enter__(self) -> Self:
         return self
@@ -755,7 +956,7 @@ class RuleIndex:
         return tuple(row for row in self._parse_errors
                      if not row.get("relative_path") or _family(row["relative_path"]) in families)
 
-    @property
+    @cached_property
     def package(self) -> RulePackage:
         connection = self._connection
         counts = connection.execute(
@@ -785,11 +986,12 @@ class RuleIndex:
 
     def _source(self, row: sqlite3.Row) -> SourceRef:
         # Definition rows are joined with file/layer columns by callers.
+        file = self._files[str(row["relative_path"])]
         return SourceRef(
             layer_ordinal=int(row["layer_ordinal"]),
-            layer_name=str(row["layer_name"]),
+            layer_name=file.layer_name,
             relative_path=str(row["relative_path"]),
-            absolute_path=str(row["absolute_path"]),
+            absolute_path=str(file.absolute_path),
             sha256=str(row["sha256"]),
             line=int(row["line"] or 0),
             column=int(row["column"] or 0),
@@ -812,6 +1014,10 @@ class RuleIndex:
         family: str | None = None,
         include_shadowed: bool = False,
     ) -> tuple[DefinitionView, ...]:
+        with self._lock:
+            return self._lookup(key, family, include_shadowed)
+
+    def _lookup_uncached(self, key, family, include_shadowed):
         clauses = ["d.key=?"]
         params: list[Any] = [key]
         if family is not None:
@@ -820,15 +1026,14 @@ class RuleIndex:
         if not include_shadowed:
             clauses.append("d.effective=1")
         sql = self._definition_select() + " WHERE " + " AND ".join(clauses)
-        with self._lock:
-            rows = self._connection.execute(
-                sql + " ORDER BY f.layer_ordinal, f.relative_path, d.node_ordinal",
-                params,
-            ).fetchall()
-            return tuple(self._definition_view(row) for row in rows)
+        rows = self._connection.execute(
+            sql + " ORDER BY f.layer_ordinal, f.relative_path, d.node_ordinal",
+            params,
+        ).fetchall()
+        return tuple(self._definition_view(row) for row in rows)
 
     def _definition_view(self, row: sqlite3.Row) -> DefinitionView:
-        ast = nodes_from_json(str(row["ast_json"]))
+        ast = self._decode_definition(str(row["ast_json"]))
         root = ast[0]
         shadowed = tuple(
             int(item[0])
@@ -857,19 +1062,27 @@ class RuleIndex:
             override_certainty=str(row["override_certainty"]),
         )
 
+    @cached_property
+    def _variables_by_name(self):
+        declarations = defaultdict(list)
+        for file, node in self._variables:
+            declarations[node.key].append((file, node))
+        return declarations
+
     def variable_declarations(self, source: SourceRef, name: str):
         """Exact file-local declarations, otherwise the configured global layer.
 
         Multiple same-layer declarations remain ambiguous. The caller resolves
         literals only; this method does not execute script expressions.
         """
-        local = tuple((file, node) for file, node in self._variables
-                      if node.key == name and file.layer_ordinal == source.layer_ordinal
+        declarations = self._variables_by_name.get(name, ())
+        local = tuple((file, node) for file, node in declarations
+                      if file.layer_ordinal == source.layer_ordinal
                       and file.relative_path == source.relative_path)
         if local:
             return local
-        global_rows = tuple((file, node) for file, node in self._variables
-                            if node.key == name and _family(file.relative_path) == "scripted_variables")
+        global_rows = tuple((file, node) for file, node in declarations
+                            if _family(file.relative_path) == "scripted_variables")
         if not global_rows:
             return ()
         layer = max(file.layer_ordinal for file, _ in global_rows)
@@ -889,7 +1102,22 @@ class RuleIndex:
             ).fetchone()
         if row is None:
             raise KeyError(f"Unknown definition id: {definition_id}")
-        return nodes_from_json(str(row[0]))
+        return self._decode_definition(str(row[0]))
+
+    def effective_roots(self, family: str) -> tuple[tuple[SourceRef, Node], ...]:
+        """Parsed roots of effective definitions in one family, with their sources."""
+        with self._lock:
+            rows = self._connection.execute(
+                self._definition_select() + " WHERE d.family=? AND d.effective=1 ORDER BY d.key",
+                (family,),
+            ).fetchall()
+        roots = []
+        for row in rows:
+            root = nodes_from_json(str(row["ast_json"]))[0]
+            source = self._source({**dict(row), "line": root.line, "column": root.column,
+                                   "end_line": root.end_line, "end_column": root.end_column})
+            roots.append((source, root))
+        return tuple(roots)
 
     def conditions(
         self, key: str, *, family: str | None = None
@@ -1059,7 +1287,7 @@ class RuleIndex:
         if hashlib.sha256(raw).hexdigest() != definition.source.sha256:
             raise SourceChangedError(f"Indexed source changed: {path}")
         lines = raw.decode("utf-8-sig").splitlines()
-        root = nodes_from_json(str(row["ast_json"]))[0]
+        root = self._decode_definition(str(row["ast_json"]))[0]
         start = max(0, int(root.line) - 1 - max(0, context_lines))
         end = min(
             len(lines),
@@ -1092,16 +1320,20 @@ class RuleIndex:
             SELECT o.family,o.key,o.reason,o.certainty,o.winner_id,o.shadowed_id,
                    wf.relative_path winner_path,sf.relative_path shadowed_path,
                    wf.sha256 winner_sha256,sf.sha256 shadowed_sha256,
-                   wl.name winner_layer,sl.name shadowed_layer
+                   wf.layer_ordinal winner_ordinal,sf.layer_ordinal shadowed_ordinal
             FROM overrides o
             JOIN definitions d ON d.definition_id=o.winner_id
             JOIN files wf ON wf.file_id=(SELECT file_id FROM definitions WHERE definition_id=o.winner_id)
             JOIN files sf ON sf.file_id=(SELECT file_id FROM definitions WHERE definition_id=o.shadowed_id)
-            JOIN layers wl ON wl.ordinal=wf.layer_ordinal
-            JOIN layers sl ON sl.ordinal=sf.layer_ordinal
             WHERE """
             + " AND ".join(clauses)
             + " ORDER BY o.family,o.key,o.shadowed_id",
             params,
         ).fetchall()
-        return tuple(dict(row) for row in rows)
+        output = []
+        for row in rows:
+            record = dict(row)
+            record["winner_layer"] = self.load_plan.layers[record.pop("winner_ordinal")].name
+            record["shadowed_layer"] = self.load_plan.layers[record.pop("shadowed_ordinal")].name
+            output.append(record)
+        return tuple(output)

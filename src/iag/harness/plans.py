@@ -6,12 +6,12 @@ from collections.abc import Callable
 from typing import Any
 
 from iag.harness.calendar import GameDate
-from iag.harness.contracts import StructuredPlan
+from iag.harness.contracts import PlanNodeState, StructuredPlan
 from iag.harness.storage import HarnessStore
 
 
 class PlanBook:
-    """Persist executable structured plans, tasks, and provenance."""
+    """Persist structured plans and, in execution mode, their scheduled tasks."""
 
     def __init__(
         self,
@@ -19,10 +19,13 @@ class PlanBook:
         application_resolver: Callable[[str, str, str, Any, dict[str, Any]], str | None]
         | None = None,
         action_preparer: Callable | None = None,
+        *,
+        read_only_planning: bool = False,
     ) -> None:
         self.store = store
         self.application_resolver = application_resolver
         self.action_preparer = action_preparer
+        self.read_only_planning = read_only_planning
 
     def prepare(
         self,
@@ -31,9 +34,20 @@ class PlanBook:
         plan: StructuredPlan,
     ) -> StructuredPlan:
         """Resolve and check plan inputs without storing or dispatching intent."""
+        if self.read_only_planning:
+            return plan.model_copy(update={"tasks": [
+                task.model_copy(update={
+                    "state": PlanNodeState.UNGROUNDED if task.state == PlanNodeState.UNGROUNDED else PlanNodeState.SUGGESTED,
+                    "accepted_at": None, "verified_at": None, "failure": None,
+                    "action": task.action.model_copy(update={"application_id": None}),
+                }) for task in plan.tasks
+            ]}, deep=True)
         if self.application_resolver is not None:
             tasks = []
             for task in plan.tasks:
+                if task.state == PlanNodeState.UNGROUNDED:
+                    tasks.append(task)
+                    continue
                 application_id = task.action.application_id
                 resolved = self.application_resolver(
                     session_id,
@@ -67,6 +81,7 @@ class PlanBook:
             country_id,
             plan,
             current_date=GameDate.parse(current_date),
+            advisory=self.read_only_planning,
         )
         return self.inspect(session_id, country_id)
 
@@ -84,6 +99,9 @@ class PlanBook:
         *,
         reason: str,
     ) -> None:
+        if self.read_only_planning:
+            self.store.invalidate_advisory_plans(session_id, country_id)
+            return
         self.store.cancel_active_schedule(
             session_id,
             country_id,

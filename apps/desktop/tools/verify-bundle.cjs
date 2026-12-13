@@ -2,6 +2,7 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const asar = require("@electron/asar");
+const { channelFor } = require("../src/channel");
 
 function verify(archive) {
   const entries = asar.listPackage(archive).map((name) => name.replaceAll("\\", "/").replace(/^\//, ""));
@@ -11,7 +12,9 @@ function verify(archive) {
   assert.ok(!entries.some((name) => /^(renderer|tests|tools)(\/|$)|^bridge\/tests(\/|$)/.test(name)), "Development/retired files leaked into package");
   const manifest = JSON.parse(asar.extractFile(archive, "package.json"));
   assert.equal(manifest.main, "src/main.js");
-  console.log(JSON.stringify({ archive, entries: entries.length, frontend: "bridge", verified: true }));
+  assert.equal(manifest.ogasChannel, channelFor(manifest.version).id, "packaged channel does not follow the version");
+  assert.equal(manifest.name, channelFor(manifest.version).userDataName, "packaged name must be the channel's own data directory name");
+  console.log(JSON.stringify({ archive, entries: entries.length, frontend: "bridge", version: manifest.version, channel: manifest.ogasChannel, verified: true }));
 }
 if (require.main === module) verify(path.resolve(process.argv[2] || path.join(__dirname, "../../../dist/desktop/win-unpacked/resources/app.asar")));
 module.exports = { verify };

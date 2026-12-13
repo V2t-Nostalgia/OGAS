@@ -1,6 +1,6 @@
 """Meeting state and joint diplomatic publication approval.
 
-Pure state machine. Callers must authenticate actors and verify Matrix room
+Pure state machine. Callers must authenticate actors and verify transport room
 membership before passing actor_mxid or opening an ad-hoc meeting.
 SystemRuntime persists snapshots together with delivery and scheduling state.
 """
@@ -84,7 +84,7 @@ class JointPublicationDraft(BaseModel):
 
 
 class MeetingService:
-    """A deterministic workflow; performs no Matrix or AstrBot operations."""
+    """A deterministic workflow; performs no transport or external service operations."""
 
     def __init__(self):
         self.meetings: dict[UUID, Meeting] = {}
@@ -237,7 +237,7 @@ class MeetingService:
     def create_ad_hoc_meeting(
         self, participants: list[PoliticalEntityRef], room_id: str
     ) -> Meeting:
-        """Only call after Matrix confirms a private room with these two members."""
+        """Only call after the transport confirms a private room with these two members."""
         if not room_id:
             raise ValueError("room_id cannot be empty")
         existing_id = self.ad_hoc_by_room.get(room_id)
@@ -423,7 +423,7 @@ class MeetingService:
                 raise ValueError("the linked meeting is not eligible for publication")
 
         note = self._build_publication_note(draft)
-        # Freeze the document while the async Matrix delivery is in progress.
+        # Freeze the document while the async transport delivery is in progress.
         draft.status = DraftStatus.PUBLISHING
         return note
 
@@ -460,6 +460,6 @@ class MeetingService:
 
     def publication_failed(self, draft_id: UUID, *, definitely_not_sent: bool = False) -> None:
         draft = self.drafts[draft_id]
-        # A timeout is not evidence that Matrix did not accept the event.
+        # A timeout is not evidence that the transport did not accept the event.
         if draft.status == DraftStatus.PUBLISHING and definitely_not_sent:
             draft.status = DraftStatus.APPROVED

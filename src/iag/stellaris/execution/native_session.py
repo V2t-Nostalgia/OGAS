@@ -7,6 +7,10 @@ import time
 import uuid
 from pathlib import Path
 from .native_process import write_new
+from .native_market_conditions import (
+    CLOCK, MarketConditionError, MarketConditionOutcomeUnknown,
+    NativeMarketConditions, matches_condition_evidence, matches_failed_condition_evidence,
+)
 
 REVIEWED = (
     "research_technology_command",
@@ -93,7 +97,8 @@ def journaled_request(client, context, output, request_id, action, fields, opera
 
 def constraint_request(client, context, output, *, catalog, command_name,
                        candidate_identity, bindings, actor_field, proof: Path, post=False, request_id=None,
-                       execution_country_id=None, constructor=None):
+                       execution_country_id=None, constructor=None,
+                       market_conditions: NativeMarketConditions | None = None):
     """Candidate-bound construction contract, then a distinct single-use Post.
 
     A pipeline may produce this artifact from SDK, native validation and state
@@ -104,6 +109,19 @@ def constraint_request(client, context, output, *, catalog, command_name,
     if type(actor) is not int or not 0<=actor<0xffffffff:raise ValueError("Invalid execution Country reference")
     if catalog.instance_id != context["instance_id"] or catalog.sdk_fingerprint != context["sdk_fingerprint"]:
         raise ValueError("Review belongs to another runtime/SDK")
+    if market_conditions is not None:
+        if (not isinstance(market_conditions, NativeMarketConditions)
+                or context.get("platform") != "windows-x64"
+                or getattr(catalog, "native_atomic_market_conditions_version", 0) != 1
+                or getattr(catalog, "native_atomic_market_conditions_clock", None) != CLOCK):
+            raise MarketConditionError("native_market_conditions_unavailable")
+        if (command_name != "market_" + market_conditions.direction + "_resource_command"
+                or constructor is not None):
+            raise MarketConditionError("market_intent_action_unsupported")
+        if post:
+            if request_id is not None and request_id != market_conditions.request_id:
+                raise MarketConditionError("market_intent_request_identity_mismatch")
+            request_id = market_conditions.request_id
     review = json.loads(proof.read_text(encoding="utf-8"))
     if (review.get("kind") != "source_effect_review" or review.get("command_name") != command_name
             or review.get("build_id") != catalog.build_id or review.get("sdk_fingerprint") != catalog.sdk_fingerprint
@@ -128,9 +146,40 @@ def constraint_request(client, context, output, *, catalog, command_name,
         raise ValueError("Invalid reviewed actor field")
     sha = hashlib.sha256(proof.read_bytes()).hexdigest()
     fields += (context["token"], actor_field, contract, sha)
+    selector = {"command": command_name, "candidate_identity": candidate_identity, "review_sha256": sha}
+    artifacts = {"source-effect-review.json": review}
+    if market_conditions is not None:
+        wire = market_conditions.to_wire()
+        fields += (wire,)
+        selector["market_conditions"] = wire
+        artifacts["market-conditions.json"] = {"wire": wire, "clock": CLOCK}
     action = "post_recovered_candidate" if post else "approve_recovered_candidate"
     execution_context=dict(context,country_id=actor,control_country_id=context["country_id"])
-    return journaled_request(client, execution_context, output, request_id or "phase2-"+uuid.uuid4().hex, action,
+    request_id = request_id or "phase2-" + uuid.uuid4().hex
+    result = journaled_request(client, execution_context, output, request_id, action,
         fields, "post_candidate" if post else "approve_candidate",
-        {"command":command_name, "candidate_identity":candidate_identity, "review_sha256":sha},
-        {"source-effect-review.json":review})
+        selector, artifacts)
+    if market_conditions is not None:
+        payload = result.get("payload") or {}
+        explicit_rejection = (result["response"].get("outcome") in {"rejected", "conflict"}
+                              and payload.get("post_invoked") is not True)
+        if (result["response"].get("outcome") == "confirmed"
+                and payload.get("status") in {"submission_blocked", "native_invalid",
+                                              "structure_failed", "missing_parameters"}
+                and payload.get("post_invoked") is False):
+            reason = payload.get("reason", "")
+            explicit_rejection = (
+                not reason.startswith("market_intent_") or matches_failed_condition_evidence(
+                    market_conditions, payload.get("native_market_condition_check"), reason))
+        if (post and not explicit_rejection or payload.get("post_invoked") is True
+                or payload.get("status") == "candidate_approved"):
+            matched = matches_condition_evidence(
+                market_conditions, payload.get("native_market_condition_check"), post=post)
+            if not matched or (post and payload.get("post_invoked") is not True):
+                error = "native_market_condition_evidence_mismatch"
+                write_new(output / "requests" / request_id / "condition-outcome-unknown.json",
+                          {"reason": error, "replay_permitted": False, "native_reply_retained": True})
+                if post:
+                    raise MarketConditionOutcomeUnknown(error)
+                raise MarketConditionError(error)
+    return result

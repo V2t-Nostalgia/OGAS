@@ -1,6 +1,7 @@
-"""Optional, AstrBot-free Galaxy Meeting diplomacy module."""
+"""Embedded Galaxy Meeting diplomacy module."""
 
 from .service import GalaxyMeetingService, create_service
 
 __all__ = ["GalaxyMeetingService", "create_service"]
-__version__ = "0.7.0a2"
+# Ships inside the OGAS release and carries its version (kept equal by a test).
+__version__ = "0.6.0a7"

@@ -39,14 +39,17 @@ export function createApi(desktop, { onResult, t } = {}) {
     let out;
     if (res && res.ok) out = { ok: true, data: res.data };
     else out = { ok: false, error: normalizeError(res && res.error) };
-    last.set(`${method} ${full.replace(/\?.*$/, '')}`, { at: Date.now(), path: full, method, body, result: out });
-    if (out.ok && /^\/api\/platform\/(bridge\/|identity(?:\/|\?|$)|events(?:\/|\?|$))/.test(full)) {
+    const issueToken = method === 'POST' && /^\/api\/platform\/byoa\/tokens\/?(?:\?|$)/.test(full);
+    if (!issueToken && !full.startsWith('/api/platform/developer/empires')) {
+      last.set(`${method} ${full.replace(/\?.*$/, '')}`, { at: Date.now(), path: full, method, body, result: out });
+    }
+    if (out.ok && /^\/api\/platform\/(bridge\/|identity(?:\/|\?|$)|events(?:\/|\?|$)|jobs\/|empires\/\d+\/chat(?:\?|$))/.test(full)) {
       out = { ...out, data: localizePresentation(out.data, t) };
     } else if (!out.ok && t) {
       const descriptor = out.error.payload?.error_message;
       out = { ...out, error: { ...out.error, diagnostic: out.error.message, message: messageText(t, descriptor, out.error.message) } };
     }
-    if (onResult) try { onResult(full, method, out); } catch { /* observer errors are not request errors */ }
+    if (onResult && !issueToken) try { onResult(full, method, out); } catch { /* observer errors are not request errors */ }
     return out;
   }
 
@@ -61,7 +64,7 @@ export function createApi(desktop, { onResult, t } = {}) {
 
 // Poll a job until completed/failed. Resolves {ok, job} where job.state is terminal,
 // or {ok:false, error} on transport failure / cancellation.
-export async function waitForJob(api, job, { intervalMs = 1200, onUpdate, signal, sleep = defaultSleep, maxPolls = Infinity } = {}) {
+export async function waitForJob(api, job, { intervalMs = 1200, onUpdate, onPollError, signal, sleep = defaultSleep, maxPolls = Infinity, pollTimeoutMs } = {}) {
   const text = (key, fallback) => api.t ? api.t(key) : fallback;
   if (!job || !job.job_id) return { ok: false, error: { message: text('platform.api.no_job', 'No job returned by backend'), kind: 'unknown' } };
   let current = job;
@@ -70,17 +73,25 @@ export async function waitForJob(api, job, { intervalMs = 1200, onUpdate, signal
     if (signal && signal.aborted) return { ok: false, error: { message: text('platform.api.cancelled', 'cancelled'), kind: 'cancelled' }, job: current };
     if (polls++ >= maxPolls) return { ok: false, error: { message: text('platform.api.poll_limit', 'job poll limit reached'), kind: 'timeout' }, job: current };
     await sleep(intervalMs);
-    const res = await api.get(`jobs/${encodeURIComponent(current.job_id)}`);
+    if (signal?.aborted) break;
+    const res = await api.get(`jobs/${encodeURIComponent(current.job_id)}`, pollTimeoutMs ? { timeoutMs: pollTimeoutMs } : undefined);
     if (!res.ok) {
-      if (res.error.kind === 'transport') continue; // backend restarting: keep waiting honestly
+      if (res.error.kind === 'transport') {
+        onPollError?.(res.error);
+        continue;
+      }
       return { ok: false, error: res.error, job: current };
     }
     current = res.data && res.data.job ? res.data.job : res.data;
     if (onUpdate) onUpdate(current);
   }
-  return { ok: current.state === 'completed', job: current, error: current.state === 'failed' ? normalizeError(current.error || text('platform.api.job_failed', 'Job failed')) : undefined };
+  if (signal?.aborted) return { ok: false, error: { message: text('platform.api.cancelled', 'cancelled'), kind: 'cancelled' }, job: current };
+  if (current.state === 'cancelled') return { ok: false, job: current, error: { kind: 'cancelled', message: current.error || text('platform.api.cancelled', 'Cancelled') } };
+  return { ok: current.state === 'completed', job: current,
+    error: current.state === 'completed' ? undefined
+      : normalizeError(current.error || text('platform.api.job_failed', 'Job failed')) };
 }
 
-export function isTerminalJob(state) { return state === 'completed' || state === 'failed'; }
+export function isTerminalJob(state) { return ['completed', 'failed', 'cancelled'].includes(state); }
 
 function defaultSleep(ms) { return new Promise((r) => setTimeout(r, ms)); }

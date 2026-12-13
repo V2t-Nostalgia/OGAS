@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, create_model
 
 from .context import CommitmentState, RelationState, SourceRef
+from .system.agreementExecution import ExecutionTerms
 from .mail.diplomacy.DiplomaticNote import (
     DeclarationNote,
     DeclarationPayload,
@@ -31,7 +32,7 @@ def model(name, **fields):
     return create_model(name, __base__=Payload, **fields)
 
 
-Parties = Annotated[list[str], Field(min_length=1, description="Game country_id strings from $POLITICAL_ACTORS, not Matrix MXIDs, display names or political entity UUIDs.")]
+Parties = Annotated[list[str], Field(min_length=1, description="Game country_id strings from $POLITICAL_ACTORS.")]
 Text = Annotated[str, Field(min_length=1)]
 MAIL_PAYLOADS = {"message": MessagePayload, "proposal": ProposalPayload,
                  "response": ResponsePayload, "declaration": DeclarationPayload,
@@ -57,10 +58,10 @@ CONTRACTS = {
     "meeting_speech_limit": (model("SpeechLimit", meeting_session_id=(UUID, ...), limit=(int, ...)), "Set the meeting speech limit subject to existing meeting authority."),
     "meeting_complete": (model("CompleteMeeting", meeting_session_id=(UUID, ...)), "Complete and archive a meeting subject to participant authority."),
     "joint_draft_create": (model("CreateDraft", publication_type=(JointPublicationType, ...), title=(Text, ...), body=(Text, ...), signatories=(Parties, ...), meeting_session_id=(UUID | None, None), room_id=(str | None, None)), "Propose a joint document. Each signatory must independently approve the exact revision before publication."),
-    "ad_hoc_communique": (model("AdHocCommunique", room_id=(str, ...), signatories=(Annotated[list[str], Field(min_length=2, max_length=2, description="Exactly two country_id strings from $POLITICAL_ACTORS; not MXIDs")], ...), title=(Text, ...), body=(Text, ...)), "Propose a communique in an existing two-party private room."),
+    "ad_hoc_communique": (model("AdHocCommunique", room_id=(str, ...), signatories=(Annotated[list[str], Field(min_length=2, max_length=2, description="Exactly two country_id strings from $POLITICAL_ACTORS")], ...), title=(Text, ...), body=(Text, ...)), "Propose a communique in an existing two-party private room."),
     "joint_draft_revise": (model("ReviseDraft", draft_id=(UUID, ...), title=(Text, ...), body=(Text, ...)), "Revise a document; previous revision approvals become invalid."),
     "joint_draft_approve": (model("ApproveDraft", draft_id=(UUID, ...), revision=(Annotated[int, Field(ge=1)], ...), document_hash=(str, ...)), "Independently approve a reviewed revision. Copy approval_ref from the current joint-document query; the runtime checks the exact revision and approved content."),
-    "commitment_record": (model("RecordCommitment", counterparty_ids=(Parties, ...), text=(Text, ...), due_game_date=(GameDate | None, None), provenance=(SourceRef, ...)), "Record a political commitment with a real source. It does not create Native treaty effects."),
+    "commitment_record": (model("RecordCommitment", counterparty_ids=(Parties, ...), text=(Text, ...), due_game_date=(GameDate | None, None), provenance=(SourceRef, ...), execution=(ExecutionTerms | None, None)), "Record a political commitment with a real source and optional structured execution terms. Terms never authorize a write. An enabled platform must separately authorize, quote, submit through Broker and confirm a saved effect before fulfillment."),
     "commitment_update": (model("UpdateCommitment", commitment_id=(UUID, ...), state=(CommitmentState, ...), evidence=(SourceRef, ...)), "Record fulfillment/breach/cancellation with evidence, not an inferred Native effect."),
     "relation_set": (model("SetRelation", to_country_id=(str, ...), state=(RelationState, ...), score=(Annotated[int, Field(ge=-100, le=100)], 0), provenance=(SourceRef, ...)), "Record OGAS political relations; separate from Stellaris relations and treaties."),
 }
@@ -92,6 +93,16 @@ def describe(action=None):
                       "Rejection or a later game date permits the dispute casus belli, subject to authorized game execution.",
                       "Expiry never declares war automatically; a separate war declaration is required.",
                       "Other declarations and political agreements do not automatically execute Native commands."]}
+    return result
+
+
+def describe_dialogue_mail():
+    result = describe("mail_send")
+    result.pop("formal_war_protocol")
+    schema = result["payload_schema"]
+    declaration = schema["discriminator"]["mapping"].pop("declaration")
+    schema["oneOf"] = [row for row in schema["oneOf"] if row["$ref"] != declaration]
+    result["description"] = "Send a message, proposal, response or ultimatum within Galaxy Meeting only. No Stellaris effects."
     return result
 
 

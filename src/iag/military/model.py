@@ -167,7 +167,11 @@ class ObservedGraph:
                 neighbor = _int(value, "hyperlane_neighbor")
                 if neighbor != system_id and neighbor not in edges[system_id]:
                     edges[system_id].append(neighbor)
-            label = row.get("display_name_hint") or row.get("name_key")
+            label = (
+                row.get("display_name")
+                or row.get("display_name_hint")
+                or row.get("name_key")
+            )
             if label:
                 names[system_id] = str(label)
         for targets in list(edges.values()):
@@ -287,6 +291,20 @@ class ObservedGraph:
 
 
 @dataclass(frozen=True)
+class CombatGroupEligibility:
+    status: str
+    planning_allowed: bool
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "planning_allowed": self.planning_allowed,
+            "reasons": list(self.reasons),
+        }
+
+
+@dataclass(frozen=True)
 class FleetState:
     fleet_id: int
     system_id: int | None
@@ -296,13 +314,60 @@ class FleetState:
     manual: bool = False
     alive: bool = True
     needs_repair: bool = False
-    can_move: bool = True
-    can_attack: bool = True
+    can_move: bool | None = None
+    can_attack: bool | None = None
     target_system_id: int | None = None
     movement_state: str = ""
     name: str | None = None
     remaining_route: tuple[int, ...] = ()
     source: str = "fleet_profile"
+    ship_class: str | None = None
+    mobile: bool | None = None
+    valid_for_combat: bool | None = None
+    stationary_installation: bool = False
+    availability_reasons: tuple[str, ...] = ()
+
+    @property
+    def combat_group_eligibility(self) -> CombatGroupEligibility:
+        """Qualify planning membership, independently of current Native legality.
+
+        An observed combat fleet with missing movement proof may be planned,
+        but remains UNKNOWN and cannot supply a callable move. Missing category
+        evidence cannot establish combat membership. Power is never type proof.
+        """
+        rejected: list[str] = []
+        if not self.alive:
+            rejected.append("fleet_not_alive")
+        if self.manual:
+            rejected.append("manual_control")
+        if self.system_id is None:
+            rejected.append("fleet_location_unobserved")
+        if self.stationary_installation:
+            rejected.append("stationary_installation")
+        if self.ship_class is not None and self.ship_class != "shipclass_military":
+            rejected.append(f"not_a_combat_fleet:{self.ship_class}")
+        if self.mobile is False:
+            rejected.append("fleet_is_not_mobile")
+        if self.valid_for_combat is False:
+            rejected.append("valid_for_combat_is_false")
+        if self.can_move is False:
+            rejected.extend(("move_not_callable", *self.availability_reasons))
+        if rejected:
+            return CombatGroupEligibility(
+                "INELIGIBLE", False, tuple(dict.fromkeys(rejected))
+            )
+        missing: list[str] = []
+        if self.ship_class is None:
+            missing.append("ship_class_not_observed")
+        if self.can_move is None:
+            missing.extend(("move_callability_unknown", *self.availability_reasons))
+        if missing:
+            return CombatGroupEligibility(
+                "UNKNOWN",
+                self.ship_class == "shipclass_military",
+                tuple(dict.fromkeys(missing)),
+            )
+        return CombatGroupEligibility("ELIGIBLE", True)
 
     @classmethod
     def from_profile(
@@ -321,16 +386,10 @@ class FleetState:
         state = str(movement.get("state") or "")
         availability = str(value.get("availability") or "UNKNOWN")
         callable_now = value.get("callable_capabilities") or {}
-        can_move = bool(
-            callable_now.get(
-                "move", value.get("move_callable_now", availability == "AVAILABLE")
-            )
-        )
-        can_attack = bool(
-            callable_now.get(
-                "attack", value.get("attack_callable_now", availability == "AVAILABLE")
-            )
-        )
+        move = callable_now.get("move", value.get("move_callable_now"))
+        attack = callable_now.get("attack", value.get("attack_callable_now"))
+        can_move = None if move is None else bool(move)
+        can_attack = None if attack is None else bool(attack)
         in_transit = bool(
             target_id is not None and current_id is not None and target_id != current_id
         )
@@ -352,7 +411,7 @@ class FleetState:
             power=power_value,
             available=bool(
                 availability == "AVAILABLE"
-                and can_move
+                and can_move is True
                 and not in_transit
                 and not is_manual
                 and alive
@@ -365,9 +424,16 @@ class FleetState:
             can_attack=can_attack,
             target_system_id=target_id,
             movement_state=state,
-            name=value.get("display_name_hint") or value.get("name_key"),
+            name=value.get("display_name")
+            or value.get("display_name_hint")
+            or value.get("name_key"),
             remaining_route=remaining,
             source="fleet_profile",
+            ship_class=value.get("ship_class"),
+            mobile=value.get("mobile"),
+            valid_for_combat=value.get("valid_for_combat"),
+            stationary_installation=bool(value.get("stationary_installation")),
+            availability_reasons=tuple(value.get("availability_reasons") or ()),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -387,6 +453,12 @@ class FleetState:
             "name": self.name,
             "remaining_route": list(self.remaining_route),
             "source": self.source,
+            "ship_class": self.ship_class,
+            "mobile": self.mobile,
+            "valid_for_combat": self.valid_for_combat,
+            "stationary_installation": self.stationary_installation,
+            "availability_reasons": list(self.availability_reasons),
+            "combat_group_eligibility": self.combat_group_eligibility.to_dict(),
         }
 
     @classmethod
@@ -402,8 +474,8 @@ class FleetState:
             manual=bool(value.get("manual", False)),
             alive=bool(value.get("alive", True)),
             needs_repair=bool(value.get("needs_repair", False)),
-            can_move=bool(value.get("can_move", True)),
-            can_attack=bool(value.get("can_attack", True)),
+            can_move=value.get("can_move"),
+            can_attack=value.get("can_attack"),
             target_system_id=None
             if value.get("target_system_id") is None
             else _int(value["target_system_id"], "target_system_id"),
@@ -411,20 +483,32 @@ class FleetState:
             name=value.get("name"),
             remaining_route=tuple(int(v) for v in value.get("remaining_route", ())),
             source=str(value.get("source") or "fleet_profile"),
+            ship_class=value.get("ship_class"),
+            mobile=value.get("mobile"),
+            valid_for_combat=value.get("valid_for_combat"),
+            stationary_installation=bool(value.get("stationary_installation")),
+            availability_reasons=tuple(value.get("availability_reasons") or ()),
         )
 
 
 @dataclass(frozen=True)
 class ArmyGroupSpec:
+    """Input may omit an anchor; the planner resolves it before state or execution."""
+
     group_id: str
     role: GroupRole
     flagship_fleet_id: int
     member_fleet_ids: tuple[int, ...]
     formation_level: int
-    anchor_system_id: int
+    anchor_system_id: int | None = None
     allow_emergency_reserve: bool = False
+    reserve_flagship: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.reserve_flagship is not None and not isinstance(
+            self.reserve_flagship, bool
+        ):
+            raise MilitaryError("reserve_flagship must be a boolean or null")
         if not isinstance(self.group_id, str) or not self.group_id.strip():
             raise MilitaryError("group_id must be a nonempty string")
         if not isinstance(self.role, GroupRole):
@@ -442,9 +526,12 @@ class ArmyGroupSpec:
         object.__setattr__(
             self, "flagship_fleet_id", _int(self.flagship_fleet_id, "flagship_fleet_id")
         )
-        object.__setattr__(
-            self, "anchor_system_id", _int(self.anchor_system_id, "anchor_system_id")
-        )
+        if self.anchor_system_id is not None:
+            object.__setattr__(
+                self,
+                "anchor_system_id",
+                _int(self.anchor_system_id, "anchor_system_id"),
+            )
         object.__setattr__(
             self, "allow_emergency_reserve", bool(self.allow_emergency_reserve)
         )
@@ -459,8 +546,9 @@ class ArmyGroupSpec:
                 value.get("member_fleet_ids", ()), "member_fleet_ids"
             ),
             formation_level=_int(value.get("formation_level", 2), "formation_level"),
-            anchor_system_id=_int(value.get("anchor_system_id"), "anchor_system_id"),
+            anchor_system_id=value.get("anchor_system_id"),
             allow_emergency_reserve=bool(value.get("allow_emergency_reserve", False)),
+            reserve_flagship=value.get("reserve_flagship"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -472,6 +560,7 @@ class ArmyGroupSpec:
             "formation_level": self.formation_level,
             "anchor_system_id": self.anchor_system_id,
             "allow_emergency_reserve": self.allow_emergency_reserve,
+            "reserve_flagship": self.reserve_flagship,
         }
 
 
@@ -495,8 +584,11 @@ class StrategicIntent:
     emergency: bool = False
     emergency_revision: int = 0
     attack_targets: tuple[tuple[int, int], ...] = ()
+    player_directed: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.player_directed, bool):
+            raise MilitaryError("player_directed must be a boolean")
         if not isinstance(self.operation_id, str) or not self.operation_id.strip():
             raise MilitaryError("operation_id must be a nonempty string")
         if not isinstance(self.name, str) or not self.name.strip():
@@ -615,6 +707,7 @@ class StrategicIntent:
             emergency=value.get("emergency", False),
             emergency_revision=value.get("emergency_revision", 0),
             attack_targets=target_pairs,
+            player_directed=value.get("player_directed", False),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -637,6 +730,7 @@ class StrategicIntent:
             "emergency": self.emergency,
             "emergency_revision": self.emergency_revision,
             "attack_targets": {str(key): value for key, value in self.attack_targets},
+            "player_directed": self.player_directed,
         }
 
 
@@ -724,6 +818,8 @@ class OperationPlan:
     revision: int = 1
     created_at: str = ""
     source_graph_hash: str = ""
+    fleet_eligibility: Mapping[int, Mapping[str, Any]] = field(default_factory=dict)
+    player_directed: bool = False
 
     def __post_init__(self) -> None:
         if not self.operation_id or not self.session_id:
@@ -800,6 +896,11 @@ class OperationPlan:
             "revision": self.revision,
             "created_at": self.created_at,
             "source_graph_hash": self.source_graph_hash,
+            "player_directed": self.player_directed,
+            "fleet_eligibility": {
+                str(key): dict(value)
+                for key, value in sorted(self.fleet_eligibility.items())
+            },
         }
 
     @classmethod
@@ -824,6 +925,11 @@ class OperationPlan:
             revision=value.get("revision", 1),
             created_at=str(value.get("created_at") or ""),
             source_graph_hash=str(value.get("source_graph_hash") or ""),
+            player_directed=bool(value.get("player_directed", False)),
+            fleet_eligibility={
+                int(key): dict(item)
+                for key, item in (value.get("fleet_eligibility") or {}).items()
+            },
         )
 
 

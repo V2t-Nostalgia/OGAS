@@ -26,6 +26,48 @@ def latch(value):
                                       reason="multiplayer_join_attempt")
 
 
+def test_display_revocation_survives_new_game_without_changing_the_new_guard(service):
+    from iag.harness import AgentHarness
+
+    platform, value = service
+    harness = platform._harness = AgentHarness(platform.data_dir / "harness.sqlite3")
+    harness.revoke_autonomy("previous", "multiplayer_host_attempt")
+    guard = dict(value["multiplayer_guard"], process_start_ticks=str(uuid4().int))
+    platform.gate.observe_native_guard(guard)
+    for view in [platform.launch_status(), platform.status()["session"]]:
+        assert view["multiplayer_guard"]["write_allowed"] is True
+        assert view["autonomy_revocation_reason"] == "multiplayer_host_attempt"
+    with pytest.raises(RuntimeError, match="multiplayer_autonomy_revoked"):
+        harness._check_autonomy()
+    for lang, expected in [
+        ("zh-CN", "多人保护已锁定（尝试主持多人游戏）。本次运行期间不会恢复。请关闭并重新启动 OGAS。"),
+        ("en", "Multiplayer protection is locked (attempted to host a multiplayer game). It will stay locked for this run. Close and restart OGAS."),
+    ]:
+        platform.store.put("settings", "global", {"player_language": lang})
+        for failure in [{"errors": ["multiplayer_autonomy_revoked: multiplayer_host_attempt"]},
+                        {"errors": ["multiplayer_host_attempt"]},
+                        {"state": "autonomy_blocked", "reason": "multiplayer_locked"}]:
+            assert platform._chat_response_text(failure, "military") == expected
+
+
+def test_display_reads_only_this_sessions_unresolved_revocation_without_harness_start(service):
+    from iag.harness.storage import HarnessStore
+
+    platform, _ = service
+    store = HarnessStore(platform.data_dir / "harness.sqlite3")
+    with store.connect(immediate=True) as db:
+        db.execute("INSERT INTO intents VALUES ('i', 'k', ?, '0', 'military', 'p', 'n', 'submitting', "
+                   "'{}', NULL, NULL, 'now', 'now')", (platform.session_id,))
+    store.revoke_session_autonomy(platform.session_id, reason="multiplayer_join_attempt")
+    assert platform.launch_status()["autonomy_revocation_reason"] == "multiplayer_join_attempt"
+    assert platform.status()["session"]["autonomy_revocation_reason"] == "multiplayer_join_attempt"
+    assert platform._harness is None
+    assert store.pending_multiplayer_revocation(store.path, "another") is None
+    with store.connect(immediate=True) as db:
+        db.execute("UPDATE intents SET state = 'confirmed'")
+    assert platform.launch_status()["autonomy_revocation_reason"] is None
+
+
 def test_fresh_cached_permit_does_not_bypass_native_latch(service):
     platform, value = service
     assert platform.gate.autonomy_allowed()

@@ -1,1 +1,1 @@
-"""Event-chain models retained from astrbotStellaris."""
+"""Galaxy Meeting event chains."""

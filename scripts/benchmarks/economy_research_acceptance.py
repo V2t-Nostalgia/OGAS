@@ -23,7 +23,6 @@ from iag.harness.contracts import (
 from iag.harness.native import NativeHarnessAdapter
 from iag.harness.planner import HimaPlanningService
 from iag.harness.plans import PlanBook
-from iag.harness.profiles import ROLE_RESPONSIBILITIES
 from iag.harness.storage import HarnessStore
 from iag.harness.tools import LazyToolRegistry
 from iag.infrastructure.llm.model_client import chat_completion_message
@@ -85,14 +84,6 @@ def run(case="original", output_root=None):
             "experts": [],
             "economic_observation_mode": "summary_query",
         }
-    )
-    _, protocol = settings.economy.system_prompt.split(
-        " Use visible state and discovered tools.", 1
-    )
-    settings.economy.system_prompt = (
-        ROLE_RESPONSIBILITIES["economy"]
-        + " Use visible state and discovered tools."
-        + protocol
     )
     service = FrozenService(page, "start_research", "economy_governance")
     attach_frozen_selector(service, frozen)
@@ -232,7 +223,7 @@ def run(case="original", output_root=None):
                 "manual-0004-query.json",
                 "manual-0018-observation.json",
             ],
-            "model": "deepseek-flash",
+            "model": settings.economy.endpoint.model,
             "effort": "low",
             "experts": 0,
             "final_planner": "economy",

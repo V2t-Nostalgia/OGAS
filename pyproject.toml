@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ogas"
-version = "0.6.0a1"
+dynamic = ["version"]
 description = "Specialist AI agents for persistent, evidence-driven Stellaris empire governance."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -35,11 +35,15 @@ harness = ["pydantic-monty>=1.2,<2"]
 [tool.setuptools]
 package-dir = {"" = "src", "ogas_galaxy_meeting" = "modules/galaxy_meeting/ogas_galaxy_meeting"}
 
+[tool.setuptools.dynamic]
+version = {attr = "iag.__version__"}
+
 [tool.setuptools.packages.find]
 where = ["src", "modules/galaxy_meeting"]
 include = ["iag*", "ogas_galaxy_meeting*"]
 
 [tool.setuptools.package-data]
+"iag.platform" = ["NEW_GAME_SETTINGS_462.json"]
 "iag.applications.economy_governance" = ["*.toml", "prompts/*.md", "schemas/*.json"]
 "iag.applications.fleet_operations" = ["*.toml", "*.md", "prompts/*.md"]
 "iag.applications.etc" = ["*.toml"]

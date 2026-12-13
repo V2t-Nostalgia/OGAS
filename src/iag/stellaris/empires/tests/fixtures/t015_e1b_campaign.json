@@ -1,0 +1,210 @@
+{
+  "campaign_id": "t015_e1b",
+  "player_spec_id": null,
+  "galaxy": {
+    "template": "tiny",
+    "shape": "elliptical",
+    "num_empires": 4
+  },
+  "empires": [
+    {
+      "spec_id": "alpha",
+      "design_key": "ogas_alpha",
+      "name": "OGAS Alpha Directorate",
+      "adjective": "Alphan",
+      "ship_prefix": "OAD",
+      "species": {
+        "class": "REP",
+        "portrait": "rep9",
+        "name": "Alphani",
+        "plural": "Alphanis",
+        "adjective": "Alphanian",
+        "name_list": "REP1",
+        "gender": "not_set",
+        "traits": [
+          "trait_organic",
+          "trait_intelligent",
+          "trait_natural_engineers",
+          "trait_unruly"
+        ]
+      },
+      "authority": "auth_oligarchic",
+      "government": "gov_science_directorate",
+      "ethics": [
+        "ethic_fanatic_materialist",
+        "ethic_egalitarian"
+      ],
+      "civics": [
+        "civic_technocracy",
+        "civic_meritocracy"
+      ],
+      "origin": "origin_mechanists",
+      "planet_name": "Alpha Prime",
+      "planet_class": "pc_continental",
+      "system_name": "Alpha",
+      "initializer": "",
+      "graphical_culture": "reptilian_01",
+      "city_graphical_culture": "reptilian_01",
+      "empire_flag": {
+        "icon": {
+          "category": "pointy",
+          "file": "flag_pointy_2.dds"
+        },
+        "background": {
+          "category": "backgrounds",
+          "file": "v.dds"
+        },
+        "colors": [
+          "green",
+          "black",
+          "null",
+          "null"
+        ]
+      },
+      "ruler": {
+        "name": "Director Krax",
+        "gender": "female",
+        "portrait": "rep9",
+        "texture": 1,
+        "evolution_mask": 0,
+        "attachment": 0,
+        "clothes": 4,
+        "trait": "trait_ruler_eye_for_talent",
+        "leader_class": "official"
+      },
+      "room": "personality_slaving_despots_room"
+    },
+    {
+      "spec_id": "beta",
+      "design_key": "ogas_beta",
+      "name": "OGAS Beta Covenant",
+      "adjective": "Betan",
+      "ship_prefix": "OBC",
+      "species": {
+        "class": "AVI",
+        "portrait": "avi10",
+        "name": "Betari",
+        "plural": "Betaris",
+        "adjective": "Betarian",
+        "name_list": "AVI1",
+        "gender": "not_set",
+        "traits": [
+          "trait_organic",
+          "trait_conformists",
+          "trait_natural_physicists",
+          "trait_slow_learners"
+        ]
+      },
+      "authority": "auth_imperial",
+      "government": "gov_divine_empire",
+      "ethics": [
+        "ethic_fanatic_spiritualist",
+        "ethic_authoritarian"
+      ],
+      "civics": [
+        "civic_imperial_cult",
+        "civic_aristocratic_elite"
+      ],
+      "origin": "origin_default",
+      "planet_name": "Beta Sanctum",
+      "planet_class": "pc_desert",
+      "system_name": "Beta",
+      "initializer": "",
+      "graphical_culture": "avian_01",
+      "city_graphical_culture": "avian_01",
+      "empire_flag": {
+        "icon": {
+          "category": "zoological",
+          "file": "flag_zoological_6.dds"
+        },
+        "background": {
+          "category": "backgrounds",
+          "file": "stripes.dds"
+        },
+        "colors": [
+          "orange",
+          "dark_blue",
+          "null",
+          "null"
+        ]
+      },
+      "ruler": {
+        "name": "High Priestess Vex",
+        "gender": "female",
+        "portrait": "avi10",
+        "texture": 1,
+        "evolution_mask": 0,
+        "attachment": 0,
+        "clothes": 3,
+        "trait": "trait_ruler_logistic_understanding",
+        "leader_class": "commander"
+      },
+      "room": "personality_evangelizing_zealots_room"
+    },
+    {
+      "spec_id": "invalid",
+      "design_key": "ogas_invalid",
+      "name": "OGAS Invalid Paradox",
+      "adjective": "Invalid",
+      "ship_prefix": "OIV",
+      "species": {
+        "class": "FUN",
+        "portrait": "fun13",
+        "name": "Invalis",
+        "plural": "Invalises",
+        "adjective": "Invalidan",
+        "name_list": "FUN1",
+        "gender": "not_set",
+        "traits": [
+          "trait_organic",
+          "trait_intelligent"
+        ]
+      },
+      "authority": "auth_democratic",
+      "government": "gov_representative_democracy",
+      "ethics": [
+        "ethic_fanatic_materialist",
+        "ethic_egalitarian"
+      ],
+      "civics": [
+        "civic_imperial_cult",
+        "civic_aristocratic_elite"
+      ],
+      "origin": "origin_default",
+      "planet_name": "Null Prime",
+      "planet_class": "pc_alpine",
+      "system_name": "Null",
+      "initializer": "",
+      "graphical_culture": "fungoid_01",
+      "city_graphical_culture": "fungoid_01",
+      "empire_flag": {
+        "icon": {
+          "category": "pointy",
+          "file": "flag_pointy_2.dds"
+        },
+        "background": {
+          "category": "backgrounds",
+          "file": "00_solid.dds"
+        },
+        "colors": [
+          "red",
+          "black",
+          "null",
+          "null"
+        ]
+      },
+      "ruler": {
+        "name": "Invalid Ruler",
+        "gender": "male",
+        "portrait": "fun13",
+        "texture": 0,
+        "evolution_mask": 0,
+        "attachment": 0,
+        "clothes": 0,
+        "trait": "trait_ruler_eye_for_talent",
+        "leader_class": "official"
+      },
+      "room": "personality_harmonious_hierarchy_room"
+    }
+  ]
+}

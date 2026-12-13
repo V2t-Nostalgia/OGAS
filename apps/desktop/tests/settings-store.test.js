@@ -50,3 +50,19 @@ test("refuses plaintext secret fallback and invalid endpoint values", (t) => {
   const saved = store.save({ setupComplete: false, session: { native_endpoint: "\\\\.\\pipe\\iag-stellaris-native" } });
   assert.equal(saved.session.native_endpoint, "\\\\.\\pipe\\iag-stellaris-native");
 });
+
+test("round-trips optional model token budgets as numbers and clears overrides", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ogas-settings-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "settings.json");
+  const store = new SettingsStore(file);
+  assert.equal(store.load().model.model_context_window_tokens, null);
+  const model = { model_context_window_tokens: 64000, max_input_tokens: 50000, max_output_tokens: 6500 };
+  store.save({ model });
+  const reloaded = new SettingsStore(file);
+  for (const [name, value] of Object.entries(model)) assert.equal(reloaded.load().model[name], value);
+  assert.throws(() => reloaded.save({ model: { max_output_tokens: 1.5 } }), /positive whole number/);
+  reloaded.save({ model: { max_input_tokens: null } });
+  assert.equal(store.load().model.max_input_tokens, null);
+  assert.equal(store.load().model.max_output_tokens, 6500);
+});

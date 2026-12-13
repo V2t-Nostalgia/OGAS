@@ -1,0 +1,2 @@
+# Evidence documents whose SHA-256 is pinned by tests must keep LF on every checkout.
+docs/runtime/FLEET_ROLE_RULING_4_5_4_20261115.md text eol=lf

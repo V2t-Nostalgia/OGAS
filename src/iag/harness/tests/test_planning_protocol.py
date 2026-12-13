@@ -16,7 +16,9 @@ from iag.harness.contracts import (
     ToolDefinition,
 )
 from iag.harness.native import NativeHarnessAdapter
-from iag.harness.planner import PlanningError, RoleModelInvoker, plan_output_schema
+from iag.harness.planner import (
+    DepartmentBudgetExhausted, DepartmentModelBudget, PlanningError, RoleModelInvoker, plan_output_schema,
+)
 from iag.harness.runtime import AgentHarness
 from iag.harness.tests._fixtures import endpoint, full_config, observation
 from iag.harness.tests.test_planner_runtime import PlanningCompletion
@@ -25,6 +27,84 @@ from iag.platform.service import PlatformTools
 
 
 class PlanningProtocolTests(unittest.TestCase):
+    def test_only_current_station_quotes_reach_the_desktop_with_charge_timing(self):
+        from iag.harness.planner import _desktop_queries
+
+        action = "build_mining_station"
+        price = {"price": {"minerals": 200}, "price_schedule": {
+            "due_now": {"minerals": 100}, "due_on_start": {"minerals": 100}}}
+        target = {"system_id": 217, "fleet_id": 2}
+        manual = {"parameters": target, "parameter_sources": price}
+        automatic = {"parameters": target, "current_quote": {
+            "parameter_sources": price, "native_validation": {"native_is_valid": True}}}
+        bare = {"parameters": {"system_id": 0, "fleet_id": 2}}
+        evidence = [{"arguments": {"action_type": action}, "result": {"schema": schema, "instances": offers}}
+                    for schema, offers in [("native_action_query.v1", [manual]),
+                                           ("automatic_saved_targets.v1", [bare]),
+                                           ("automatic_saved_targets.v1", [bare, automatic])]]
+        rows = _desktop_queries(evidence, {action})
+        self.assertEqual([row["instances"] for row in rows], [[manual], [manual]])
+        self.assertNotIn("parameter_sources", automatic)
+
+    def test_budgeted_sdk_error_counts_one_attempt_and_surfaces_rate_limit(self):
+        import httpx
+        from unittest.mock import patch
+        from iag.infrastructure.llm import providers
+
+        config = ModelRoleConfig(endpoint=endpoint("budget").model_copy(update={"sdk_max_retries": 2}))
+        attempts = []
+
+        def handle(request):
+            attempts.append(request.headers.get("x-stainless-retry-count"))
+            return httpx.Response(429, headers={"retry-after-ms": "5"}, json={"error": {"message": "fixture"}})
+
+        def http_client(**kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+        invoker = RoleModelInvoker()
+        budget = DepartmentModelBudget(1, 150_000)
+        with (patch.object(providers, "_default_tls_context", return_value=object()),
+              patch.object(providers, "CompletionsHTTPClient", http_client)):
+            with self.assertRaisesRegex(PlanningError, "rate_limited"):
+                invoker.invoke(config, [], role_name="economy", budget=budget)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(invoker.calls, 1)
+        self.assertEqual(budget.requests_left, 0)
+        self.assertEqual(config.endpoint.sdk_max_retries, 2)
+
+    def test_department_model_budget_caps_corrections_and_checks_tokens_before_sending(self):
+        config = ModelRoleConfig(endpoint=endpoint("budget"))
+        completion = Mock(return_value={"content": "not JSON", "usage": {"total_tokens": 10}})
+        with self.assertRaisesRegex(DepartmentBudgetExhausted, "request_budget"):
+            RoleModelInvoker(completion).invoke(config, [], role_name="military",
+                budget=DepartmentModelBudget(1, 150_000))
+        self.assertEqual(completion.call_count, 1)
+        completion.reset_mock()
+        with self.assertRaisesRegex(DepartmentBudgetExhausted, "token_budget"):
+            RoleModelInvoker(completion).invoke(config, [], role_name="military",
+                budget=DepartmentModelBudget(4, 10))
+        completion.assert_not_called()
+
+    def test_semantic_revision_replays_plan_object_without_tool_envelope(self):
+        drafts = [{"title": "Wait", "objective": "No matching offer", "tasks": [],
+                   "evidence_basis": [{"ref": "E1.1", "use": "definition"}]},
+                  {"title": "Wait", "objective": "No matching offer", "tasks": [], "evidence_basis": []}]
+        seen = []
+
+        def complete(_endpoint, messages, **_):
+            seen.append(tuple(messages))
+            return {"tool_calls": [self.call(arguments=drafts[len(seen) - 1])]}
+
+        presentation = Mock(final_schema=lambda schema: schema,
+                            request=lambda messages, schemas, **_: (messages, schemas))
+        presentation.validate_result.side_effect = [ValueError("Unsupported citation"), drafts[1]]
+        result = RoleModelInvoker(complete).invoke(ModelRoleConfig(endpoint=endpoint("m")), [],
+            role_name="economy", final_schema=plan_output_schema(), presentation=presentation,
+            budget=DepartmentModelBudget(2, 150_000), validate_result=lambda _: None)
+        assert result == drafts[1]
+        assert json.loads(seen[1][-2]["content"]) == drafts[0]
+        assert "Keep an evidence_basis array" in seen[1][-1]["content"]
+
     def test_reasoning_is_retained_for_tool_continuation(self):
         calls = []
         session = Mock(capability_directory=Mock(return_value={}), schemas=Mock(return_value=[]),
@@ -41,6 +121,21 @@ class PlanningProtocolTests(unittest.TestCase):
         RoleModelInvoker(complete).invoke(ModelRoleConfig(endpoint=endpoint('m')), [],
                                           role_name='economy', tool_session=session)
         self.assertEqual(len(calls), 2)
+
+    def test_wire_order_preserves_selection_and_snapshot_constraints(self):
+        from iag.harness.planner import _ordered_schemas
+
+        def tool(name, properties):
+            return {"function": {"name": name, "parameters": {"properties": properties}}}
+
+        bound = tool("detail", {"snapshot_id": {"enum": ["current"]}})
+        search, load, query = (tool(name, {}) for name in ("search_tools", "load_tools", "read"))
+        selected = [bound, query, load, search]
+        ordered = _ordered_schemas(selected)
+        self.assertEqual(ordered, [search, load, query, bound])
+        self.assertEqual(_ordered_schemas(list(reversed(selected))), ordered)
+        self.assertIs(selected[0], bound)
+        self.assertEqual(bound["function"]["parameters"]["properties"]["snapshot_id"]["enum"], ["current"])
 
     def test_directory_remains_in_leading_system_message(self):
         for messages in ([{'role': 'system', 'content': 'Existing role constraints'},
@@ -199,8 +294,13 @@ class PlanningProtocolTests(unittest.TestCase):
         service.available_instances.assert_not_called()
 
     def test_optional_diplomacy_writer_requires_initialized_healthy_adapter(self):
-        service = Mock(_diplomacy=None, errors={}, native_ports=SimpleNamespace(adapters={'x': 1}, catalog=lambda *a: []))
+        service = Mock(_diplomacy=None, errors={}, read_only_planning=False,
+                       native_ports=SimpleNamespace(adapters={'x': 1}, catalog=lambda *a: []))
         service.autonomous_domain_allowed.return_value = (True, 'authorized')
+        service._in_diplomacy_dialogue.return_value = False
+        service._political_planning_allowed.side_effect = lambda country: service.autonomous_domain_allowed(
+            country, 'diplomacy_action')
+        service._political_action_contracts.side_effect = lambda _country: service._diplomacy.action_contracts()
         tools = PlatformTools(service)
         names = lambda: {t['name'] for t in tools.catalog(session_id='s', country_id='0')}
         self.assertNotIn('diplomacy_action', names())

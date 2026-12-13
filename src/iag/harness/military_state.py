@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal
@@ -21,10 +22,12 @@ from iag.harness.economic_query import (
     QueryModel,
     Window,
 )
+from iag.harness.query_output import MILITARY_CATALOG, MILITARY_QUERY
 from iag.harness.semantic_presentation import SemanticPresentation
 
-QUERY = "fleet_operations__query_runtime_state"
-DESCRIBE = "fleet_operations__describe_state_variables"
+QUERY = MILITARY_QUERY
+DESCRIBE = MILITARY_CATALOG
+PATH = "fleet_operations__inspect_known_hyperlane_paths"
 COMPUTE = "fleet_operations__run_scientific_python"
 EXCLUDED_CLASSES = frozenset({"shipclass_mining_station", "shipclass_research_station"})
 RuntimeVariable = Literal[
@@ -60,7 +63,11 @@ RUNTIME_PROTOCOL = (
     "$STRATEGIC_ASSETS contains typed starbases, shipyards and logistics details; "
     "$MILITARY_CONTACTS contains authorized military contacts; "
     "$MILITARY_OPERATIONS contains recorded execution and effect feedback. "
-    "$MILITARY_LOGISTICS contains saved resource stockpiles, fleet templates and owned design references. "
+    "$MILITARY_LOGISTICS contains saved resource stockpiles, fleet templates, owned full design blueprints, "
+    "source-backed component definitions, own armies and planet army settings. Filter kind and select "
+    "details: ship_design, ship_component, army, planet_army_settings, fleet_navigation, "
+    "visible_bypass, orbit_target, default_fleet_automation or family_observation_status. "
+    "Component technology evidence is not current Native eligibility. "
     "These are symbolic read-only OGAS references, not environment variables on the host, Python "
     "globals, string templates or embedded data. The Runtime resolves them against the binding "
     "in the current runtime_state manifest. Pass that binding and a variable name to "
@@ -88,6 +95,15 @@ STRATEGIC_POLICY = (
     "summary counts before making fleet-wide claims; a durability deficit does not itself require docking. "
     "Use native navigation for fleet-specific access and travel-time estimates; compare "
     "automatic routes and deliberate active FTL without inventing cooldown, risk or combat effects. "
+    "Before describing a gateway, onward route or multi-hop reconnaissance rationale, call "
+    "fleet_operations__inspect_known_hyperlane_paths. Batch pairs alongside your Native queries. "
+    "Use its path and direct neighbors exactly. Without that query, limit the reason to the proposed "
+    "move and observed fleet/offer facts. A known route and an idle science ship give no exploration permission. "
+    "Keep the player-facing reason to verified facts that materially explain your choice. "
+    "A short route rationale can quote the checked sequence instead of retelling the graph. "
+    "For a claimed step toward a frontier system, compare the checked paths from both the current "
+    "system and the proposed destination. A leaf can only send the fleet back along its sole edge. "
+    "Unobserved sensor coverage and response speed are unknown. "
     "Query fixed military.* variables from the pinned binding when operational detail is needed. "
     "The binding is a tool-resolved read-only reference, not an OS variable or implicit Python object. "
     "Monty may compose these queries and compute; it cannot refresh or mutate this state. "
@@ -217,7 +233,8 @@ def military_tables(domain, country_id, feedback=None):
         systems.append(
             {
                 "system_id": key,
-                "name": r.get("display_name_hint") or r.get("name_key"),
+                "name": r.get("display_name") or r.get("display_name_hint") or r.get("name_key"),
+                "name_key": r.get("name_key"),
                 "x": obj(r.get("galactic_position")).get("x"),
                 "y": obj(r.get("galactic_position")).get("y"),
                 "ownership": r.get("ownership_status")
@@ -232,7 +249,7 @@ def military_tables(domain, country_id, feedback=None):
                 else None,
                 "relation": r.get("relation"),
                 "passage": r.get("passage"),
-                "owned_colony_ids": deepcopy(r.get("owned_colony_ids", [])),
+                "owned_planet_ids": deepcopy(r.get("owned_colony_ids", [])),
                 "geography": "known_hyperlane_articulation"
                 if key in articulation
                 else None,
@@ -319,7 +336,7 @@ def military_tables(domain, country_id, feedback=None):
     # recorded class/design fields, never a display-name substring.
     for fleet in mobile:
         fleet["system_id"] = obj(fleet.get("movement")).get("current_system_id")
-        fleet["name"] = fleet.get("display_name_hint") or fleet.get("name_key")
+        fleet["name"] = fleet.get("display_name") or fleet.get("display_name_hint") or fleet.get("name_key")
         fleet["hull_sizes"] = deepcopy(
             obj(fleet.get("ship_size_evidence")).get("sizes")
         )
@@ -366,6 +383,31 @@ def military_tables(domain, country_id, feedback=None):
                 "details": {"design_ids": deepcopy(domain["player_ship_design_ids"])},
             }
         )
+    families = obj(domain.get("player_action_observations"))
+    design_facts, army_facts = obj(families.get("ship_designs")), obj(families.get("armies"))
+    navigation = obj(families.get("navigation"))
+    for kind, records in (
+        ("ship_design", design_facts.get("designs")),
+        ("ship_component", design_facts.get("components")),
+        ("army", army_facts.get("armies")),
+        ("planet_army_settings", army_facts.get("planet_army_settings")),
+        ("fleet_navigation", navigation.get("fleets")),
+        ("visible_bypass", navigation.get("bypasses")),
+        ("orbit_target", navigation.get("planets")),
+        ("default_fleet_automation", navigation.get("default_fleet_automation")),
+    ):
+        logistics.extend({"kind": kind, "resource": None, "amount": None,
+                          "fleet_id": None, "details": deepcopy(record)}
+                         for record in rows(records))
+    if families:
+        logistics.append({"kind": "family_observation_status", "resource": None,
+                          "amount": None, "fleet_id": None, "details": {
+                              "ship_designs": design_facts.get("status"),
+                              "components": design_facts.get("component_catalog_status"),
+                              "armies": army_facts.get("status"),
+                              "navigation": navigation.get("source"),
+                              "navigation_truncated": navigation.get("truncated"),
+                          }})
     return {
         "military.systems": systems,
         "military.connections": connections,
@@ -380,10 +422,37 @@ def military_tables(domain, country_id, feedback=None):
     }, threshold
 
 
+def _fleet_sources(domain):
+    """Share identical field dates across fleets without losing a single attribution."""
+    by_source = {}
+    for ident, fields in domain.get("fact_sources", {}).items():
+        signature = tuple(
+            (field, proof.get("source"), proof.get("game_date"))
+            for field, proof in sorted(fields.items())
+        )
+        by_source.setdefault(signature, []).append(ident)
+    individual, shared = {}, []
+    for signature, ids in by_source.items():
+        fields = {field: {"source": source, "game_date": date} for field, source, date in signature}
+        if len(ids) == 1:
+            individual[ids[0]] = fields
+        else:
+            shared.append({"fleet_ids": ids, "fields": fields})
+    return {"fleet_fields": individual, **({"fleet_field_groups": shared} if shared else {})}
+
+
 def strategic_view(domain, country_id, feedback=None):
     tables, threshold = military_tables(domain, country_id, feedback)
     return {
         "schema": "military_strategic_view.v1",
+        **({"observation_sources": {
+            "runtime_status": domain["runtime_observation"].get("status"),
+            "runtime_reason": domain["runtime_observation"].get("reason"),
+            "runtime_game_date": domain["runtime_observation"].get("frame", {}).get("game_date"),
+            "saved_game_date": domain["runtime_observation"].get("saved_source", {}).get("game_date"),
+            **_fleet_sources(domain),
+        }} if "runtime_observation" in domain else {}),
+        **{key: deepcopy(domain[key]) for key in ("leader_roster", "owned_colony_links", "galactic_halls", "arkship_halls", "cultural_envoys") if key in domain},
         "systems": table(
             tables["military.systems"],
             [
@@ -396,8 +465,9 @@ def strategic_view(domain, country_id, feedback=None):
                 "controller_country_id",
                 "relation",
                 "passage",
-                "owned_colony_ids",
+                "owned_planet_ids",
                 "geography",
+                "name_key",
             ],
         ),
         "connections": table(
@@ -428,6 +498,7 @@ def strategic_view(domain, country_id, feedback=None):
                 "needs_repair",
                 "in_combat_with",
                 "movement",
+                "name_key",
             ],
         ),
         "strategic_assets": table(
@@ -644,6 +715,8 @@ class MilitaryBinding:
             "query": QUERY,
             "describe": DESCRIBE,
             "native_evidence": "separate live/frozen query evidence, not this save binding",
+            **({"observation_sources": deepcopy(self.view["observation_sources"])}
+               if "observation_sources" in self.view else {}),
         }
 
     def resolve_computation(self, reference):
@@ -670,6 +743,54 @@ class RuntimeDescribe(QueryModel):
     variable: RuntimeVariable
     search: str = Field(default="", max_length=100)
     window: Window = Field(default_factory=Window)
+
+
+class HyperlanePair(QueryModel):
+    source_system_id: int = Field(ge=0, lt=0xFFFFFFFF)
+    target_system_id: int = Field(ge=0, lt=0xFFFFFFFF)
+
+
+class HyperlaneRequest(QueryModel):
+    binding: str
+    pairs: list[HyperlanePair] = Field(min_length=1, max_length=8)
+
+
+def known_hyperlane_paths(tables, pairs):
+    adjacency = {row["system_id"]: [] for row in tables["military.systems"]}
+    for edge in tables["military.connections"]:
+        if edge["kind"] != "hyperlane":
+            continue
+        source, target = edge["source"], edge["target"]
+        adjacency[source].append(target)
+        if edge["direction"] == "both":
+            adjacency[target].append(source)
+    for neighbors in adjacency.values():
+        neighbors.sort()
+
+    result = []
+    for pair in pairs:
+        origin, destination = pair.source_system_id, pair.target_system_id
+        entry = {**pair.model_dump(), "direct_neighbors": adjacency.get(origin), "path": None}
+        if origin not in adjacency or destination not in adjacency:
+            result.append({**entry, "status": "endpoint_unknown"})
+            continue
+        previous = {origin: None}
+        pending = deque([origin])
+        while pending and destination not in previous:
+            system = pending.popleft()
+            for neighbor in adjacency[system]:
+                if neighbor not in previous:
+                    previous[neighbor] = system
+                    pending.append(neighbor)
+        path = []
+        if destination in previous:
+            system = destination
+            while system is not None:
+                path.append(system)
+                system = previous[system]
+        result.append({**entry, "status": "observed_path" if path else "no_path_in_known_graph",
+                       "path": path[::-1] if path else None})
+    return result
 
 
 class ScientificRequest(QueryModel):
@@ -704,6 +825,7 @@ FIELDS = {
     "military.systems": {
         "system_id": ("number", "identifier"),
         "name": ("string", "display_hint"),
+        "name_key": ("string", "saved_name_key"),
         "x": ("number", "galactic_coordinate"),
         "y": ("number", "galactic_coordinate"),
         "ownership": ("string", "ownership_status"),
@@ -711,7 +833,7 @@ FIELDS = {
         "controller_country_id": ("string", "country_identifier"),
         "relation": ("string", "diplomatic_relation"),
         "passage": ("object", "passage_evidence"),
-        "owned_colony_ids": ("array", "planet_identifiers"),
+        "owned_planet_ids": ("array", "planet_identifiers"),
         "geography": ("string", "derived_topology"),
     },
     "military.connections": {
@@ -726,6 +848,7 @@ FIELDS = {
     "military.fleets": {
         "fleet_id": ("number", "identifier"),
         "name": ("string", "display_hint"),
+        "name_key": ("string", "saved_name_key"),
         "ship_class": ("string", "class_identifier"),
         "hull_sizes": ("array", "observed_current_design_sizes"),
         "hull_sizes_complete": ("bool", "all_member_ship_designs_resolved"),
@@ -858,14 +981,19 @@ class MilitaryRuntimeProvider(EconomicStateQueryProvider):
                         "Dereference a fixed $ runtime variable in a pinned authorized binding. Batch select/AND where/order_by/aggregate/group_by/window. "
                         "Aggregates precede row limits; unknown is not zero. Use the binding from the strategic manifest. "
                         "No mining/research station records, live refresh, Native validation or writes. Same data for all HIMA participants. "
-                        "Default IDs only; describe variables for details. Query specific objects/fields rather than requesting the full state."
+                        "Default IDs only; describe variables for details. Query specific objects/fields. "
+                        "If continuation is present, it identifies omitted batches and row windows."
                     ),
                 ),
                 (
                     DESCRIBE,
                     RuntimeDescribe,
-                    "Discover authorized military state field definitions, units and types. Fixed semantic dataset names; no other department variables.",
+                    "Discover authorized military state field definitions, units and types. "
+                    "Fixed semantic dataset names; no other department variables. Use next_offset for the next window when present.",
                 ),
+                (PATH, HyperlaneRequest, "Verify up to 8 origin and destination pairs in the pinned, "
+                 "authorized save graph. Returns exact direct neighbors and shortest known hyperlane sequences. "
+                 "Required before claiming an onward path, geographic gateway or multi-hop connection."),
             ):
                 existing.append(
                     ToolDefinition(
@@ -967,6 +1095,16 @@ class MilitaryRuntimeProvider(EconomicStateQueryProvider):
             raise ValueError(
                 "Runtime binding authority changed or is unavailable; start a newly authorized planning cycle"
             )
+        if name == PATH:
+            request = HyperlaneRequest.model_validate(arguments)
+            if request.binding != self.binding.ref:
+                raise ValueError("Binding mismatch; use the pinned reference in this planning cycle")
+            return {
+                "schema": "military_known_hyperlane_paths.v1", "binding": self.binding.ref,
+                "as_of": self.observation.game_date,
+                "paths": known_hyperlane_paths(self.binding.tables, request.pairs),
+                "scope": "Recorded authorized hyperlanes only. Fleet passage, actual travel time and off-map routes are unknown.",
+            }
         if name == COMPUTE:
             if self.scientific_executor is None:
                 raise ValueError("Scientific Python is not configured")
@@ -1071,7 +1209,7 @@ class MilitaryRuntimeProvider(EconomicStateQueryProvider):
                 "total_variables": len(found),
                 "returned_variables": len(keys),
             }
-        result = {
+        return {
             "schema": "military_runtime_query.v1",
             "binding": self.binding.ref,
             "game_date": self.observation.game_date,
@@ -1083,12 +1221,3 @@ class MilitaryRuntimeProvider(EconomicStateQueryProvider):
             ],
             "semantics": "Pinned authorized saved observation. Coverage is relative to this table, not global intelligence. No fresh Native validity or execution.",
         }
-        if len(json.dumps(result)) > 24000:
-            return {
-                "schema": "military_runtime_query.v1",
-                "binding": self.binding.ref,
-                "status": "output_budget_exceeded",
-                "results": [],
-                "guidance": "Select specific fields/objects or aggregate. No partial result is represented as complete.",
-            }
-        return result

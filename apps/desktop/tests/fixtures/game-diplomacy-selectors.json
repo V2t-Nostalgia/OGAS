@@ -1,0 +1,115 @@
+{
+  "schema": "ogas.desktop.game_diplomacy.v1",
+  "session_id": "fixture-session",
+  "country_id": 0,
+  "available": true,
+  "write_allowed": true,
+  "reason": null,
+  "actions": [
+    {
+      "id": "create_federation",
+      "group": "federation",
+      "action_type": "create_federation",
+      "target": {
+        "federation_type": "default_federation"
+      },
+      "inputs": [
+        {
+          "name": "recipient_country_id",
+          "type": "choice",
+          "options": [
+            {
+              "value": 1,
+              "label": "Open Contact"
+            },
+            {
+              "value": 2,
+              "label": "President",
+              "disabled": true,
+              "reason_code": "recipient_already_federated"
+            },
+            {
+              "value": 5,
+              "label": "Member",
+              "disabled": true,
+              "reason_code": "recipient_already_federated"
+            }
+          ]
+        }
+      ],
+      "title": null,
+      "authorization": "unavailable",
+      "qualification": null,
+      "candidate_available": true,
+      "candidate_source": {
+        "session_id": "fixture-session",
+        "snapshot_id": "f93d5f257938dc3d6697e47e146db3d4a8926034df3a41883dab1a1e83217b0c"
+      }
+    },
+    {
+      "id": "join_federation/8",
+      "group": "federation",
+      "action_type": "join_federation",
+      "target": {
+        "federation_id": 8
+      },
+      "inputs": [
+        {
+          "name": "recipient_country_id",
+          "type": "choice",
+          "options": [
+            {
+              "value": 2,
+              "label": "President"
+            }
+          ]
+        }
+      ],
+      "title": null,
+      "authorization": "unavailable",
+      "qualification": null,
+      "candidate_available": true,
+      "candidate_source": {
+        "session_id": "fixture-session",
+        "snapshot_id": "f93d5f257938dc3d6697e47e146db3d4a8926034df3a41883dab1a1e83217b0c"
+      }
+    },
+    {
+      "id": "propose_galactic_resolution",
+      "group": "community",
+      "action_type": "propose_galactic_resolution",
+      "target": {
+        "target": null
+      },
+      "inputs": [
+        {
+          "name": "definition",
+          "type": "choice",
+          "options": [
+            {
+              "value": "resolution_greatergood_workers_rights",
+              "label": "resolution_greatergood_workers_rights"
+            }
+          ]
+        }
+      ],
+      "title": null,
+      "authorization": "unavailable",
+      "qualification": null,
+      "candidate_available": true,
+      "candidate_source": {
+        "session_id": "fixture-session",
+        "snapshot_id": "f93d5f257938dc3d6697e47e146db3d4a8926034df3a41883dab1a1e83217b0c"
+      }
+    }
+  ],
+  "player_events": {
+    "items": []
+  },
+  "pending": {
+    "available": false,
+    "items": [],
+    "reason": "offline_fixture"
+  },
+  "receipts": []
+}

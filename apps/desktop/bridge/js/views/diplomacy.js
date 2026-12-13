@@ -5,6 +5,7 @@
 // GET diplomacy/{player}; every change is a POST action with a client request_id.
 
 import { h, mount } from '../core/dom.js';
+import { managedLocked } from '../logic/overview.js';
 import { humanize, shortId, fmtDateTime } from '../core/format.js';
 import { formatGameDate, addDays } from '../core/gamedate.js';
 import {
@@ -19,8 +20,9 @@ import {
   buildMeetingRefresh, buildMailSubmit, fingerprint,
 } from '../logic/diplomacy.js';
 import { classifyExecution } from '../logic/execution.js';
+import { receiptTier } from '../logic/game-diplomacy.js';
 import {
-  consoleEl, stateBox, errorState, staleNote, tierChip, lamp, field, select, seg, check, gameDatePicker,
+  consoleEl, stateBox, errorState, staleNote, tierChip, lamp, field, select as selectField, seg, check, gameDatePicker,
   kvRows, listRows, jsonBlock, emblem, tabs, actionButton, defList,
 } from './ui.js';
 import { icon } from './icons.js';
@@ -50,11 +52,16 @@ export function createDiplomacyPage(ctx) {
   center.bodyEl.before(centerTabs);
 
   let tab = 'correspondence';
+  let shownCommitment = null;
   let filter = null;        // counterpart mxid filter for correspondence
   let sel = null;           // { kind, id }
   let mode = null;          // null | 'compose' | 'meeting' | 'draft' | 'revise'
   let form = null;          // state of the active form
   let detailSig = null;
+  let unavailSig = null;
+  let loadingSig;
+  let leftSig;
+  let centerSig;
   let roomPanel = null;     // live room view {roomId, list, update}
   let healthById = new Map();
   let healthAt = 0;
@@ -63,18 +70,28 @@ export function createDiplomacyPage(ctx) {
   const view = () => store.get('diplomacy').data;
   const me = () => (view() && view().country) || null;
   const ids = () => (view() && view().identities) || [];
-  const others = () => counterparts(ids(), me());
+  const others = () => {
+    const active = view()?.participant_country_ids?.map(String);
+    return counterparts(active ? ids().filter(i => active.includes(String(i.country_id))) : ids(), me());
+  };
   const countryOf = (mxid) => { const i = identityByMxid(ids(), mxid); return i ? Number(i.country_id) : null; };
   const nameOf = (ref) => identityName(ids(), ref);
 
   async function post(payload) {
+    if (managedLocked(store.get('status')?.data?.session)) {
+      return { ok: false, error: { message: t('execution.grant.multiplayer_locked') } };
+    }
     const key = `action:${fingerprint(payload)}`;
     const [bound] = payload.request_id ? [payload] : ledger.assign(key, [payload]);
     const res = await ctx.api.post(path, wirePayload(bound), { timeoutMs: 120000 });
+    const localized = {
+      'In-game execution is not supported yet.': 'dip.game_effect_unsupported',
+      'This empire is not connected to Galaxy Meeting.': 'dip.participant_required',
+    }[res.error?.message];
     if (res.ok && !['uncertain', 'pending', 'sending', 'failed'].includes(res.data?.status)) ledger.settle(key);
     ctx.data.refresh('diplomacy');
     ctx.data.refresh('events');
-    return res;
+    return localized ? { ...res, error: { ...res.error, message: t(localized) } } : res;
   }
 
   // Counterpart model health (allowed for every managed empire: configuration only).
@@ -86,7 +103,7 @@ export function createDiplomacyPage(ctx) {
       const r = await ctx.api.get(`empires/${encodeURIComponent(i.country_id)}/health`);
       if (r.ok) healthById.set(String(i.country_id), r.data);
     }
-    renderLeft();
+    if (!el.hidden) { renderLeft(); renderRight(); }
   }
   function answersState(identity) {
     if (!identity || identity.control !== 'llm') return null;
@@ -98,21 +115,39 @@ export function createDiplomacyPage(ctx) {
 
   // ------------------------------------------------------------------ render
   function render() {
+    if (managedLocked(store.get('status')?.data?.session)) {
+      renderUnavailable({ reason: t('execution.grant.multiplayer_locked'), locked: true });
+      return;
+    }
     const ov = store.get('overview').data;
     const avail = ov && ov.diplomacy;
     if (avail && avail.available === false) { renderUnavailable(avail); return; }
     grid.hidden = false; unavailable.hidden = true;
     const slice = store.get('diplomacy');
     if (!slice.data) {
+      const sig = JSON.stringify([ctx.i18n.locale, slice.error]);
+      if (sig === loadingSig) return;
+      loadingSig = sig;
+      leftSig = centerSig = detailSig = null;
       const st = slice.error ? errorState(t, slice.error, t('dip.unavailable_view')) : stateBox('loading', t('state.loading'), t('dip.loading'));
       mount(left.bodyEl, null); mount(centerTabs); mount(center.bodyEl, st); mount(right.bodyEl, null);
       return;
     }
+    loadingSig = null;
     renderLeft(); renderCenter(); renderRight();
   }
 
   function renderUnavailable(avail) {
     grid.hidden = true; unavailable.hidden = false;
+    // The shutdown notice carries the console sheen; while diplomacy stays
+    // unavailable the overview poll must not rebuild it every few seconds.
+    const sig = `${ctx.i18n.locale}|${avail.reason || ''}`;
+    if (sig === unavailSig) return;
+    unavailSig = sig;
+    if (avail.locked) {
+      mount(unavailable, h('p', { class: 'console dip-off', role: 'status' }, avail.reason));
+      return;
+    }
     mount(unavailable, h('section', { class: 'console dip-off' },
       h('div', { class: 'console-body' },
         h('div', { class: 'dip-off-mark', 'aria-hidden': 'true' }, icon('diplomacy')),
@@ -121,12 +156,10 @@ export function createDiplomacyPage(ctx) {
         h('p', null, t('dip.off.explain')),
         h('ul', { class: 'dip-off-list' },
           h('li', null, t('dip.off.step_empires')),
-          h('li', null, t('dip.off.step_module')),
-          h('li', null, t('dip.off.step_transport'))),
+          h('li', null, t('dip.off.step_module'))),
         h('div', { class: 'row wrap-row' },
           h('a', { href: '#/settings/empires', class: 'btn primary' }, t('dip.off.open_empires')),
-          h('a', { href: '#/modules', class: 'btn' }, t('dip.off.open_modules')),
-          h('a', { href: '#/settings/diplomacy', class: 'btn ghost' }, t('dip.off.open_transport'))))));
+          h('a', { href: '#/modules', class: 'btn' }, t('dip.off.open_modules'))))));
   }
 
   // ---- left: counterparts and session
@@ -135,13 +168,18 @@ export function createDiplomacyPage(ctx) {
     if (!v) return;
     const my = me();
     const notes = noteViews(v);
-    const list = others().map((i) => {
+    const people = others();
+    const sig = JSON.stringify([ctx.i18n.locale, filter, my, people.map(i => [i, answersState(i)]),
+      notes.map(n => n.counterparts), v.game_date, v.paused, v.status]);
+    if (sig === leftSig) return;
+    leftSig = sig;
+    const list = people.map((i) => {
       const count = notes.filter((n) => n.counterparts.includes(i.mxid)).length;
       const ans = answersState(i);
-      return h('button', { type: 'button', class: 'ident', 'aria-pressed': String(filter === i.mxid), title: i.mxid, on: { click: () => selectCounterpart(i) } },
+      return h('button', { type: 'button', class: 'ident', 'aria-pressed': String(filter === i.mxid), title: i.display_name, on: { click: () => selectCounterpart(i) } },
         emblem(i.display_name, i.country_id),
         h('span', { class: 'col', style: { gap: '0' } },
-          h('span', { class: 'ellipsis' }, i.display_name || `#${i.country_id}`),
+          h('span', { class: 'ellipsis' }, i.display_name || t('game.unnamed_empire')),
           h('span', { class: 'ctl' }, t(`dip.control.${i.control}`, { default: i.control }), ans === 'no_model' ? h('span', { class: 'warn' }, ` · ${t('dip.no_answer_short')}`) : null)),
         count ? h('span', { class: 'num tiny dim' }, String(count)) : h('span'));
     });
@@ -164,16 +202,17 @@ export function createDiplomacyPage(ctx) {
     return h('div', { class: 'dip-session-block' },
       h('div', { class: 'label' }, t('dip.session')),
       defList([
-        [t('dip.transport'), `${t(`dip.mode.${v.mode}`, { default: v.mode || '—' })}${v.transport_identity ? ` · ${v.transport_identity}` : ''}`],
         [t('dip.status'), t(`dip.session_status.${v.status}`, { default: v.status || '—' })],
         [t('dip.date_sync'), gd ? `${gd}${v.paused ? ` · ${t('dip.paused')}` : ''}` : h('span', { class: 'warn' }, t('dip.no_date'))],
-      ]),
-      h('a', { href: '#/settings/diplomacy', class: 'tiny linkish' }, t('dip.transport_settings')));
+      ]));
   }
 
   // ---- center: tabs and lists
   function renderCenter() {
     const v = view();
+    const sig = JSON.stringify([ctx.i18n.locale, tab, filter, v, store.get('diplomacy').error]);
+    if (sig === centerSig) return;
+    centerSig = sig;
     const att = diplomacyAttention(v);
     const notes = noteViews(v);
     const openMeetings = (v.meetings || []).filter((m) => MEETING_OPEN.includes(m.meeting_status));
@@ -219,20 +258,32 @@ export function createDiplomacyPage(ctx) {
   function renderPolitics(v) {
     const native = store.get('overview').data?.game_diplomacy;
     const truth = value => value === true ? t('common.yes') : value === false ? t('common.no') : t('common.unknown');
+    const participants = (v.participant_country_ids || []).map(String);
+    const commitments = (v.commitments || []).filter(c => !shownCommitment || c.commitment_id === shownCommitment);
     return h('div', { class: 'stack' },
       h('p', { class: 'notice-line info' }, t('dip.political_scope')),
-      h('p', { class: 'tiny dim' }, t('dip.protocol')),
+      h('p', { class: 'tiny dim' }, t(v.game_effects_supported === false ? 'dip.game_effect_unsupported' : 'dip.protocol')),
       h('div', { class: 'row wrap-row' },
         h('button', { class: 'btn small', on: { click: () => openPolitical('commitment_record') } }, t('dip.record_commitment')),
         h('button', { class: 'btn small', on: { click: () => openPolitical('relation_set') } }, t('dip.set_relation')),
         h('a', { class: 'btn small', href: '#/command/diplomacy' }, t('dip.planning'))),
       dev() ? h('button', { class: 'btn small', on: { click: () => openForm('mail_document', { text: '', confirmed: false, intentKey: `mail-document:${uuid()}` }) } }, t('dip.mail_document')) : null,
       h('h3', null, t('dip.commitments')),
-      (v.commitments || []).map(c => h('article', { class: 'console' }, h('div', { class: 'console-body stack' },
+      shownCommitment ? h('a', { href: '#/diplomacy/politics' }, t('dip.commitments')) : null,
+      shownCommitment && !commitments.length ? h('p', { class: 'dim' }, t('gdip.commitment_unavailable')) : null,
+      commitments.map(c => h('article', { class: 'console' }, h('div', { class: 'console-body stack' },
         h('p', { class: 'verbatim' }, c.text),
         defList([[t('dip.from'), nameOf(c.country_id)], [t('dip.to'), c.counterparty_ids.map(nameOf).join(', ')],
           [t('dip.state'), t(`dip.commitment.${c.state}`, { default: c.state })], [t('dip.due'), dateText(c.due_game_date)]]),
         h('details', { class: 'more' }, h('summary', null, t('dip.evidence_detail')), jsonBlock({ provenance: c.provenance, fulfillment: c.fulfillment })),
+        c.state === 'active' && (!c.execution || c.execution.kind === 'vanilla_proposal') &&
+          c.counterparty_ids.length === 1 &&
+          [c.country_id, ...c.counterparty_ids].every(id => participants.includes(String(id)))
+          ? h('a', { class: 'btn small', href: `#/game-diplomacy/${encodeURIComponent(c.commitment_id)}` },
+            t('gdip.apply_commitment')) : null,
+        (v.native_commitment_receipts || []).filter(r => r.related_commitment === c.commitment_id).map(r =>
+          h('div', { class: 'notice-line' }, t(receiptTier(r.status).labelKey),
+            h('span', { class: 'dim tiny' }, [r.request_id, r.save_date].filter(Boolean).join(' · ')))),
         c.state === 'active' && [String(c.country_id), ...c.counterparty_ids.map(String)].includes(String(me()?.country_id))
           ? h('button', { class: 'btn small', on: { click: () => openPolitical('commitment_update', c) } }, t('dip.update_commitment')) : null))),
       h('h3', null, t('dip.relation')),
@@ -241,7 +292,7 @@ export function createDiplomacyPage(ctx) {
         h('details', null, h('summary', null, t('dip.evidence_detail')), jsonBlock(r.provenance)))),
       h('h3', null, t('dip.native_state')),
       defList([[t('dip.treaties'), native?.treaty_state?.status === 'known' && native.treaty_state.terms != null ? JSON.stringify(native.treaty_state.terms) : t('common.unknown')]]),
-      (native?.contacts || []).map(c => h('details', { class: 'more' }, h('summary', null, c.name || `#${c.country_id}`),
+      (native?.contacts || []).map(c => h('details', { class: 'more' }, h('summary', null, c.name || t('game.unnamed_empire')),
         defList(['contact', 'communications', 'hostile', 'borders', 'closed_borders', 'subject', 'observed_war_opponent'].map(k => [t(`dip.flag.${k}`), truth(c[k])])),
         jsonBlock({ truce_id: c.truce_id ?? null, war_ids: c.relation_war_ids ?? null, source: c.source }))),
       h('h3', null, t('dip.game_pending')),
@@ -388,19 +439,33 @@ export function createDiplomacyPage(ctx) {
   function renderRight(force = false) {
     const v = view();
     if (!v) return;
-    if (mode) { if (force) renderForm(); return; }
+    if (mode) {
+      const signature = formContextSignature(v);
+      if (force || signature !== formContext) renderForm();
+      return;
+    }
     const entity = currentEntity(v);
-    const sig = JSON.stringify([sel, entity, ctx.can('platform').ok, dev()]);
-    if (!force && sig === detailSig) return;
+    const gate = ctx.can('platform');
+    const rightData = !entity ? diplomacyAttention(v)
+      : sel.kind === 'meeting' ? [(v.drafts || []).filter(d => d.meeting_session_id === entity.meeting_session_id),
+        (entity.participants || []).map(p => answersState(identityByMxid(ids(), p.mxid)))]
+      : sel.kind === 'draft' ? [v.game_effects_supported, (v.meetings || []).find(m => m.meeting_session_id === entity.meeting_session_id)]
+      : sel.kind === 'counterpart' ? [relationWith(v, entity.country_id), commitmentsWith(v, entity.country_id), healthById.get(String(entity.country_id)), noteViews(v).map(n => n.counterparts)]
+      : sel.kind === 'room' ? [roomInfo(v, entity.room), noteViews(v).filter(n => n.room === sel.id)] : null;
+    const sig = JSON.stringify([ctx.i18n.locale, sel, entity?.room || entity, ids(), me(), gate.ok, gate.reason, dev(), rightData]);
+    if (!force && sig === detailSig) {
+      if (sel?.kind === 'room') roomPanel?.update();
+      return;
+    }
     detailSig = sig;
-    if (sel && sel.kind === 'room' && roomPanel && roomPanel.roomId === sel.id && !force) { roomPanel.update(); return; }
+    const roomText = sel?.kind === 'room' && roomPanel?.roomId === sel.id ? roomPanel.draft() : '';
     roomPanel = null;
     setRightTitle(t('dip.detail'));
     let body;
     if (!sel || !entity) body = homeDetail(v);
     else if (sel.kind === 'note') body = noteDetail(v, entity);
     else if (sel.kind === 'meeting') body = meetingDetail(v, entity);
-    else if (sel.kind === 'room') body = roomDetail(v, entity);
+    else if (sel.kind === 'room') body = roomDetail(v, entity, roomText);
     else if (sel.kind === 'draft') body = draftDetail(v, entity);
     else if (sel.kind === 'counterpart') body = counterpartDetail(v, entity);
     else body = archiveDetail(v, entity);
@@ -490,6 +555,8 @@ export function createDiplomacyPage(ctx) {
         [t('dip.from'), n.from.map(nameOf).join(', ')],
         [t('dip.to'), n.to.map(nameOf).join(', ')],
         [t('dip.visibility'), t(`dip.vis.${n.visibility}`, { default: n.visibility })],
+        v.game_effects_supported === false && ['proposal', 'response', 'ultimatum'].includes(n.msgType)
+          ? [t('dip.state'), t('dip.game_effect_not_executed')] : null,
         n.replyTo ? [t('dip.in_reply_to'), replied ? h('button', { type: 'button', class: 'linkish', on: { click: () => select({ kind: 'note', id: replied.id }) } }, `${t(`dip.kind.${replied.msgType}`)} · ${replied.from.map(nameOf).join(', ')}`) : shortId(n.replyTo)] : null,
       ],
       body: n.content,
@@ -498,7 +565,7 @@ export function createDiplomacyPage(ctx) {
     });
     const delivery = n.fromMe ? h('div', { class: 'row wrap-row' }, tierChip(t, n.delivery.tier, n.delivery.labelKey), h('span', { class: 'tiny dim' }, t(`delivery_desc.${n.status}`, { default: '' }))) : h('div', { class: 'tiny dim' }, t('dip.received_note'));
     const acts = [];
-    if (respondableNotes([n]).length && senderCountry !== null) {
+    if (respondableNotes([n]).length && others().some(i => Number(i.country_id) === senderCountry)) {
       acts.push(h('button', { type: 'button', class: 'btn small', on: { click: () => openComposer({ msgType: 'message', recipients: [senderCountry], replyTo: n.id, visibility: n.visibility === 'public' ? 'public' : 'private', step: 3 }) } }, t('dip.reply')));
       if (['proposal', 'ultimatum', 'declaration', 'message'].includes(n.msgType)) acts.push(h('button', { type: 'button', class: 'btn small primary', on: { click: () => openComposer({ msgType: 'response', recipients: [senderCountry], replyTo: n.id, step: 3 }) } }, t('dip.respond_formally')));
     }
@@ -546,11 +613,17 @@ export function createDiplomacyPage(ctx) {
       acts.push(h('button', { type: 'button', class: 'btn small', on: { click: () => openDraftForm({ meeting: m }) } }, t('meeting.draft_communique')));
     }
     if (canCompleteMeeting(m, my)) {
-      const chk = buildMeetingComplete(m, v.drafts || []);
+      const completion = () => {
+        const latest = view();
+        return buildMeetingComplete(latest?.meetings?.find(item => item.meeting_session_id === m.meeting_session_id), latest?.drafts || []);
+      };
       acts.push(actionButton(ctx, {
         label: t('meeting.complete'), confirmLabel: t('meeting.complete_confirm'), kind: 'platform', cls: 'btn small',
-        disabled: chk.errors.length ? t('meeting.complete_blocked', { n: chk.openDrafts.length }) : null,
-        run: () => post(chk.payload),
+        disabled: () => {
+          const chk = completion();
+          return chk.errors.length ? t('meeting.complete_blocked', { n: chk.openDrafts.length }) : null;
+        },
+        run: () => post(completion().payload),
       }));
     }
     let limitCtl = null;
@@ -580,35 +653,42 @@ export function createDiplomacyPage(ctx) {
       dev() ? h('details', { class: 'more' }, h('summary', null, t('dip.raw')), jsonBlock(m)) : null);
   }
 
-  function roomDetail(v, ent) {
+  function roomDetail(v, ent, initialText) {
     const info = roomInfo(v, ent.room);
     setRightTitle(roomTitle(info));
     const list = h('div', { class: 'room-msgs', role: 'log', 'aria-live': 'polite' });
     const my = me();
-    let lastCount = -1;
+    let lastMessages;
+    let text = initialText;
     function update() {
       const vv = view();
       const msgs = roomMessages(vv, ent.room.room_id);
-      if (msgs.length === lastCount) return;
+      const signature = JSON.stringify(msgs.map(m => [m, nameOf(m.sender)]));
+      if (signature === lastMessages) return;
+      lastMessages = signature;
       const stick = list.scrollTop + list.clientHeight >= list.scrollHeight - 20;
-      lastCount = msgs.length;
       mount(list, msgs.length ? msgs.map((m) => h('div', { class: `room-msg${my && m.sender === my.mxid ? ' me' : ''}` },
         h('div', { class: 's' }, `${nameOf(m.sender)}${m.event_id ? ` · ${m.event_id}` : ''}`),
         h('div', { class: 'wrap' }, (m.content && m.content.body) || ''))) : h('div', { class: 'tiny dim' }, t('dip.room_quiet')));
-      if (stick || lastCount <= 1) list.scrollTop = list.scrollHeight;
+      if (stick || msgs.length <= 1) list.scrollTop = list.scrollHeight;
     }
     update();
-    roomPanel = { roomId: ent.room.room_id, update };
-    let text = '';
-    const area = h('textarea', { rows: 3, maxLength: MAX_CONTENT, placeholder: t('dip.room_placeholder'), 'aria-label': t('dip.room_compose'), on: { input: (e) => { text = e.target.value; } } });
+    roomPanel = { roomId: ent.room.room_id, update, draft: () => text };
+    const area = h('textarea', { rows: 3, maxLength: MAX_CONTENT, value: text, placeholder: t('dip.room_placeholder'),
+      'aria-label': t('dip.room_compose'), on: { input: (e) => { text = e.target.value; sendBtn.refresh(); } } });
     const sendBtn = actionButton(ctx, {
       label: t('chat.send'), kind: 'platform', cls: 'btn small primary',
-      disabled: () => (info.closed ? t('dip.room_closed') : null),
+      disabled: () => {
+        const current = view()?.rooms?.find(room => room.room_id === ent.room.room_id);
+        if (!current || roomInfo(view(), current).closed) return t('dip.room_closed');
+        const [error] = buildSendText(ent.room.room_id, text).errors;
+        return error ? t(error) : null;
+      },
       run: async () => {
         const b = buildSendText(ent.room.room_id, text);
         if (b.errors.length) return { ok: false, error: { message: t(b.errors[0]) } };
         const res = await post({ ...b.payload, request_id: uuid() });
-        if (res.ok) { text = ''; area.value = ''; }
+        if (res.ok) { text = ''; area.value = ''; sendBtn.refresh(); }
         return res;
       },
       classify: classifyDelivery,
@@ -637,15 +717,23 @@ export function createDiplomacyPage(ctx) {
       title: d.title,
       rows: [
         [t('draft.status_label'), draftChip(d)],
+        v.game_effects_supported === false ? [t('dip.state'), t('dip.game_effect_not_executed')] : null,
         meeting ? [t('dip.meeting'), h('button', { type: 'button', class: 'linkish', on: { click: () => { tab = 'meetings'; select({ kind: 'meeting', id: meeting.meeting_session_id }); } } }, meeting.topic || t('dip.meeting_untitled'))] : null,
       ],
       body: d.body,
       signatories: sigs,
       seal: `${t('draft.hash')} ${d.document_hash || '—'}`,
     });
+    const submitDraft = (action, build) => {
+      const latest = view()?.drafts?.find(draft => draft.draft_id === d.draft_id);
+      if (!latest || latest.revision !== d.revision || latest.document_hash !== d.document_hash ||
+          !draftActions(latest, me())[action]) return staleDocument();
+      const result = build(latest);
+      return result.errors.length ? { ok: false, error: { message: t(result.errors[0]) } } : post(result.payload);
+    };
     const buttons = [];
-    if (acts.approve) buttons.push(actionButton(ctx, { label: t('draft.approve_rev', { n: d.revision }), kind: 'platform', cls: 'btn small primary', title: t('draft.approve_hint'), run: () => { const b = buildDraftApprove(d); if (b.errors.length) return { ok: false, error: { message: t(b.errors[0]) } }; return post(b.payload); } }));
-    if (acts.publish) buttons.push(actionButton(ctx, { label: t('draft.publish'), confirmLabel: t('draft.publish_confirm'), kind: 'platform', cls: 'btn small primary', run: () => { const b = buildDraftPublish(d); if (b.errors.length) return { ok: false, error: { message: t(b.errors[0]) } }; return post(b.payload); }, classify: classifyDelivery }));
+    if (acts.approve) buttons.push(actionButton(ctx, { label: t('draft.approve_rev', { n: d.revision }), kind: 'platform', cls: 'btn small primary', title: t('draft.approve_hint'), run: () => submitDraft('approve', buildDraftApprove) }));
+    if (acts.publish) buttons.push(actionButton(ctx, { label: t('draft.publish'), confirmLabel: t('draft.publish_confirm'), kind: 'platform', cls: 'btn small primary', run: () => submitDraft('publish', buildDraftPublish), classify: classifyDelivery }));
     if (acts.revise) buttons.push(h('button', { type: 'button', class: 'btn small', on: { click: () => openReviseForm(d) } }, t('draft.revise')));
     if (acts.reject) buttons.push(actionButton(ctx, { label: t('draft.reject'), confirmLabel: t('draft.reject_confirm'), kind: 'platform', cls: 'btn small', run: () => post(buildDraftReject(d.draft_id).payload) }));
     if (acts.cancel) buttons.push(actionButton(ctx, { label: t('draft.withdraw'), confirmLabel: t('draft.withdraw_confirm'), kind: 'platform', cls: 'btn small danger', run: () => post(buildDraftCancel(d.draft_id).payload) }));
@@ -662,14 +750,14 @@ export function createDiplomacyPage(ctx) {
   }
 
   function counterpartDetail(v, i) {
-    setRightTitle(i.display_name || `#${i.country_id}`);
+    setRightTitle(i.display_name || t('game.unnamed_empire'));
     const notes = noteViews(v).filter((n) => n.counterparts.includes(i.mxid));
     const rel = relationWith(v, i.country_id);
     const com = commitmentsWith(v, i.country_id);
     const ans = answersState(i);
     const hth = healthById.get(String(i.country_id));
     return h('div', { class: 'stack' },
-      h('div', { class: 'dip-dossier' }, emblem(i.display_name, i.country_id), h('div', { class: 'col', style: { gap: '.1rem' } }, h('strong', null, i.display_name), h('span', { class: 'ctl' }, t(`dip.control.${i.control}`, { default: i.control })), h('span', { class: 'tiny dim mono' }, i.mxid))),
+      h('div', { class: 'dip-dossier' }, emblem(i.display_name, i.country_id), h('div', { class: 'col', style: { gap: '.1rem' } }, h('strong', null, i.display_name), h('span', { class: 'ctl' }, t(`dip.control.${i.control}`, { default: i.control })), h('span', { class: 'tiny dim mono' }, `#${i.country_id}`))),
       i.control === 'llm' ? h('div', { class: `notice-line ${ans === 'no_model' ? '' : 'info'}` },
         ans === 'no_model' ? t('dip.no_answer_long') : ans === 'configured' ? t('dip.answers_model') : t('dip.answers_unknown')) : null,
       defList([
@@ -700,6 +788,8 @@ export function createDiplomacyPage(ctx) {
     const body = (a.document && (a.document.body || a.document.content)) || a.body || a.content || null;
     return h('div', { class: 'stack' },
       ent.k === 'signed' ? h('p', { class: 'notice-line info' }, t('dip.approval_scope')) : null,
+      ent.k === 'signed' && v.game_effects_supported === false
+        ? h('p', { class: 'notice-line' }, t('dip.game_effect_not_executed')) : null,
       documentEl({
         kind: t(`dip.archive.${ent.k === 'signed' ? 'signed' : ent.k === 'room' ? 'room_archives' : 'meeting_archives'}`),
         title: archiveTitle(a.document || a),
@@ -721,7 +811,24 @@ export function createDiplomacyPage(ctx) {
     renderRight(true);
   }
 
+  let formContext;
+  function formContextSignature(v) {
+    const preview = mode === 'compose' && form?.step === 4;
+    const recipients = mode === 'meeting' || mode === 'draft' || (mode === 'compose' && form?.step >= 2);
+    return JSON.stringify([ctx.i18n.locale, mode, recipients ? others() : null,
+      preview ? [v.game_date, v.game_effects_supported, ids()] : null]);
+  }
+
+  function currentParticipants(countryIds) {
+    const available = new Set(others().map(identity => Number(identity.country_id)));
+    available.add(Number(me()?.country_id));
+    return [...countryIds].every(id => available.has(Number(id)));
+  }
+
+  function staleDocument() { return { ok: false, error: { message: t('dip.document_changed') } }; }
+
   function renderForm() {
+    formContext = formContextSignature(view());
     if (mode === 'compose') renderComposer();
     else if (mode === 'meeting') renderMeetingForm();
     else if (mode === 'draft') renderDraftForm();
@@ -797,10 +904,11 @@ export function createDiplomacyPage(ctx) {
     const f = form;
     setRightTitle(t('dip.compose.title'));
     const built = composerBuild();
+    const blocked = () => stepErrors(f.step, composerBuild().errors).length > 0;
     const steps = [1, 2, 3, 4].map((n) => h('button', {
       type: 'button', class: `dip-step${n === f.step ? ' active' : ''}${n < f.step ? ' done' : ''}`, 'data-n': n,
       disabled: n > f.step && stepErrors(f.step, built.errors).length > 0, 'aria-current': n === f.step ? 'step' : null,
-      on: { click: () => { if (n < f.step || !stepErrors(f.step, built.errors).length) { f.step = n; f.showErrors = false; renderComposer(); } } },
+      on: { click: () => { if (n < f.step || !blocked()) { f.step = n; f.showErrors = false; renderComposer(); } } },
     }, h('span', { class: 'n' }, String(n)), h('span', null, t(`dip.compose.step${n}`))));
     let body;
     if (f.step === 1) body = composeKind(f);
@@ -812,9 +920,14 @@ export function createDiplomacyPage(ctx) {
       h('button', { type: 'button', class: 'btn small ghost', on: { click: () => closeForm({ abandon: true }) } }, t('dip.compose.discard')),
       h('span', { class: 'grow' }),
       f.step > 1 ? h('button', { type: 'button', class: 'btn small', on: { click: () => { f.step -= 1; f.showErrors = false; renderComposer(); } } }, t('common.back')) : null,
-      f.step < 4 ? h('button', { type: 'button', class: 'btn small primary', on: { click: () => { if (errs.length) { f.showErrors = true; ctx.sound.play('deny'); renderComposer(); return; } f.step += 1; f.showErrors = false; ctx.sound.play('tap'); renderComposer(); } } }, t('common.next')) : null);
+      f.step < 4 ? h('button', { type: 'button', class: 'btn small primary', on: { click: () => { if (blocked()) { f.showErrors = true; ctx.sound.play('deny'); renderComposer(); return; } f.step += 1; f.showErrors = false; ctx.sound.play('tap'); renderComposer(); } } }, t('common.next')) : null);
     const errorList = f.showErrors && errs.length ? h('ul', { class: 'dip-errors', role: 'alert' }, errs.map((e) => h('li', null, t(e)))) : null;
-    mount(right.bodyEl, h('div', { class: 'dip-composer' }, h('nav', { class: 'dip-steps', 'aria-label': t('dip.compose.title') }, steps), body, errorList, nav));
+    const refreshSteps = () => {
+      const hasErrors = blocked();
+      steps.forEach((step, i) => { step.disabled = i + 1 > f.step && hasErrors; });
+    };
+    mount(right.bodyEl, h('div', { class: 'dip-composer', on: { input: refreshSteps, change: refreshSteps } },
+      h('nav', { class: 'dip-steps', 'aria-label': t('dip.compose.title') }, steps), body, errorList, nav));
   }
 
   function composeKind(f) {
@@ -860,12 +973,12 @@ export function createDiplomacyPage(ctx) {
       parts.push(field(t('dip.sec.subject'), h('input', { type: 'text', value: f.subject, maxLength: 200, on: { input: (e) => { f.subject = e.target.value; } } })));
       parts.push(field(t('dip.sec.topic'), h('input', { type: 'text', value: f.topic, maxLength: 200, on: { input: (e) => { f.topic = e.target.value; } } }), { help: t('dip.optional') }));
     } else if (f.msgType === 'proposal') {
-      parts.push(field(t('dip.sec.proposalType'), select(PROPOSAL_TYPES.map((p) => [p, t(`dip.ptype.${p}`)]), f.proposal.proposalType, (val) => { f.proposal.proposalType = val; })));
+      parts.push(field(t('dip.sec.proposalType'), selectField(PROPOSAL_TYPES.map((p) => [p, t(`dip.ptype.${p}`)]), f.proposal.proposalType, (val) => { f.proposal.proposalType = val; })));
       parts.push(field(t('dip.sec.terms'), kvRows(t, f.proposal.terms, changed), { help: t('dip.terms_help') }));
       parts.push(field(t('dip.sec.expiresAfter'), gameDatePicker(t, f.proposal.expiresAfter, (d) => { f.proposal.expiresAfter = d; })));
     } else if (f.msgType === 'response') {
       const opts = respondableNotes(notes);
-      parts.push(field(t('dip.in_reply_to'), select([['', t('dip.choose_note')], ...opts.map((n) => [n.id, `${t(`dip.kind.${n.msgType}`)} · ${n.from.map(nameOf).join(', ')} · ${n.content.slice(0, 48)}`])], f.replyTo || '', (val) => {
+      parts.push(field(t('dip.in_reply_to'), selectField([['', t('dip.choose_note')], ...opts.map((n) => [n.id, `${t(`dip.kind.${n.msgType}`)} · ${n.from.map(nameOf).join(', ')} · ${n.content.slice(0, 48)}`])], f.replyTo || '', (val) => {
         f.replyTo = val || null;
         const n = opts.find((x) => x.id === val);
         const sc = n && countryOf(n.from[0] && n.from[0].mxid);
@@ -875,14 +988,14 @@ export function createDiplomacyPage(ctx) {
       parts.push(field(t('dip.sec.reason'), h('input', { type: 'text', value: f.response.reason, maxLength: 500, on: { input: (e) => { f.response.reason = e.target.value; } } }), { help: t('dip.optional') }));
       if (f.response.decision === 'counter') parts.push(field(t('dip.sec.counterTerms'), kvRows(t, f.response.counterTerms, changed)));
     } else if (f.msgType === 'declaration') {
-      parts.push(field(t('dip.sec.declarationType'), select(DECLARATION_TYPES.map((d) => [d, t(`dip.dtype.${d}`)]), f.declaration.declarationType, (val) => { f.declaration.declarationType = val; renderComposer(); })));
+      parts.push(field(t('dip.sec.declarationType'), selectField(DECLARATION_TYPES.map((d) => [d, t(`dip.dtype.${d}`)]), f.declaration.declarationType, (val) => { f.declaration.declarationType = val; renderComposer(); })));
       parts.push(field(t('dip.sec.effectiveAt'), gameDatePicker(t, f.declaration.effectiveAt, (d) => { f.declaration.effectiveAt = d; }), { help: t('dip.optional') }));
       if (f.declaration.declarationType === 'war') {
         const rec = [...f.recipients][0];
         const target = rec !== undefined ? others().find((i) => Number(i.country_id) === rec) : null;
         const ults = issuedUltimata(notes, target && target.mxid);
         parts.push(field(t('dip.param.ultimatum_id'), ults.length
-          ? select([['', t('dip.choose_ultimatum')], ...ults.map((u) => [u.id, `${dateText(u.payload.deadline)} · ${(u.payload.demands || []).join('; ').slice(0, 60)}`])], f.declaration.ultimatumId, (val) => { f.declaration.ultimatumId = val; })
+          ? selectField([['', t('dip.choose_ultimatum')], ...ults.map((u) => [u.id, `${dateText(u.payload.deadline)} · ${(u.payload.demands || []).join('; ').slice(0, 60)}`])], f.declaration.ultimatumId, (val) => { f.declaration.ultimatumId = val; })
           : h('div', { class: 'notice-line' }, t('dip.war_needs_ultimatum')), { help: t('dip.war_goal_note') }));
       }
       parts.push(field(t('dip.sec.parameters'), kvRows(t, f.declaration.parameters, changed), { help: t('dip.optional') }));
@@ -903,7 +1016,8 @@ export function createDiplomacyPage(ctx) {
   function composePreview(f, built) {
     const v = view();
     if (built.errors.length) return h('div', { class: 'stack' }, h('div', { class: 'notice-line alert' }, t('dip.compose.fix_first')), h('ul', { class: 'dip-errors' }, built.errors.map((e) => h('li', null, t(e)))));
-    const payloads = ledger.assign(f.intentKey, built.payloads, (p) => (f.visibility === 'private' ? String(p.recipients[0]) : 'all'));
+    const copyKey = p => f.visibility === 'private' ? String(p.recipients[0]) : 'all';
+    const payloads = ledger.assign(f.intentKey, built.payloads, copyKey);
     const docs = previewDocuments(payloads, { identities: ids().map((i) => ({ ...i, country_id: Number(i.country_id) })), me: me(), gameDate: v.game_date ? dateText(v.game_date) : null });
     const formal = FORMAL_TYPES.includes(f.msgType);
     const results = f.results;
@@ -935,11 +1049,14 @@ export function createDiplomacyPage(ctx) {
       kind: 'platform', cls: 'btn primary',
       disabled: () => (formal && !f.confirmFormal ? t('dip.compose.confirm_first') : null),
       run: async () => {
+        if (form !== f || !currentParticipants(f.recipients)) return staleDocument();
+        const latest = composerBuild();
+        if (latest.errors.length) return { ok: false, error: { message: latest.errors.map(key => t(key)).join(' ') } };
         const out = { ...f.results };
         let okAll = true;
         let last = null;
         // Already-filed copies are never resent; failed ones retry with the SAME request_id.
-        for (const p of payloads) {
+        for (const p of ledger.assign(f.intentKey, latest.payloads, copyKey)) {
           const subKey = f.visibility === 'private' ? String(p.recipients[0]) : 'all';
           if (out[subKey] && out[subKey].ok) continue;
           const res = await post(p);
@@ -960,7 +1077,9 @@ export function createDiplomacyPage(ctx) {
       h('button', { type: 'button', class: 'btn small primary', on: { click: () => openComposer() } }, t('dip.compose.another'))) : null;
     return h('div', { class: 'stack' },
       built.fanOut ? h('div', { class: 'fanout', role: 'note' }, t('dip.compose.fanout', { n: built.count })) : null,
-      formal ? h('div', { class: 'notice-line' }, t('dip.compose.formal_warning', { date: v.game_date ? dateText(v.game_date) : t('dip.no_date') })) : null,
+      v.game_effects_supported === false && f.msgType !== 'message'
+        ? h('div', { class: 'notice-line', role: 'note' }, t(f.msgType === 'declaration' ? 'dip.game_effect_unsupported' : 'dip.game_effect_not_executed'))
+        : formal ? h('div', { class: 'notice-line' }, t('dip.compose.formal_warning', { date: v.game_date ? dateText(v.game_date) : t('dip.no_date') })) : null,
       docEls,
       dev() ? h('details', { class: 'more' }, h('summary', null, t('dip.raw_payloads')), jsonBlock(payloads.map(wirePayload))) : null,
       confirm,
@@ -984,6 +1103,7 @@ export function createDiplomacyPage(ctx) {
     const send = actionButton(ctx, {
       label: t('dip.meeting_send'), kind: 'platform', cls: 'btn primary',
       run: async () => {
+        if (form !== f || !currentParticipants(f.recipients)) return staleDocument();
         const b = buildMeetingRequest({ recipients: [...f.recipients], content: f.content, urgency: f.urgency });
         if (b.errors.length) { f.showErrors = true; renderMeetingForm(); return { ok: false, error: { message: b.errors.map((e) => t(e)).join(' ') } }; }
         const [p] = ledger.assign(f.intentKey, [b.payload]);
@@ -1045,6 +1165,7 @@ export function createDiplomacyPage(ctx) {
     const create = actionButton(ctx, {
       label: t('draft.create'), kind: 'platform', cls: 'btn primary',
       run: async () => {
+        if (form !== f || !currentParticipants(f.signatories)) return staleDocument();
         const b = draftBuild(f);
         if (b.errors.length) { f.showErrors = true; renderDraftForm(); return { ok: false, error: { message: b.errors.map((e) => t(e)).join(' ') } }; }
         const [p] = ledger.assign(f.intentKey, [b.payload]);
@@ -1076,7 +1197,9 @@ export function createDiplomacyPage(ctx) {
     const save = actionButton(ctx, {
       label: t('draft.save_revision', { n: (f.draft.revision || 0) + 1 }), kind: 'platform', cls: 'btn primary',
       run: async () => {
-        const b = buildDraftRevise(f.draft.draft_id, { title: f.title, body: f.body });
+        const latest = view()?.drafts?.find(draft => draft.draft_id === f.draft.draft_id);
+        if (form !== f || !latest || latest.revision !== f.draft.revision) return staleDocument();
+        const b = buildDraftRevise(latest.draft_id, { title: f.title, body: f.body });
         if (b.errors.length) return { ok: false, error: { message: b.errors.map((e) => t(e)).join(' ') } };
         const res = await post(b.payload);
         if (res.ok) setTimeout(() => { const id = f.draft.draft_id; mode = null; form = null; sel = { kind: 'draft', id }; detailSig = null; renderRight(true); }, 900);
@@ -1092,9 +1215,10 @@ export function createDiplomacyPage(ctx) {
 
   // ------------------------------------------------------------------ lifecycle
   const unsubs = [
+    store.on('status', () => { if (!el.hidden && managedLocked(store.get('status')?.data?.session)) render(); }),
     store.on('diplomacy', () => { if (!el.hidden) render(); }),
     store.on('overview', () => { if (!el.hidden) { const ov = store.get('overview').data; if (ov && ov.diplomacy && ov.diplomacy.available === false) render(); else if (!grid.hidden) renderLeft(); else render(); } }),
-    store.on('link', () => { if (!el.hidden && !mode) { detailSig = null; renderRight(); } }),
+    store.on('link', () => { if (!el.hidden && !mode && !grid.hidden) renderRight(); }),
   ];
 
   render();
@@ -1102,6 +1226,7 @@ export function createDiplomacyPage(ctx) {
     el,
     onShow(params) {
       if (params && params[0] && TABS.includes(params[0])) tab = params[0];
+      shownCommitment = params?.[0] === 'politics' ? params[1] : null;
       ctx.data.refresh('diplomacy');
       render();
       loadHealth();

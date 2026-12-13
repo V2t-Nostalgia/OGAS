@@ -1,4 +1,6 @@
 param(
+    [Parameter(Mandatory = $true)]
+    [string]$StellarisExe,
     [string]$Python = "python",
     [string]$OutputRoot = ""
 )
@@ -31,18 +33,11 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to install Windows build dependencies."
     (Join-Path $ProjectRoot "apps\control_center\IAGWindowsAgent.spec")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }
 
-$NativeOutput = Join-Path $BuildBase "native-runtime"
-& powershell -ExecutionPolicy Bypass -File `
-    (Join-Path $ScriptRoot "Build-StellarisNativeRuntime.ps1") `
-    -OutputRoot $NativeOutput
-if ($LASTEXITCODE -ne 0) { throw "Native runtime build failed." }
+$NativeOutput = Join-Path $BuildRoot "native-runtime"
+& (Join-Path $ScriptRoot "Build-StellarisNativeRuntime.ps1") `
+    -StellarisExe $StellarisExe -OutputRoot $NativeOutput -Python $Python
 $PackagedNativeRoot = Join-Path $OutputRoot "IAGWindowsAgent\_internal\native_runtime"
 New-Item -ItemType Directory -Path $PackagedNativeRoot -Force | Out-Null
-Copy-Item -LiteralPath `
-    (Join-Path $NativeOutput "iag_stellaris_native_runtime.dll") `
-    -Destination $PackagedNativeRoot
-Copy-Item -LiteralPath `
-    (Join-Path $NativeOutput "iag_stellaris_native_runtime_loader.exe") `
-    -Destination $PackagedNativeRoot
+Get-ChildItem -File -LiteralPath $NativeOutput | Copy-Item -Destination $PackagedNativeRoot
 
 Write-Host "Windows agent created: $(Join-Path $OutputRoot 'IAGWindowsAgent')"

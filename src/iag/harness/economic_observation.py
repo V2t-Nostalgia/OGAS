@@ -25,10 +25,11 @@ CONTRACT = {
 
 POPULATION_CONTRACT = {
     'population': 'sapient_pops_raw, employable_pops_raw and employed_raw count current-game pops; divisor 1.',
-    'unemployed': 'unemployed_raw = max(employable_pops_raw - employed_raw, 0), in pops; divisor 1.',
+    'unemployed': 'When employable_pops_raw is observed, unemployed_raw = max(employable_pops_raw - employed_raw, 0), in pops. Stellaris 4.6 omits the employable count, so the estimate stays unknown.',
+    'categories': 'population_by_category sums saved group sizes. Civilian and maintenance drone categories are distinct from unemployment; potential ideology followers measure eligibility.',
     'workforce': 'workforce_raw and max_workforce_raw measure assigned and maximum workforce; free_workforce_raw is their unfilled difference. Workforce modifiers prevent a universal conversion to employed pops.',
-    'job_capacity': 'job_<type>_add declares a number of jobs. Resource-template scaling uses POP_BULK_UNIT_SIZE separately; a production batch is not one job or one pop.',
-    'source': 'Stellaris save colony/pop_jobs fields and 4.5.2 CPopJob::CalcAmountMultiplier / UpdateEconomicResources; raw snapshot retained.',
+    'job_capacity': 'job_<type>_add declares a number of jobs. Read the rule evidence for any version-specific conversion from workforce to resource-template batches.',
+    'source': 'Stellaris save colony/pop_groups/pop_jobs fields and version-scoped rule evidence; raw snapshot retained.',
 }
 
 
@@ -120,8 +121,8 @@ def economic_projection(state, *, baseline, game_date, invalidated=False):
                     "quality": "endpoint_comparison" if valid else "insufficient_comparable_evidence",
                 }
         anomalies, queues, gaps, colonies = [], [], [], []
-        summary_fields = ('stability', 'crime', 'free_housing', 'free_amenities',
-                          'unemployed_pops', 'free_jobs', 'resource_profit')
+        summary_fields = ('stability', 'crime', 'free_housing', 'free_amenities', 'total_population_raw',
+                          'employed_population_raw', 'population_by_category', 'unemployed_pops', 'free_jobs', 'resource_profit')
         empire_signals = []
         for resource, value in mapping(country.get("monthly_balance")).items():
             if number(value) and value < 0:
@@ -193,6 +194,7 @@ def economic_projection(state, *, baseline, game_date, invalidated=False):
             gaps.append("planet_count_mismatch")
         domains["economy"] = {
             "schema": "economic_summary.v2", "metric_contract": CONTRACT,
+            **{key: raw[key] for key in ("leader_roster", "market", "ideology", "employment_evidence") if key in raw},
             "population_unit_contract": POPULATION_CONTRACT,
             "colonies": colonies, "colony_metric_definitions": definitions(summary_fields),
             "queue_definition": {"depth":"Recorded queue item count", "head":"First recorded item; progress in saved construction work units", "time_basis":"snapshot game_date", "source":"planet construction", "remaining_payment_quality":"unknown"},

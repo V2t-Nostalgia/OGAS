@@ -33,9 +33,15 @@ from iag.stellaris.execution.native_runtime import (
     NativeRuntimeTool,
     LEGACY_OBJECT_COUNTRY_TYPES,
 )
+from .expansion_contracts import EXPANSION_ACTIONS
+from .player_construction_actions import ACTIONS as PLAYER_CONSTRUCTION_ACTIONS, CONSTRUCTION_PENDING_STAGES
+from .council_governance_t378_integration import pair_actor_contract
+from .army_management_t378_integration import army_actor_contract
+from .empire_remainder_t378_integration import faction_actor_contract
+from .navigation_actions_t378_integration import navigation_actor_contract
 
-OBJECT_COUNTRY_TYPES = frozenset((*LEGACY_OBJECT_COUNTRY_TYPES, "CColony", "CStarbase"))
-OBJECT_ROLE_TYPES = frozenset(('CFleet.controlled', 'CFleet.owned', 'CShip.controlled', 'CShip.owned'))
+OBJECT_COUNTRY_TYPES = frozenset((*LEGACY_OBJECT_COUNTRY_TYPES, "CColony", "CStarbase", "CSituation"))
+OBJECT_ROLE_TYPES = frozenset(('CFleet.controlled', 'CFleet.owned', 'CShip.controlled', 'CShip.owned', 'CFleetTemplate.owned'))
 
 
 def actor_role_fields(field: str) -> tuple[tuple[str, str], ...]:
@@ -53,13 +59,13 @@ def actor_role_fields(field: str) -> tuple[tuple[str, str], ...]:
 
 
 def derived_actor_field(field: str) -> bool:
-    return field.startswith(("fleet_controller.", "object_country.", "object_roles."))
+    return field == "navigation_t378.fleet" or field.startswith(("fleet_controller.", "object_country.", "object_roles."))
 
 
 def actor_binding_supports(field: str, mode: str | None) -> bool:
     if field.startswith(("object_country.", "object_roles.")):
         return mode == "command_parameter_or_object_country"
-    if field.startswith("fleet_controller."):
+    if field == "navigation_t378.fleet" or field.startswith("fleet_controller."):
         return mode in {"command_parameter_or_fleet_controller", "command_parameter_or_object_country"}
     return mode in {"command_parameter", "command_parameter_or_fleet_controller", "command_parameter_or_object_country"}
 
@@ -69,7 +75,17 @@ def actor_transport_supports(candidate, transport) -> bool:
         return True
     if transport is None or not actor_binding_supports(candidate.actor_field, transport.actor_binding):
         return False
+    if candidate.actor_field == "navigation_t378.fleet":
+        return ("CFleet.controlled" in transport.object_role_types
+                and navigation_actor_contract(candidate.context.build_id, candidate.command_name,
+                    candidate.class_name, candidate.actor_field, candidate.bindings))
     if candidate.actor_field.startswith('object_roles.'):
+        if army_actor_contract(candidate.context.build_id, candidate.command_name, candidate.class_name,
+                               candidate.actor_field, candidate.bindings):
+            return True  # exact command adapter rechecks current CArmy owners in Native
+        if faction_actor_contract(candidate.context.build_id, candidate.command_name, candidate.class_name,
+                                  candidate.actor_field, candidate.bindings):
+            return True  # exact command rechecks current CPopFaction owner in Native
         bindings = {b.field:b for b in candidate.bindings}
         return all(name in bindings and bindings[name].reference_type+'.'+role in transport.object_role_types
                    for name,role in actor_role_fields(candidate.actor_field))
@@ -86,7 +102,10 @@ class CapabilityPhase(StrEnum):
     ACCEPTED_UNVERIFIED = "accepted_unverified"
     EXECUTION_OBSERVED = "execution_observed"
     LIVE_VERIFIED = "live_verified"
+    CONSUMPTION_VERIFIED = "consumption_verified"
     INDETERMINATE = "indeterminate"
+    # Terminal: a save written after the Post shows the effect did not happen.
+    EFFECT_REFUTED = "effect_refuted"
 
 
 class NativeCapabilityContext(FrozenContract):
@@ -116,7 +135,7 @@ class NativeCapability(FrozenContract):
     context: NativeCapabilityContext
     actor_field: str
     actor_country_id: int = Field(ge=0, lt=0xFFFFFFFF)
-    construction_source: Literal["layout_population", "native_typed_constructor", "captured_reader", "native_domain"] = "layout_population"
+    construction_source: Literal["layout_population", "native_typed_constructor", "captured_reader", "native_domain", "windows_compiled_move", "windows_player_event", "windows_managed_pending"] = "layout_population"
     construction_evidence: dict[str, Any] = Field(default_factory=dict)
     candidate_index: int = Field(default=0, ge=0, lt=16384 * 4096)
     native_identity: str = Field(default="", max_length=1024)
@@ -405,6 +424,9 @@ _ALIASES = {
 
 
 def _public_value(binding: NativeProbeBinding):
+    if binding.storage_kind == "ship_design_value":
+        from .ship_design_integration_t378_targets import decode_value
+        return decode_value(binding.complete_value).model_dump(mode="json")
     if binding.storage_kind == "definition_pointer":
         return binding.text_value
     if binding.storage_kind in {"string", "native_text_value"}:
@@ -455,12 +477,19 @@ def generated_capability(
         raise ValueError('Typed constructor actor or semantic inputs differ from the qualified map')
     actor = next((b for b in bindings if b.field == actor_field), None)
     derived_actor = derived_actor_field(actor_field)
-    if actor_field.startswith('object_roles.'):
+    if actor_field == "navigation_t378.fleet":
+        if (not navigation_actor_contract(context.build_id, command, class_name, actor_field, bindings)
+                or type(actor_country_id) is not int or not 0 <= actor_country_id < 0xFFFFFFFF):
+            raise ValueError("Navigation actor requires the exact selected fleet contract and resolved Country")
+    elif actor_field.startswith('object_roles.'):
         by_name = {b.field:b for b in bindings}
+        council_pair = pair_actor_contract(context.build_id, command, class_name, actor_field, bindings)
+        army_array = army_actor_contract(context.build_id, command, class_name, actor_field, bindings)
+        faction_action = faction_actor_contract(context.build_id, command, class_name, actor_field, bindings)
         for name,role in actor_role_fields(actor_field):
             binding = by_name.get(name)
             if (binding is None or binding.storage_kind not in {'ref','reference_array'}
-                    or binding.reference_type+'.'+role not in OBJECT_ROLE_TYPES):
+                    or (binding.reference_type+'.'+role not in OBJECT_ROLE_TYPES and not council_pair and not army_array and not faction_action)):
                 raise ValueError('Actor subject lacks a supported native role projection')
             refs = binding.reference_ids if binding.storage_kind=='reference_array' else (binding.value,)
             if not 1<=len(refs)<=16 or len(set(refs))!=len(refs) or any(not 0<=ref<0xffffffff for ref in refs):
@@ -471,7 +500,17 @@ def generated_capability(
         refs = [b for b in bindings if b.storage_kind in {"ref", "reference_array"}
                 and (constructor is None or b.field==actor_field.split('.',1)[1])]
         if (len(refs) != 1 or refs[0].field != actor_field.split(".", 1)[1]
-                or refs[0].reference_type not in OBJECT_COUNTRY_TYPES
+                or (refs[0].reference_type not in OBJECT_COUNTRY_TYPES and not (
+                    context.build_id == "sha256:acacab222b23eac42b350ce6f0eb951b036cde3c6f282625dee33b2b3e710f38"
+                    and ((command == "leave_archaeological_site_command"
+                          and actor_field == "object_country.archaeological_site"
+                          and refs[0].reference_type == "CArchaeologicalSite") or
+                         (command in {"build_megastructure_module_command", "dismantle_megastructure_module_command"}
+                          and actor_field == "object_country.megastructure"
+                          and refs[0].reference_type == "CMegaStructure") or
+                         (command == "activate_accord_command"
+                          and actor_field == "object_country.relation"
+                          and refs[0].reference_type == "CPatronRelation"))))
                 or actor_field.startswith("fleet_controller.") and (
                     refs[0].storage_kind != "ref" or refs[0].reference_type != "CFleet")
                 or type(actor_country_id) is not int or not 0 <= actor_country_id < 0xFFFFFFFF):
@@ -493,7 +532,7 @@ def generated_capability(
             raise ValueError("Actor reference differs from the explicit Country field")
         actor_country_id = actor.value
     if any(
-        b.storage_kind not in {"ref", "i32", "u32", "i64", "bool", "definition_pointer", "string", "native_text_value", "reference_array", "game_date32"}
+        b.storage_kind not in {"ref", "i32", "u32", "i64", "bool", "definition_pointer", "string", "native_text_value", "reference_array", "game_date32", "definition_member"}
         for b in bindings
     ):
         raise ValueError("Loaded submission codec cannot construct these fields")
@@ -543,6 +582,7 @@ def generated_capability(
             "native_text_value": "native_text",
             "reference_array": "uint32_array",
             "game_date32": "uint32",
+            "definition_member": "uint32",
         }[binding.storage_kind]
         bounds = {
             "uint32": (0, 0xFFFFFFFF),
@@ -553,6 +593,8 @@ def generated_capability(
         if name == "lots":
             kind = "uint32"
             options = {"minimum": 1, "maximum": 0x7FFFFFFF}
+        elif binding.storage_kind == "definition_member":
+            options = {"minimum": 0, "maximum": 4096}
         elif kind in bounds:
             options = dict(zip(("minimum", "maximum"), bounds[kind]))
         elif kind == "string":
@@ -713,6 +755,13 @@ def admit_native_valid(candidate, result, strategy_evidence):
     }, {"construction_source":strategy, "relationship_proof":"diagnostic_not_admission", "effect_query":"not_required"})
 
 
+def is_pending_save_stage(action, stage):
+    """Keep recorded orders readable while the ledger waits for their outcome."""
+    if action == "colonize_with_existing_ship" or action in EXPANSION_ACTIONS:
+        return stage == "order_recorded"
+    return action in PLAYER_CONSTRUCTION_ACTIONS and stage in CONSTRUCTION_PENDING_STAGES
+
+
 class NativeCapabilityStore:
     """Append-only evidence plus transactional candidate/request state.
 
@@ -724,6 +773,7 @@ class NativeCapabilityStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.context = context
+        self.live_receipts = None
         self._relation_schema_cache = {}
         self.relation_schema_cache_metrics = {'hits':0,'misses':0}
         with self._connect() as db:
@@ -736,6 +786,8 @@ class NativeCapabilityStore:
                 CREATE TABLE IF NOT EXISTS native_capability_requests (
                     request_id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL,
                     fingerprint TEXT NOT NULL, phase TEXT NOT NULL, result TEXT);
+                CREATE TABLE IF NOT EXISTS native_live_receipt_baselines (
+                    request_id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, body TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS native_capability_contracts (
                     id TEXT PRIMARY KEY, build_id TEXT NOT NULL, sdk TEXT NOT NULL,
                     grade TEXT NOT NULL, body TEXT NOT NULL);
@@ -823,7 +875,8 @@ class NativeCapabilityStore:
         return True, json.loads(row[1]) if row[1] else None
 
     def native_request_receipt(self, request_id):
-        """One authoritative phase read, including old-world rows; no native call."""
+        """Read durable truth, optionally reconciling through read-only Native facts."""
+        self.reconcile_live_request(request_id)
         with self._connect() as db:
             row = db.execute('SELECT candidate_id,phase,result FROM native_capability_requests WHERE request_id=?',
                              (request_id,)).fetchone()
@@ -850,6 +903,46 @@ class NativeCapabilityStore:
             response = response.model_copy(update={'evidence': {**response.evidence, 'capability_phase': row[1]}})
         return {'candidate_id': row[0], 'phase': row[1], 'response': response}
 
+    def reconcile_live_request(self, request_id):
+        """Read the original request and current facts; never redispatch/promote."""
+        if self.live_receipts is None:
+            return None
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT r.candidate_id,r.phase,r.result,b.body,c.body FROM native_capability_requests r "
+                "JOIN native_live_receipt_baselines b ON b.request_id=r.request_id AND b.candidate_id=r.candidate_id "
+                "JOIN native_capability_candidates c ON c.id=r.candidate_id "
+                "WHERE r.request_id=?", (request_id,)).fetchone()
+        if row is None or row[1] not in {"execution_pending", "accepted_unverified", "indeterminate"} or not row[2]:
+            return None
+        if json.loads(row[4])["context"] != self.context.model_dump(mode="json"):
+            return None  # Historical rows remain readable, never observed in a new world.
+        candidate = self.get(row[0])
+        baseline = json.loads(row[3])
+        previous = NativeRuntimeResponse.model_validate_json(row[2])
+        receipt = previous.evidence.get("execution_receipt") or {}
+        evidence = self.live_receipts.reconcile(candidate, request_id, baseline["before"], receipt)
+        if evidence is None:
+            return None
+        if (evidence.get("request_id") != request_id or evidence.get("phase") != "verified"
+                or evidence.get("raw_state") != "confirmed_by_live_read"
+                or evidence.get("verification_tier") != "live_read"):
+            raise ValueError("Live reconciliation returned a different request or receipt tier")
+        response = previous.model_copy(update={
+            "outcome": NativeRuntimeOutcome.CONFIRMED, "detail": "confirmed_by_live_read",
+            "evidence": {**previous.evidence, **evidence, "capability_phase": "verified"}})
+        with self._connect() as db:
+            changed = db.execute(
+                "UPDATE native_capability_requests SET phase='verified',result=? WHERE request_id=? AND candidate_id=? "
+                "AND phase IN ('execution_pending','accepted_unverified','indeterminate')",
+                (response.model_dump_json(), request_id, candidate.candidate_id)).rowcount
+            if changed:
+                # A receipt settles this request, not the action's qualification.
+                self._put(db, candidate.model_copy(update={"phase": CapabilityPhase(baseline["candidate_phase"])}))
+                self._event(db, candidate.candidate_id, "live_read_reconciliation",
+                            {"request_id": request_id, "verification_tier": "live_read"})
+        return response if changed else None
+
     def reserve_broker(self, request_id, fingerprint, *, candidate_id=None, source='sdk_recovered'):
         """Claim once before entering any backend, including across processes."""
         with self._connect() as db:
@@ -863,6 +956,37 @@ class NativeCapabilityStore:
                        (request_id, fingerprint, self.context.model_dump_json()))
             db.execute('INSERT INTO native_broker_bindings VALUES(?,?,?)', (request_id, candidate_id, source))
         return True
+
+    @staticmethod
+    def saved_receipts(path, request_ids, *, include_construction_progress=False):
+        """Read durable save evidence without a running game."""
+        ids = tuple(dict.fromkeys(request_ids))
+        if not ids or not path.is_file():
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            rows = db.execute(
+                f"SELECT request_id,result FROM native_capability_requests "
+                f"WHERE request_id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        receipts = {key: json.loads(result) for key, result in rows if result}
+        return {key: value for key, value in receipts.items()
+                if value["evidence"].get("effect_observation_source") == "save" or (
+                    include_construction_progress and is_pending_save_stage(
+                        value["action"], value["evidence"].get("save_evidence", {}).get("effect_stage")))}
+
+    def broker_created_unix(self, request_id):
+        """Wall time of the dispatch-time Broker result, or None before one is stored."""
+        from datetime import datetime
+
+        with self._connect() as db:
+            row = db.execute('SELECT result FROM native_broker_requests WHERE request_id=?',
+                             (request_id,)).fetchone()
+        if not row or not row[0]:
+            return None
+        created = json.loads(row[0]).get('created_at')
+        return datetime.fromisoformat(created.replace('Z', '+00:00')).timestamp() if created else None
 
     def finish_broker(self, request_id, fingerprint, result):
         with self._connect() as db:
@@ -930,7 +1054,8 @@ class NativeCapabilityStore:
         fixed-field scope to cover the entire invocation, never only its name.
         """
         order = {"native_domain": 0, "constraint_plan": 1, "layout_population": 1,
-                 "native_typed_constructor": 2, "captured_reader": 3}
+                 "native_typed_constructor": 2, "captured_reader": 3,
+                 "windows_compiled_move": 4, "windows_player_event": 4, "windows_managed_pending": 4}
         return (order[candidate.construction_source], candidate.scope,
                 NativeCapabilityStore.variant_identity(candidate))
 
@@ -1301,6 +1426,89 @@ class NativeCapabilityStore:
             }))
             self._event(db, candidate.candidate_id, "candidate_generated", {})
 
+    def register_windows_move(self, candidate: NativeCapability, response: NativeRuntimeResponse):
+        if (candidate.construction_source != "windows_compiled_move"
+                or candidate.tool.action_type != "move_fleet" or candidate.tool.source != "compiled"
+                or response.action != "validate_move_fleet" or response.outcome != NativeRuntimeOutcome.CONFIRMED
+                or response.detail != "move_fleet_native_valid_not_submitted"
+                or response.build_id != self.context.build_id or response.country_id != candidate.actor_country_id
+                or response.target_echo != f"{candidate.target['fleet_id']}:{candidate.target['destination_system_id']}"):
+            raise ValueError("Compiled fleet candidate requires its exact prepare-only validation")
+        self.generated(candidate)
+        with self._connect() as db:
+            current = NativeCapability.model_validate_json(db.execute(
+                "SELECT body FROM native_capability_candidates WHERE id=?", (candidate.candidate_id,)
+            ).fetchone()[0])
+            if current.phase not in {CapabilityPhase.CANDIDATE_GENERATED, CapabilityPhase.NATIVE_VALID,
+                                     CapabilityPhase.LIVE_VERIFIED}:
+                raise ValueError("Fleet movement has an unresolved effect for this target")
+            current = current.model_copy(update={"phase": CapabilityPhase.NATIVE_VALID,
+                                                 "validation": candidate.validation, "gap": None})
+            self._put(db, current)
+            self._event(db, candidate.candidate_id, "native_valid", candidate.validation)
+        return current
+
+    def register_windows_pending(self, candidate: NativeCapability, quote: dict):
+        from .managed_pending_product import SOURCE, SCOPE, descriptions, native_target
+        from .windows_managed_pending import PendingRoute, _expected_command
+        entry = descriptions().get(candidate.tool.action_type)
+        if entry is None:
+            raise ValueError("Unknown managed pending action")
+        target_id, choice = PendingRoute._selectors(entry.operation, native_target(entry, candidate.target))
+        command = _expected_command(entry.operation, choice)
+        if (candidate.construction_source != SOURCE or candidate.scope != SCOPE
+                or candidate.tool.source != "compiled" or quote.get("schema") != "ogas.managed_command_quote.v1"
+                or quote.get("post_invoked") is not False or quote.get("native_is_valid") is not True
+                or quote.get("country_id") != candidate.actor_country_id
+                or command not in (entry.native_commands or (entry.command,))
+                or quote.get("command") != command or candidate.command_name != command
+                or quote.get("target") != f"{target_id}:{choice}"):
+            raise ValueError("Managed pending candidate requires its exact prepare-only Native quote")
+        self.generated(candidate)
+        with self._connect() as db:
+            current = NativeCapability.model_validate_json(db.execute(
+                "SELECT body FROM native_capability_candidates WHERE id=?", (candidate.candidate_id,)).fetchone()[0])
+            if current.phase not in {CapabilityPhase.CANDIDATE_GENERATED, CapabilityPhase.NATIVE_VALID,
+                                     CapabilityPhase.LIVE_VERIFIED}:
+                raise ValueError("Managed pending target has an unresolved effect")
+            current = current.model_copy(update={"phase": CapabilityPhase.NATIVE_VALID,
+                                                 "validation": candidate.validation, "gap": None})
+            self._put(db, current)
+            self._event(db, candidate.candidate_id, "native_valid", candidate.validation)
+            self._record_contract(db, current, "native_valid")
+        return current
+
+    def register_windows_event(self, candidate: NativeCapability, quote: dict):
+        proof = candidate.construction_evidence.get("event_choice", {})
+        if (candidate.construction_source != "windows_player_event"
+                or candidate.tool.action_type != "select_event_option" or candidate.tool.source != "compiled"
+                or quote.get("schema") != "ogas.player_event_quote.v1"
+                or quote.get("post_invoked") is not False or quote.get("native_is_valid") is not True
+                or quote.get("sdk_fingerprint") != self.context.sdk_fingerprint
+                or quote.get("country_id") != candidate.actor_country_id
+                or quote.get("world_identity") != self.context.world_identity
+                or quote.get("instance_id") != self.context.instance_id
+                or quote.get("game_date") != proof.get("game_date")
+                or quote.get("open_event_id") != candidate.target["open_event_id"]
+                or quote.get("option_index") != candidate.target["option_index"]
+                or not proof.get("event_key") or quote.get("event_key") != proof["event_key"]
+                or not proof.get("option_key") or quote.get("option_key") != proof["option_key"]):
+            raise ValueError("Event candidate requires its exact bound prepare-only Native quote")
+        self.generated(candidate)
+        with self._connect() as db:
+            current = NativeCapability.model_validate_json(db.execute(
+                "SELECT body FROM native_capability_candidates WHERE id=?", (candidate.candidate_id,)
+            ).fetchone()[0])
+            if current.phase not in {CapabilityPhase.CANDIDATE_GENERATED, CapabilityPhase.NATIVE_VALID,
+                                     CapabilityPhase.LIVE_VERIFIED}:
+                raise ValueError("Event choice has an unresolved effect for this target")
+            current = current.model_copy(update={"phase": CapabilityPhase.NATIVE_VALID,
+                                                 "validation": candidate.validation, "gap": None})
+            self._put(db, current)
+            self._event(db, candidate.candidate_id, "native_valid", candidate.validation)
+            self._record_contract(db, current, "native_valid")
+        return current
+
     def validated(
         self,
         candidate: NativeCapability,
@@ -1406,6 +1614,12 @@ class NativeCapabilityStore:
                 examples.setdefault(candidate.tool.action_type, []).append(
                     candidate.candidate_id
                 )
+                # A compiled move is not a recovered SDK command/recipe.
+                # Its exact current quote qualifies this manifest candidate,
+                # without inserting the semantic action name in the SDK ledger.
+                if (compiled.platform == "windows-x64"
+                        and candidate.construction_source == "windows_compiled_move"):
+                    grouped.setdefault(candidate.tool.action_type, []).append(("native_valid", candidate))
         tools = {tool.action_type: tool for tool in compiled.tools}
         for name, contracts in grouped.items():
             first = contracts[0][1].tool
@@ -1553,6 +1767,13 @@ class NativeCapabilityStore:
                 "execution_pending",
                 {"request_id": request_id},
             )
+        if self.live_receipts is not None:
+            before = self.live_receipts.capture(candidate, request_id)
+            if before is not None:
+                with self._connect() as db:
+                    db.execute("INSERT OR IGNORE INTO native_live_receipt_baselines VALUES(?,?,?)",
+                               (request_id, candidate.candidate_id,
+                                canonical({"before": before, "candidate_phase": current.phase.value})))
         return None
 
     def _pending(self, request_id, candidate, phase, detail, evidence=None):
@@ -1608,7 +1829,7 @@ class NativeCapabilityStore:
                 "SELECT result,phase FROM native_capability_requests WHERE request_id=? AND candidate_id=?",
                 (request_id, candidate.candidate_id),
             ).fetchone()
-            if prior and (prior[1] in {"live_verified", "rejected_before_post"}
+            if prior and (prior[1] in {"verified", "live_verified", "rejected_before_post"}
                           or prior[1] == "execution_observed" and not promoted):
                 return NativeRuntimeResponse.model_validate_json(prior[0])
             changed = db.execute(
@@ -1660,6 +1881,75 @@ class NativeCapabilityStore:
                 phase.value,
                 {"request_id": request_id, "receipt": receipt},
             )
+        return self.reconcile_live_request(request_id) or response
+
+    def finish_from_save(self, request_id: str, candidate: NativeCapability, save_evidence: dict):
+        """Settle a pending request from a save written after its Post.
+
+        ``save_evidence["verified"]``: True when the save shows the intended effect,
+        False when a save new enough to show it shows something else (recorded in
+        ``observed``), None when the save cannot decide (the request stays pending).
+        Never posts, validates or reads the game; only already-pending rows change.
+        """
+        verified = save_evidence.get("verified")
+        consumed = verified is True and save_evidence.get("settlement_tier") == "consumption_verified"
+        current = self.get(candidate.candidate_id)
+        self._same_contract(current, candidate)
+        with self._connect() as db:
+            prior = db.execute(
+                "SELECT result,phase FROM native_capability_requests WHERE request_id=? AND candidate_id=?",
+                (request_id, candidate.candidate_id),
+            ).fetchone()
+            if prior is None:
+                raise ValueError("Save reconciliation has no matching durable reservation")
+            previous = NativeRuntimeResponse.model_validate_json(prior[0]) if prior[0] else None
+            if verified is None or prior[1] not in {"execution_pending", "accepted_unverified", "indeterminate"}:
+                return previous
+            prior_evidence = previous.evidence if previous else {}
+            action, stage = candidate.tool.action_type, save_evidence.get("effect_stage")
+            pending_stage = is_pending_save_stage(action, stage)
+            if pending_stage and verified is True and previous is not None:
+                # Retain the exact order evidence across autosaves, and continue watching for settlement.
+                if prior_evidence.get("save_evidence") == save_evidence:
+                    return previous
+                response = previous.model_copy(update={"evidence": {**prior_evidence, "save_evidence": save_evidence}})
+                db.execute("UPDATE native_capability_requests SET result=? WHERE request_id=? AND candidate_id=?",
+                           (response.model_dump_json(), request_id, candidate.candidate_id))
+                return response
+            evidence = {
+                "capability_phase": "consumption_verified" if consumed else "live_verified" if verified else "effect_refuted",
+                "outcome_tier": "consumption_verified" if consumed else "effect_verified" if verified else "indeterminate",
+                "automatic_retry_permitted": False,
+                "effect_observation_source": "save",
+                "verification_tier": "save",
+                "save_evidence": save_evidence,
+                "execution_receipt": prior_evidence.get("execution_receipt"),
+            }
+            response = NativeRuntimeResponse(
+                request_id=request_id,
+                action=candidate.tool.action_type,
+                outcome=NativeRuntimeOutcome.CONFIRMED if verified else NativeRuntimeOutcome.FAILED,
+                build_id=self.context.build_id,
+                country_id=candidate.actor_country_id,
+                target_echo=canonical(candidate.target),
+                detail=("native_consumption_verified_by_save" if consumed else "native_effect_verified_by_save" if verified else
+                        ("save_refutes_effect: " + str(save_evidence.get("observed")))[:240]),
+                evidence=evidence,
+            )
+            phase = (CapabilityPhase.CONSUMPTION_VERIFIED if consumed else
+                     CapabilityPhase.LIVE_VERIFIED if verified else CapabilityPhase.EFFECT_REFUTED)
+            db.execute(
+                "UPDATE native_capability_requests SET phase=?,result=? WHERE request_id=? AND candidate_id=?",
+                (phase.value, response.model_dump_json(), request_id, candidate.candidate_id),
+            )
+            if verified:
+                # Consumption closes this request without promoting the action/effect contract.
+                self._put(db, current.model_copy(update={
+                    "phase": CapabilityPhase.NATIVE_VALID if consumed else CapabilityPhase.LIVE_VERIFIED,
+                    "effect_evidence": evidence}))
+            self._event(db, candidate.candidate_id, "save_reconciliation",
+                        {"request_id": request_id, "verified": verified,
+                         "save_sha256": save_evidence.get("save_sha256")})
         return response
 
     def indeterminate(self, request_id: str, candidate: NativeCapability, detail: str):

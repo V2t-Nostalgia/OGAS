@@ -8,13 +8,19 @@ from iag.military import (
     MilitaryWorldView,
     NativeBrokerAdapter,
 )
-from iag.military.tests.support import SNAPSHOT, fleet, observation, system
+from iag.military.tests.support import (
+    SNAPSHOT,
+    fleet,
+    observation,
+    synthetic_movement_port,
+    system,
+)
+from iag.platform.session_policy import SessionWriteDenied
 from iag.stellaris.execution.action_registry import (
     ActionRisk,
     MoveFleetTarget,
 )
 from iag.stellaris.execution.broker import ExecutionAuthority
-from iag.platform.session_policy import SessionWriteDenied
 
 
 def authority(country_id: int = 0) -> ExecutionAuthority:
@@ -31,6 +37,11 @@ def authority(country_id: int = 0) -> ExecutionAuthority:
 
 
 class BrokerAdapterTests(unittest.TestCase):
+    def adapter(self, executor):
+        return NativeBrokerAdapter(
+            executor, movement_port=synthetic_movement_port(executor)
+        )
+
     def world(self) -> MilitaryWorldView:
         return MilitaryWorldView.from_observation(
             observation(
@@ -43,7 +54,7 @@ class BrokerAdapterTests(unittest.TestCase):
         )
 
     def test_prepares_real_move_with_authority_and_snapshot(self) -> None:
-        adapter = NativeBrokerAdapter(lambda action: {"status": "confirmed_by_packet"})
+        adapter = self.adapter(lambda action: {"status": "confirmed_by_packet"})
         action = adapter.prepare_move(
             self.world(),
             fleet_id=10,
@@ -61,7 +72,7 @@ class BrokerAdapterTests(unittest.TestCase):
         self.assertFalse(outcome.evidence.get("arrival", False))
 
     def test_wrong_actor_authority_is_rejected_before_submit(self) -> None:
-        adapter = NativeBrokerAdapter(lambda action: {"status": "confirmed_by_packet"})
+        adapter = self.adapter(lambda action: {"status": "confirmed_by_packet"})
         with self.assertRaises(AuthorityError):
             adapter.prepare_move(
                 self.world(),
@@ -82,7 +93,7 @@ class BrokerAdapterTests(unittest.TestCase):
                 fleets=[fleet(10, 1)],
             )
         )
-        adapter = NativeBrokerAdapter(lambda action: {"status": "confirmed_by_packet"})
+        adapter = self.adapter(lambda action: {"status": "confirmed_by_packet"})
         with self.assertRaises(MilitaryError):
             adapter.prepare_move(
                 world,
@@ -94,7 +105,7 @@ class BrokerAdapterTests(unittest.TestCase):
             )
 
     def test_session_write_denied_becomes_authority_error(self) -> None:
-        adapter = NativeBrokerAdapter(
+        adapter = self.adapter(
             lambda action: (_ for _ in ()).throw(
                 SessionWriteDenied("multiplayer gate denied after preflight")
             )

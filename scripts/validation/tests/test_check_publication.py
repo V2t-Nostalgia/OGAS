@@ -23,3 +23,18 @@ class PublicationCheckTests(unittest.TestCase):
     def test_fenced_examples_are_not_links(self):
         text = "```python\nx = '[fake](missing)'\n```\n[real](present)"
         self.assertEqual(list(check.relative_links("a.md", text)), [("present", "present")])
+
+    def test_expected_versions_follow_the_staged_package_version(self):
+        files = {"src/iag/__init__.py": b'__version__ = "0.6.0a2"'+b'\n',
+                 "pyproject.toml": b'version = {attr = "iag.__version__"}',
+                 "CITATION.cff": b"version: 0.6.0-alpha.2", ".zenodo.json": b'{"version": "0.6.0-alpha.1"}'}
+        reasons = {(e["file"], e["reason"]) for e in check.audit(files)["errors"]}
+        self.assertNotIn(("CITATION.cff", "publication_version_mismatch"), reasons)
+        self.assertIn((".zenodo.json", "publication_version_mismatch"), reasons)
+        self.assertNotIn(("pyproject.toml", "python_version_not_derived"), reasons)
+        self.assertIn(("README.md", "missing_language_pair"), reasons)
+
+    def test_missing_package_version_is_reported(self):
+        reasons = {e["reason"] for e in check.audit({})["errors"]}
+        self.assertIn("python_version_missing", reasons)
+

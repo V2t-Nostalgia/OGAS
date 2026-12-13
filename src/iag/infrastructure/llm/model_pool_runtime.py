@@ -239,6 +239,7 @@ class ModelPoolRuntime:
             update={
                 "model_context_window_tokens": maximum,
                 "max_output_tokens": min(reserve, maximum),
+                "max_input_tokens": min(item.input_token_limit() for item in candidates),
             },
             deep=True,
         )

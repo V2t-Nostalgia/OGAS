@@ -78,6 +78,62 @@ class ActionRegistryTests(unittest.TestCase):
             (BackendId.NATIVE_RUNTIME,),
         )
 
+    def test_described_army_retains_wire_evidence_without_qualifying_native(self) -> None:
+        army = builtin_action_registry().get("recruit_army")
+        self.assertEqual(army.risk_class.value, "state_change_requires_fresh_save")
+        self.assertEqual(army.verification_for(BackendId.SESSION_PROXY).value, "live_verified")
+        self.assertEqual(army.verification_for(BackendId.NATIVE_RUNTIME).value, "build_validation_pending")
+        self.assertEqual(army.broker_enabled_backends, ())
+        self.assertEqual(
+            army.validate_target({"source_colony_id": 33, "army_type": "assault_army",
+                                  "species_id": 7}).quantity, 1)
+
+    def test_described_fleet_retains_historical_risk_and_backend_evidence(self) -> None:
+        registry = builtin_action_registry()
+        for action, risk in (
+            ("add_fleet_template_ship", "state_change"),
+            ("remove_fleet_template_ship", "destructive_state_change"),
+        ):
+            with self.subTest(action=action):
+                spec = registry.get(action)
+                self.assertEqual(spec.risk_class.value, risk)
+                self.assertEqual(
+                    spec.verification_for(BackendId.SESSION_PROXY).value,
+                    "paired_capture",
+                )
+                self.assertEqual(
+                    spec.verification_for(BackendId.NATIVE_RUNTIME).value,
+                    "build_validation_pending",
+                )
+                self.assertEqual(spec.verification_state.value, "build_validation_pending")
+                self.assertEqual(spec.broker_enabled_backends, ())
+
+    def test_ship_split_is_distinct_from_historical_design_count_creation(self) -> None:
+        registry = builtin_action_registry()
+        historical = registry.get("create_new_fleet")
+        self.assertEqual(
+            historical.validate_target({"design_id": 7, "target_count": 3}).model_dump(),
+            {"design_id": 7, "target_count": 3},
+        )
+        self.assertEqual(historical.risk_class.value, "state_change_requires_fresh_save")
+        self.assertEqual(historical.supported_backends, (BackendId.SESSION_PROXY,))
+        self.assertEqual(
+            historical.verification_for(BackendId.SESSION_PROXY).value, "paired_capture"
+        )
+        self.assertEqual(historical.broker_enabled_backends, ())
+        native = registry.get("create_fleet")
+        self.assertEqual(native.validate_target({"ship_id": 9}).model_dump(), {"ship_id": 9})
+        self.assertEqual(native.supported_backends, (BackendId.NATIVE_RUNTIME,))
+        self.assertEqual(
+            native.verification_for(BackendId.NATIVE_RUNTIME).value,
+            "build_validation_pending",
+        )
+        self.assertEqual(native.broker_enabled_backends, ())
+        with self.assertRaises(ValidationError):
+            historical.validate_target({"ship_id": 9})
+        with self.assertRaises(ValidationError):
+            native.validate_target({"design_id": 7, "target_count": 3})
+
     def test_diplomatic_response_is_native_enabled_after_live_validation(self) -> None:
         response = builtin_action_registry().get("respond_to_diplomatic_action")
 

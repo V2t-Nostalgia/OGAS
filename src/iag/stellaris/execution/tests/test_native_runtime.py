@@ -21,16 +21,56 @@ from iag.stellaris.execution.native_runtime import (
 
 
 class NativeRuntimeClientTests(unittest.TestCase):
-    def test_linux_454_transport_identity_is_explicit_not_a_version_bypass(self):
+    def test_manifest_selfcheck_diagnostics_do_not_block_a_guarded_request(self):
+        diagnostics = {"state": "complete", "tables": [{"table": "CTechnology", "qualified": True}],
+                       "object_tables": []}
+        manifest = {"schema_version": "iag.native_tool_manifest.v1", "platform": "windows-x64",
+                    "game_version": "4.6.2", "build_id": WINDOWS_NATIVE_RUNTIME_BUILD_ID,
+                    "definition_selfcheck": diagnostics, "tools": [{
+                        "action_type": "move_fleet", "action_version": 1, "description": "Move one fleet",
+                        "risk_class": "state_change", "verification_state": "build_validation_pending",
+                        "parameters": [{"name": name, "type": "uint32", "required": True,
+                                        "description": name, "minimum": 0, "maximum": 0xFFFFFFFF}
+                                       for name in ("fleet_id", "destination_system_id")]}]}
+        reply = (f"IAG1\truntime-tool-manifest\tdescribe_tools\tconfirmed\t{WINDOWS_NATIVE_RUNTIME_BUILD_ID}\t0\t"
+                 + json.dumps(manifest) + "\tok")
+        client = NativeRuntimeClient("ignored")
+        rejected = f"IAG1\tguarded-move\tmove_fleet\trejected\t{WINDOWS_NATIVE_RUNTIME_BUILD_ID}\t0\t1:25\tmultiplayer_host_attempt"
+        with patch.object(client, "_exchange", side_effect=[reply, rejected]) as exchange:
+            response = client.execute(request_id="guarded-move", action_type="move_fleet", action_version=1,
+                                      country_id=0, target={"fleet_id": 1, "destination_system_id": 25})
+        self.assertEqual(response.outcome, NativeRuntimeOutcome.REJECTED)
+        self.assertEqual(response.detail, "multiplayer_host_attempt")
+        self.assertEqual(client.describe_tools().definition_selfcheck, diagnostics)
+        self.assertEqual(exchange.call_count, 2)
+        self.assertEqual(exchange.call_args_list[1].args[0], b"IAG1\tguarded-move\tmove_fleet\t0\t1\t25\n")
+        # Adding this named diagnostic field does not accept arbitrary root fields.
+        manifest["unreviewed_execution_grant"] = True
+        malformed = reply.replace(json.dumps({k: v for k, v in manifest.items() if k != "unreviewed_execution_grant"}),
+                                  json.dumps(manifest))
+        unknown_client = NativeRuntimeClient("ignored")
+        with patch.object(unknown_client, "_exchange", return_value=malformed):
+            with self.assertRaises(NativeRuntimeError):
+                unknown_client.describe_tools()
+
+    def test_transport_accepts_exact_supported_build_identities(self):
+        profile_manifest = (
+            Path(__file__).resolve().parents[5] / "services" / "stellaris_native_runtime"
+            / "versions" / "manifests" / "stellaris_4_5_4_windows.json"
+        )
+        windows_454 = "sha256:" + json.loads(
+            profile_manifest.read_text(encoding="utf-8")
+        )["binary"]["sha256"]
         for identity in (NATIVE_RUNTIME_BUILD_ID, LINUX_454_NATIVE_RUNTIME_BUILD_ID,
-                         WINDOWS_NATIVE_RUNTIME_BUILD_ID):
+                         WINDOWS_NATIVE_RUNTIME_BUILD_ID, windows_454):
             with self.subTest(identity=identity):
                 response = NativeRuntimeClient._parse_response(
                     f"IAG1\tr1\tdescribe_tools\tconfirmed\t{identity}\t0\tmanifest\tok",
                     request_id="r1", action="describe_tools", country_id=0,
                     target_echo="manifest")
                 self.assertEqual(response.build_id, identity)
-        for identity in ("4.5.4", "0" * 40, LINUX_454_NATIVE_RUNTIME_BUILD_ID[:-1] + "0"):
+        for identity in ("4.5.4", "0" * 40, LINUX_454_NATIVE_RUNTIME_BUILD_ID[:-1] + "0",
+                         windows_454[:-1] + "0"):
             with self.subTest(identity=identity), self.assertRaisesRegex(
                     NativeRuntimeError, "Invalid native response contract" if identity == "4.5.4"
                     else "build identity is unsupported"):
@@ -38,6 +78,23 @@ class NativeRuntimeClientTests(unittest.TestCase):
                     f"IAG1\tr1\tdescribe_tools\tconfirmed\t{identity}\t0\tmanifest\tok",
                     request_id="r1", action="describe_tools", country_id=0,
                     target_echo="manifest")
+
+    def test_windows_bound_move_validation_and_submission_use_distinct_wire_actions(self):
+        client = NativeRuntimeClient("ignored")
+        for validate, action, outcome in (
+            (True, "validate_move_fleet", "confirmed"),
+            (False, "submit_bound_move_fleet", "pending"),
+        ):
+            with self.subTest(action=action), patch.object(client, "_exchange") as exchange:
+                exchange.return_value = (
+                    f"IAG1\tr1\t{action}\t{outcome}\t{WINDOWS_NATIVE_RUNTIME_BUILD_ID}\t7\t8:9\twitness"
+                )
+                result = client.bound_move_fleet(request_id="r1", country_id=7, fleet_id=8,
+                    destination_system_id=9, world_identity=10, instance_id=11, game_date=12,
+                    token="a" * 64, validate_only=validate)
+                exchange.assert_called_once_with(
+                    (f"IAG1\tr1\t{action}\t7\t8\t9\t10\t11\t12\t" + "a" * 64 + "\n").encode("ascii"))
+                self.assertEqual(result.outcome.value, outcome)
 
     def test_native_candidate_positions_require_current_advertised_domain(self):
         from iag.stellaris.execution.native_runtime import NativeRecoveredCommandCatalog
@@ -68,7 +125,7 @@ class NativeRuntimeClientTests(unittest.TestCase):
             native_is_valid=True, validator_kind="native_predicate", parameters_populated=True,
             factory_rva=100, vtable_rva=200, object_size=32, submitted=False, execution_verified=False,
             destroyed=True, run_game_update=False, elapsed_us=4, create_us=1, populate_us=1,
-            validate_us=1, destroy_us=1, bindings=[])
+            validate_us=1, destroy_us=1, bindings=[], quote_unavailable_reason=None)
         response = NativeRuntimeResponse(request_id="domain-test", action="validate_recovered_command",
             outcome=NativeRuntimeOutcome.CONFIRMED, build_id=NATIVE_RUNTIME_BUILD_ID, country_id=7,
             target_echo=json.dumps(payload), detail="native_validation_only_no_submission")
@@ -86,6 +143,14 @@ class NativeRuntimeClientTests(unittest.TestCase):
         self.assertEqual(events,["before","validate","after"])
         self.assertEqual((result.sdk_fingerprint,result.instance_id),("a"*64,6))
         self.assertFalse(result.submitted)
+        self.assertIsNone(result.quote_unavailable_reason)
+        unavailable = NativeCommandValidation.model_validate_json(json.dumps(
+            {**payload, 'quote_unavailable_reason': 'current_engine_cost_unavailable'}))
+        self.assertEqual(unavailable.quote_unavailable_reason, 'current_engine_cost_unavailable')
+        self.assertEqual(unavailable.native_cost_source, 'unknown')
+        self.assertIsNone(unavailable.native_cost)
+        with self.assertRaises(ValueError):
+            NativeCommandValidation.model_validate_json(json.dumps({**payload, 'unexpected_quote_field': True}))
         for key,value in (("instance_id",9),("process_id",10),("sdk_fingerprint","b"*64),("probe_revision",22)):
             with self.subTest(key=key), patch.object(client,"describe_recovered_commands",side_effect=[catalog,catalog.model_copy(update={key:value})]), patch.object(client,"_request",return_value=response):
                 with self.assertRaisesRegex(NativeRuntimeError,"transport identity changed"):
@@ -222,6 +287,25 @@ class NativeRuntimeClientTests(unittest.TestCase):
         for field in ("submitted", "effects_verified"):
             with self.subTest(field=field), self.assertRaises(ValidationError):
                 NativeSerializationComparison.model_validate({"status":"roundtrip_complete",field:True})
+
+    def test_byte_enum_codec_requires_advertisement_and_preserves_width(self) -> None:
+        from types import SimpleNamespace
+        from pydantic import ValidationError
+
+        catalog = SimpleNamespace(probe_revision=46, commands=("enact_decision_planet_command",),
+            sdk_fingerprint="a" * 64, instance_id=1, constraint_storage_kinds=("u8",))
+        args = dict(command_name="enact_decision_planet_command", catalog=catalog, expected_world=1,
+                    expected_date=1, candidate_identity="b" * 64, country_id=0)
+        for value in (0, 255):
+            binding = NativeProbeBinding(field="carrier_type", storage_kind="u8", reference_type="", value=value)
+            fields = NativeRuntimeClient._constraint_target_fields(**args, bindings=(binding,))
+            self.assertEqual(fields[8], f"carrier_type~u8~{value}")
+        for value in (-1, 256, True):
+            with self.assertRaises(ValidationError):
+                NativeProbeBinding(field="carrier_type", storage_kind="u8", reference_type="", value=value)
+        catalog.constraint_storage_kinds = ()
+        with self.assertRaises(NativeRuntimeError):
+            NativeRuntimeClient._constraint_target_fields(**args, bindings=(binding,))
 
     def test_scoped_probe_evidence_is_typed_and_never_execution(self) -> None:
         from pydantic import ValidationError

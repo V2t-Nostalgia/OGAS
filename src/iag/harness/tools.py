@@ -6,18 +6,32 @@ import hashlib
 import json
 import re
 import threading
+from time import perf_counter
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from iag.harness.context_policy import PRODUCT_CONTEXT_DEFAULTS
 from iag.harness.contracts import AgentRole, ToolDefinition, ToolProvider
+from iag.harness.query_output import ECONOMIC_CATALOG, bound_named_query
 
 
 class ToolRegistryError(RuntimeError):
     pass
+
+
+TOOL_LATENCY_BUDGET_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class CurrentNativeOffer:
+    application_id: str
+    deduplication_key: str
+    parameters: dict[str, Any] | None
 
 
 class MontyUnavailableError(RuntimeError):
@@ -119,6 +133,9 @@ class LazyToolRegistry:
 
     def catalog(self, session_id: str, country_id: str) -> tuple[ToolDefinition, ...]:
         key = (session_id, country_id)
+        scoped = getattr(type(self.provider), "contextual_catalog", None)
+        if scoped is not None and (raw := scoped(self.provider, session_id, country_id)) is not None:
+            return tuple(_definition(item) for item in raw)
         with self._lock:
             if key in self._catalog:
                 return self._catalog[key]
@@ -157,7 +174,9 @@ class LazyToolRegistry:
 
     @staticmethod
     def _allowed(role: AgentRole, tool: ToolDefinition) -> bool:
-        return tool.domain in ROLE_DOMAINS[role]
+        return tool.domain in ROLE_DOMAINS[role] or (
+            tool.application_id == "event_choices" and role != AgentRole.SUPREME
+            and "event_department:"+role.value in tool.tags)
 
     def initial(self, role: AgentRole) -> list[ToolDefinition]:
         return list(CORE_TOOLS) if ROLE_DOMAINS[role] else []
@@ -250,12 +269,17 @@ class LazyToolRegistry:
             raise ToolRegistryError("Action is unavailable in this responsibility scope")
         if self.provider is None:
             raise ToolRegistryError("No tool provider is configured")
-        value = self.provider.invoke(
-            session_id=session_id,
-            country_id=country_id,
-            name=name,
-            arguments=arguments,
-        )
+        from .native import EVENT_QUERY_DEPARTMENT
+        token = EVENT_QUERY_DEPARTMENT.set(role.value if tool.application_id == "event_choices" else None)
+        try:
+            value = self.provider.invoke(
+                session_id=session_id,
+                country_id=country_id,
+                name=name,
+                arguments=arguments,
+            )
+        finally:
+            EVENT_QUERY_DEPARTMENT.reset(token)
         if not isinstance(value, Mapping):
             raise ToolRegistryError(f"Tool {name!r} returned a non-object result")
         return value
@@ -271,15 +295,17 @@ class ModelToolSession:
         session_id: str,
         country_id: str,
         role: AgentRole,
-        query_timeout_seconds: float = 1.0,
-        query_memory_bytes: int = 32_000_000,
-        query_max_suspensions: int = 32,
-        query_max_output_chars: int = 16_000,
+        max_tool_schemas: int = PRODUCT_CONTEXT_DEFAULTS["max_tool_schemas"],
+        query_timeout_seconds: float = PRODUCT_CONTEXT_DEFAULTS["query_timeout_seconds"],
+        query_memory_bytes: int = PRODUCT_CONTEXT_DEFAULTS["query_memory_bytes"],
+        query_max_suspensions: int = PRODUCT_CONTEXT_DEFAULTS["query_max_suspensions"],
+        query_max_output_chars: int = PRODUCT_CONTEXT_DEFAULTS["query_max_output_chars"],
     ) -> None:
         self.registry = registry
         self.session_id = session_id
         self.country_id = country_id
         self.role = role
+        self.max_tool_schemas = max_tool_schemas
         self.loaded: dict[str, ToolDefinition] = {
             tool.name: tool for tool in registry.initial(role)
         }
@@ -296,12 +322,27 @@ class ModelToolSession:
         )
         self.query_tools_used: list[str] = []
         self.observations: list[dict[str, Any]] = []
+        self.native_offers: dict[tuple[str, str], CurrentNativeOffer] = {}
+        self.timings: list[dict[str, Any]] = []
 
     def evidence(self) -> list[dict[str, Any]]:
         """Bounded factual handoff, separate from a model-authored brief."""
         return json.loads(json.dumps(self.observations[-16:]))
 
     def _record_observation(self, name: str, arguments: dict[str, Any], result: Mapping[str, Any]) -> None:
+        if result.get("schema") == "automatic_saved_targets.v1":
+            tool = self.loaded.get(name)
+            action = arguments.get("action_type")
+            if tool is not None and name.endswith("__inspect_saved_targets"):
+                for offer in result["instances"]:
+                    if offer["action_type"] == action and offer["application_id"] == tool.application_id:
+                        signature = json.dumps(offer["parameters"], sort_keys=True)
+                        self.native_offers[(action, offer["instance_id"])] = CurrentNativeOffer(
+                            tool.application_id, signature, deepcopy(offer["parameters"]),
+                        )
+            self.observations.append({"tool": name, "arguments": deepcopy(arguments),
+                "evidence_kind": "saved_targets_need_live_validation", "result": deepcopy(dict(result))})
+            return
         if result.get('schema') == 'scientific_computation.v1':
             self.observations.append({'tool': name,
                 'arguments': {k: deepcopy(arguments[k]) for k in ('binding', 'variables') if k in arguments},
@@ -309,10 +350,41 @@ class ModelToolSession:
                 'result': deepcopy(dict(result))})
             return
         if result.get('schema') in {'construction_search.v1', 'construction_search.v2', 'market_intent.v1', 'native_action_query.v1'}:
+            tool = self.loaded.get(name)
+            construction = result["schema"].startswith("construction_search")
+            if tool is not None and tool.application_id and (
+                result.get("status") == "native_valid" or construction and result.get("status") == "observed"
+            ):
+                from iag.applications.native_tools import instance_query_name
+
+                expected = ("build_building" if construction else arguments.get("action_type") or
+                            {"buy": "market_buy_resource", "sell": "market_sell_resource"}.get(arguments.get("direction")))
+                for action in self.capabilities:
+                    if (action.read_only or action.application_id != tool.application_id
+                            or action.name != expected or not name.endswith("__" + instance_query_name(action.name))):
+                        continue
+                    for row in result.get("instances", []):
+                        handle = row.get("instance_id")
+                        if (isinstance(handle, str) and row.get("action_type", action.name) == action.name
+                                and row.get("application_id", tool.application_id) == tool.application_id):
+                            parameters = row.get("parameters")
+                            if construction and all(k in row for k in ("colony", "zone", "building")):
+                                parameters = {"colony_id": row["colony"], "zone_id": row["zone"],
+                                              "building_id": row["building"]}
+                            identity = ({"open_event_id": parameters["open_event_id"]}
+                                        if action.name == "select_event_option" and isinstance(parameters, dict)
+                                        and "open_event_id" in parameters else parameters)
+                            fingerprint = json.dumps(identity, sort_keys=True) if isinstance(identity, dict) else handle
+                            self.native_offers[(action.name, handle)] = CurrentNativeOffer(
+                                tool.application_id, fingerprint, deepcopy(parameters) if isinstance(parameters, dict) else None,
+                            )
             self.observations.append({'tool':name, 'arguments':deepcopy(arguments),
                 'evidence_kind':'actual_read_only_tool_result', 'result':deepcopy(dict(result))})
             return
-        if result.get('schema') in {'economic_detail.v1', 'economic_query.v1', 'military_runtime_query.v1'}:
+        if name == ECONOMIC_CATALOG or result.get('schema') in {
+            'economic_detail.v1', 'economic_query.v1', 'military_runtime_query.v1',
+            'military_known_hyperlane_paths.v1', 'ogas.diplomatic_menu.v1', 'ogas.player_topbar.v1',
+        }:
             raw = json.dumps(result, sort_keys=True, separators=(',', ':'))
             self.observations.append({'tool': name, 'arguments': deepcopy(arguments),
                                      'evidence_kind': 'actual_read_only_tool_result',
@@ -346,12 +418,25 @@ class ModelToolSession:
             "result": summary})
 
     def schemas(self) -> list[dict[str, Any]]:
-        return [tool.schema() for tool in self.loaded.values()]
+        discovery = {tool.name for tool in CORE_TOOLS}
+        core = [tool for tool in self.loaded.values() if tool.name in discovery]
+        optional = [tool for tool in self.loaded.values() if tool.name not in discovery]
+        # Prefer queries explicitly loaded most recently. Others remain available
+        # through the scoped read-only query tool.
+        return [tool.schema() for tool in (*core, *optional[-self.max_tool_schemas:])]
+
+    def _instance_queries(self, tool):
+        from iag.applications.native_tools import instance_query_name
+
+        route = instance_query_name(tool.name)
+        return [query.name for query in self.capabilities
+                if query.read_only and query.application_id == tool.application_id
+                and (query.name.endswith(route) or (
+                    query.name.endswith("__inspect_saved_targets")
+                    and tool.name in query.parameters["properties"]["action_type"]["enum"]))]
 
     def capability_directory(self) -> dict[str, Any]:
         """A turn-stable projection of the authorized registry, never a second registry."""
-        from iag.applications.native_tools import instance_query_name
-
         if self.role == AgentRole.SUPREME:
             return {"role": self.role.value, "actions": [], "preloaded_queries": [],
                     "department_responsibilities": {
@@ -366,13 +451,12 @@ class ModelToolSession:
                 "business contracts and current political records, not Native instances. A custom political "
                 "agreement can exist without a game counterpart. All writes are structured-plan-only."
                 if self.role == AgentRole.DIPLOMACY else
-                "Assigned capability is not current legality. Query fresh instances; writes are structured-plan-only."
+                "Assigned capability is not current legality. Query fresh instances; writes are structured-plan-only. "
+                "An empty actions list means no execution grant for this role in this window. Return tasks=[] and explain the wait."
             ),
             "actions": [{"action_type": tool.name, "description": tool.description,
                          "application_id": tool.application_id, "arguments_schema": tool.parameters,
-                         "instance_queries": [query.name for query in self.capabilities
-                            if query.read_only and query.application_id == tool.application_id
-                            and query.name.endswith(instance_query_name(tool.name))]}
+                         "instance_queries": self._instance_queries(tool)}
                         for tool in self.capabilities if not tool.read_only],
             "preloaded_queries": [tool.name for tool in self.loaded.values()
                                   if tool.name not in {item.name for item in CORE_TOOLS}],
@@ -418,6 +502,27 @@ class ModelToolSession:
             errors.append(issue)
         return errors
 
+    def current_offer_errors(self, document: dict[str, Any]) -> dict[int, list[str]]:
+        """Only accept offers emitted by this role's current read-only tool session."""
+        native = {tool.name for tool in self.capabilities if "native_session_post" in tool.tags and not tool.read_only}
+        seen, errors = set(), {}
+        for index, task in enumerate(document.get("tasks", [])):
+            action = task["action"]
+            name = action["action_type"]
+            if name not in native:
+                continue
+            handle = action.get("arguments", {}).get("instance_id")
+            offer = self.native_offers.get((name, handle)) if isinstance(handle, str) else None
+            if offer is None:
+                errors[index] = [f"{name}: select an instance_id returned by this role's current Native query"]
+                continue
+            key = (name, offer.application_id, offer.deduplication_key)
+            if key in seen:
+                errors[index] = [f"{name}: keep only one option per open event" if name == "select_event_option"
+                                 else f"{name}: duplicate target in this plan; keep one task per current offer"]
+            seen.add(key)
+        return errors
+
     def query_error_feedback(self, name: str, arguments: Mapping[str, Any], error: Exception) -> dict[str, Any]:
         """Explain a failed read call without exposing foreign schemas or executing a retry."""
         scoped = self.registry.scoped_catalog(self.session_id, self.country_id, self.role)
@@ -432,6 +537,9 @@ class ModelToolSession:
             result.update(error_kind='unknown_or_unavailable_query', candidates=candidates,
                           guidance='Use an exact authorized read-only tool name; suggestions are not aliases. Load it first if necessary. No call was retried.')
             return result
+        if name in {"etc__inspect_diplomatic_menu", "etc__inspect_player_topbar"}:
+            self.observations.append({"tool": name, "arguments": {},
+                                      "result": {"schema": "player_interface_unavailable", "status": "unavailable"}})
         properties = tool.parameters.get('properties', {})
         missing = sorted(set(tool.parameters.get('required', [])) - set(arguments))
         unknown = sorted(set(arguments) - set(properties)) if properties else []
@@ -444,6 +552,28 @@ class ModelToolSession:
         return result
 
     def handle(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        started = perf_counter()
+        completed = False
+        try:
+            reply = self._handle(name, arguments)
+            completed = reply.get("success") is True
+            return reply
+        finally:
+            elapsed = perf_counter() - started
+            self.timings.append({"role": self.role.value, "tool": name, "seconds": elapsed,
+                                 "budget_seconds": TOOL_LATENCY_BUDGET_SECONDS,
+                                 "within_budget": elapsed <= TOOL_LATENCY_BUDGET_SECONDS,
+                                 "completed": completed})
+
+    def _action_details(self, tool):
+        details = {"action_type": tool.name, "arguments_schema": tool.parameters}
+        if "native_session_post" in tool.tags:
+            details["instance_queries"] = self._instance_queries(tool)
+            if tool.native_target_fields is not None:
+                details["target_fields"] = tool.native_target_fields
+        return details
+
+    def _handle(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         values = dict(arguments)
         if not ROLE_DOMAINS[self.role]:
             raise ToolRegistryError("This role receives strategic context, not operational tools")
@@ -468,8 +598,7 @@ class ModelToolSession:
                         "application_id": tool.application_id,
                         "read_only": tool.read_only,
                         "use": "load_and_query" if tool.read_only else "structured_plan_only",
-                        **({"action_type": tool.name, "arguments_schema": tool.parameters}
-                           if not tool.read_only else {}),
+                        **(self._action_details(tool) if not tool.read_only else {}),
                     }
                     for tool in found
                 ],
@@ -493,6 +622,7 @@ class ModelToolSession:
             )
             queries = [tool for tool in tools if tool.read_only]
             for tool in queries:
+                self.loaded.pop(tool.name, None)
                 self.loaded[tool.name] = tool
             return {
                 "success": True,
@@ -504,7 +634,7 @@ class ModelToolSession:
                         "short names are not aliases. For Monty, assign the output to result. "
                         "Set the query's inputs.arguments object using the corresponding "
                         "function schema; it becomes the variable arguments inside Monty. "
-                        "Alternatively call the loaded function directly, without Monty."
+                        "When its schema is listed in this request, the function can also be called directly."
                     ),
                     "templates": [
                         {"tools": [tool.name],
@@ -514,8 +644,7 @@ class ModelToolSession:
                     ],
                 },
                 "plan_actions": [
-                    {"action_type": tool.name, "arguments_schema": tool.parameters,
-                     "use": "structured_plan_only"}
+                    {**self._action_details(tool), "use": "structured_plan_only"}
                     for tool in tools if not tool.read_only
                 ],
             }
@@ -605,10 +734,12 @@ class ModelToolSession:
             name=name,
             arguments=values,
         )
+        result = bound_named_query(name, values, result, self.sandbox.max_output_chars)
         self._record_observation(name, values, result)
         scope = ({"page_scope": self.observations[-1]["result"]["scope"]}
                  if isinstance(result.get("instances"), list)
-                 and result.get('schema') not in {'construction_search.v1', 'construction_search.v2', 'market_intent.v1', 'native_action_query.v1'} else {})
+                 and result.get('schema') not in {'construction_search.v1', 'construction_search.v2', 'market_intent.v1',
+                                                  'native_action_query.v1', 'automatic_saved_targets.v1'} else {})
         return {"success": True, **scope, "result": dict(result)}
 
 
@@ -619,10 +750,10 @@ class MontyReadOnlySandbox:
         self,
         registry: LazyToolRegistry,
         *,
-        timeout_seconds: float = 1.0,
-        memory_bytes: int = 32_000_000,
-        max_suspensions: int = 32,
-        max_output_chars: int = 16_000,
+        timeout_seconds: float = PRODUCT_CONTEXT_DEFAULTS["query_timeout_seconds"],
+        memory_bytes: int = PRODUCT_CONTEXT_DEFAULTS["query_memory_bytes"],
+        max_suspensions: int = PRODUCT_CONTEXT_DEFAULTS["query_max_suspensions"],
+        max_output_chars: int = PRODUCT_CONTEXT_DEFAULTS["query_max_output_chars"],
         observation_callback: Callable | None = None,
     ) -> None:
         self.registry = registry
@@ -682,6 +813,7 @@ class MontyReadOnlySandbox:
                 name=tool.name,
                 arguments=json.loads(encoded),
             )
+            response = bound_named_query(tool.name, values, response, self.max_output_chars)
             rendered = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
             if len(rendered) > 512_000:
                 raise ValueError("Read-only tool response exceeds 512000 characters")

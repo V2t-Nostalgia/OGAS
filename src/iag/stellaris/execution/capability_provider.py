@@ -43,7 +43,14 @@ from iag.stellaris.state.fleet_profiles import resolve_created_fleet_template
 
 
 def capability_context(context, sdk):
-    if catalog_fingerprint(sdk) != context["sdk_fingerprint"]:
+    from .native_windows import is_windows_session
+
+    if is_windows_session(context):
+        # The recovered SDK lives in the Windows runtime; its fingerprint is the
+        # one the runtime catalog reported when the session was bound.
+        if sdk.get("platform") != context["platform"] or sdk.get("build_id") != context["build_id"]:
+            raise ValueError("SDK build/platform differs from the authorized session")
+    elif catalog_fingerprint(sdk) != context["sdk_fingerprint"]:
         raise ValueError("SDK fingerprint differs from the authorized session")
     return NativeCapabilityContext(
         build_id=sdk["build_id"],
@@ -1222,7 +1229,11 @@ class PhaseTwoCapabilityProvider:
             if self.native_domain_provider is None:
                 raise ValueError("Native domain Provider is not loaded")
             return None
-        if set(target) != {p.name for p in template.tool.parameters}:
+        expected = {p.name for p in template.tool.parameters}
+        if (template.tool.action_type == "set_empire_policy" and template.command_name == "add_policy_command"
+                and any(b.field == "option" and b.storage_kind == "definition_member" for b in template.bindings)):
+            expected.add("policy_option_key")
+        if set(target) != expected:
             raise ValueError("Incomplete or extra semantic parameters")
         changes = {}
         for parameter in template.tool.parameters:

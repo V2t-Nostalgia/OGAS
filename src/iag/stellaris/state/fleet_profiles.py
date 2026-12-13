@@ -34,6 +34,8 @@ from iag.stellaris.state.planet_profiles import (
     parse_numeric_map,
 )
 
+from iag.stellaris.state.saved_names import saved_object_name
+
 if TYPE_CHECKING:
     from iag.stellaris.state.state_index import WorldStateIndex
 
@@ -409,6 +411,8 @@ def fleet_owner_map(countries: dict[int, str | None]) -> dict[int, int]:
 
 def direct_bare_scalar(block: str, key: str) -> str | None:
     """Read one direct bare scalar, excluding nested objects and strings."""
+    if key not in block:
+        return None
     spans = []
     depth = 0
     cursor = 0
@@ -643,7 +647,7 @@ def known_system_ids(
 
 def bitset_contains(mask: int | None, object_id: int) -> bool:
     """Return whether a Clausewitz integer bitset contains one object ID."""
-    return mask is not None and object_id >= 0 and bool(mask & (1 << object_id))
+    return mask is not None and object_id >= 0 and bool((mask >> object_id) & 1)
 
 
 def hyperlane_neighbors(system_block: str) -> list[int]:
@@ -831,6 +835,14 @@ def movement_profile(fleet_block: str) -> dict[str, Any]:
     target_system = (
         int(target_coordinate["origin"]) if target_coordinate is not None else None
     )
+    route = []
+    for node in named_sections(optional_section(manager, "path"), "node"):
+        system_id = coordinate_origin(node, "coordinate")
+        if system_id in (None, INVALID_OBJECT_ID):
+            # Keep the break. Two known nodes across an unknown one are not adjacent route evidence.
+            route.append(None)
+        elif not route or route[-1] != system_id:
+            route.append(system_id)
     return {
         "state": bare_scalar(manager, "state"),
         "current_coordinate": current_coordinate,
@@ -841,6 +853,7 @@ def movement_profile(fleet_block: str) -> dict[str, Any]:
         "target_system_id": (
             None if target_system in (None, INVALID_OBJECT_ID) else target_system
         ),
+        "route_system_ids": route,
         "orbit_starbase_index": integer_scalar(orbitable, "starbase"),
     }
 
@@ -989,7 +1002,9 @@ def transport_fleet_availability(
 
 
 def _fleet_coordinate(block: str) -> dict[str, Any] | None:
-    movement = movement_profile(block).get("current_coordinate")
+    # Contact and controller joins only need the current position. Routes,
+    # orders and orbit targets are projected separately for owned fleets.
+    movement = coordinate_profile(optional_section(block, "movement_manager"), "coordinate")
     if movement is not None:
         return movement
     return coordinate_profile(optional_section(block, "combat"), "coordinate")
@@ -1039,13 +1054,13 @@ def hostile_fleet_targets(
         if fleet_owner is None or fleet_owner == owner:
             continue
         settings = optional_section(block, "settings")
+        if bare_scalar(settings, "valid_for_combat") != "yes":
+            continue
         ship_ids = integer_values(block, "ships")
+        if not ship_ids:
+            continue
         coordinate = _fleet_coordinate(block)
-        if (
-            not ship_ids
-            or coordinate is None
-            or bare_scalar(settings, "valid_for_combat") != "yes"
-        ):
+        if coordinate is None:
             continue
         candidates.append(
             {
@@ -1218,8 +1233,9 @@ def _system_controller_country_ids(
     for fleet_id, block in fleets.items():
         if (
             not block
-            or direct_bare_scalar(block, "ship_class") != "shipclass_starbase"
             or fleet_id not in fleet_owners
+            or "shipclass_starbase" not in block
+            or direct_bare_scalar(block, "ship_class") != "shipclass_starbase"
         ):
             continue
         coordinate = _fleet_coordinate(block)
@@ -1786,6 +1802,7 @@ def extract_fleet_profiles(
                 "fleet_id": fleet_id,
                 "name_key": name_key(block),
                 "display_name_hint": name_hint(block),
+                "saved_name": saved_object_name(block),
                 "fleet_template_id": fleet_template_id,
                 "fleet_composition": composition,
                 "ship_size_evidence": current_ship_size_evidence(ship_ids, ships, ship_designs),
@@ -1940,11 +1957,14 @@ def extract_fleet_profiles(
             and identity["owner_country_id"] != owner
             for index in starbase_indices
         )
+        other_owners = {starbase_identities[index]["owner_country_id"]
+                        for index in starbase_indices} if other_starbases_proven else set()
         system_output.append(
             {
                 "system_id": system_id,
                 "name_key": name_key(block),
                 "display_name_hint": name_hint(block),
+                "saved_name": saved_object_name(block),
                 "star_class": quoted_value(block, "star_class"),
                 "galactic_position": {
                     axis: float_scalar(optional_section(block, "coordinate"), axis)
@@ -1960,6 +1980,7 @@ def extract_fleet_profiles(
                 "hyperlane_neighbors": hyperlane_neighbors(block),
                 "owned_by_owner": True if ownership_evidence else False if other_starbases_proven else None,
                 "ownership_status": "owned" if ownership_evidence else "other" if other_starbases_proven else "unknown",
+                "owner_country_id": owner if ownership_evidence else next(iter(other_owners)) if len(other_owners) == 1 else None,
                 "owned_colony_ids": owned_colonies,  # Existing field contains Planet IDs.
                 "owned_starbase_indices": owned_starbases,
                 "ownership_evidence": ownership_evidence,

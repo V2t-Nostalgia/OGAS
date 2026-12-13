@@ -57,6 +57,7 @@ class NativePlayTests(unittest.TestCase):
             _provider = None
             checks = 0
             def configure_capabilities(self, provider): self._provider = provider
+            def available(self): return True
             def ensure_available(self): return True
             def describe_tools(self, **kwargs):
                 compiled = manifest()

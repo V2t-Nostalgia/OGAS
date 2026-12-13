@@ -8,7 +8,7 @@ import pytest
 
 from iag.harness.contracts import AgentRole, StructuredPlan
 from iag.harness.native import NativeHarnessAdapter
-from iag.harness.profiles import qwopus_platform_profile
+from iag.harness.experiment_deployments import local_multi_instance_platform_config
 from iag.harness.tests._fixtures import observation
 from iag.harness.tools import LazyToolRegistry, ModelToolSession, SandboxQueryError
 from iag.platform.native_composition import ConfiguredNativeServices
@@ -43,7 +43,7 @@ def compose(tmp_path, native, completion=None, *, domain='economy'):
     }).poll({})
     platform.register_empire({'country_id':0,'name':'Synthetic empire'})
     platform.register_empire({'country_id':1,'name':'Other synthetic empire'})
-    profile = qwopus_platform_profile()
+    profile = local_multi_instance_platform_config()
     profile.update(execution_authorized=True, allowed_actions=[native.cap.tool.action_type])
     platform.save_empire_config(0, profile)
     return platform, adapter
@@ -64,7 +64,7 @@ def view(date='2200.01.01', country='0'):
 def test_campaign_monthly_configuration_reaches_persistent_harness(tmp_path, native):
     platform, _ = compose(tmp_path, native)
     try:
-        profile = qwopus_platform_profile()
+        profile = local_multi_instance_platform_config()
         profile.update(leader_review_interval_months=2, diplomacy_interval_months=1,
                        department_review_interval_months=1, max_department_reviews_per_tick=3)
         platform.save_empire_config(0, profile)
@@ -219,7 +219,7 @@ def test_actual_tool_loop_to_planbook_scheduler_and_mock_native_broker(tmp_path,
                 'payload':{'role':'economy','message':'Choose a current synthetic native offer'}})
         assert not result.errors, result.errors
         assert result.submitted[0]['accepted'] and native.op.calls == 1
-        assert set(seen) == {'qwopus3.5-9b-v3:2'}
+        assert set(seen) == {platform._harness_config(0).economy.endpoint.model}
         assert result.model_calls == len(seen)
         assert harness.plan_book.inspect('play','0')['plans']
     finally:
@@ -270,7 +270,7 @@ def test_shared_weights_are_not_claimed_as_independent_checkpoints(tmp_path):
     service = PlatformService(tmp_path)
     try:
         service.register_empire({'country_id':0,'name':'Fixture'})
-        profile = qwopus_platform_profile()
+        profile = local_multi_instance_platform_config()
         service.save_empire_config(0,profile)
         cfg = service._harness_config(0)
         assert not cfg.setup_errors()
@@ -323,7 +323,7 @@ def test_revoked_grant_defers_without_native_submission(tmp_path, native):
         harness = platform.harness(0)
         harness.plan_book.persist('play', '0', plan(native, native.offer()['instance_id'], due='immediate'),
                                   current_date='2200.01.01')
-        profile = qwopus_platform_profile()
+        profile = local_multi_instance_platform_config()
         platform.save_empire_config(0, profile)
         with patch.object(adapter, 'submit', side_effect=AssertionError('No Post without grant')):
             result = harness.tick('play', '0', view(), run_models=False)

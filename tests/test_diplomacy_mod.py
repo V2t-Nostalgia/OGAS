@@ -9,6 +9,8 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from iag.version import semver
+
 
 WORKTREE = Path(__file__).resolve().parents[1]
 MOD = WORKTREE / "stellaris_mod"
@@ -137,7 +139,8 @@ class DiplomacyModTests(unittest.TestCase):
                 descriptor = package.read("ogas_diplomacy/descriptor.mod").decode()
                 self.assertIn("ogas_diplomacy/interface/ogas_diplomatic_dispute.gfx", package.namelist())
                 self.assertFalse(any("carrier" in item.lower() for item in package.namelist()))
-        self.assertIn('version="0.7.0-alpha.1"', descriptor)
+        self.assertIn(f'version="{semver()}"', descriptor)
+        self.assertEqual(Path(archive).name, f"OGAS-Diplomacy-Runtime-{semver()}.zip")
         self.assertIn('supported_version="4.5.*"', descriptor)
 
     def test_new_scripts_parse_with_existing_cwtools_bridge(self) -> None:

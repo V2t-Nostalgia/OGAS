@@ -387,7 +387,7 @@ def extract_expansion_profiles(
         if not planet_class:
             continue
         system_id = planet_to_system.get(planet_id)
-        system = systems.get(int(system_id or -1))
+        system = systems.get(system_id)
         if system is None or system_id not in owned_starbase_systems:
             continue
         if (

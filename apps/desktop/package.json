@@ -1,6 +1,6 @@
 {
   "name": "ogas-desktop",
-  "version": "0.7.0-alpha.1",
+  "version": "0.6.0-alpha.7",
   "private": true,
   "description": "OGAS unified Electron client for the local platform backend",
   "main": "src/main.js",
@@ -9,72 +9,19 @@
     "start": "electron .",
     "test": "node --test \"tests/*.test.js\" && node --test \"bridge/tests/*.test.mjs\"",
     "test:smoke": "node tests/smoke.electron.js",
+    "test:stability": "node tests/render-stability.probe.cjs",
+    "test:diplomacy": "node tests/game-diplomacy.probe.cjs",
     "test:i18n": "node tests/smoke.i18n.js",
     "test:packaged": "node tests/smoke.packaged.js",
     "test:all": "npm test && npm run test:smoke",
     "build:assets": "python build/make_icon.py",
-    "pack": "npm run build:assets && electron-builder --dir --win --x64 --publish never && node tools/verify-bundle.cjs",
-    "dist": "npm run build:assets && electron-builder --win nsis --x64 --publish never && node tools/verify-bundle.cjs",
+    "pack": "npm run build:assets && electron-builder --config electron-builder.config.cjs --dir --win --x64 --publish never && node tools/verify-bundle.cjs",
+    "dist": "npm run build:assets && electron-builder --config electron-builder.config.cjs --win nsis --x64 --publish never && node tools/verify-bundle.cjs",
     "dev:bridge": "node tools/bridge-dev-server.mjs"
   },
   "devDependencies": {
     "electron": "45.0.0",
     "electron-builder": "26.15.3",
     "playwright-core": "1.64.1"
-  },
-  "build": {
-    "appId": "org.ogas.platform",
-    "productName": "OGAS",
-    "asar": true,
-    "electronDist": "node_modules/electron/dist",
-    "directories": {
-      "output": "../../dist/desktop",
-      "buildResources": "build"
-    },
-    "files": [
-      "src/**/*",
-      "bridge/**/*",
-      "!bridge/tests{,/**}",
-      "!bridge/QUESTIONS.md",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "../../dist/platform-backend",
-        "to": "backend",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
-        "from": "../../dist/desktop-optional-modules",
-        "to": "optional-modules",
-        "filter": [
-          "*.zip",
-          "module-archives.json"
-        ]
-      }
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "build/icon.ico",
-      "artifactName": "OGAS-${version}-${arch}-setup.${ext}"
-    },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "deleteAppDataOnUninstall": false,
-      "runAfterFinish": true
-    }
   }
 }

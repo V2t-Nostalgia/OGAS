@@ -5,18 +5,30 @@ import { icon, celestialIcon } from './icons.js';
 import { lamp, tierChip, stateBox, jsonBlock, errorState } from './ui.js';
 import { classifyExecution } from '../logic/execution.js';
 import { eventRoute } from '../logic/notifications.js';
-import { diplomacyVisible } from '../logic/overview.js';
+import { diplomacyVisible, managedLocked, observedSaveLabel } from '../logic/overview.js';
 import { transitionDuration } from '../logic/linkstate.js';
+import { campaignChip, modeChip } from './launch.js';
+import { automaticPauseLabel, automaticPauseDetail, externalPauseCount, pauseWindowWithCounts, visiblePauseWindow } from '../logic/automatic-pause.js';
+import { rulesIndexPresentation } from '../logic/rules-index.js';
+import { createOverviewPage } from './overview.js';
+import { createCommandPage, createConversationPanel } from './command.js';
+import { createMilitaryPage } from './military.js';
+import { createDiplomacyPage } from './diplomacy.js';
+import { createGameDiplomacyPage } from './game-diplomacy.js';
+import { createModulesPage } from './modules.js';
+import { createSettingsPage } from './settings.js';
 
+// Load the factories with the shell. Only a visited page builds DOM or starts polling.
 const PAGES = {
-  overview: () => import('./overview.js').then((m) => m.createOverviewPage),
-  command: () => import('./command.js').then((m) => m.createCommandPage),
-  military: () => import('./military.js').then((m) => m.createMilitaryPage),
-  diplomacy: () => import('./diplomacy.js').then((m) => m.createDiplomacyPage),
-  modules: () => import('./modules.js').then((m) => m.createModulesPage),
-  settings: () => import('./settings.js').then((m) => m.createSettingsPage),
+  overview: createOverviewPage,
+  command: createCommandPage,
+  military: createMilitaryPage,
+  diplomacy: createDiplomacyPage,
+  'game-diplomacy': createGameDiplomacyPage,
+  modules: createModulesPage,
+  settings: createSettingsPage,
 };
-const NAV = [['overview', 'overview'], ['command', 'command'], ['military', 'military'], ['diplomacy', 'diplomacy'], ['modules', 'modules']];
+const NAV = [['overview', 'overview'], ['command', 'command'], ['military', 'military'], ['game-diplomacy', 'diplomacy'], ['diplomacy', 'diplomacy'], ['modules', 'modules']];
 const EVENT_CATS = ['department', 'execution', 'diplomacy', 'military', 'crisis', 'system', 'connection'];
 
 export function createShell(ctx) {
@@ -31,6 +43,8 @@ export function createShell(ctx) {
   const dateEl = h('div', { class: 'crown-date' });
   const postureEl = h('span', { class: 'posture' });
   const linkBtn = h('div', { class: 'link-indicator', role: 'status', 'aria-live': 'polite' });
+  // Read-only planning mode: always visible while active; opens Settings › Launch Stellaris.
+  const modeEl = h('a', { class: 'mode-chip', href: '#/settings/launch', hidden: true, role: 'status', 'aria-live': 'polite' });
   const celBtn = h('button', { type: 'button', class: 'crown-btn celestial-btn', 'aria-haspopup': 'true', 'aria-expanded': 'false', title: t('crown.celestial'), 'aria-label': t('crown.celestial'), on: { click: () => toggleCelestial() } });
   const evCount = h('span', { class: 'count', hidden: true });
   const evBtn = h('button', { type: 'button', class: 'crown-btn', title: t('crown.events'), 'aria-label': t('crown.events'), 'aria-pressed': 'false', on: { click: () => toggleEvents() } }, icon('events'), evCount);
@@ -38,7 +52,7 @@ export function createShell(ctx) {
   const crown = h('header', { class: 'crown' },
     h('div', { class: 'sigil' }, icon('sigil', { title: 'OGAS' })),
     h('div', { class: 'crown-empire' }, empireName, empireSub),
-    h('div', { class: 'crown-chrono' }, dateEl, postureEl), h('div', { class: 'crown-spacer' }), linkBtn, celBtn, evBtn, commsBtn);
+    h('div', { class: 'crown-chrono' }, dateEl, postureEl), h('div', { class: 'crown-spacer' }), modeEl, linkBtn, celBtn, evBtn, commsBtn);
 
   // ---------- rail ----------
   const navLinks = new Map();
@@ -63,25 +77,74 @@ export function createShell(ctx) {
   document.body.append(app, evSheet, drawer, toastsEl, veil, celPop);
 
   // ---------- crown rendering ----------
+  let supersededResume;
+  let crownSig = null;
   function renderCrown() {
     const id = (store.get('identity').data && store.get('identity').data.identity) || ctx.identity;
     const ov = store.get('overview').data;
     const st = store.get('status').data;
-    empireName.textContent = id ? id.name || `#${id.country_id}` : '—';
-    empireSub.textContent = `${t('crown.empire')} #${id ? id.country_id : '—'}${ctx.saveLabel ? ` · ${ctx.saveLabel}` : ''}`;
+    // The crown carries continuously animating chips and lamps; rebuilding it
+    // on every poll tick restarts them. Skip when nothing visible changed.
+    const execution = st?.session?.desktop_execution;
     const gd = (ov && ov.observation && ov.observation.game_date) || (st && st.session && st.session.game_date) || null;
-    mount(dateEl, gd || '—', h('small', null, t('crown.game_date')));
+    const saveLabel = observedSaveLabel(ov, st, ctx.saveLabel);
     const posture = ov ? ov.posture || 'unknown' : null;
+    const showDip = !managedLocked(st?.session) && (diplomacyVisible(ov) || current === 'diplomacy');
+    const readOnlyChip = modeChip(t, st);
+    const automatic = execution?.automatic_pause;
+    let pause = visiblePauseWindow(automatic, execution?.paused);
+    const lastWindow = automatic?.window;
+    const lastResume = lastWindow?.phase === 'resumed' && lastWindow.window_id
+      ? JSON.stringify([automatic.campaign_id, lastWindow.window_id]) : null;
+    if (pause?.phase === 'external_pause' && lastResume) supersededResume = lastResume;
+    if (pause?.phase === 'resumed' && lastResume && lastResume === supersededResume) pause = null;
+    const label = automaticPauseLabel(t, pause, ov?.player_events);
+    const detail = label && automaticPauseDetail(t, pause);
+    const external = pause?.phase === 'external_pause';
+    const pauseChip = label && { label, title: [label, detail].filter(Boolean).join(' · '),
+      meta: external ? externalPauseCount(t, pause)
+        : pause.phase === 'waiting_for_pause' ? detail : pause.phase === 'resumed' && pause.submitted > 0 ? t('pause.save_receipts') : '',
+      lamp: pause.phase === 'resumed' ? 'ok' : 'caution' };
+    const primaryChip = campaignChip(t, st) || readOnlyChip;
+    const rules = rulesIndexPresentation(t, st?.rules_index);
+    const chip = primaryChip || pauseChip || (rules && {
+      label: rules.title, title: rules.detail, meta: [rules.counts, rules.eta].filter(Boolean).join(' · '), lamp: 'caution',
+    });
+    const chipHref = primaryChip ? '#/settings/launch' : pauseChip ? '#/settings/empires' : '#/command';
+    const showExternal = Boolean(chip && chip === pauseChip && external);
+    const sig = JSON.stringify([ctx.i18n.locale, id?.country_id, id?.name, gd, posture, saveLabel,
+      showDip, chip, chipHref, showExternal, !!readOnlyChip]);
+    if (sig === crownSig) return;
+    crownSig = sig;
+    empireName.textContent = id ? id.name || t('game.unnamed_empire') : '—';
+    empireSub.textContent = `${t('crown.empire')} #${id ? id.country_id : '—'}${saveLabel ? ` · ${saveLabel}` : ''}`;
+    // The date label is static text with a value that changes only when the
+    // game clock does; build the caption once and rewrite the value in place
+    // so crown refreshes never churn the element.
+    if (!dateEl.firstElementChild) mount(dateEl, h('span', { class: 'gd-value' }), h('small', null, t('crown.game_date')));
+    dateEl.firstElementChild.textContent = gd || '—';
     postureEl.className = `posture ${posture || ''}`;
     postureEl.textContent = posture ? t(`posture.${posture}`) : '—';
     postureEl.hidden = !posture;
     // diplomacy nav only when meaningful (keep while on the page)
-    const showDip = diplomacyVisible(ov) || current === 'diplomacy';
     navLinks.get('diplomacy').parentElement.hidden = !showDip;
+    modeEl.hidden = !chip;
+    modeEl.classList.toggle('external-pause', showExternal);
+    document.documentElement.classList.toggle('read-only-planning', !!readOnlyChip);
+    if (chip) {
+      modeEl.href = chipHref;
+      modeEl.title = chip.title;
+      mount(modeEl, lamp(chip.lamp || 'caution'), h('div', { class: 'col', style: { gap: 0 } }, h('span', { class: 'lbl' }, chip.label), h('span', { class: 'meta' }, chip.meta)));
+    }
   }
 
   function renderLink() {
     const l = store.get('link');
+    // Same state, same lamps: only the wall-clock sync text changes, and that
+    // updates in place instead of rebuilding the indicator and its lamp.
+    const linkSig = JSON.stringify([ctx.i18n.locale, l.state, l.reasons]);
+    if (linkSig === linkSigPrev) { updateLinkClock(l); return; }
+    linkSigPrev = linkSig;
     const labelKey = { boot: 'link.boot', live: 'link.live', observing: 'link.observing', lost: 'link.lost', verifying: 'link.verifying', mismatch: 'link.mismatch' }[l.state] || 'link.boot';
     linkBtn.dataset.state = l.state;
     const reason = l.reasons && l.reasons[0];
@@ -103,6 +166,17 @@ export function createShell(ctx) {
           h('span', { class: 'dim tiny' }, l.state === 'mismatch' ? t('veil.mismatch_hint') : t('veil.readonly'))),
         l.state === 'mismatch' ? h('button', { type: 'button', class: 'btn primary', on: { click: () => ctx.returnToLogin() } }, t('veil.to_login')) : null);
     } else veil.hidden = true;
+  }
+  let linkSigPrev = null;
+
+  // In-place sync-time refresh: touches only the meta text node inside the
+  // link indicator, never the lamp or the veil structure.
+  function updateLinkClock(l) {
+    const meta = linkBtn.querySelector('.meta');
+    if (!meta) return;
+    meta.textContent = l.lastSync.wall ? `${t('link.sync')} ${fmtClock(l.lastSync.wall)}` : t('link.no_sync');
+    const veilMeta = veil.hidden ? null : veil.querySelector('.mono');
+    if (veilMeta) veilMeta.textContent = `${t('veil.last_sync')}: ${l.lastSync.wall ? `${fmtClock(l.lastSync.wall)} (${fmtAgo(l.lastSync.wall, Date.now(), t)})` : '—'} · ${t('veil.last_date')}: ${l.lastSync.gameDate || '—'}`;
   }
 
   // illumination (dim/restore) follows the link state
@@ -161,7 +235,7 @@ export function createShell(ctx) {
     if (!PAGES[page]) page = 'overview';
     return { page, params: parts.slice(1) };
   }
-  async function route() {
+  function route() {
     const { page, params } = parseRoute(location.hash);
     if (page !== current) {
       if (current && pages.get(current)) { pages.get(current).el.hidden = true; pages.get(current).onHide?.(); }
@@ -171,28 +245,39 @@ export function createShell(ctx) {
       let p = pages.get(page);
       if (!p) {
         try {
-          const factory = await PAGES[page]();
-          p = factory(ctx);
+          p = PAGES[page](ctx);
         } catch (e) {
           console.error(e);
           p = { el: h('div', { class: 'page' }, stateBox('error', t('state.error'), t('shell.page_failed'), String(e && e.stack || e))) };
         }
         pages.set(page, p);
+        // display:none cancels the entry animation. Showing the page starts it
+        // again without reading layout between class changes.
+        p.el.classList.add('page-enter');
         viewport.appendChild(p.el);
       }
       p.el.hidden = false;
-      p.el.classList.remove('page-enter'); void p.el.offsetWidth; p.el.classList.add('page-enter');
       ctx.data.setRoute(page, { drawerOpen: drawer.classList.contains('open') });
       renderCrown();
     }
     pages.get(page)?.onShow?.(params);
   }
   window.addEventListener('hashchange', route);
-  ctx.navigate = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
+  ctx.navigate = (hash) => {
+    if (location.hash !== hash) history.pushState(null, '', hash);
+    route();
+  };
+  rail.addEventListener('click', e => {
+    const link = e.target.closest('a[data-page]');
+    if (!link || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    if (link.hash !== location.hash) ctx.navigate(link.hash);
+  });
 
   // ---------- event center ----------
   let evFilter = { cat: null, unread: false };
   let openSeq = null;
+  let eventSignature;
   function toggleEvents(force) {
     const open = force !== undefined ? force : !evSheet.classList.contains('open');
     evSheet.classList.toggle('open', open);
@@ -201,9 +286,25 @@ export function createShell(ctx) {
     if (open) { closeDrawer(); renderEvents(); sound.play('open'); evSheet.querySelector('button')?.focus(); } else sound.play('close');
   }
   function openEvents(on) { if (!evSheet.classList.contains('open') && on) toggleEvents(true); }
+  function eventGroup(event) { return event?.automatic_pause?.window_id || event?.seq; }
   function renderEvents() {
     const es = store.get('eventsState');
-    const list = ctx.events.list({ category: evFilter.cat, unreadOnly: evFilter.unread });
+    const groups = new Map();
+    for (const event of ctx.events.list({ category: evFilter.cat })) {
+      const key = eventGroup(event);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(event);
+    }
+    const list = [...groups.values()].filter(events => !evFilter.unread || events.some(event => !event.read));
+    const currentWindow = store.get('status').data?.session?.desktop_execution?.automatic_pause?.window;
+    const playerEvents = store.get('overview').data?.player_events;
+    const open = ctx.events.get(openSeq);
+    const execution = open?.refs?.request_id && store.get('executions').data?.executions?.find(row => row.request_id === open.refs.request_id);
+    const signature = JSON.stringify([ctx.i18n.locale, evFilter, openSeq, list, es.counts, es.error,
+      !!es.at, list.some(group => group[0]?.automatic_pause) ? playerEvents : null,
+      open?.automatic_pause ? currentWindow : null, execution]);
+    if (signature === eventSignature) return;
+    eventSignature = signature;
     const head = h('div', { class: 'sheet-head' }, h('h2', null, t('events.title')),
       h('button', { type: 'button', class: 'btn small ghost', disabled: !es.counts.unread, on: { click: async () => { const r = await ctx.data.markAllRead(); if (!r.ok) ctx.flash(r.error.message); } } }, t('events.mark_all')),
       h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('common.close'), on: { click: () => toggleEvents(false) } }, icon('close')));
@@ -216,28 +317,42 @@ export function createShell(ctx) {
     if (es.error && !list.length) body.append(errorState(t, es.error, t('events.unavailable')));
     else if (!es.at && !list.length) body.append(stateBox('loading', t('state.loading')));
     else if (!list.length) body.append(stateBox('empty', null, t('events.none')));
-    for (const ev of list.slice(0, 200)) {
-      body.append(h('button', { type: 'button', class: `ev ${ev.read ? '' : 'unread'}`, 'aria-expanded': String(openSeq === ev.seq), on: { click: () => openEvent(ev) } },
-        lamp(ev.severity), h('span', { class: 'ttl' }, ev.title || ev.kind), ev.read ? h('span') : h('span', { class: 'unread-dot', title: t('events.unread') }),
+    const openGroup = eventGroup(ctx.events.get(openSeq));
+    for (const group of list.slice(0, 200)) {
+      const ev = group[0];
+      const expanded = openGroup === eventGroup(ev);
+      const unread = group.some(event => !event.read);
+      const pause = ev.automatic_pause;
+      const live = (currentWindow?.submitted ?? -1) >= (pause?.submitted ?? -1)
+        && (currentWindow?.submitted_during_player_pause ?? -1) >= (pause?.submitted_during_player_pause ?? -1);
+      body.append(h('button', { type: 'button', class: `ev ${unread ? 'unread' : ''}`, 'aria-expanded': String(expanded), on: { click: () => openEvent(ev) } },
+        lamp(ev.severity), h('span', { class: 'ttl' }, automaticPauseLabel(t, pause, playerEvents) || ev.title || ev.kind), unread ? h('span', { class: 'unread-dot', title: t('events.unread') }) : h('span'),
         h('span', { class: 'meta' }, `${t(`evcat.${ev.category}`, { default: ev.category })} · ${ev.game_date || '—'} · ${fmtAgo(ev.created_at, Date.now(), t)}${ev.requires_attention && !ev.acknowledged ? ` · ${t('events.needs_attention')}` : ''}`)));
-      if (openSeq === ev.seq) body.append(eventDetail(ev));
+      if (expanded) body.append(eventDetail(ev, live ? pauseWindowWithCounts(pause, currentWindow) : pause));
     }
     if (es.error && list.length) body.prepend(h('div', { class: 'notice-line' }, `${t('state.stale')}: ${es.error.message}`));
+    const scrollTop = evSheet.querySelector('.sheet-body')?.scrollTop;
     mount(evSheet, head, filters, body);
+    if (scrollTop) body.scrollTop = scrollTop;
   }
   async function openEvent(ev) {
-    openSeq = openSeq === ev.seq ? null : ev.seq;
+    openSeq = eventGroup(ctx.events.get(openSeq)) === eventGroup(ev) ? null : ev.seq;
     renderEvents();
     // Opening an event is a deliberate player action → mark read (contract §5.4, Q7).
-    if (openSeq === ev.seq && !ev.read) await ctx.data.markRead([ev.seq]);
+    if (openSeq === ev.seq) await markEventGroupRead(ev);
   }
-  function eventDetail(ev) {
+  async function markEventGroupRead(ev) {
+    const seqs = ctx.events.list({ unreadOnly: true }).filter(event => eventGroup(event) === eventGroup(ev)).map(event => event.seq);
+    if (seqs.length) await ctx.data.markRead(seqs);
+  }
+  function eventDetail(ev, pause) {
     const refs = ev.refs || {};
     const exec = refs.request_id ? ((store.get('executions').data && store.get('executions').data.executions) || []).find((x) => x.request_id === refs.request_id) : null;
     const cls = ev.phase ? classifyExecution({ phase: ev.phase, verification_tier: ev.verification_tier }) : exec ? classifyExecution(exec) : null;
     const go = eventRoute(ev);
     return h('div', { class: 'ev-detail' },
-      ev.detail ? h('div', { class: 'small wrap' }, ev.detail) : null,
+      pause ? h('div', { class: 'small wrap' }, automaticPauseDetail(t, pause))
+        : ev.detail ? h('div', { class: 'small wrap' }, ev.detail) : null,
       cls ? h('div', { class: 'row' }, tierChip(t, cls.tier, cls.labelKey), cls.tier === 'accepted' ? h('span', { class: 'tiny dim' }, t('tier.accepted_note')) : null) : null,
       h('div', { class: 'row wrap-row' },
         ev.requires_attention && !ev.acknowledged ? h('button', { type: 'button', class: 'btn small primary', on: { click: async () => { const r = await ctx.data.acknowledge(ev.seq); if (!r.ok) ctx.flash(r.error.message); renderEvents(); } } }, t('events.ack')) : null,
@@ -246,7 +361,7 @@ export function createShell(ctx) {
       exec ? h('details', { class: 'more' }, h('summary', null, t('events.receipt')), jsonBlock(exec.receipt || exec)) : null,
       Object.keys(refs).length ? h('details', { class: 'more' }, h('summary', null, t('events.refs')), jsonBlock(refs)) : null);
   }
-  ctx.openEventSeq = (seq) => { openSeq = seq; toggleEvents(true); const ev = ctx.events.get(seq); if (ev && !ev.read) ctx.data.markRead([seq]); };
+  ctx.openEventSeq = (seq) => { openSeq = seq; toggleEvents(true); const ev = ctx.events.get(seq); if (ev) markEventGroupRead(ev); };
 
   // ---------- toasts ----------
   const toastEls = new Map();
@@ -269,7 +384,7 @@ export function createShell(ctx) {
     const bar = h('i', { class: 'bar' });
     const el = h('div', { class: `toast ${ev.severity}`, role: ev.severity === 'critical' ? 'alert' : 'status' },
       lamp(ev.severity),
-      h('span', { class: 'ttl', tabindex: 0, role: 'button', on: { click: () => { ctx.toasts.close(tst.id); removeToast(tst.id); ctx.openEventSeq(ev.seq); }, keydown: (e) => { if (e.key === 'Enter') e.currentTarget.click(); } } }, ev.title || ev.kind),
+      h('span', { class: 'ttl', tabindex: 0, role: 'button', on: { click: () => { ctx.toasts.close(tst.id); removeToast(tst.id); ctx.openEventSeq(ev.seq); }, keydown: (e) => { if (e.key === 'Enter') e.currentTarget.click(); } } }, automaticPauseLabel(t, ev.automatic_pause, store.get('overview').data?.player_events) || ev.title || ev.kind),
       h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('toasts.dismiss'), title: t('toasts.dismiss_hint'), on: { click: () => { ctx.toasts.close(tst.id); retractToast(tst.id); } } }, icon('close')),
       ev.detail ? h('span', { class: 'det' }, ev.detail) : null,
       tst.persistent ? h('span', { class: 'persist' }, t('toasts.persistent')) : null,
@@ -325,10 +440,9 @@ export function createShell(ctx) {
 
   // ---------- comms drawer ----------
   let drawerView = null;
-  async function toggleDrawer(force) {
+  function toggleDrawer(force) {
     const open = force !== undefined ? force : !drawer.classList.contains('open');
     if (open && !drawerView) {
-      const { createConversationPanel } = await import('./command.js');
       drawerView = createConversationPanel(ctx, { compact: true, onClose: () => toggleDrawer(false) });
       drawer.appendChild(drawerView.el);
     }
@@ -393,8 +507,10 @@ export function createShell(ctx) {
   };
 
   // ---------- subscriptions ----------
-  store.on('overview', renderCrown);
-  store.on('status', renderCrown);
+  const refreshOpenEvents = () => { if (evSheet.classList.contains('open')) renderEvents(); };
+  store.on('overview', () => { renderCrown(); refreshOpenEvents(); });
+  store.on('status', () => { renderCrown(); refreshOpenEvents(); });
+  store.on('executions', refreshOpenEvents);
   store.on('identity', renderCrown);
   store.on('link', () => { renderLink(); applyIllumination(); });
   store.on('eventsState', renderEventCount);

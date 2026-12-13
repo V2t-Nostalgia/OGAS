@@ -91,6 +91,13 @@ def test_assembled_projection_retains_original_store_and_isolation(role):
         content = json.loads(summary.layers[-1].content)
         assert store.baseline("s", "c")["state"] == first.state
         assert store.get_state("s", "c", engine.LAST_KEY)["state"] == latest.state
+        if role == AgentRole.SUPREME:
+            assert full.messages == summary.messages
+            assert "HISTORY_SECRET" not in summary.layers[-1].content
+            assert "MILITARY_SECRET" not in summary.layers[-1].content
+            assert content["current_state"]["endpoint_changes"]["differences"]["stockpile"] == {"minerals": 10}
+            assert not content["recent_changes"] and not content["changes_since_baseline"]
+            return
         from iag.harness.economic_observation import (
             population_projection,
             research_projection,
@@ -105,7 +112,7 @@ def test_assembled_projection_retains_original_store_and_isolation(role):
 
 
 def test_config_validation():
-    assert HarnessConfig().economic_observation_mode == "full"
+    assert HarnessConfig().economic_observation_mode == "evidence_summary"
     assert HarnessConfig(economic_observation_mode="summary").economic_observation_mode == "summary"
     with pytest.raises(ValueError):
         HarnessConfig(economic_observation_mode="anything")

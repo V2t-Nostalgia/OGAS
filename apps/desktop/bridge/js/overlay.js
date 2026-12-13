@@ -8,22 +8,24 @@
 // It follows whichever empire is confirmed in the bridge and wears the bridge's
 // current celestial theme. Opening a notice is the only thing that marks it read.
 
-import { createApi } from './core/api.js';
-import { h, mount } from './core/dom.js';
+import { createApi, isTerminalJob } from './core/api.js';
+import { h, mount, patchList } from './core/dom.js';
 import { fmtAgo, setFormatLocale } from './core/format.js';
 import { createPollGroup } from './core/poller.js';
 import { normalizePrefs, effectiveReducedMotion } from './logic/prefs.js';
 import { createEventCenter, eventRoute } from './logic/notifications.js';
-import { createConversation, chatReadiness, validateMessage, CHAT_ROLES, MAX_MESSAGE } from './logic/conversation.js';
+import { createConversation, chatReadiness, validateMessage, chatDelivery, CHAT_ROLES, MAX_MESSAGE } from './logic/conversation.js';
 import { canPerform } from './logic/linkstate.js';
 import { planCards } from './logic/plans.js';
-import { classifyExecution } from './logic/execution.js';
+import { classifyExecution, executionHoldKey, jobExecutionHoldKey, revocationText, revokedFailureText } from './logic/execution.js';
+import { groundingText, savedReply } from './logic/grounding.js';
 import { overlayLink, beaconState, noticeList, pendingCount, isMajor, shortcutLabel, ALERT_MS, BEACON } from './logic/beacon.js';
 import { createThemeEngine } from './engine/theme.js';
 import { createPackLoader } from './engine/packs-loader.js';
 import { createAppI18n, systemLanguages } from './locales/index.js';
 import { icon } from './views/icons.js';
 import { lamp, roleLabel, tierChip } from './views/ui.js';
+import { messageDomKey, userFingerprint, createEchoAdopter } from './views/command.js';
 
 const unwrap = (r) => (r && typeof r === 'object' && 'ok' in r ? (r.ok ? r.data : null) : r);
 const TABS = ['comms', 'notices', 'tasks'];
@@ -99,6 +101,7 @@ async function boot() {
   let eventsPrimed = false;
   let convo = null;
   let draft = '';
+  const drafts = new Map();
   const countryId = () => (S.identity ? S.identity.country_id : null);
 
   // --- DOM ---------------------------------------------------------------------
@@ -136,6 +139,24 @@ async function boot() {
     h('label', { class: 'c-to' }, h('span', null, t('ovl.to')), roleSel),
     msgList, jobLine, gateLine,
     h('div', { class: 'c-compose' }, area, sendBtn), sendNote);
+  // Follow the bottom while the reader is at it: the job line appearing, the
+  // panel resizing or the composer growing must not hide the newest message.
+  let commsStick = true;
+  // Programmatic follows and layout clamping are not reader input: only a
+  // scroll that lands somewhere the overlay itself did not put the viewport
+  // counts as the reader repositioning (same race fix as the bridge chat).
+  let lastSetScroll = null;
+  function followBottom() {
+    msgList.scrollTop = msgList.scrollHeight;
+    lastSetScroll = msgList.scrollTop;
+  }
+  msgList.addEventListener('scroll', () => {
+    if (lastSetScroll !== null && Math.abs(msgList.scrollTop - lastSetScroll) <= 1) return;
+    commsStick = msgList.scrollTop + msgList.clientHeight >= msgList.scrollHeight - 24;
+  });
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => { if (commsStick) followBottom(); }).observe(msgList);
+  }
 
   const panel = h('section', { class: 'panel', role: 'dialog', tabindex: '-1', 'aria-label': t('ovl.title') },
     h('header', { class: 'p-head' },
@@ -247,7 +268,12 @@ async function boot() {
   const P = {};
   P.status = polls.add('status', async () => {
     const r = await api.get('status', { timeoutMs: 20000 });
-    if (r.ok) { S.status = r.data; S.statusError = null; S.statusAt = Date.now(); }
+    if (r.ok) {
+      S.status = r.data; S.statusError = null; S.statusAt = Date.now();
+      if (S.expanded && S.tab === 'comms' && S.identity?.session_id === S.status?.session?.session_id) {
+        convo?.syncJobs(S.status.jobs);
+      }
+    }
     else if (['transport', 'internal', 'no_bridge'].includes(r.error.kind)) S.statusError = r.error.message;
     updateLink();
   }, 8000);
@@ -288,8 +314,14 @@ async function boot() {
     eventsPrimed = false;
     S.openSeq = null; S.plans = null; S.executions = null; S.selection = null; S.health = null;
     if (convo) convo.dispose();
+    drafts.clear();
+    draft = ''; area.value = '';
     convo = identity ? createConversation({ api, countryId: identity.country_id }) : null;
-    if (convo) convo.subscribe(() => { if (S.expanded && S.tab === 'comms') renderComms(); renderBeacon(); });
+    if (convo) convo.subscribe(() => {
+      if (S.expanded && S.tab === 'comms') renderComms();
+      if (S.expanded && S.tab === 'tasks') renderTasks();
+      renderTabs(); renderBeacon();
+    });
     P.events.now();
     if (S.expanded) { renderPanel(); syncTabPollers(); }
   }
@@ -298,14 +330,21 @@ async function boot() {
     const primed = (S.statusAt || S.statusError) && S.identityAt;
     S.link = overlayLink({ backendPhase: S.backendPhase, status: S.status, statusError: S.statusError, identity: S.identity, primed: !!primed });
     renderBeacon();
-    if (S.expanded) renderHead();
+    if (S.expanded) {
+      renderHead();
+      if (S.tab === 'comms') renderComposer();
+    }
   }
 
   async function refreshEvents() {
     if (countryId() === null) return;
     const after = events.latestSeq;
     const r = await api.get(after === null ? 'events?limit=100' : `events?after=${after}&limit=100`, { timeoutMs: 60000 });
-    if (!r.ok) { S.eventsError = r.error; return; }
+    if (!r.ok) {
+      S.eventsError = r.error;
+      if (S.expanded && S.tab === 'notices') renderNotices();
+      return;
+    }
     S.eventsError = null; S.eventsAt = Date.now();
     const fresh = events.ingest(r.data);
     if (eventsPrimed && fresh.some(isMajor)) {
@@ -352,12 +391,24 @@ async function boot() {
   }
 
   function renderHead() {
-    nameEl.textContent = S.identity ? (S.identity.name || `#${S.identity.country_id}`) : 'OGAS';
-    mount(linkEl, lamp(S.link.state === 'boot' ? 'working' : S.link.state === 'unbound' ? 'off' : S.link.state), h('span', null, linkText()));
+    nameEl.textContent = S.identity ? (S.identity.name || t('game.unnamed_empire')) : 'OGAS';
+    // The lamp pulses continuously; re-mounting it on every status poll restarts
+    // the animation. Rebuild only when what it shows actually changes.
     const ro = S.link.bound && !canPerform(S.link.state, 'platform');
+    const sig = `${i18n.locale}|${S.link.state}|${(S.status && S.status.session && S.status.session.game_date) || ''}|${ro}|${ro ? (S.statusError ? S.statusError.message : '') : ''}`;
+    if (sig === headSig) { refreshHeadClock(); return; }
+    headSig = sig;
+    mount(linkEl, lamp(S.link.state === 'boot' ? 'working' : S.link.state === 'unbound' ? 'off' : S.link.state), h('span', null, linkText()));
     banner.hidden = !ro;
-    if (ro) mount(banner, h('strong', null, t('ovl.readonly')), S.statusAt ? h('span', null, ` · ${t('ovl.last_sync', { when: fmtAgo(new Date(S.statusAt).toISOString(), Date.now(), t) })}`) : null);
+    if (ro) mount(banner, h('strong', null, t('ovl.readonly')), h('span', { class: 'sync-age' }));
+    refreshHeadClock();
   }
+  function refreshHeadClock() {
+    if (banner.hidden) return;
+    const clock = banner.querySelector('.sync-age');
+    if (clock) clock.textContent = S.statusAt ? ` · ${t('ovl.last_sync', { when: fmtAgo(S.statusAt, Date.now(), t) })}` : '';
+  }
+  let headSig = null;
 
   function renderTabs() {
     for (const [id, b] of tabBtns) {
@@ -371,10 +422,15 @@ async function boot() {
 
   function renderFoot() {
     const keys = shortcutLabel(S.hotkey);
+    // Static shortcut hint: nothing here depends on poll data, so build once.
+    const sig = `${i18n.locale}|${S.hotkey || ''}|${S.hotkeyRegistered}`;
+    if (sig === footSig) return;
+    footSig = sig;
     mount(footer,
       h('span', { class: 'grow' }, keys && S.hotkeyRegistered ? t('ovl.hotkey', { keys }) : t('ovl.esc')),
       h('button', { type: 'button', class: 'p-link-btn', on: { click: () => openBridge() } }, t('ovl.open_bridge')));
   }
+  let footSig = null;
 
   function renderPanel() {
     renderHead(); renderTabs(); renderFoot();
@@ -410,51 +466,124 @@ async function boot() {
 
   // comms
   function readiness() {
-    return chatReadiness({ countryId: countryId(), role: S.role, selection: S.selection, health: S.health, linkOk: canPerform(S.link.state, 'platform') });
+    return chatReadiness({ countryId: countryId(), role: S.role, selection: S.selection, health: S.health,
+      session: S.status?.session, rulesIndex: S.status?.rules_index, linkOk: canPerform(S.link.state, 'platform') });
   }
   function setRole(r) {
     if (!CHAT_ROLES.includes(r) || r === S.role) return;
+    drafts.set(S.role, draft);
     S.role = r;
+    draft = drafts.get(r) || ''; area.value = draft;
     // The overlay shares its addressee with the bridge's comms drawer.
     desktop.preferences.set({ drawer: { role: r } });
     renderComms();
-    msgList.scrollTop = msgList.scrollHeight;
+    followBottom();
   }
   function renderComms() {
     if (body.firstChild !== comms) mount(body, comms);
     roleSel.value = S.role;
     const st = convo ? convo.state : null;
     const msgs = convo ? convo.messagesFor(S.role).slice(-40) : [];
-    const stick = msgList.scrollTop + msgList.clientHeight >= msgList.scrollHeight - 24;
-    const nodes = [];
-    if (st && st.error && !st.loaded) nodes.push(h('p', { class: 'c-empty' }, t('chat.history_unavailable')));
-    else if (st && !st.loaded) nodes.push(h('p', { class: 'c-empty' }, t('chat.loading')));
-    else if (!msgs.length) nodes.push(h('p', { class: 'c-empty' }, t(`chat.intro.${S.role}`, { default: t('chat.intro.generic') })));
-    for (const m of msgs) {
-      const who = m.speaker === 'user' ? t('chat.you') : m.speaker === 'assistant' ? roleLabel(t, m.role) : t('chat.system');
-      nodes.push(h('article', { class: `c-msg ${m.speaker}${m.local ? ' local' : ''}` },
-        h('div', { class: 'who' }, h('span', null, who), h('span', { class: 'num' }, m.local ? t('chat.sending') : fmtAgo(m.created_at, Date.now(), t))),
-        h('div', { class: 'txt' }, m.text)));
-    }
-    mount(msgList, nodes);
-    if (stick || (st && st.sending)) msgList.scrollTop = msgList.scrollHeight;
+    const jobs = new Map((st?.jobs || []).map(job => [job.user_message_id, job]));
+    const stick = commsStick;
+    // Keyed reconciliation (same as the bridge's AI Command): existing rows keep
+    // their nodes; only genuinely new messages mount fresh ones.
+    const rows = [];
+    if (st && st.error && !st.loaded) rows.push({ key: `setup:error:${S.role}`, create: () => h('p', { class: 'c-empty' }, t('chat.history_unavailable')) });
+    else if (st && !st.loaded) rows.push({ key: `setup:loading:${S.role}`, create: () => h('p', { class: 'c-empty' }, t('chat.loading')) });
+    else if (!msgs.length) rows.push({ key: `setup:empty:${S.role}`, create: () => h('p', { class: 'c-empty' }, t(`chat.intro.${S.role}`, { default: t('chat.intro.generic') })) });
+    msgs.forEach((m, index) => {
+      rows.push({
+        key: messageDomKey(m, index),
+        fp: m.speaker === 'user' ? userFingerprint(m) : null,
+        msg: m,
+        create: () => overlayMessageNode(m),
+        refresh: (node) => {
+          const delivery = node.querySelector('.msg-delivery');
+          if (delivery) {
+            const text = chatDelivery(t, jobs.get(m.id), m.delivery_error, S.status?.session?.autonomy_revocation_reason);
+            if (delivery.textContent !== text) delivery.textContent = text;
+            delivery.hidden = !text;
+          }
+          const span = node.querySelector('.who .num');
+          if (span) {
+            span.__msg = m;
+            span.textContent = m.local ? t('chat.sending') : fmtAgo(m.created_at, Date.now(), t);
+          }
+          node.classList.toggle('local', !!m.local);
+        },
+      });
+    });
+    patchList(msgList, commsAdopter(rows), 'comms');
     renderJob();
     renderComposer();
+    if (stick || st?.sending) followBottom();
+  }
+
+  function overlayMessageNode(m) {
+      const who = m.speaker === 'user' ? t('chat.you') : m.speaker === 'assistant' ? roleLabel(t, m.role) : t('chat.system');
+      const reply = m.speaker === 'assistant' ? savedReply(m.text, m.role) : { text: m.text };
+      const ungrounded = reply.claims || reply.tasks || [];
+      const el = h('article', { class: `c-msg ${m.speaker}${m.local ? ' local' : ''}` },
+        h('div', { class: 'who' }, h('span', null, who), h('span', { class: 'num' }, m.local ? t('chat.sending') : fmtAgo(m.created_at, Date.now(), t))),
+        h('div', { class: 'txt' }, reply.hold !== undefined ? t(executionHoldKey(reply.hold) || 'platform.error.decision_window') : reply.text),
+        m.speaker === 'user' ? h('small', { class: 'txt dim msg-delivery', role: 'status', hidden: true }) : null,
+        ungrounded.length ? h('div', { class: 'txt' }, tierChip(t, 'ungrounded'),
+          ungrounded.map((item) => h('p', null, item.title ? `${item.title} · ` : '', item.errors.map((error) => groundingText(t, error)).join(' ')))) : null);
+      if (m.speaker === 'user' && m.local) el.__userFp = userFingerprint(m);
+      return el;
+  }
+
+  function overlayMessageNode(m) {
+      const who = m.speaker === 'user' ? t('chat.you') : m.speaker === 'assistant' ? roleLabel(t, m.role) : t('chat.system');
+      const reply = m.speaker === 'assistant' ? savedReply(m.text, m.role) : { text: m.text };
+      const ungrounded = reply.claims || reply.tasks || [];
+      const el = h('article', { class: `c-msg ${m.speaker}${m.local ? ' local' : ''}` },
+        h('div', { class: 'who' }, h('span', null, who), h('span', { class: 'num' }, m.local ? t('chat.sending') : fmtAgo(m.created_at, Date.now(), t))),
+        h('div', { class: 'txt' }, reply.hold !== undefined ? t(executionHoldKey(reply.hold) || 'platform.error.decision_window') : reply.text),
+        ungrounded.length ? h('div', { class: 'txt' }, tierChip(t, 'ungrounded'),
+          ungrounded.map((item) => h('p', null, item.title ? `${item.title} · ` : '', item.errors.map((error) => groundingText(t, error)).join(' ')))) : null);
+      if (m.speaker === 'user' && m.local) el.__userFp = userFingerprint(m);
+      return el;
   }
   function renderJob() {
     const job = convo && convo.state.job;
+    const lock = revokedFailureText(t, job?.error || job?.result?.reason, S.status?.session?.autonomy_revocation_reason);
+    // Rebuild only when the job's display content changes; update elapsed seconds
+    // in place so the working lamp's pulse is never restarted by the 1 s ticker.
+    const sig = !job ? 'empty'
+      : `${job.job_id}|${job.role || ''}|${job.state}|${isTerminalJob(job.state) ? (lock || job.error || job.result?.reason || '') : ''}`;
+    if (sig === jobSig) {
+      updateJobClock(job);
+      return;
+    }
+    jobSig = sig;
     if (!job) { mount(jobLine); jobLine.hidden = true; return; }
     jobLine.hidden = false;
     const role = roleLabel(t, job.role || S.role);
+    const hold = jobExecutionHoldKey(job);
     const details = h('button', { type: 'button', class: 'p-link-btn', on: { click: () => openBridge(`#/command/${job.role || S.role}`) } }, t('ovl.job.details'));
-    if (!['completed', 'failed'].includes(job.state)) {
+    if (!isTerminalJob(job.state)) {
       const secs = Math.max(0, Math.round((Date.now() - (job.startedAt || Date.now())) / 1000));
       mount(jobLine, lamp('working'), h('span', { class: 'grow' }, t(job.state === 'queued' ? 'chat.job.queued' : 'chat.job.running', { role })), h('span', { class: 'num dim' }, t('chat.job.elapsed', { n: secs })));
+    } else if (lock || hold || job.state === 'cancelled') {
+      mount(jobLine, lamp('idle'), h('span', { class: 'grow' }, lock || (hold ? t(hold) : job._messages?.error ? job.error : t('tier.cancelled'))), details);
     } else if (job.state === 'failed' || job.error) {
       mount(jobLine, lamp('error'), h('span', { class: 'grow' }, t('chat.job.failed', { role })), details);
     } else {
       mount(jobLine, lamp('ok'), h('span', { class: 'grow' }, t('ovl.job.done', { role })), details);
     }
+  }
+  let jobSig = '';
+  let composerGateSig = null;
+  const commsAdopter = createEchoAdopter();
+
+  function updateJobClock(job) {
+    if (!job || isTerminalJob(job.state)) return;
+    const span = jobLine.querySelector('.num');
+    if (!span) return;
+    const secs = Math.max(0, Math.round((Date.now() - (job.startedAt || Date.now())) / 1000));
+    span.textContent = t('chat.job.elapsed', { n: secs });
   }
   function renderComposer() {
     const r = readiness();
@@ -462,23 +591,45 @@ async function boot() {
     const len = draft.trim().length;
     area.disabled = !r.ok;
     area.placeholder = r.ok ? t('chat.placeholder', { role: roleLabel(t, S.role) }) : t('chat.placeholder_blocked');
-    sendBtn.disabled = !r.ok || busy || !len || len > MAX_MESSAGE;
-    if (!r.ok) {
-      gateLine.hidden = false;
-      mount(gateLine, h('span', { class: 'grow' }, t(`chat.gate.${r.code}`, { role: roleLabel(t, S.role), default: r.code })),
-        r.route ? h('button', { type: 'button', class: 'p-link-btn', on: { click: () => openBridge(`#/${r.route}`) } }, t('chat.gate.fix')) : null);
-    } else { gateLine.hidden = true; mount(gateLine); }
-    const se = convo && convo.state.sendError;
-    sendNote.textContent = se ? `${t('state.refused')}: ${se.kind === 'local' ? t(se.message) : se.message}` : busy ? t('chat.busy') : t('ovl.send_hint');
+    sendBtn.disabled = !r.ok || !!convo?.state.sending || !len || len > MAX_MESSAGE;
+    // The gate notice is static while readiness is unchanged; rebuilding it on
+    // every composer refresh (which every conversation poll triggers) is pure
+    // DOM churn.
+    const lock = revocationText(t, S.status?.session?.autonomy_revocation_reason);
+    const gateSig = lock || (r.ok ? 'ok' : `${i18n.locale}|${S.role}|${r.messageKey || r.code}|${r.route || ''}`);
+    if (gateSig !== composerGateSig) {
+      composerGateSig = gateSig;
+      if (lock) {
+        gateLine.hidden = false;
+        mount(gateLine, h('span', { class: 'grow' }, lock));
+      } else if (!r.ok) {
+        gateLine.hidden = false;
+        mount(gateLine, h('span', { class: 'grow' }, t(r.messageKey || `chat.gate.${r.code}`, { role: roleLabel(t, S.role), default: r.code })),
+          r.route ? h('button', { type: 'button', class: 'p-link-btn', on: { click: () => openBridge(`#/${r.route}`) } }, t('chat.gate.fix')) : null);
+      } else { gateLine.hidden = true; mount(gateLine); }
+    }
+    const error = convo?.state.sendError;
+    const se = error?.role && error.role !== S.role ? null : error;
+    const hold = executionHoldKey(se?.payload?.error);
+    sendNote.textContent = revokedFailureText(t, se?.payload?.error, S.status?.session?.autonomy_revocation_reason)
+      || (hold ? t(hold) : se ? `${t('state.refused')}: ${se.kind === 'local' ? t(se.message) : se.message}` : busy ? t('chat.busy') : t('ovl.send_hint'));
     sendNote.classList.toggle('refused', !!se);
   }
   async function send() {
-    if (!convo || !readiness().ok || convo.busy()) return;
+    if (!convo || !readiness().ok || convo.state.sending) return;
     if (validateMessage(S.role, draft)) return;
+    const active = convo;
+    commsStick = true;
+    const role = S.role;
     const text = draft;
+    drafts.delete(role);
     draft = ''; area.value = '';
-    const res = await convo.send(S.role, text);
-    if (!res.ok) { draft = text; area.value = text; }
+    const res = await active.send(role, text);
+    if (convo !== active) return;
+    if (!res.ok && !(role === S.role ? draft : drafts.get(role))) {
+      drafts.set(role, text);
+      if (role === S.role) { draft = text; area.value = text; }
+    }
     renderComms();
     renderBeacon();
   }
@@ -486,9 +637,15 @@ async function boot() {
   // notices
   function renderNotices() {
     const list = noticeList(events.list(), { minSeverity: prefs.notifications.minSeverity });
+    // Polled every few seconds while the tab is open; unchanged events must not
+    // rebuild the list (unread markers and severity lamps carry animations).
+    const sig = JSON.stringify([i18n.locale, S.openSeq, list, S.eventsError?.message, !!S.eventsAt]);
+    if (sig === noticesSig) { refreshNoticeClocks(); return; }
+    noticesSig = sig;
     const nodes = [];
     if (S.eventsError && !S.eventsAt) nodes.push(h('p', { class: 'c-empty' }, t('events.unavailable')));
     else if (!list.length) nodes.push(h('div', { class: 'p-calm' }, h('span', { class: 'p-calm-ring', 'aria-hidden': 'true' }), h('p', null, t('ovl.notices.none'))));
+    if (S.eventsError && S.eventsAt) nodes.push(h('p', { class: 'small dim' }, `${t('state.stale')}: ${S.eventsError.message}`));
     for (const ev of list) {
       const open = S.openSeq === ev.seq;
       const attention = ev.requires_attention && !ev.acknowledged;
@@ -497,12 +654,20 @@ async function boot() {
           lamp(ev.severity),
           h('span', { class: 'n-title' }, ev.title || ev.kind),
           ev.read ? null : h('span', { class: 'n-unread', title: t('events.unread') }),
-          h('span', { class: 'n-meta' }, [t(`evcat.${ev.category}`, { default: ev.category }), ev.game_date, fmtAgo(ev.created_at, Date.now(), t)].filter(Boolean).join(' · '),
+          h('span', { class: 'n-meta' }, [t(`evcat.${ev.category}`, { default: ev.category }), ev.game_date].filter(Boolean).join(' · '),
+            h('span', { class: 'n-age', 'data-created': ev.created_at }),
             attention ? h('em', null, ` · ${t('events.needs_attention')}`) : null)),
         open ? noticeDetail(ev, attention) : null));
     }
     nodes.push(h('p', { class: 'p-scope' }, t('ovl.notices.scope')));
     mount(body, h('div', { class: 'notices' }, nodes));
+    refreshNoticeClocks();
+  }
+  function refreshNoticeClocks() {
+    for (const age of body.querySelectorAll('.n-age')) {
+      const at = age.getAttribute('data-created');
+      age.textContent = at ? ` · ${fmtAgo(at, Date.now(), t)}` : '';
+    }
   }
   function noticeDetail(ev, attention) {
     const route = eventRoute(ev);
@@ -530,15 +695,26 @@ async function boot() {
 
   // tasks
   function renderTasks() {
-    const nodes = [];
+    // Same guard as the notices tab: the plans/executions poll must not rebuild
+    // progress bars and tier chips when nothing visible changed.
     const job = convo && convo.state.job;
-    if (job && !['completed', 'failed'].includes(job.state)) {
+    const sig = JSON.stringify([
+      i18n.locale,
+      job && !isTerminalJob(job.state) ? [job.job_id, job.role, job.state] : null,
+      S.plans, S.plansError?.message, !!S.plansAt,
+      S.executions,
+    ]);
+    if (sig === tasksSig) return;
+    tasksSig = sig;
+    const nodes = [];
+    if (job && !isTerminalJob(job.state)) {
       nodes.push(h('div', { class: 't-working' }, lamp('working'), h('span', null, t('ovl.tasks.working', { role: roleLabel(t, job.role || S.role) }))));
     }
     nodes.push(h('h3', { class: 't-head' }, t('ovl.tasks.plans')));
     if (!S.plansAt && S.plansError) nodes.push(h('p', { class: 'c-empty' }, t('ovl.tasks.unavailable')));
     else if (!S.plansAt) nodes.push(h('p', { class: 'c-empty' }, t('chat.loading')));
     else {
+      if (S.plansError) nodes.push(h('p', { class: 'small dim' }, `${t('state.stale')}: ${S.plansError.message}`));
       const active = planCards(S.plans).filter((c) => c.status === 'active');
       if (!active.length) nodes.push(h('p', { class: 'c-empty' }, t('ovl.tasks.none')));
       for (const c of active.slice(0, 6)) {
@@ -563,6 +739,8 @@ async function boot() {
     mount(body, h('div', { class: 'tasks' }, nodes));
   }
   const humanizeAction = (s) => String(s || '—').replace(/[_.]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+  let noticesSig = null;
+  let tasksSig = null;
 
   // --- desktop wiring --------------------------------------------------------------------
   if (!desktop || !desktop.overlay) {
@@ -576,7 +754,12 @@ async function boot() {
     if (desktop.backend.onStateChanged) desktop.backend.onStateChanged((b) => { S.backendPhase = b && b.phase; updateLink(); });
   }
   document.addEventListener('visibilitychange', () => polls.setHidden(document.visibilityState === 'hidden'));
-  setInterval(() => { if (S.expanded && convo && convo.busy()) { renderJob(); renderTabs(); } }, 1000);
+  setInterval(() => {
+    if (!S.expanded) return;
+    refreshHeadClock();
+    if (S.tab === 'notices') refreshNoticeClocks();
+    if (S.tab === 'comms' && convo?.busy()) { renderJob(); renderTabs(); }
+  }, 1000);
 
   applyOverlayState(unwrap(await desktop.overlay.state()) || { expanded: false });
   renderBeacon();

@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from iag.harness.calendar import GameDate
+from iag.harness.context_policy import PRODUCT_CONTEXT_DEFAULTS, leader_observation
 from iag.harness.contracts import (
     APPLICATION_BY_ROLE,
     AgentRole,
@@ -21,8 +22,34 @@ from iag.harness.economic_observation import (
     population_projection,
     research_projection,
 )
+from iag.harness.player_language import PlayerLanguage
 from iag.harness.storage import HarnessStore
 from iag.harness.tools import CORE_TOOLS, ROLE_DOMAINS, LazyToolRegistry
+
+
+def compact_building_candidates(candidates: dict) -> dict:
+    """Keep site eligibility separate from the building's shared rule evidence."""
+    rules = {}
+    zones = []
+    for zone in candidates["zones"]:
+        options = []
+        for option in zone["options"]:
+            key = option["building_key"]
+            if key not in rules:
+                rules[key] = {name: value for name, value in option.items()
+                              if name not in {"building_key", "planet_remaining"} and value is not None}
+            site = {"building_key": key}
+            if option["planet_remaining"] is not None:
+                site["planet_remaining"] = option["planet_remaining"]
+            options.append(site)
+        zones.append({**zone, "options": options})
+    return {
+        **candidates,
+        "semantics": candidates["semantics"] + " Find building rule evidence in building_rules by building_key. "
+                     "Only the buildings listed in a zone's options are candidates at that site. Omitted limits are unset.",
+        "building_rules": rules,
+        "zones": zones,
+    }
 
 
 class ContextLayer(IntEnum):
@@ -57,6 +84,7 @@ class BaselineResult(BaseModel):
     baseline_invalidation: str | None = None
     full_snapshot_required: bool = False
     baseline_cutoff: str | None = None
+    rebase_note: dict[str, Any] | None = None
 
 
 class ObservationMetadata(BaseModel):
@@ -243,7 +271,12 @@ class ObservationContextEngine:
         self.store = store
         self.rebase_every = max(1, int(rebase_every))
 
-    def observe(self, observation: EmpireObservation) -> BaselineResult:
+    def observe(
+        self,
+        observation: EmpireObservation,
+        *,
+        rebase_max_delta_chars: int = PRODUCT_CONTEXT_DEFAULTS["context_rebase_max_delta_chars"],
+    ) -> BaselineResult:
         previous_baseline = self.store.baseline(
             observation.session_id,
             observation.country_id,
@@ -280,11 +313,22 @@ class ObservationContextEngine:
             )
             or 0
         )
-        rebase = previous_baseline is not None and count >= self.rebase_every - 1
         invalidated = bool(reasons)
+        count_rebase = previous_baseline is not None and count >= self.rebase_every - 1
+        volume_rebase = False
+        probe: list[StateChange] | None = None
+        if previous_baseline is not None and not invalidated and not count_rebase:
+            probe = state_changes(dict(previous_baseline["state"]), observation.state)
+            probe_chars = len(json.dumps(
+                [change.model_dump(mode="json") for change in probe],
+                ensure_ascii=False, separators=(",", ":"),
+            ))
+            volume_rebase = probe_chars > max(1, int(rebase_max_delta_chars))
+        rebase = count_rebase or volume_rebase
         baseline_state: dict[str, Any]
         cumulative: list[StateChange]
         recent: list[StateChange]
+        rebase_note: dict[str, Any] | None = None
         if previous_baseline is None or invalidated or rebase:
             baseline_state = observation.state
             baseline = {
@@ -302,12 +346,23 @@ class ObservationContextEngine:
             cumulative = []
             recent = []
             if rebase and not reasons:
-                reasons.append("scheduled_baseline_rebase")
+                if count_rebase:
+                    reasons.append("scheduled_baseline_rebase")
+                if volume_rebase:
+                    reasons.append("volume_baseline_rebase")
+                omitted_probe = probe
+                if omitted_probe is None:
+                    omitted_probe = state_changes(dict(previous_baseline["state"]), observation.state)
+                rebase_note = {
+                    "reasons": [r for r in reasons if "baseline_rebase" in r],
+                    "previous_baseline_game_date": previous_baseline["game_date"],
+                    "omitted_cumulative_entries": len(omitted_probe),
+                }
             count = 0
         else:
             baseline = previous_baseline
             baseline_state = dict(previous_baseline["state"])
-            cumulative = state_changes(baseline_state, observation.state)
+            cumulative = probe if probe is not None else state_changes(baseline_state, observation.state)
             before_last = (
                 previous_last.get("state", baseline_state)
                 if isinstance(previous_last, dict)
@@ -341,6 +396,7 @@ class ObservationContextEngine:
             baseline_invalidation=",".join(reasons) if reasons else None,
             full_snapshot_required=previous_baseline is None or invalidated or rebase,
             baseline_cutoff=baseline.get("game_date"),
+            rebase_note=rebase_note,
         )
 
 
@@ -379,7 +435,7 @@ class ContextAssembler:
             return value
         result = {}
         for key, item in value.items():
-            if key in {'native_availability', 'callable_capabilities'}:
+            if key in {'native_availability', 'callable_capabilities', 'player_events'}:
                 continue
             if key == 'domains' and isinstance(item, dict) and role != AgentRole.SUPREME:
                 item = {domain: state for domain, state in item.items() if domain in ROLE_DOMAINS[role]}
@@ -404,8 +460,11 @@ class ContextAssembler:
         military_observation_mode: Literal["full", "strategic"] = "full",
         military_binding: Any = None,
         diplomacy_binding: Any = None,
+        saved_building_candidates: dict | None = None,
+        department_reports: dict | None = None,
     ) -> ContextAssembly:
         application_id = APPLICATION_BY_ROLE[role]
+        presentation = PlayerLanguage(metadata, state=observation.state if role == AgentRole.MILITARY else None)
         basic = {
             "country_id": observation.country_id,
             "session_id": observation.session_id,
@@ -426,7 +485,10 @@ class ContextAssembler:
         }
         # Full correspondence belongs to the pinned diplomacy workspace, never a
         # shared metadata channel into every department's prompt.
-        basic["political_commitments"] = {k: v for k, v in (metadata or {}).items() if k != "political_context"}
+        basic["political_commitments"] = {
+            k: v for k, v in (metadata or {}).items()
+            if k not in {"political_context", "player_language", "player_game_root"}
+        }
         if role != AgentRole.DIPLOMACY:
             political = (metadata or {}).get("political_context", {})
             basic["political_commitments"]["political_obligations"] = {
@@ -446,9 +508,15 @@ class ContextAssembler:
             if LazyToolRegistry._allowed(role, tool)
             or (ROLE_DOMAINS[role] and tool in CORE_TOOLS)
         ]
+        is_leader = role == AgentRole.SUPREME
+        state = observation.state
         current = {
             "schema": "iag.harness.current_context.v2",
-            "current_state": research_projection(population_projection(self.responsibility_state(observation.state, role))),
+            "current_state": (
+                leader_observation(state, baseline=baseline.baseline, game_date=observation.game_date,
+                                   invalidated=baseline.stale_context_invalidated)
+                if is_leader else research_projection(population_projection(self.responsibility_state(state, role)))
+            ),
             # Keep the full baseline in storage; do not present two competing full states.
             "baseline": {
                 key: value for key, value in baseline.baseline.items() if key != "state"
@@ -456,12 +524,12 @@ class ContextAssembler:
             "baseline_state_retained_in_storage": True,
             "changes_since_baseline": [
                 self.responsibility_state(change.model_dump(mode="json"), role)
-                for change in baseline.changes
+                for change in (() if is_leader else baseline.changes)
                 if self._visible_change(change.path, role)
             ],
             "recent_changes": [
                 self.responsibility_state(change.model_dump(mode="json"), role)
-                for change in baseline.recent_changes
+                for change in (() if is_leader else baseline.recent_changes)
                 if self._visible_change(change.path, role)
             ],
             "delta_semantics": (
@@ -487,18 +555,59 @@ class ContextAssembler:
             },
             "extra_instruction": extra_instruction,
         }
+        if is_leader:
+            current["department_reports"] = department_reports or {}
+            current["delta_semantics"] = (
+                "Read current_state for current strategic facts. Endpoint differences compare dated save "
+                "observations and are not a time series. No comparable difference is shown when the baseline "
+                "is unavailable. Independent aggregate counts do not establish an intersection. "
+                "Save event records do not establish a live decision. "
+                "Detailed observation and action records belong to the departments. "
+                "Department reports summarize latest stored plans and their recorded intent states. "
+                "Plan text is model-authored. Only verified intent states confirm an effect."
+            )
         if role == AgentRole.MILITARY:
             current['movement_execution_feedback'] = movement_feedback or {}
+        if not is_leader and isinstance(events := observation.state.get("player_events"), dict):
+            from iag.stellaris.execution.player_event_choices import department_event_evidence
+
+            current["player_event_evidence"] = department_event_evidence(events, role.value)
+        csb_entries = current["changes_since_baseline"]
+        rc_entries = current["recent_changes"]
+        if csb_entries and rc_entries:
+            rc_keys = {json.dumps(entry, sort_keys=True, ensure_ascii=False) for entry in rc_entries}
+            retained = [entry for entry in csb_entries
+                        if json.dumps(entry, sort_keys=True, ensure_ascii=False) not in rc_keys]
+            overlap = len(csb_entries) - len(retained)
+            if overlap:
+                current["changes_since_baseline"] = retained
+                current["recent_overlap_omitted_from_changes_since_baseline"] = overlap
+                current["delta_semantics"] += (
+                    f" {overlap} entries are identical in both windows and are shown only in "
+                    "recent_changes; they belong to changes_since_baseline as well."
+                )
+        if baseline.rebase_note:
+            note = baseline.rebase_note
+            current["baseline_rebase"] = note
+            reasons_text = "/".join(str(item).replace("_baseline_rebase", "") for item in note["reasons"])
+            current["delta_semantics"] += (
+                f" Baseline rebased ({reasons_text}) at this observation: earlier cumulative deltas "
+                f"since {note['previous_baseline_game_date']} ({note['omitted_cumulative_entries']} entries) "
+                "are omitted for volume; empty deltas do not mean nothing changed since the previous "
+                "baseline date. Use current_state for current values and the query tools for details."
+            )
         if economic_observation_mode not in {"full", "summary", "summary_detail", "summary_query", "evidence_summary"}:
             raise ValueError("Unknown economic observation mode")
-        if economic_observation_mode in {"summary", "summary_detail", "summary_query", "evidence_summary"}:
-            if economic_observation_mode == "evidence_summary" and role == AgentRole.ECONOMY:
+        compact_economy = economic_observation_mode == "evidence_summary" and role == AgentRole.ECONOMY
+        if not is_leader and economic_observation_mode in {"summary", "summary_detail", "summary_query", "evidence_summary"}:
+            if compact_economy:
                 from iag.harness.economic_evidence import evidence_projection
 
                 current["current_state"] = evidence_projection(
                     current["current_state"], observation=observation,
                     baseline=baseline.baseline,
                     invalidated=baseline.stale_context_invalidated,
+                    for_planning=True,
                 )
             else:
                 current["current_state"] = economic_projection(
@@ -518,6 +627,10 @@ class ContextAssembler:
             }
         if military_observation_mode not in {"full", "strategic"}:
             raise ValueError("Unknown military observation mode")
+        if saved_building_candidates is not None and role == AgentRole.ECONOMY:
+            current["current_state"].get("domains", {}).get("economy", {})["saved_building_candidates"] = (
+                compact_building_candidates(saved_building_candidates)
+            )
         strategic = military_observation_mode == "strategic" and role in {AgentRole.MILITARY, AgentRole.SUPREME}
         if strategic:
             from iag.harness.military_state import (
@@ -528,7 +641,7 @@ class ContextAssembler:
             )
 
             domain = current["current_state"].get("domains", {}).get("military")
-            if isinstance(domain, dict):
+            if not is_leader and isinstance(domain, dict):
                 current["current_state"]["domains"]["military"] = (
                     deepcopy(military_binding.view) if military_binding is not None
                     else strategic_view(domain, observation.country_id)
@@ -573,13 +686,18 @@ class ContextAssembler:
                 "Return only the requested structured strategic directive, not an operational plan "
                 "or action handles. Each department decides its own concrete operations. ",
             )
+        if presentation.names:
+            names = presentation.visible_names(json.dumps(current["current_state"], ensure_ascii=False))
+            if names:
+                current["localized_game_names"] = names
         values = [
             ContextLayerValue(
                 order=ContextLayer.SYSTEM_PROMPT,
                 name="system_prompt",
-                content=(system_prompt.strip()
-                         or "You are a strategic Stellaris agent. Return only the requested JSON.")
-                        + "\n\n" + evidence_precedence,
+                content=(system_prompt if system_prompt.strip()
+                         else "You are a strategic Stellaris agent. Return only the requested JSON.")
+                        + "\n\n" + evidence_precedence
+                        + presentation.instruction(),
             ),
             ContextLayerValue(
                 order=ContextLayer.BASIC_INFO_STRATEGY,
@@ -616,7 +734,8 @@ class ContextAssembler:
             ContextLayerValue(
                 order=ContextLayer.CURRENT_CONTEXT,
                 name="current_context",
-                content=json.dumps(current, ensure_ascii=False, sort_keys=True),
+                content=json.dumps(current, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":") if compact_economy else None),
             ),
         ]
         messages = [
@@ -645,7 +764,7 @@ class ContextAssembler:
     @staticmethod
     def _visible_change(path: str, role: AgentRole) -> bool:
         parts = path.replace('/', '.').strip('.').split('.')
-        if {'native_availability', 'callable_capabilities'} & set(parts):
+        if {'native_availability', 'callable_capabilities', 'player_events'} & set(parts):
             return False
         return (role == AgentRole.SUPREME or 'domains' not in parts
                 or parts.index('domains') + 1 == len(parts)

@@ -10,9 +10,14 @@ from iag.harness import AgentRole, HarnessAction, PlanBook, PlanTask, Structured
 from iag.platform.service import PlatformService
 
 
-def seed(data_dir: Path, saves: Path) -> None:
+def seed(data_dir: Path, saves: Path, world: Path) -> None:
     service = PlatformService(data_dir)
     try:
+        # Every game/Steam/user path points into the synthetic world, so neither this seed
+        # nor the backend under test detects or reads the real installation.
+        service.save_settings({"game_root": str(world / "game"), "game_executable": str(world / "game" / "stellaris.exe"),
+                               "steam_root": str(world / "steam"), "mod_user_data_dir": str(world / "user"),
+                               "native_runtime_dir": str(world / "runtime")})
         save = next(saves.glob("*/*.sav"))
         result = service.bridge.inspect({"save_path": str(save), "follow_latest": False})
         session = result["session_id"]
@@ -43,4 +48,4 @@ def seed(data_dir: Path, saves: Path) -> None:
 
 
 if __name__ == "__main__":
-    seed(Path(sys.argv[1]), Path(sys.argv[2]))
+    seed(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))

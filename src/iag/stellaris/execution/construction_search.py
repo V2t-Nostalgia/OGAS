@@ -6,15 +6,17 @@ import re
 from copy import deepcopy
 
 OBJECTIVES = ("max_output", "balanced", "min_input")
+DEFAULT_OFFER_LIMIT = 4
 VALIDATION_BUDGET = 128
 DEFINITION_BUDGET = 2048
 
 
-def classify_building(rules, building, resources, *, recorded_binding=None):
+def classify_building(rules, building, resources, *, recorded_binding=None, facts_for=None):
     """Missing scripts/definitions never mean zero production or zero costs."""
     binding = recorded_binding or {}
-    bundle = rules.definition_facts(building, "buildings",
-        recorded_package=binding.get('rule_package_fingerprint'), recorded_game_version=binding.get('game_version'))
+    facts_for = facts_for or rules.definition_facts
+    bundle = dict(facts_for(building, "buildings",
+        recorded_package=binding.get('rule_package_fingerprint'), recorded_game_version=binding.get('game_version')))
     result = {"building": building, "effects": [], "construction_cost": None,
               "monthly_upkeep": None, "declared_cost": [], "declared_upkeep": [],
               "conditional_cost_vectors": [],
@@ -42,6 +44,7 @@ def classify_building(rules, building, resources, *, recorded_binding=None):
         factor = multipliers[0]['value'] if multipliers and known else 1
         result['conditional_cost_vectors'].append({'when': [c for c in block['conditions'] if c[0] != 'mult'],
             'base_cost': {f['metric'].split('.',1)[1]: f['value']*factor for f in operands} if known else None,
+            **({"unresolved_operands": block["operands"]} if not known else {}),
             'declared_multiplier': factor if known else None,
             'includes_declared_multiplier': bool(multipliers), 'final_charge': 'unknown'})
     for fact in facts:
@@ -51,14 +54,14 @@ def classify_building(rules, building, resources, *, recorded_binding=None):
             if resource in resources:
                 result["effects"].append({"resource": resource, "kind": "direct",
                     "declared_amount": fact["value"], "condition": fact["condition"],
-                    "quality": fact["quality"], "fact": deepcopy(fact)})
+                    "quality": fact["quality"], "fact": fact})
         match = re.fullmatch(r"modifier.job_(.+)_add", metric)
         if metric.startswith("modifier.") and not match:
             result["limitations"].append("modifier_resource_effect_unresolved")
         if match:
-            job = rules.definition_facts(match[1], "pop_jobs",
+            job = facts_for(match[1], "pop_jobs",
                 recorded_package=binding.get('rule_package_fingerprint'), recorded_game_version=binding.get('game_version'))
-            result['evidence'].setdefault('job_definitions', {})[match[1]] = deepcopy(job)
+            result['evidence'].setdefault('job_definitions', {})[match[1]] = job
             if job.get('unit_basis'):
                 result['job_unit_basis'] = {k: deepcopy(v) for k,v in job['unit_basis'].items() if k != 'evidence'}
             if job["binding"]["resolution"] != "resolved" or job["binding"]["correspondence"] == "conflict":
@@ -75,7 +78,7 @@ def classify_building(rules, building, resources, *, recorded_binding=None):
                             "capacity_operand": fact["value"], "job_output_operand": output["value"],
                             "declared_amount": None, "quality": "unknown",
                             "condition": [fact["condition"], output["condition"], "job_units_staffing_and_modifiers_unknown"],
-                            "facts": [deepcopy(fact), deepcopy(output)]})
+                            "facts": [fact, output]})
             result.setdefault('job_inputs', []).extend({'job': match[1],
                 'resource': f['metric'].split('.', 1)[1], 'amount': f['value'],
                 'condition': [fact['condition'], f['condition']]}
@@ -131,9 +134,21 @@ def dominates(a, b, objective):
     return all(x <= y for x, y in pairs) and any(x < y for x, y in pairs)
 
 
+def _site_key(row):
+    if "colony" not in row:
+        # Definition-only rankings retain the caller's definition order.
+        return (-1, -1, "", -1)
+    zone = row.get("zone")
+    return (row["colony"], zone if zone is not None else -1, row["building"], row.get("index", -1))
+
+
+def _native_position_key(row):
+    return (row.get("index", -1), _site_key(row))
+
+
 def rank_candidates(rows, resource, objective, limit):
     comparable, unknown = [], []
-    for source in rows:
+    for source in sorted(rows, key=_site_key):
         row = dict(source)
         row["ranking_output"] = comparable_output(row, resource)
         row["expected_output_delta"] = None
@@ -203,7 +218,8 @@ def rank_candidates(rows, resource, objective, limit):
                            conditional_rank=tier, effect_confidence='conditional_definition')
             pending = [a for a in pending if a not in front]
             tier += 1
-    unknown.sort(key=lambda r: (r.get('conditional_group', len(conditional_groups)+1), r.get('conditional_rank', 0)))
+    unknown.sort(key=lambda r: (r.get('conditional_group', len(conditional_groups)+1),
+                                r.get('conditional_rank', 0), _site_key(r)))
     # Unknown candidates are a separate lane, not assigned a fictitious economic rank.
     reserve = min(len(unknown), max(1, limit // 2)) if unknown else 0
     selected = ordered[:limit-reserve] + unknown[:reserve]
@@ -217,6 +233,35 @@ def rank_candidates(rows, resource, objective, limit):
                       "omitted_legal": len(rows)-len(selected)}
 
 
+def declared_target_amount(info, resource):
+    """Largest base-definition operand for the target: direct amount, or job capacity x output."""
+    amounts = [e.get('declared_amount') if e['kind'] == 'direct'
+               else (e.get('capacity_operand') or 0) * (e.get('job_output_operand') or 0)
+               for e in info['effects'] if e['resource'] == resource]
+    return max([a for a in amounts if isinstance(a, (int, float))] or [0])
+
+
+def validation_order(related, definitions, resource):
+    """Spend the validation budget across definitions, largest declared target first.
+
+    Native array order put many copies of the same definitions first (T-036: 128
+    attempts all on capitals and shelters out of 3,432 related positions). One
+    position per definition per round. Native positions retain their frozen array
+    index; the building/site keys also provide stable ties for saved-only input.
+    Declared amounts are definition operands, not proven income.
+    """
+    groups = {}
+    for row in sorted(related, key=_native_position_key):
+        groups.setdefault(row['building'], []).append(row)
+    ranked = sorted(groups, key=lambda key: (-declared_target_amount(definitions[key], resource),
+                                             groups[key][0].get("index", -1), key))
+    ordered, depth = [], 0
+    while len(ordered) < len(related):
+        ordered += [groups[key][depth] for key in ranked if depth < len(groups[key])]
+        depth += 1
+    return ordered
+
+
 def search_candidates(*, resource, objective, limit, resources, positions, rules,
                       validate, budget=VALIDATION_BUDGET, validate_many=None, recorded_binding=None):
     if objective not in OBJECTIVES or type(limit) is not int or not 1 <= limit <= 16:
@@ -227,10 +272,13 @@ def search_candidates(*, resource, objective, limit, resources, positions, rules
         return {"status": "unknown_resource", "resources": sorted(resources), "instances": [],
                 "coverage": {"search_complete": False, "ranking_complete": False, "validation_attempts": 0}}
     definitions = {}
+    classify = getattr(rules, "construction_definition", None)
+    resource_keys = frozenset(resources)
     for row in positions:
         key = row["building"]
         if key not in definitions and len(definitions) < DEFINITION_BUDGET:
-            definitions[key] = classify_building(rules, key, resources, recorded_binding=recorded_binding)
+            definitions[key] = (classify(key, resource_keys, recorded_binding) if classify is not None
+                                else classify_building(rules, key, resources, recorded_binding=recorded_binding))
     related, unresolved, other = [], [], []
     for row in positions:
         info = definitions.get(row["building"])
@@ -244,39 +292,93 @@ def search_candidates(*, resource, objective, limit, resources, positions, rules
         else:
             other.append(row)
     # Prioritize positive resource evidence before unknowns, not the native array prefix.
-    selected = (related + unresolved)[:budget]
-    pages = validate_many(selected) if validate_many is not None else None
+    related_ordered = validation_order(related, definitions, resource)
+    pool = related_ordered + sorted(unresolved, key=_native_position_key)
+    distinct_defs = len({row["building"] for row in related})
+    distinct_colonies = len({row["colony"] for row in related})
+    expand_reserve = (
+        min(32, budget // 4)
+        if distinct_colonies > 1 and budget >= 16 and distinct_defs > budget - min(32, budget // 4)
+        else 0
+    )
+    selected = pool[:budget - expand_reserve]
     legal, rejected, missing, raw = [], 0, 0, []
-    for position in selected:
-        page = pages[position['index']] if pages is not None else validate(position)
-        raw.append({"position": position, "page": page})
-        offers = page.get("instances", [])
-        if not offers:
-            if any(r.get("native_rule_false") is True for r in page.get("rejected", [])):
-                rejected += 1
-            else:
-                missing += 1
-        for offer in offers:
-            params = offer["parameters"]
-            if params.get("building_id") != position["building"] or params.get("colony_id") != position["colony"]:
-                raise ValueError("Native construction index changed; discard search without execution")
-            if offer.get("native_validation", {}).get("native_is_valid") is not True:
-                missing += 1
-                continue
-            info = definitions.get(position["building"])
-            if info is None:
-                missing += 1
-                continue
-            legal.append(dict(info, instance_id=offer["instance_id"], planet=position.get("planet"),
-                              colony=position["colony"], zone=params.get('zone_id'), legality="native_valid",
-                              resource=resource, objective=objective,
-                              target_relation=('declared_effect' if any(e['resource'] == resource for e in info['effects']) else 'unresolved')))
+
+    def _consume(batch):
+        nonlocal rejected, missing
+        pages = validate_many(batch) if validate_many is not None else None
+        for position in batch:
+            page = pages[position['index']] if pages is not None else validate(position)
+            raw.append({"position": position, "page": page})
+            offers = page.get("instances", [])
+            if not offers:
+                if any(r.get("native_rule_false") is True for r in page.get("rejected", [])):
+                    rejected += 1
+                else:
+                    missing += 1
+            for offer in offers:
+                params = offer["parameters"]
+                if params.get("building_id") != position["building"] or params.get("colony_id") != position["colony"]:
+                    raise ValueError("Native construction index changed; discard search without execution")
+                if offer.get("native_validation", {}).get("native_is_valid") is not True:
+                    missing += 1
+                    continue
+                info = definitions.get(position["building"])
+                if info is None:
+                    missing += 1
+                    continue
+                legal.append(dict(info, instance_id=offer["instance_id"], planet=position.get("planet"),
+                                  colony=position["colony"], zone=params.get('zone_id'), legality="native_valid",
+                                  resource=resource, objective=objective,
+                                  target_relation=('declared_effect' if any(e['resource'] == resource for e in info['effects']) else 'unresolved')))
+
+    _consume(selected)
+    if expand_reserve:
+        seen_indices = {p["index"] for p in selected}
+        expansion = []
+        legal_defs = sorted(
+            {row["building"] for row in legal},
+            key=lambda key: (-declared_target_amount(definitions[key], resource), key),
+        )
+        if legal_defs:
+            per_def = max(4, min(8, expand_reserve // len(legal_defs)))
+            native_positions = sorted(related, key=_native_position_key)
+            for bldg in legal_defs:
+                added = 0
+                for row in native_positions:
+                    if row["building"] == bldg and row["index"] not in seen_indices:
+                        expansion.append(row)
+                        seen_indices.add(row["index"])
+                        added += 1
+                        if added >= per_def or len(expansion) >= expand_reserve:
+                            break
+                if len(expansion) >= expand_reserve:
+                    break
+        else:
+            first_colonies = {p["colony"] for p in selected}
+            for row in related_ordered:
+                if row["index"] not in seen_indices and row["colony"] not in first_colonies:
+                    expansion.append(row)
+                    seen_indices.add(row["index"])
+                    if len(expansion) >= expand_reserve:
+                        break
+        if len(expansion) < expand_reserve:
+            for row in pool:
+                if row["index"] not in seen_indices:
+                    expansion.append(row)
+                    seen_indices.add(row["index"])
+                    if len(expansion) >= expand_reserve:
+                        break
+        if expansion:
+            _consume(expansion)
+            selected = selected + expansion
     ranked, counts = rank_candidates(legal, resource, objective, limit)
     alternatives = {name: rank_candidates(legal, resource, name, limit) for name in OBJECTIVES if name != objective}
     selected_ids = {r['instance_id'] for r in ranked}
     objective_evidence = {objective: counts, **{name: value[1] for name,value in alternatives.items()}}
-    return {"status": "observed", "instances": ranked, "coverage": {
+    return {"status": "observed", "instances": deepcopy(ranked), "coverage": {
         "native_positions": len(positions), "resource_related_positions": len(related),
+        "validation_order": ("declared_target_amount_then_one_position_per_definition_per_round_with_colony_expansion" if expand_reserve else "declared_target_amount_then_one_position_per_definition_per_round"),
         "unresolved_effect_positions": len(unresolved), "other_declared_resources": len(other),
         "validation_attempts": len(selected), "validation_budget": budget,
         "native_rejections": rejected, "validation_missing": missing, "legal_discovered": len(legal),
@@ -297,15 +399,45 @@ def search_candidates(*, resource, objective, limit, resources, positions, rules
         "audit": raw}
 
 
+QUEUE_CONTEXT_SEMANTICS = (
+    'target_colony_queue: construction items already queued on the candidate colony and paid by this country, '
+    'and how many of them are this same building, read from the synchronized save named in its source fields '
+    '(time basis observed_game_date, the save taken at the start of this evaluation; items submitted later in '
+    'the same evaluation are not included). No start date is given: the save holds no reliable queue start time. '
+    'Absent field = no queue observation was available.')
+
+
+def annotate_queue_context(result, context):
+    """Add save-backed queue counts per candidate colony; existing fields are unchanged."""
+    if not context or not result.get('instances'):
+        return result
+    colonies = context.get('colonies', {})
+    for row in result['instances']:
+        queue = colonies.get(row.get('colony'), {'queued_items': 0, 'queued_by_building': {}})
+        row['target_colony_queue'] = {
+            'queued_items': queue['queued_items'],
+            'same_building_queued': queue['queued_by_building'].get(row.get('building'), 0),
+            'source': context.get('source'), 'observed_game_date': context.get('observed_game_date'),
+            'estimated_start': None}
+    result['queue_context'] = {'source': context.get('source'), 'observed_game_date': context.get('observed_game_date'),
+                               'semantics': QUEUE_CONTEXT_SEMANTICS}
+    return result
+
+
 def validate_selected_positions(positions, available_instances):
-    """Coalesce only selected adjacent positions into existing <=16-item batches."""
+    """Validate the selected positions in Provider frames of up to 16 explicit indices.
+
+    Selection spreads across definitions and colonies, so selected indices are rarely
+    adjacent; grouping only adjacent ones degraded to one frame per position (T-040: 128
+    frames, ~3.7 s each, mostly per-frame state observation). Explicit index sets keep the
+    same per-position validation and evidence with at most ceil(n/16) frames.
+    """
     pending = sorted(positions, key=lambda p: p['index'])
     pages = {}
     while pending:
-        group = [pending.pop(0)]
-        while pending and len(group) < 16 and pending[0]['index'] == group[-1]['index'] + 1:
-            group.append(pending.pop(0))
-        page = available_instances('build_building', offset=group[0]['index'], budget=len(group), limit=16)
+        group, pending = pending[:16], pending[16:]
+        page = available_instances('build_building', offset=group[0]['index'], budget=len(group), limit=16,
+                                   indices=tuple(p['index'] for p in group))
         for position in group:
             index = position['index']
             pages[index] = {'instances': [o for o in page.get('instances', ())
@@ -326,6 +458,8 @@ def present_search(result, query_reference):
         'conditional_ranking': 'conditional_rank compares only equal job/output/predicate structures within conditional_group. It compares declared capacity and resource-by-resource costs, not predicted income or ranks across groups.',
         'jobs': 'capacity_operand counts declared jobs, not production batches. Output/input amounts are resource-template operands per bulk_workforce units. full_base_capacity_amount is a reference scenario at declared capacity, zero bonus workforce and no modifiers, subject to BOTH building and branch conditions. It is not actual income, a bound, or proved affordability; actual staffing and modifiers remain unknown.',
     }
+    if 'queue_context' in result:
+        public['semantics']['target_colony_queue'] = QUEUE_CONTEXT_SEMANTICS
     public['instances'] = []
     for index, row in enumerate(result.get('instances', [])):
         alias = f'B{query_reference}.{index+1}'
@@ -357,6 +491,12 @@ def present_search(result, query_reference):
         }
         if not candidate['job_inputs']:
             candidate.pop('job_inputs')
+        if 'cost_assessment' in candidate:
+            # The durable entry keeps the pre-resolution rule evidence.
+            for key in ('construction_cost', 'declared_cost', 'conditional_cost_vectors'):
+                candidate.pop(key, None)
+            candidate['cost_assessment']['applied_conditions'] = [
+                condition_text(expr) for expr in candidate['cost_assessment']['applied_conditions']]
         # Complete conditional vectors already preserve the multiplied operands.
         # Keep incomplete operands separately; an unknown vector is not a zero cost.
         if candidate.get('conditional_cost_vectors') and all(c['base_cost'] is not None for c in candidate['conditional_cost_vectors']):
@@ -373,6 +513,12 @@ def present_search(result, query_reference):
             return [compact(v) for v in value]
         return value
     public['instances'] = compact(public['instances'])
+    if 'cost_assessment' in public:
+        public['semantics']['costs'] = (
+            'Use cost_assessment.saved_stock_comparison and shortfall for each returned candidate. '
+            'The comparison is for one applicable definition cost against the dated saved stock. '
+            'An unknown comparison has no affordability conclusion. Final charges require live pricing.'
+        )
     public['search_guidance'] = (
         'Objectives reorder evidence; they do not resolve unknown conditions or expand the validation budget. '
         'Use the declared effects below to choose a justified focus. A different objective is useful only when '

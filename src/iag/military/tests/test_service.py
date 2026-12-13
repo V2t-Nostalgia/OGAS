@@ -19,11 +19,12 @@ from iag.military.tests.support import (
     intent,
     observation,
     plan_tree,
+    synthetic_movement_port,
     system,
 )
+from iag.platform.session_policy import SessionWriteDenied
 from iag.stellaris.execution.action_registry import ActionRisk
 from iag.stellaris.execution.broker import ExecutionAuthority
-from iag.platform.session_policy import SessionWriteDenied
 
 
 def authority(country_id: int = 0) -> ExecutionAuthority:
@@ -70,6 +71,9 @@ class MilitaryServiceTests(unittest.TestCase):
             self.store,
             executor=self.executor,
             authority=authority(),
+        )
+        self.service.movement_port = synthetic_movement_port(
+            lambda action: self.service.executor(action)
         )
 
     def tearDown(self) -> None:
@@ -263,6 +267,9 @@ class MilitaryServiceTests(unittest.TestCase):
     def test_gate_denial_after_preflight_reserves_nothing_and_resumes(self) -> None:
         denied = GateDeniedExecutor()
         service = MilitaryService(self.store, executor=denied, authority=authority())
+        service.movement_port = synthetic_movement_port(
+            lambda action: service.executor(action)
+        )
         service.create("session-1", 0, intent(), plan_tree())
         first = service.tick("session-1", 0, world=plan_tree())
         operation = first["operations"][0]
@@ -313,7 +320,9 @@ class MilitaryServiceTests(unittest.TestCase):
         self.assertTrue(accepted["release"]["released"])
         self.assertEqual(accepted["handoff"]["state"], "accepted")
 
-    def test_tick_uses_supplied_capability_set(self) -> None:
+    def test_current_move_port_owns_movement_capability_not_generic_executor(
+        self,
+    ) -> None:
         class NoMoveTools:
             tools = ()
 
@@ -324,10 +333,11 @@ class MilitaryServiceTests(unittest.TestCase):
             world=plan_tree(),
             capabilities=NoMoveTools(),
         )
-        self.assertEqual(blocked["operations"][0]["commands"], [])
-        self.assertEqual(blocked["operations"][0]["reserved"], {})
+        self.assertEqual(len(blocked["operations"][0]["commands"]), 2)
+        self.assertEqual(len(blocked["operations"][0]["reserved"]), 2)
         resumed = self.service.tick("session-1", 0, world=plan_tree())
         self.assertEqual(len(resumed["operations"][0]["commands"]), 2)
+        self.assertEqual(len(self.executor.calls), 2)
 
     def test_flagship_loss_freezes_anchor_and_successor_must_arrive(self) -> None:
         group = {
@@ -430,7 +440,7 @@ class MilitaryServiceTests(unittest.TestCase):
                 "flagship_fleet_id": 10,
                 "member_fleet_ids": [11],
                 "formation_level": 2,
-                "anchor_system_id": 0,
+                "anchor_system_id": None,
                 "allow_emergency_reserve": False,
             },
             plan_tree(),

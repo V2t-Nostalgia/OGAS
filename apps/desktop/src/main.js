@@ -16,6 +16,7 @@ const { PreferencesStore } = require("./preferences-store");
 const { PackManager } = require("./packs");
 const { OverlayController } = require("./overlay-window");
 const { HOST, SCHEME, createProtocolHandler } = require("./app-protocol");
+const { channelFor, userDataDirectory } = require("./channel");
 
 const TEST_MODE = !app.isPackaged && process.env.OGAS_DESKTOP_TEST_MODE === "1";
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
@@ -32,12 +33,15 @@ let overlay = null;
 let allowingQuit = false;
 let quitPromise = null;
 
-const userDataDirectory = app.commandLine.getSwitchValue("user-data-dir");
-if (userDataDirectory) {
-  app.setPath("userData", path.resolve(userDataDirectory));
-} else if (TEST_MODE && process.env.OGAS_DESKTOP_USER_DATA) {
-  app.setPath("userData", path.resolve(process.env.OGAS_DESKTOP_USER_DATA));
-}
+// The release channel follows the version: a prerelease never reads or writes the stable
+// channel's userData (and so its platform data, backups, settings or single-instance lock).
+const CHANNEL = channelFor(app.getVersion());
+const DESKTOP_BUILD = require("../package.json");
+const BUILD_ID = app.isPackaged ? DESKTOP_BUILD.ogasBuildId : require("./build-id").desktopBuildId();
+const USER_DATA_OVERRIDE = app.commandLine.getSwitchValue("user-data-dir") || (TEST_MODE && process.env.OGAS_DESKTOP_USER_DATA) || "";
+const CHANNEL_USER_DATA = USER_DATA_OVERRIDE ? null : userDataDirectory({ version: app.getVersion(), appData: app.getPath("appData") });
+app.setPath("userData", USER_DATA_OVERRIDE ? path.resolve(USER_DATA_OVERRIDE) : CHANNEL_USER_DATA);
+if (process.platform === "win32") app.setAppUserModelId(CHANNEL.appId);
 
 // The bridge is served from a privileged standard origin so that ES modules,
 // fetch() of pack files and a strict CSP all behave as on the web.
@@ -61,7 +65,7 @@ function findBundledBackend() {
 }
 
 function backendCommand(dataDir) {
-  const commonArgs = ["--data-dir", dataDir, "--port", "0"];
+  const commonArgs = ["--data-dir", dataDir, "--port", "0", "--desktop-preferences", preferences.filePath];
   const testBackend = TEST_MODE ? process.env.OGAS_DESKTOP_TEST_BACKEND : "";
   if (testBackend) {
     return {
@@ -74,11 +78,20 @@ function backendCommand(dataDir) {
   if (app.isPackaged) {
     const executable = findBundledBackend();
     if (!executable) throw new Error(t("desktop.missing_backend"));
-    return { command: executable, args: commonArgs, cwd: path.dirname(executable), env: {} };
+    const args = [...commonArgs];
+    if (DESKTOP_BUILD.ogasAutomaticPause === true) args.push("--automatic-pause");
+    if (DESKTOP_BUILD.ogasAiDiplomacyExperiment === true) args.push("--ai-diplomacy-experiment");
+    args.push("--desktop-build", BUILD_ID);
+    return { command: executable, args, cwd: path.dirname(executable), env: {} };
   }
+  const qualification = process.env.OGAS_DESKTOP_QUALIFICATION_ROOT;
+  const args = ["-m", "apps.platform_backend", ...commonArgs];
+  if (qualification) args.push("--desktop-qualification-root", path.resolve(qualification));
+  if (qualification && process.env.OGAS_DESKTOP_QUALIFICATION_AUTO_PAUSE === "1") args.push("--automatic-pause");
+  if (process.env.OGAS_DESKTOP_AI_DIPLOMACY_EXPERIMENT === "1") args.push("--ai-diplomacy-experiment");
   return {
     command: process.env.OGAS_PYTHON || "python",
-    args: ["-m", "apps.platform_backend", ...commonArgs],
+    args,
     cwd: PROJECT_ROOT,
     env: { PYTHONPATH: [PROJECT_ROOT, path.join(PROJECT_ROOT, "src"), path.join(PROJECT_ROOT, "modules", "galaxy_meeting")].join(path.delimiter) },
   };
@@ -143,6 +156,7 @@ function createWindow() {
   }
   mainWindow.on("closed", () => {
     mainWindow = null;
+    if (!allowingQuit) app.quit();
   });
   mainWindow.loadURL(`${APP_ORIGIN}/index.html`);
 }
@@ -375,6 +389,12 @@ function registerIpc() {
   handle("app:focus-main", (_event, route) => focusMain(route));
   handle("app:info", () => ({
     version: app.getVersion(),
+    buildId: BUILD_ID,
+    acceptanceCandidate: app.isPackaged && DESKTOP_BUILD.ogasAcceptanceCandidate === true,
+    channel: CHANNEL.id,
+    appId: CHANNEL.appId,
+    productName: CHANNEL.productName,
+    channelUserData: CHANNEL_USER_DATA,
     packaged: app.isPackaged,
     platform: process.platform,
     arch: process.arch,
@@ -396,9 +416,8 @@ if (!singleInstance && !TEST_MODE) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+    if (allowingQuit || quitPromise) return;
+    focusMain();
   });
   app.whenReady().then(async () => {
     await initializeLocalization(() => preferences?.get().locale || "auto", () => app.getPreferredSystemLanguages());
@@ -444,10 +463,14 @@ if (!singleInstance && !TEST_MODE) {
   app.on("window-all-closed", () => app.quit());
   app.on("will-quit", () => globalShortcut.unregisterAll());
   app.on("before-quit", (event) => {
-    if (allowingQuit || !backend) return;
+    if (allowingQuit) return;
+    overlay?.dispose();
+    if (!backend) {
+      allowingQuit = true;
+      return;
+    }
     event.preventDefault();
     if (!quitPromise) {
-      overlay?.dispose();
       quitPromise = backend.dispose().catch(() => {}).finally(() => {
         allowingQuit = true;
         app.quit();

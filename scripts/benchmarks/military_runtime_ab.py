@@ -18,7 +18,6 @@ from iag.harness.context import BaselineResult
 from iag.harness.contracts import (
     AgentRole,
     EmpireObservation,
-    HarnessConfig,
     ToolDefinition,
 )
 from iag.harness.planner import HimaPlanningService
@@ -351,29 +350,19 @@ def config(fixture, mode, secret):
     # compatibility conversion on every experiment invocation.
     require_current_config(profile)
 
-    def role(value):
-        endpoint = dict(
-            value["model"],
-            display_name=value["model"]["endpoint_id"],
-            priority=0,
-            enabled=True,
-            auth_mode="none",
-        )
-        return {k: v for k, v in value.items() if k != "model"} | {"endpoint": endpoint}
+    from iag.harness.context_policy import COMPACT_ECONOMIC_EVIDENCE
+    from iag.harness.platform_config import compose_platform_config
 
-    values = {
-        ("supreme" if name == "supreme_leader" else name): role(value)
-        for name, value in profile["roles"].items()
-    }
-    values.update(
-        experts=[role(v) for v in profile["experts"]],
-        expert_mode=profile["expert_mode"],
-        economic_observation_mode=profile["economic_observation_mode"],
-        compact_semantic_evidence=True,
-        query_max_output_chars=profile["query_max_output_chars"],
-        military_observation_mode=mode,
-    )
-    settings = HarnessConfig(**values)
+    def endpoint(_name, value):
+        return dict(value, display_name=value["endpoint_id"], priority=0, enabled=True, auth_mode="none")
+
+    # The frozen evidence comparison varies the military projection and uses compact evidence.
+    fields = ("roles", "experts", "expert_mode", "economic_observation_mode", "query_max_output_chars")
+    settings = compose_platform_config({
+        **{key: profile[key] for key in fields if key in profile},
+        **COMPACT_ECONOMIC_EVIDENCE,
+        "military_observation_mode": mode,
+    }, resolve_endpoint=endpoint)
     from pydantic import SecretStr
 
     for item in [

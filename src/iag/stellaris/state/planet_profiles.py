@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import zipfile
+from bisect import bisect_left
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,15 +15,58 @@ if TYPE_CHECKING:
     from iag.stellaris.state.state_index import WorldStateIndex
 
 
-ENTRY_RE = re.compile(r"^\s*(\d+)=\s*$")
-INLINE_ENTRY_RE = re.compile(r"^\s*(\d+)=\s*\{(.*)\}\s*$")
+TABLE_TOKEN_RE = re.compile(
+    r"(?m)^[^\S\n]*(\d+)=[^\S\n]*(?:\{(.*)\}[^\S\n]*$|\n[^\S\n]*(none|\{)[^\S\n]*$)|[{}]"
+)
 STRUCTURAL_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[{}]')
+
+
+def outer_blocks(text: str) -> dict[int, int]:
+    """Index top-level brace pairs in large saves with plain quoted strings.
+
+    Escaped quotes need the full token scanner. Work in chunks so the scratch
+    arrays never grow with the size of a galaxy.
+    """
+    if len(text) < 65536 or '\\"' in text:
+        return {}
+    import numpy as np
+
+    depth = quoted = 0
+    boundaries = []
+    chunk_size = 1024 * 1024
+    for offset in range(0, len(text), chunk_size):
+        raw = text[offset:offset + chunk_size].encode("ascii", "replace")
+        chars = np.frombuffer(raw, dtype=np.uint8)
+        positions = np.flatnonzero(
+            (chars == ord("{")) | (chars == ord("}")) | (chars == ord('"'))
+        )
+        tokens = chars[positions]
+        quotes = tokens == ord('"')
+        parity = np.cumsum(quotes, dtype=np.uint8) + quoted
+        if parity.size:
+            quoted = int(parity[-1]) % 2
+        braces = positions[~quotes & (parity % 2 == 0)]
+        if not braces.size:
+            continue
+        opening = chars[braces] == ord("{")
+        levels = np.cumsum(np.where(opening, 1, -1), dtype=np.int32) + depth
+        depth = int(levels[-1])
+        if levels.min() < 0:
+            return {}
+        # An outer opening enters depth 1, an outer closing returns to 0.
+        outer = (opening & (levels == 1)) | (~opening & (levels == 0))
+        boundaries.extend((braces[outer] + offset).tolist())
+    if depth or quoted:
+        return {}
+    return dict(zip(boundaries[::2], boundaries[1::2]))
 
 
 def find_braced_section(
     text: str,
     name: str,
     allow_indent: bool = False,
+    *,
+    blocks: dict[int, int] | None = None,
 ) -> str:
     needle = f"{name}="
     search_from = 0
@@ -44,6 +88,8 @@ def find_braced_section(
         search_from = match_start + len(needle)
     if open_brace < 0:
         raise ValueError(f"Section not found: {name}")
+    if blocks and open_brace in blocks:
+        return text[open_brace + 1:blocks[open_brace]]
     depth = 0
     # Let the regex engine skip complete quoted strings in C instead of
     # walking every character of a multi-megabyte save in Python.
@@ -58,44 +104,50 @@ def find_braced_section(
     raise ValueError(f"Unclosed section: {name}")
 
 
-def parse_numeric_map(section: str) -> dict[int, str | None]:
-    lines = section.splitlines()
-    result: dict[int, str | None] = {}
-    index = 0
+def _outer_closings(section: str) -> list[int]:
+    """Ignore braces in quoted names, including those in preceding inline rows."""
+    blocks = outer_blocks(section)
+    if blocks:
+        return list(blocks.values())
     depth = 0
-    while index < len(lines):
-        line = lines[index]
-        inline_entry = INLINE_ENTRY_RE.match(line) if depth == 0 else None
-        if inline_entry:
-            result[int(inline_entry.group(1))] = inline_entry.group(2).strip()
-            index += 1
+    ends = []
+    for match in STRUCTURAL_TOKEN_RE.finditer(section):
+        if match[0] == "{":
+            depth += 1
+        elif match[0] == "}":
+            depth -= 1
+            if depth == 0:
+                ends.append(match.start())
+    return ends
+
+
+def parse_numeric_map(section: str) -> dict[int, str | None]:
+    # Only inspect headers. A late save has millions of lines inside the
+    # objects, whose contents are needed as contiguous strings by callers.
+    if "\r" in section:
+        section = section.replace("\r\n", "\n").replace("\r", "\n")
+    ends = _outer_closings(section)
+    result: dict[int, str | None] = {}
+    cursor = 0
+    while match := TABLE_TOKEN_RE.search(section, cursor):
+        cursor = match.end()
+        key, inline, opening = match.groups()
+        if inline is not None:
+            result[int(key)] = inline.strip()
             continue
-        entry = ENTRY_RE.match(line) if depth == 0 else None
-        if entry and index + 1 < len(lines):
-            object_id = int(entry.group(1))
-            next_line = lines[index + 1].strip()
-            if next_line == "none":
-                result[object_id] = None
-                index += 2
-                continue
-            if next_line == "{":
-                start = index + 2
-                local_depth = 1
-                cursor = start
-                while cursor < len(lines):
-                    local_depth += lines[cursor].count("{")
-                    local_depth -= lines[cursor].count("}")
-                    if local_depth == 0:
-                        result[object_id] = "\n".join(lines[start:cursor])
-                        index = cursor + 1
-                        break
-                    cursor += 1
-                else:
-                    raise ValueError(f"Unclosed numeric entry: {object_id}")
-                continue
-        depth += line.count("{")
-        depth -= line.count("}")
-        index += 1
+        if opening == "none":
+            result[int(key)] = None
+            continue
+        # Named wrappers (e.g. planets.planet) hide nested numeric keys.
+        index = bisect_left(ends, cursor)
+        if index == len(ends):
+            if key is not None:
+                raise ValueError(f"Unclosed numeric entry: {int(key)}")
+            break
+        close = ends[index]
+        if key is not None:
+            result[int(key)] = section[cursor + 1:section.rfind("\n", cursor, close)]
+        cursor = close + 1
     return result
 
 
@@ -136,6 +188,11 @@ def object_reference_list(block: str, key: str) -> list[int | None]:
         object_id = int(token)
         references.append(None if object_id == 0xFFFFFFFF else object_id)
     return references
+
+
+def district_slot_objects(district: str) -> list[int | None]:
+    """Ordered 4.6+ slot object IDs, distinct from zone IDs and selectors."""
+    return object_reference_list(district, "zone_slots")
 
 
 def optional_numeric_map(text: str, section_name: str) -> dict[int, str | None]:
@@ -212,6 +269,7 @@ def extract_profiles(
         colonies = optional_numeric_map(text, "colony")
         districts = parse_numeric_map(find_braced_section(text, "districts").strip())
         zones = parse_numeric_map(find_braced_section(text, "zones").strip())
+        zone_slots = optional_numeric_map(text, "zone_slots")
         buildings = parse_numeric_map(find_braced_section(text, "buildings").strip())
         deposits = optional_numeric_map(text, "deposit")
     else:
@@ -219,8 +277,11 @@ def extract_profiles(
         colonies = state_index.optional_numeric_map("colony")
         districts = state_index.numeric_map("districts")
         zones = state_index.numeric_map("zones")
+        zone_slots = state_index.optional_numeric_map("zone_slots")
         buildings = state_index.numeric_map("buildings")
         deposits = state_index.optional_numeric_map("deposit")
+
+    from iag.stellaris.state.saved_names import saved_object_name
 
     output: list[dict[str, object]] = []
     for planet_id, block in planets.items():
@@ -247,10 +308,17 @@ def extract_profiles(
             district_block = districts.get(district_id)
             if not district_block:
                 continue
-            zone_slot_references = object_reference_list(
-                district_block,
-                "zones",
-            )
+            slot_objects = district_slot_objects(district_block)
+            if slot_objects:
+                zone_slot_references = []
+                for slot_id in slot_objects:
+                    slot = zone_slots.get(slot_id) if slot_id is not None else None
+                    if slot_id is not None and slot is None:
+                        raise ValueError(f"Missing zone slot {slot_id} for district {district_id}")
+                    zone_id = scalar(slot, "zone") if slot is not None else None
+                    zone_slot_references.append(None if zone_id == 0xFFFFFFFF else zone_id)
+            else:
+                zone_slot_references = object_reference_list(district_block, "zones")
             zone_profiles: list[dict[str, object]] = []
             for slot_selector, zone_id in enumerate(zone_slot_references):
                 if zone_id is None:
@@ -303,6 +371,7 @@ def extract_profiles(
         output.append(
             {
                 "name": planet_name(block),
+                "saved_name": saved_object_name(block),
                 "name_variables": planet_name_variables(block),
                 "planet_id": planet_id,
                 "owner": planet_owner,

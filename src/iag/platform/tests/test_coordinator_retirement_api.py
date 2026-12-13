@@ -63,7 +63,7 @@ def test_role_routes_rejected_over_http_and_current_history_available(service):
         for role in ROLES:
             req = urllib.request.Request(root + "chat?role=" + role, headers=headers)
             with urllib.request.urlopen(req, timeout=5) as response:
-                assert json.load(response) == {"messages": []}
+                assert json.load(response) == {"messages": [], "jobs": []}
     finally:
         server.shutdown()
         server.server_close()

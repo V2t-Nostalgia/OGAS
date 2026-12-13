@@ -110,8 +110,8 @@ def build_context_messages(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Build one bounded model context, compacting only the replayed copy."""
     maximum = endpoint.model_context_window_tokens
-    reserve = max(512, min(endpoint.max_output_tokens, maximum // 2))
-    usable = maximum - reserve
+    reserve = endpoint.max_output_tokens
+    usable = endpoint.input_token_limit()
     trigger_percent = max(
         30.0,
         min(float(config.get("context_compression_trigger_percent", 80)), 98.0),

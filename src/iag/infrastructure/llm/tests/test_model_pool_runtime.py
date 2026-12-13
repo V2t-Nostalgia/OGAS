@@ -51,6 +51,17 @@ class ModelPoolRuntimeTests(unittest.TestCase):
             ["cheap", "expensive"],
         )
 
+    def test_context_replay_fits_every_fallback_endpoint(self) -> None:
+        first = endpoint("cheap", 0).model_copy(update={
+            "model_context_window_tokens": 12000, "max_output_tokens": 4000,
+        })
+        fallback = endpoint("expensive", 20).model_copy(update={
+            "model_context_window_tokens": 20000, "max_output_tokens": 1000,
+            "max_input_tokens": 9000,
+        })
+        runtime = ModelPoolRuntime(ModelPool(pool_id="logical-model", endpoints=[first, fallback]))
+        self.assertEqual(runtime.context_endpoint().input_token_limit(), 8000)
+
     def test_tool_protocol_filter_accepts_openai_and_anthropic(self) -> None:
         anthropic = ModelEndpoint(
             endpoint_id="anthropic",

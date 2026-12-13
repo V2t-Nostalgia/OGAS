@@ -40,7 +40,7 @@ COLONY_METRICS = {
         text,
         unit,
         path,
-        kind="resource_map" if key.startswith("resource_") else "number",
+        kind="resource_map" if key.startswith("resource_") or key == "population_by_category" else "number",
         divisor=divisor,
     )
     for key, (text, unit, path, divisor) in DEFINITIONS.items()
@@ -55,7 +55,14 @@ COLONY_METRICS.update(
         ),
     }
 )
+PLANNER_COLONY_METRICS = {
+    key: metric for key, metric in COLONY_METRICS.items()
+    if key not in {"resource_production", "resource_upkeep"}
+}
 COUNTRY_METRICS = {
+    "total_population_raw": definition(
+        "Saved country total population including non-sapient pops", "pops", "num_pops_raw", "empire",
+    ),
     "stockpile": definition(
         "Country resource inventory at observation",
         "resource_units",
@@ -302,7 +309,7 @@ def _source_paths(value, indices):
     return value
 
 
-def evidence_projection(state, *, observation, baseline, invalidated=False):
+def evidence_projection(state, *, observation, baseline, invalidated=False, for_planning=False):
     """Caller passes responsibility-filtered state; source state is never mutated."""
     raw_domains = mapping(state.get("domains"))
     owned = deepcopy(state)
@@ -399,10 +406,12 @@ def evidence_projection(state, *, observation, baseline, invalidated=False):
     kwargs = {"snapshot_id": observation.snapshot_id, "source_sha": source_sha}
     if "economy" in target:
         old = target["economy"]
+        colony_metrics = PLANNER_COLONY_METRICS if for_planning else COLONY_METRICS
         # Preserve endpoint trends and heuristic signals without repeating full rows.
         target["economy"] = {
             "schema": "economic_evidence.v1",
             "population_unit_contract": POPULATION_CONTRACT,
+            **{key: old[key] for key in ("leader_roster", "market", "ideology", "employment_evidence") if key in old},
             "fact_contract": "decision_fact.v1",
             "binding": binding,
             "encoding": {
@@ -426,7 +435,7 @@ def evidence_projection(state, *, observation, baseline, invalidated=False):
                 COUNTRY_METRICS,
                 **kwargs,
             ),
-            "colonies": fact_table(rows, COLONY_METRICS, **kwargs),
+            "colonies": fact_table(rows, colony_metrics, **kwargs),
             "construction": fact_table(queue_rows, QUEUE_METRICS, **kwargs),
             "trends": old["trends"],
             "empire_signals": old["empire_signals"],
@@ -467,8 +476,11 @@ def evidence_projection(state, *, observation, baseline, invalidated=False):
             },
             "source_quality_gaps": _source_paths(old["quality_gaps"], indices),
         }
+        if for_planning:
+            _compact_planner_evidence(target["economy"])
     if "research" in target:
-        fields = mapping(mapping(raw_domains.get("research")).get("fields"))
+        research = mapping(raw_domains.get("research"))
+        fields = mapping(research.get("fields"))
         research_rows = [
             (
                 area,
@@ -490,8 +502,59 @@ def evidence_projection(state, *, observation, baseline, invalidated=False):
                 else {"binding": binding}
             ),
             "slots": fact_table(research_rows, RESEARCH_METRICS, **kwargs),
+            "saved_options": {
+                "authority": research.get("candidate_authority"),
+                "semantics": (
+                    "Saved selectable keys, separate from the current queue. Null means the "
+                    "list was not observed. Options do not establish live Native validity."
+                ),
+                "fields": {
+                    area: {
+                        "source_path": source,
+                        **{
+                            key: deepcopy(field[key]) if isinstance(field.get(key), list) else None
+                            for key in ("alternatives", "always_available", "legal_candidate_ids")
+                        },
+                    }
+                    for area, source, field, _ in research_rows
+                },
+            },
         }
     return projected
+
+
+def _compact_planner_evidence(economy):
+    """Keep values and provenance once in the default model packet."""
+    signal_columns = {"free_housing_raw": "free_housing", "free_amenities_raw": "free_amenities"}
+    economy["anomalies"] = [
+        {"planet_id": row["planet_id"], "colony_id": row["colony_id"],
+         "signals": [signal_columns.get(key, key) for key in row["signals"]]}
+        for row in economy["anomalies"]
+    ]
+    economy["signal_definition"]["values_and_sources"] = (
+        "Read the matching column in the colonies table; colony_profit:<resource> uses resource_profit."
+    )
+    economy["colonies"]["on_demand"] = (
+        "Use economic observation tools for per-colony resource_production and resource_upkeep."
+    )
+    if roster := economy.get("leader_roster"):
+        roster["leaders"] = [
+            {key: row[key] for key in (
+                "leader_id", "name", "class", "tier", "level",
+                "bonus_skill_level", "age", "traits", "location", "council_location",
+            ) if key in row and row[key] is not None}
+            for row in roster.get("leaders", ())
+        ]
+        if isinstance(ideology := economy.get("ideology"), dict) and "advocate_roster" in ideology:
+            ideology["advocate_roster"] = [
+                {key: value for key, value in row.items() if key not in {"class", "assignment"}}
+                for row in ideology["advocate_roster"]
+            ]
+    if employment := economy.get("employment_evidence"):
+        for row in employment.values():
+            # These quantities already appear in the colony fact table.
+            row.pop("unemployed_raw", None)
+            row.pop("unfilled_workforce_capacity_raw", None)
 
 
 def _json_source(value):

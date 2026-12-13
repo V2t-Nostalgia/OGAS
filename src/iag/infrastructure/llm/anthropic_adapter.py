@@ -113,6 +113,26 @@ def anthropic_messages(
     return system, output
 
 
+def _cache_prefix(body, messages, count):
+    """Map a history boundary through system hoisting and adjacent-role merging."""
+    if not count:
+        return
+    stable_system, stable_messages = anthropic_messages(messages[:count])
+    marker = {"type": "ephemeral"}
+    if stable_messages:
+        if stable_system != body.get("system"):
+            return  # A later system instruction was hoisted before this boundary.
+        last = stable_messages[-1]["content"]
+        block = body["messages"][len(stable_messages) - 1]["content"][len(last) - 1]
+        if block.get("type") in {"text", "tool_use", "tool_result"}:
+            block["cache_control"] = marker
+    elif stable_system:
+        suffix = body["system"][len(stable_system):]
+        body["system"] = [{"type": "text", "text": stable_system, "cache_control": marker}]
+        if suffix:
+            body["system"].append({"type": "text", "text": suffix.removeprefix("\n\n")})
+
+
 def anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
     for tool in tools:
@@ -171,6 +191,7 @@ def anthropic_message_body(
     if tools:
         body["tools"] = anthropic_tools(tools)
         body["tool_choice"] = {"type": "auto"}
+    _cache_prefix(body, messages, options.get("stable_prefix_messages", 0))
     return body
 
 
@@ -246,4 +267,6 @@ def anthropic_message_to_assistant(raw: dict[str, Any]) -> dict[str, Any]:
         message["tool_calls"] = tool_calls
     if replay_blocks:
         message["anthropic_content"] = replay_blocks
+    if isinstance(raw.get("usage"), dict):
+        message["usage"] = raw["usage"]
     return message

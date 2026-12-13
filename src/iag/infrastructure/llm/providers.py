@@ -10,20 +10,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import ssl
 import socket
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Any, ClassVar, Protocol
 
-from anthropic import AsyncAnthropic
-from openai import AsyncOpenAI
+import certifi
 
 from iag.infrastructure.llm.chat_stream import (
     ChatCompletionAccumulator,
     VisibleDeltaCallback,
 )
 from iag.infrastructure.llm.model_pool import ModelEndpoint
+from iag.infrastructure.llm.request_session import current_role_session
 
 
 class LLMHTTPError(RuntimeError):
@@ -206,6 +210,7 @@ def stream_chat_completion(
     request_headers["Accept"] = "text/event-stream"
     request_body = dict(body)
     request_body["stream"] = True
+    request_body["stream_options"] = {"include_usage": True}
     request = urllib.request.Request(
         url,
         data=json.dumps(request_body, ensure_ascii=False).encode("utf-8"),
@@ -306,6 +311,30 @@ def _model_dump(value: Any) -> dict[str, Any]:
     return rendered
 
 
+@lru_cache(maxsize=1)
+def _bundle_context(path: str, modified_ns: int, size: int) -> ssl.SSLContext:
+    """Reuse the default CA bundle until its file identity changes."""
+    return ssl.create_default_context(cafile=path)
+
+
+def CompletionsHTTPClient(**options):
+    from openai import DefaultAsyncHttpxClient
+
+    return DefaultAsyncHttpxClient(**options)
+
+
+def _default_tls_context(factory):
+    from openai import AsyncOpenAI
+
+    # Custom SDK factories own their transports. Explicit trust configuration
+    # belongs to the SDK, including certificate directories updated in place.
+    if factory is not AsyncOpenAI or os.getenv("SSL_CERT_FILE") or os.getenv("SSL_CERT_DIR"):
+        return None
+    path = certifi.where()
+    stat = os.stat(path)
+    return _bundle_context(path, stat.st_mtime_ns, stat.st_size)
+
+
 class OpenAISDKTransport:
     """OpenAI-compatible transport backed by the official asynchronous SDK."""
 
@@ -326,11 +355,16 @@ class OpenAISDKTransport:
 
     def __init__(
         self,
-        client_factory: Callable[..., Any] = AsyncOpenAI,
+        client_factory: Callable[..., Any] | None = None,
     ) -> None:
+        if client_factory is None:
+            from openai import AsyncOpenAI
+
+            client_factory = AsyncOpenAI
         self._client_factory = client_factory
 
-    def _new_client(
+    @asynccontextmanager
+    async def _client(
         self,
         endpoint: ModelEndpoint,
         *,
@@ -359,17 +393,37 @@ class OpenAISDKTransport:
             _drop_header(headers, header_name)
             headers["Authorization"] = ""
             headers[header_name] = key_prefix + key
-        return self._client_factory(
+        base_url = _sdk_base_url(endpoint, path, endpoint_suffix)
+        scope = current_role_session()
+        tls_context = _default_tls_context(self._client_factory)
+        reusable = scope is not None and tls_context is not None and scope.runner.get_loop() is asyncio.get_running_loop()
+        route = (base_url, sdk_key, tuple(sorted(headers.items())), endpoint.timeout_seconds,
+                 endpoint.sdk_max_retries, tls_context)
+        if reusable and route in scope.clients:
+            client, http = scope.clients[route]
+            http.cookies.clear()
+            yield client
+            return
+        options = {"http_client": CompletionsHTTPClient(base_url=base_url, timeout=endpoint.timeout_seconds,
+                                                      verify=tls_context)} if tls_context is not None else {}
+        client = self._client_factory(
             api_key=sdk_key,
-            base_url=_sdk_base_url(
-                endpoint,
-                path,
-                endpoint_suffix,
-            ),
+            base_url=base_url,
+            **options,
             timeout=endpoint.timeout_seconds,
             max_retries=endpoint.sdk_max_retries,
             default_headers=headers or None,
         )
+
+        if reusable:
+            scope.clients[route] = client, options["http_client"]
+            scope.cleanup.push_async_callback(self._close, client)
+            yield client
+        else:
+            try:
+                yield client
+            finally:
+                await self._close(client)
 
     @staticmethod
     async def _close(client: Any) -> None:
@@ -384,11 +438,6 @@ class OpenAISDKTransport:
         endpoint: ModelEndpoint,
         body: dict[str, Any],
     ) -> dict[str, Any]:
-        client = self._new_client(
-            endpoint,
-            path=endpoint.chat_completions_path,
-            endpoint_suffix="/chat/completions",
-        )
         typed = {
             key: value
             for key, value in body.items()
@@ -399,14 +448,16 @@ class OpenAISDKTransport:
             for key, value in body.items()
             if key not in self._CHAT_TYPED_KEYS
         }
-        try:
+        async with self._client(
+            endpoint,
+            path=endpoint.chat_completions_path,
+            endpoint_suffix="/chat/completions",
+        ) as client:
             value = await client.chat.completions.create(
                 **typed,
                 extra_body=extra or None,
             )
             return _model_dump(value)
-        finally:
-            await self._close(client)
 
 
     async def create_chat_completion_stream(
@@ -415,11 +466,6 @@ class OpenAISDKTransport:
         body: dict[str, Any],
         visible_delta_callback: VisibleDeltaCallback,
     ) -> dict[str, Any]:
-        client = self._new_client(
-            endpoint,
-            path=endpoint.chat_completions_path,
-            endpoint_suffix="/chat/completions",
-        )
         typed = {
             key: value
             for key, value in body.items()
@@ -431,28 +477,31 @@ class OpenAISDKTransport:
             if key not in self._CHAT_TYPED_KEYS
         }
         accumulator = ChatCompletionAccumulator(visible_delta_callback)
-        try:
+        async with self._client(
+            endpoint,
+            path=endpoint.chat_completions_path,
+            endpoint_suffix="/chat/completions",
+        ) as client:
             stream = await client.chat.completions.create(
                 **typed,
                 extra_body=extra or None,
                 stream=True,
+                stream_options={"include_usage": True},
             )
-            async for chunk in stream:
-                accumulator.ingest(chunk)
+            try:
+                async for chunk in stream:
+                    accumulator.ingest(chunk)
+            finally:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    await close()
             return accumulator.message()
-        finally:
-            await self._close(client)
 
     async def create_response(
         self,
         endpoint: ModelEndpoint,
         body: dict[str, Any],
     ) -> dict[str, Any]:
-        client = self._new_client(
-            endpoint,
-            path=endpoint.responses_path,
-            endpoint_suffix="/responses",
-        )
         typed = {
             key: value
             for key, value in body.items()
@@ -463,14 +512,16 @@ class OpenAISDKTransport:
             for key, value in body.items()
             if key not in self._RESPONSES_TYPED_KEYS
         }
-        try:
+        async with self._client(
+            endpoint,
+            path=endpoint.responses_path,
+            endpoint_suffix="/responses",
+        ) as client:
             value = await client.responses.create(
                 **typed,
                 extra_body=extra or None,
             )
             return _model_dump(value)
-        finally:
-            await self._close(client)
 
 
 class AnthropicSDKTransport:
@@ -499,8 +550,12 @@ class AnthropicSDKTransport:
 
     def __init__(
         self,
-        client_factory: Callable[..., Any] = AsyncAnthropic,
+        client_factory: Callable[..., Any] | None = None,
     ) -> None:
+        if client_factory is None:
+            from anthropic import AsyncAnthropic
+
+            client_factory = AsyncAnthropic
         self._client_factory = client_factory
 
     def _new_client(self, endpoint: ModelEndpoint) -> Any:

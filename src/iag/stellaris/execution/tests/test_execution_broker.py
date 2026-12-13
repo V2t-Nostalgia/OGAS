@@ -245,6 +245,25 @@ class ExecutionBrokerTests(unittest.TestCase):
         )
         self.prefix = uuid.uuid4().hex
 
+    def test_manifest_and_support_checks_never_load_the_runtime(self):
+        client = FakeNativeClient()
+        # A stale auto-load setting is ignored: only the loader's `launch` loads the runtime.
+        backend = NativeRuntimeBackend(
+            {"native_runtime_enabled": True, "native_runtime_auto_load": True},
+            client_factory=lambda *_args, **_kwargs: client,
+        )
+        with (
+            patch.object(client, "available", return_value=False) as available,
+            patch.object(client, "ensure_available", return_value=True) as load,
+        ):
+            with self.assertRaisesRegex(NativeRuntimeError, "Native runtime is unavailable"):
+                backend.manifest(refresh=True)
+            self.assertFalse(backend.supports(builtin_action_registry().get("move_fleet")))
+            load.assert_not_called()
+            available.return_value = True
+            self.assertEqual(backend.manifest(refresh=True).build_id, NATIVE_RUNTIME_BUILD_ID)
+            load.assert_not_called()
+
     def native_catalog(self):
         client = FakeNativeClient()
         backend = NativeRuntimeBackend(

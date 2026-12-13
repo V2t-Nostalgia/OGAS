@@ -68,7 +68,7 @@ test('two views share one state: send → job → poll → reload', async () => 
   assert.equal(conv.busy(), false);
 });
 
-test('send failure removes the optimistic echo and reports the backend error verbatim', async () => {
+test('send failure keeps the attempted message and the backend reason', async () => {
   const api = stubApi({
     async get() { return { ok: true, data: { messages: [] } }; },
     async post() { return { ok: false, error: { message: 'empire is not governed by OGAS', status: 400, kind: 'validation' } }; },
@@ -76,21 +76,32 @@ test('send failure removes the optimistic echo and reports the backend error ver
   const conv = createConversation({ api, countryId: 3 });
   const res = await conv.send('economy', 'hello');
   assert.equal(res.ok, false);
-  assert.equal(conv.state.messages.length, 0);
+  assert.equal(conv.state.messages[0].text, 'hello');
+  assert.equal(conv.state.messages[0].delivery_error.status, 400);
   assert.equal(conv.state.sendError.message, 'empire is not governed by OGAS');
 });
 
-test('a second send while a job runs is refused locally', async () => {
+test('identical sends become independent accepted jobs while the first is processing', async () => {
+  const sent = [];
   const api = stubApi({
-    async get(path) { return path.startsWith('jobs/') ? { ok: true, data: { job: { job_id: 'j', state: 'running' } } } : { ok: true, data: { messages: [] } }; },
-    async post() { return { ok: true, data: { job: { job_id: 'j', state: 'queued' }, messages: [] } }; },
+    async post(path, body) {
+      sent.push(body);
+      const id = sent.length;
+      return { ok: true, data: {
+        job: { job_id: String(id), user_message_id: id, state: id === 1 ? 'running' : 'queued' },
+        user_message: { id, role: body.role, text: body.message, speaker: 'user', client_message_id: body.client_message_id },
+      } };
+    },
   });
   let release;
   const gate = new Promise((r) => { release = r; });
   const conv = createConversation({ api, countryId: 3, sleep: () => gate });
-  await conv.send('economy', 'first');
-  const second = await conv.send('economy', 'second');
-  assert.equal(second.error, 'chat.err.busy');
+  await conv.send('economy', 'same');
+  const second = await conv.send('economy', 'same');
+  assert.equal(second.ok, true);
+  assert.notEqual(sent[0].client_message_id, sent[1].client_message_id);
+  assert.deepEqual(conv.state.messages.map(m => [m.text, m.job_id]), [['same', '1'], ['same', '2']]);
+  assert.deepEqual(conv.state.jobs.map(j => j.state), ['running', 'queued']);
   conv.dispose();
   release();
 });

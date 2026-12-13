@@ -33,6 +33,16 @@ class PlatformStore:
               kind TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS event_state (
               event_id INTEGER PRIMARY KEY, read_at TEXT, acknowledged_at TEXT);
+            CREATE TABLE IF NOT EXISTS byoa_window_events (
+              session_id TEXT NOT NULL, country_id INTEGER NOT NULL, galaxy_uuid TEXT NOT NULL,
+              seq INTEGER NOT NULL, type TEXT NOT NULL, window_seq INTEGER NOT NULL,
+              game_date TEXT NOT NULL, source TEXT,
+              PRIMARY KEY(session_id, country_id, galaxy_uuid, seq));
+            CREATE TABLE IF NOT EXISTS byoa_action_events (
+              session_id TEXT NOT NULL, country_id INTEGER NOT NULL, galaxy_uuid TEXT NOT NULL,
+              seq INTEGER NOT NULL, token_id TEXT NOT NULL, request_id TEXT NOT NULL, state TEXT NOT NULL,
+              PRIMARY KEY(session_id, country_id, galaxy_uuid, seq),
+              UNIQUE(session_id, country_id, galaxy_uuid, request_id, state));
         """)
         self.db.commit()
         from iag.core.research_ownership import require_current_database
@@ -52,14 +62,14 @@ class PlatformStore:
             return json.loads(row[0]) if row else default
 
     def put(self, namespace: str, key: str, value: Any) -> None:
+        self.put_many(((namespace, key, value),))
+
+    def put_many(self, entries) -> None:
         with self._lock, self.db:
-            self.db.execute(
+            self.db.executemany(
                 "INSERT INTO settings VALUES(?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
-                (
-                    namespace,
-                    key,
-                    json.dumps(value, ensure_ascii=False, allow_nan=False),
-                ),
+                ((namespace, key, json.dumps(value, ensure_ascii=False, allow_nan=False))
+                 for namespace, key, value in entries),
             )
 
     def items(self, namespace: str) -> dict[str, Any]:
@@ -187,13 +197,17 @@ class PlatformStore:
             )
 
     def executions(
-        self, session_id: str, country_id: int | None = None, limit: int = 200
+        self, session_id: str, country_id: int | None = None, limit: int = 200,
+        *, byoa_galaxy_uuid: str | None = None,
     ) -> list[dict]:
         sql = "SELECT * FROM executions WHERE session_id=?"
         args: list = [session_id]
         if country_id is not None:
             sql += " AND country_id=?"
             args.append(country_id)
+        if byoa_galaxy_uuid is not None:
+            sql += " AND request_id LIKE 'byoa-%' AND json_extract(payload,'$.galaxy_uuid')=?"
+            args.append(byoa_galaxy_uuid)
         with self._lock:
             rows = self.db.execute(
                 sql + " ORDER BY created_at DESC LIMIT ?", args + [limit]
@@ -247,6 +261,71 @@ class PlatformStore:
     def latest_event_id(self) -> int:
         with self._lock:
             return int(self.db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0])
+
+    def last_window_event(self, scope):
+        with self._lock:
+            row = self.db.execute(
+                """SELECT seq,type,window_seq,game_date,source FROM byoa_window_events
+                   WHERE session_id=? AND country_id=? AND galaxy_uuid=?
+                     AND type IN ('window_opened','window_closed') ORDER BY seq DESC LIMIT 1""",
+                scope,
+            ).fetchone()
+            return dict(row) if row else None
+
+    def window_event(self, scope, kind, game_date, window_seq=None, *, source=None):
+        with self._lock, self.db:
+            row = self.db.execute(
+                """INSERT INTO byoa_window_events
+                   SELECT ?,?,?,COALESCE(MAX(seq),0)+1,?,COALESCE(?,MAX(seq)+1,1),?,?
+                   FROM byoa_window_events WHERE session_id=? AND country_id=? AND galaxy_uuid=?
+                   RETURNING seq,type,window_seq,game_date,source""",
+                (*scope, kind, window_seq, game_date, source, *scope),
+            ).fetchone()
+            return dict(row)
+
+    def action_event(self, scope, token_id, request_id, state, game_date):
+        with self._lock, self.db:
+            if self.db.execute("""SELECT 1 FROM byoa_action_events WHERE session_id=? AND country_id=?
+                               AND galaxy_uuid=? AND request_id=? AND state=?""",
+                               (*scope, request_id, state)).fetchone():
+                return
+            event = self.db.execute("""INSERT INTO byoa_window_events
+                SELECT ?,?,?,COALESCE(MAX(seq),0)+1,'action_receipt',0,?,NULL
+                FROM byoa_window_events WHERE session_id=? AND country_id=? AND galaxy_uuid=?
+                RETURNING seq""", (*scope, game_date, *scope)).fetchone()
+            self.db.execute("INSERT INTO byoa_action_events VALUES(?,?,?,?,?,?,?)",
+                            (*scope, event["seq"], token_id, request_id, state))
+
+    def byoa_execution_keys(self, native_id, ledger):
+        with self._lock:
+            return [row[0] for row in self.db.execute(
+                """SELECT request_id FROM executions WHERE request_id LIKE 'byoa-%'
+                   AND json_extract(payload,'$.native_id')=? AND json_extract(payload,'$.ledger')=?""",
+                (native_id, str(ledger)),
+            )]
+
+    def window_events_after(self, scope, after, limit, *, token_id=None):
+        with self._lock:
+            latest = self.db.execute("""SELECT COALESCE(MAX(w.seq),0)
+                   FROM byoa_window_events w LEFT JOIN byoa_action_events a
+                     USING (session_id,country_id,galaxy_uuid,seq)
+                   WHERE w.session_id=? AND w.country_id=? AND w.galaxy_uuid=?
+                     AND (a.seq IS NULL OR a.token_id=?)""", (*scope, token_id)).fetchone()[0]
+            rows = self.db.execute(
+                """SELECT w.seq,w.type,w.window_seq,w.game_date,w.source,a.request_id,a.state
+                   FROM byoa_window_events w LEFT JOIN byoa_action_events a
+                     USING (session_id,country_id,galaxy_uuid,seq)
+                   WHERE w.session_id=? AND w.country_id=? AND w.galaxy_uuid=? AND w.seq>?
+                     AND (a.seq IS NULL OR a.token_id=?)
+                   ORDER BY w.seq LIMIT ?""",
+                (*scope, after, token_id, limit),
+            ).fetchall()
+        events = [{key: row[key] for key in ("seq", "type", "game_date", "request_id", "state")}
+                  if row["type"] == "action_receipt"
+                  else {key: row[key] for key in ("seq", "type", "game_date", "window_seq", "source")}
+                  for row in rows]
+        return {"events": events, "latest_seq": latest,
+                "scanned_through": rows[-1]["seq"] if len(rows) == limit else max(after, latest)}
 
     def mark_events(self, event_ids: list[int], column: str) -> int:
         if column not in {"read_at", "acknowledged_at"}:

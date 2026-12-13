@@ -288,7 +288,7 @@ export function refMxid(ref) {
   return ref.mxid || null;
 }
 
-// Signatory approval matrix. A stale approval (hash ≠ current) counts as pending.
+// Signatory approvals. A stale approval (hash ≠ current) counts as pending.
 export function draftApprovalState(draft) {
   if (!draft) return { rows: [], allApproved: false, anyRejected: false };
   const approvals = draft.approvals || {};
@@ -512,7 +512,7 @@ export function diplomacyAttention(view) {
 }
 
 // Classify a successful diplomacy action response for compact feedback.
-// sent → delivered through the session transport; local → filed locally only.
+// sent → delivered to the room; local → filed locally only.
 export function classifyDelivery(result) {
   const st = result && result.status;
   if (st === 'sent') return { tier: 'verified', labelKey: 'delivery.sent' };

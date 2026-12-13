@@ -1,0 +1,31 @@
+.gdip-page { --gdip-gap: .85rem; overflow-y: auto; }
+.gdip-heading { justify-content: space-between; align-items: center; margin-bottom: .7rem; }
+.gdip-heading h1 { margin: 0; }
+.gdip-status:empty { display: none; }
+.gdip-grid { display: grid; grid-template-columns: minmax(13rem, .85fr) minmax(18rem, 1.1fr) minmax(16rem, 1fr); gap: var(--gdip-gap); align-items: start; flex: none; }
+.gdip-grid > .console { overflow: clip; }
+.gdip-grid .console-body { min-width: 0; }
+.gdip-roster-list { max-height: min(44rem, 65vh); overscroll-behavior: contain; }
+.gdip-group { position: sticky; top: 0; z-index: 1; padding: .65rem 0 .35rem; background: var(--void-2); }
+.gdip-operation { width: 100%; text-align: start; padding: .35rem .5rem; gap: .4rem; }
+.gdip-operation[aria-pressed="true"] { border-color: var(--line-strong); color: var(--light); }
+.gdip-inbox-item, .gdip-receipt { padding: .55rem .15rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.gdip-inbox-item:last-child, .gdip-receipt:last-child { border-bottom: 0; }
+.gdip-field { display: grid; gap: .3rem; margin-block: .6rem; }
+.gdip-unavailable-options { margin: .3rem 0 .6rem; padding-inline-start: 1.25rem; }
+.gdip-choices { flex-wrap: wrap; gap: .4rem; margin-top: .55rem; }
+.gdip-choices .gdip-operation { width: auto; }
+.gdip-event-reason { white-space: pre-wrap; }
+.gdip-quote { margin-top: .75rem; padding: .5rem; border-inline-start: 2px solid var(--line-strong); }
+.gdip-quote > :not(:first-child) { margin-top: .4rem; }
+.gdip-factors, .gdip-effects { margin-bottom: 0; }
+.gdip-receipts { grid-column: 1 / -1; }
+.gdip-receipt { display: grid; grid-template-columns: minmax(10rem, 1fr) minmax(9rem, auto) minmax(8rem, 1fr); gap: .6rem; align-items: start; }
+.gdip-receipt .verbatim { grid-column: 1 / -1; }
+@media (max-width: 1100px) {
+  .gdip-grid { grid-template-columns: minmax(13rem, 1fr) minmax(16rem, 1.2fr); }
+  .gdip-grid > :nth-child(n+3) { grid-column: 1 / -1; }
+}
+@media (max-width: 710px) {
+  .gdip-grid, .gdip-receipt { grid-template-columns: 1fr; }
+}

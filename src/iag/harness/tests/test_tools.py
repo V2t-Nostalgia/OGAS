@@ -104,6 +104,30 @@ class ToolLoopTests(unittest.TestCase):
             )
             self.assertEqual(harness.registry.catalog("s", "c2")[0].name, "new-two")
 
+    def test_tool_schema_budget_preserves_discovery_and_loaded_read_scope(self) -> None:
+        class ScopedProvider(Provider):
+            def catalog(self, **kwargs):
+                return [*super().catalog(**kwargs), ToolDefinition(
+                    name="resources", description="Read resources", domain="economy", read_only=True,
+                    tags=["observation_detail"],
+                )]
+
+        provider = ScopedProvider()
+        session = ModelToolSession(LazyToolRegistry(provider), session_id="s",
+                                   country_id="c", role=AgentRole.ECONOMY, max_tool_schemas=1)
+        core = ["search_tools", "load_tools", "run_readonly_query"]
+
+        def names():
+            return [schema["function"]["name"] for schema in session.schemas()]
+
+        self.assertEqual(names(), [*core, "resources"])
+        session.handle("load_tools", {"names": ["planets"]})
+        self.assertEqual(names(), [*core, "planets"])
+        session.handle("run_readonly_query", {"tools": ["resources"],
+                       "code": 'result = call_tool("resources", {})'})
+        self.assertEqual(provider.calls[-1][0], "resources")
+        self.assertNotIn("build_on_planet", names())
+
     def test_search_load_query_roundtrip_uses_monty(self) -> None:
         provider = Provider()
         registry = LazyToolRegistry(provider)

@@ -1,0 +1,512 @@
+{
+  "provenance": "extract_fleet_profiles(owner=0); exact archived 4.6.1 copies; no injected eligibility",
+  "saves": [
+    {
+      "source": ".ogas-team/accept/user-session-20261205/2200.01.01.sav",
+      "sha256": "6f5689706665f2b8f7a359b7902b09142ce235916f4f4faca0d15c22d166c092",
+      "game_date": "2200.01.01",
+      "owner_country_id": 0,
+      "fleets": [
+        {
+          "fleet_id": 3,
+          "name_key": "HUMAN2_FLEET_StrikeForceCyclops",
+          "display_name_hint": "HUMAN2_FLEET_StrikeForceCyclops",
+          "saved_name": {
+            "key": "HUMAN2_FLEET_StrikeForceCyclops"
+          },
+          "fleet_template_id": 0,
+          "fleet_composition": [
+            {
+              "design_id": 3008,
+              "upgrade_id": 4294967295,
+              "growth_stage": 0,
+              "target_count": 3,
+              "target_count_was_omitted": false,
+              "current_count": 0,
+              "missing_count": 3
+            },
+            {
+              "design_id": 49,
+              "upgrade_id": null,
+              "growth_stage": null,
+              "target_count": null,
+              "target_count_was_omitted": false,
+              "current_count": 3,
+              "missing_count": null
+            }
+          ],
+          "ship_size_evidence": {
+            "sizes": [],
+            "complete": false,
+            "source": "ships/ship_design_implementation -> ship_design/growth_stages/ship_size"
+          },
+          "reinforcement_queue_item_handles": [],
+          "ship_class": "shipclass_military",
+          "ship_ids": [
+            3,
+            4,
+            5
+          ],
+          "ship_count": 3,
+          "durability_summary": {
+            "basis": "per_ship_current_divided_by_max_percent",
+            "hull": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            },
+            "armor": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            },
+            "shield": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            }
+          },
+          "needs_repair": false,
+          "upgradeable_ship_count": 3,
+          "leader_ids": [
+            553648155
+          ],
+          "has_council_leader": false,
+          "can_automate_astral_rifts": false,
+          "verified_automation_options": [],
+          "military_power": 208.96875,
+          "mobile": null,
+          "valid_for_combat": null,
+          "stationary_installation": false,
+          "player_controllable": true,
+          "callability_scope": "legacy_save_projection_not_native_IsValid",
+          "native_availability": {
+            "status": "not_queried",
+            "query": "fleet_operations__inspect_native_instances",
+            "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+          },
+          "d32c_move_verified_family": null,
+          "coordinate_move_verified_family": null,
+          "attack_verified_family": null,
+          "bombardment_verified_family": null,
+          "landing_verified_family": null,
+          "ground_support_stance": "selective",
+          "repair_verified_family": null,
+          "upgrade_verified_family": null,
+          "civilian_role": null,
+          "automation_verified_family": false,
+          "build_starbase_verified_family": false,
+          "existing_colonization_verified_family": false,
+          "movement": {
+            "state": "move_idle",
+            "current_coordinate": {
+              "x": 21.26,
+              "y": -19.26,
+              "origin": 20
+            },
+            "target_coordinate": null,
+            "current_system_id": 20,
+            "target_system_id": null,
+            "route_system_ids": [],
+            "orbit_starbase_index": 0
+          },
+          "mia_from_system_id": null,
+          "in_combat_with": [],
+          "has_current_order": false,
+          "availability": "UNKNOWN",
+          "availability_reasons": [
+            "mobile_not_recorded_in_save"
+          ],
+          "operational_state": "UNKNOWN",
+          "current_order_state": "move_idle",
+          "current_order_active": false,
+          "move_callable_now": null,
+          "attack_callable_now": null,
+          "reinforcement_callable_now": null,
+          "maintenance_callable_now": null,
+          "callable_capabilities": {
+            "move": null,
+            "attack": null,
+            "bombard": null,
+            "land_armies": false,
+            "reinforce": null,
+            "repair": null,
+            "upgrade": null
+          },
+          "ai_callable_now": null,
+          "civilian_availability": "UNAVAILABLE",
+          "civilian_availability_reasons": [
+            "not_a_verified_civilian_ship"
+          ],
+          "civilian_callable_now": false,
+          "landing_availability": "UNAVAILABLE",
+          "landing_availability_reasons": [
+            "not_a_transport_fleet"
+          ],
+          "landing_callable_now": false
+        }
+      ],
+      "systems": [
+        {
+          "system_id": 20,
+          "hyperlane_neighbors": [
+            21,
+            40,
+            271,
+            551
+          ],
+          "owned_by_owner": true,
+          "discovered_by_owner": false
+        },
+        {
+          "system_id": 551,
+          "hyperlane_neighbors": [
+            20,
+            130,
+            135
+          ],
+          "owned_by_owner": null,
+          "discovered_by_owner": false
+        }
+      ]
+    },
+    {
+      "source": ".ogas-team/accept/user-session-20261205/autosave_2200.07.01.sav",
+      "sha256": "c6fc2e0f2e372e62a877fcb4f604df920cf477bd2e4db0994eef9595a6a741d2",
+      "game_date": "2200.07.01",
+      "owner_country_id": 0,
+      "fleets": [
+        {
+          "fleet_id": 3,
+          "name_key": "HUMAN2_FLEET_StrikeForceCyclops",
+          "display_name_hint": "HUMAN2_FLEET_StrikeForceCyclops",
+          "saved_name": {
+            "key": "HUMAN2_FLEET_StrikeForceCyclops"
+          },
+          "fleet_template_id": 0,
+          "fleet_composition": [
+            {
+              "design_id": 3008,
+              "upgrade_id": 4294967295,
+              "growth_stage": 0,
+              "target_count": 3,
+              "target_count_was_omitted": false,
+              "current_count": 0,
+              "missing_count": 3
+            },
+            {
+              "design_id": 49,
+              "upgrade_id": null,
+              "growth_stage": null,
+              "target_count": null,
+              "target_count_was_omitted": false,
+              "current_count": 3,
+              "missing_count": null
+            }
+          ],
+          "ship_size_evidence": {
+            "sizes": [],
+            "complete": false,
+            "source": "ships/ship_design_implementation -> ship_design/growth_stages/ship_size"
+          },
+          "reinforcement_queue_item_handles": [],
+          "ship_class": "shipclass_military",
+          "ship_ids": [
+            3,
+            4,
+            5
+          ],
+          "ship_count": 3,
+          "durability_summary": {
+            "basis": "per_ship_current_divided_by_max_percent",
+            "hull": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            },
+            "armor": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            },
+            "shield": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            }
+          },
+          "needs_repair": false,
+          "upgradeable_ship_count": 3,
+          "leader_ids": [
+            553648155
+          ],
+          "has_council_leader": false,
+          "can_automate_astral_rifts": false,
+          "verified_automation_options": [],
+          "military_power": 208.96875,
+          "mobile": null,
+          "valid_for_combat": null,
+          "stationary_installation": false,
+          "player_controllable": true,
+          "callability_scope": "legacy_save_projection_not_native_IsValid",
+          "native_availability": {
+            "status": "not_queried",
+            "query": "fleet_operations__inspect_native_instances",
+            "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+          },
+          "d32c_move_verified_family": null,
+          "coordinate_move_verified_family": null,
+          "attack_verified_family": null,
+          "bombardment_verified_family": null,
+          "landing_verified_family": null,
+          "ground_support_stance": "selective",
+          "repair_verified_family": null,
+          "upgrade_verified_family": null,
+          "civilian_role": null,
+          "automation_verified_family": false,
+          "build_starbase_verified_family": false,
+          "existing_colonization_verified_family": false,
+          "movement": {
+            "state": "move_idle",
+            "current_coordinate": {
+              "x": 21.26,
+              "y": -19.26,
+              "origin": 20
+            },
+            "target_coordinate": null,
+            "current_system_id": 20,
+            "target_system_id": null,
+            "route_system_ids": [],
+            "orbit_starbase_index": 0
+          },
+          "mia_from_system_id": null,
+          "in_combat_with": [],
+          "has_current_order": false,
+          "availability": "UNKNOWN",
+          "availability_reasons": [
+            "mobile_not_recorded_in_save"
+          ],
+          "operational_state": "UNKNOWN",
+          "current_order_state": "move_idle",
+          "current_order_active": false,
+          "move_callable_now": null,
+          "attack_callable_now": null,
+          "reinforcement_callable_now": null,
+          "maintenance_callable_now": null,
+          "callable_capabilities": {
+            "move": null,
+            "attack": null,
+            "bombard": null,
+            "land_armies": false,
+            "reinforce": null,
+            "repair": null,
+            "upgrade": null
+          },
+          "ai_callable_now": null,
+          "civilian_availability": "UNAVAILABLE",
+          "civilian_availability_reasons": [
+            "not_a_verified_civilian_ship"
+          ],
+          "civilian_callable_now": false,
+          "landing_availability": "UNAVAILABLE",
+          "landing_availability_reasons": [
+            "not_a_transport_fleet"
+          ],
+          "landing_callable_now": false
+        }
+      ],
+      "systems": [
+        {
+          "system_id": 20,
+          "hyperlane_neighbors": [
+            21,
+            40,
+            271,
+            551
+          ],
+          "owned_by_owner": true,
+          "discovered_by_owner": false
+        },
+        {
+          "system_id": 551,
+          "hyperlane_neighbors": [
+            20,
+            130,
+            135
+          ],
+          "owned_by_owner": null,
+          "discovered_by_owner": true
+        }
+      ]
+    },
+    {
+      "source": ".ogas-team/accept/user-session-20261205/autosave_2201.01.01.sav",
+      "sha256": "d1b929f1fe23d0bf6e94473ad9cea2eb7b300ab71926ab483f501652700b2697",
+      "game_date": "2201.01.01",
+      "owner_country_id": 0,
+      "fleets": [
+        {
+          "fleet_id": 3,
+          "name_key": "HUMAN2_FLEET_StrikeForceCyclops",
+          "display_name_hint": "HUMAN2_FLEET_StrikeForceCyclops",
+          "saved_name": {
+            "key": "HUMAN2_FLEET_StrikeForceCyclops"
+          },
+          "fleet_template_id": 0,
+          "fleet_composition": [
+            {
+              "design_id": 3008,
+              "upgrade_id": 4294967295,
+              "growth_stage": 0,
+              "target_count": 3,
+              "target_count_was_omitted": false,
+              "current_count": 0,
+              "missing_count": 3
+            },
+            {
+              "design_id": 49,
+              "upgrade_id": null,
+              "growth_stage": null,
+              "target_count": null,
+              "target_count_was_omitted": false,
+              "current_count": 3,
+              "missing_count": null
+            }
+          ],
+          "ship_size_evidence": {
+            "sizes": [],
+            "complete": false,
+            "source": "ships/ship_design_implementation -> ship_design/growth_stages/ship_size"
+          },
+          "reinforcement_queue_item_handles": [],
+          "ship_class": "shipclass_military",
+          "ship_ids": [
+            3,
+            4,
+            5
+          ],
+          "ship_count": 3,
+          "durability_summary": {
+            "basis": "per_ship_current_divided_by_max_percent",
+            "hull": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            },
+            "armor": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            },
+            "shield": {
+              "mean_percent": 100.0,
+              "median_percent": 100.0,
+              "sample_count": 3
+            }
+          },
+          "needs_repair": false,
+          "upgradeable_ship_count": 3,
+          "leader_ids": [
+            553648155
+          ],
+          "has_council_leader": false,
+          "can_automate_astral_rifts": false,
+          "verified_automation_options": [],
+          "military_power": 208.96875,
+          "mobile": null,
+          "valid_for_combat": null,
+          "stationary_installation": false,
+          "player_controllable": true,
+          "callability_scope": "legacy_save_projection_not_native_IsValid",
+          "native_availability": {
+            "status": "not_queried",
+            "query": "fleet_operations__inspect_native_instances",
+            "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+          },
+          "d32c_move_verified_family": null,
+          "coordinate_move_verified_family": null,
+          "attack_verified_family": null,
+          "bombardment_verified_family": null,
+          "landing_verified_family": null,
+          "ground_support_stance": "selective",
+          "repair_verified_family": null,
+          "upgrade_verified_family": null,
+          "civilian_role": null,
+          "automation_verified_family": false,
+          "build_starbase_verified_family": false,
+          "existing_colonization_verified_family": false,
+          "movement": {
+            "state": "move_idle",
+            "current_coordinate": {
+              "x": 21.26,
+              "y": -19.26,
+              "origin": 20
+            },
+            "target_coordinate": null,
+            "current_system_id": 20,
+            "target_system_id": null,
+            "route_system_ids": [],
+            "orbit_starbase_index": 0
+          },
+          "mia_from_system_id": null,
+          "in_combat_with": [],
+          "has_current_order": false,
+          "availability": "UNKNOWN",
+          "availability_reasons": [
+            "mobile_not_recorded_in_save"
+          ],
+          "operational_state": "UNKNOWN",
+          "current_order_state": "move_idle",
+          "current_order_active": false,
+          "move_callable_now": null,
+          "attack_callable_now": null,
+          "reinforcement_callable_now": null,
+          "maintenance_callable_now": null,
+          "callable_capabilities": {
+            "move": null,
+            "attack": null,
+            "bombard": null,
+            "land_armies": false,
+            "reinforce": null,
+            "repair": null,
+            "upgrade": null
+          },
+          "ai_callable_now": null,
+          "civilian_availability": "UNAVAILABLE",
+          "civilian_availability_reasons": [
+            "not_a_verified_civilian_ship"
+          ],
+          "civilian_callable_now": false,
+          "landing_availability": "UNAVAILABLE",
+          "landing_availability_reasons": [
+            "not_a_transport_fleet"
+          ],
+          "landing_callable_now": false
+        }
+      ],
+      "systems": [
+        {
+          "system_id": 20,
+          "hyperlane_neighbors": [
+            21,
+            40,
+            271,
+            551
+          ],
+          "owned_by_owner": true,
+          "discovered_by_owner": false
+        },
+        {
+          "system_id": 551,
+          "hyperlane_neighbors": [
+            20,
+            130,
+            135
+          ],
+          "owned_by_owner": null,
+          "discovered_by_owner": true
+        }
+      ]
+    }
+  ]
+}

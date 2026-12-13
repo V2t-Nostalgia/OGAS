@@ -78,7 +78,7 @@ def test_single_owner_registry():
 
 def test_both_economy_entrypoints_describe_sole_research_ownership():
     from iag.core.paths import economy_governance_root
-    from iag.harness.profiles import ROLE_RESPONSIBILITIES
+    from iag.harness.governance import ROLE_RESPONSIBILITIES
 
     assert (
         "Economy alone owns all technology routes" in ROLE_RESPONSIBILITIES["economy"]

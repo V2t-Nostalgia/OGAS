@@ -87,7 +87,7 @@ test('joint drafts: communiqué needs a meeting; statements need ≥2 signatorie
   assert.ok(buildAdHocCommunique({ roomId: 'r', signatories: [1, 2, 3], title: 't', body: 'b' }).errors.includes('dip.err.adhoc_two'));
 });
 
-test('approval matrix: stale approvals do not count; publish needs all current approvals', () => {
+test('signatory approvals: stale approvals do not count; publish needs all current approvals', () => {
   const draft = {
     draft_id: 'd1', revision: 2, document_hash: 'h2', status: 'draft',
     signatories: [{ mxid: '@a' }, { mxid: '@b' }], approvals: { '@a': 'h2', '@b': 'h1' }, rejections: [],

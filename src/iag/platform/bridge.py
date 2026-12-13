@@ -9,6 +9,7 @@ managed empires contribute configuration health only, never private state.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sys
@@ -20,20 +21,25 @@ from typing import Any
 
 from iag.platform.ui_messages import (
     attention_messages,
+    error_message,
     event_messages,
     identity_messages,
+    is_decision_window_hold,
     message,
     setup_message,
     startup_messages,
     tagged,
 )
+from iag import __version__
+from iag.platform.bridge_player_events import player_event_cards
+from iag.platform.native_refusal import present_native_refusal, raw_native_refusal
+from iag.platform.strategic_chart import charted_geometry
+from iag.stellaris.game_knowledge import normalized_version
 from iag.stellaris.state.fleet_profiles import float_scalar, optional_section
 
-PLATFORM_VERSION = "0.7.0a1"
+PLATFORM_VERSION = __version__
 
-META_FIELD = re.compile(r'(?m)^(name|date|version|ironman)\s*=\s*"?([^"\n]*)"?\s*$')
-QUEUE_OWNER = re.compile(r"(?m)^\s*owner=(\d+)\s*$")
-OWNED_FLEET = re.compile(r"\bfleet=(\d+)")
+META_FIELD = re.compile(r'(?m)^(name|date|version|ironman|multiplayer)\s*=\s*"?([^"\n]*)"?\s*$')
 ROLE_LABELS = {
     "supreme_leader": "Supreme Leader",
     "economy": "Economy & Domestic Affairs",
@@ -49,6 +55,9 @@ EXECUTION_PHASES = {
     "pending_save": ("accepted", None),
     "confirmed_by_packet": ("verified", "packet"),
     "confirmed_by_save": ("verified", "save"),
+    "effect_refuted_by_save": ("failed", "save"),
+    "rejected_before_post": ("rejected", None),
+    "discarded_after_revalidation": ("cancelled", None),
     "confirmed_domain_state": ("verified", "domain_state"),
     "uncertain": ("uncertain", None),
     "rejected": ("rejected", None),
@@ -91,29 +100,41 @@ def read_save_meta(path: Path) -> dict:
             "game_date": fields.get("date") or None,
             "version": fields.get("version") or None,
             "ironman": fields.get("ironman") == "yes",
+            "multiplayer": fields.get("multiplayer") == "yes",
             "synthetic_fixture": "ogas_fixture=" in text,
         }
     return dict(_META_CACHE[key])
 
 
+def _save_location(path: Path) -> Path:
+    # Path equality also normalizes case on Windows. Keep the original spelling for display.
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return Path(os.path.abspath(path))
+
+
 def scan_saves(extra: list[str | Path] = (), limit: int = 300) -> dict:
-    roots, seen = [], set()
+    requested = {}
     for root in [*default_save_roots(), *(Path(p).expanduser() for p in extra if p)]:
-        # "My Documents" is a junction to "Documents" on Windows: one folder, scanned once.
-        try:
-            resolved = os.path.normcase(str(root.resolve()))
-        except OSError:
-            resolved = os.path.normcase(str(root))
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        roots.append(root)
+        requested.setdefault(_save_location(root), root)
+    roots = [root for key, root in requested.items() if not any(p in requested for p in key.parents)]
+    # A selected campaign may already be a child of a default root. Preserve each
+    # explicit choice's one-level coverage but enumerate each directory's files once.
+    folders = {}
+    for key, root in requested.items():
+        if root.is_dir():
+            folders.setdefault(key, root)
+            for child in root.glob("*/"):
+                folders.setdefault(_save_location(child), child)
     saves = []
-    for root in roots:
-        if not root.is_dir():
-            continue
-        candidates = list(root.glob("*.sav")) + list(root.glob("*/*.sav"))
-        for path in candidates:
+    seen = set()
+    for folder in folders.values():
+        for path in folder.glob("*.sav"):
+            key = _save_location(path)
+            if key in seen:
+                continue
+            seen.add(key)
             try:
                 meta = read_save_meta(path)
                 stat = path.stat()
@@ -149,7 +170,7 @@ class BridgeService:
     def __init__(self, service):
         self.service = service
         self._lock = threading.RLock()
-        self._galaxy_cache: tuple[str, dict] | None = None
+        self._galaxy_cache: tuple[tuple, dict] | None = None
         self._overview_cache: tuple[tuple, dict] | None = None
         self._watch: dict[str, Any] = {}
         self.observed_at: str | None = None
@@ -167,7 +188,7 @@ class BridgeService:
         player = self.player_country_id()
         return player is not None and int(country_id) == player
 
-    def inspect(self, payload: dict) -> dict:
+    def inspect(self, payload: dict, *, job=None) -> dict:
         path = Path(str(payload.get("save_path") or "")).expanduser()
         if not path.is_file() or path.suffix.lower() != ".sav":
             raise ValueError("Choose an existing Stellaris .sav file.")
@@ -183,7 +204,8 @@ class BridgeService:
                 "name": meta.get("empire_name") or campaign.name,
                 "save_path": "" if follow_latest else str(path),
                 "save_directory": str(campaign),
-            }
+            },
+            switch_job=job,
         )
         # Follow-latest binds to the newest save in the campaign; the chosen file
         # is still what the player inspected when it is the newest one.
@@ -214,6 +236,8 @@ class BridgeService:
             "session_id": service.session_id,
             "country_id": country_id,
             "name": country["name"],
+            "name_key": country["name_key"],
+            "name_resolution": country["name_resolution"],
             "save_path": settings.get("save_path") or str(service.observations.original or ""),
             "campaign_dir": settings.get("save_directory") or "",
             "follow_latest": not settings.get("save_path"),
@@ -260,6 +284,8 @@ class BridgeService:
                 verified, reason = False, "the empire is absent from the current save"
             elif not country["human_player"]:
                 verified, reason = False, "the empire is no longer the save's human player"
+            else:
+                record = {**record, **{key: country[key] for key in ("name", "name_key", "name_resolution", "saved_name")}}
         return identity_messages({**record, "verified": verified, "reason": reason})
 
     def require_player(self) -> int:
@@ -292,17 +318,19 @@ class BridgeService:
             "timeline": obs.timeline,
             "snapshot_id": obs.snapshot.identity.sha256 if obs.snapshot else None,
             "source": str(obs.original) if obs.original else None,
+            "save_name": obs.original.name if obs.original else None,
             "observed_at": self.observed_at,
             "checked_at": self.checked_at,
             "error": service.errors.get("observation"),
         }
 
     # ------------------------------------------------------------------ overview
-    def overview(self) -> dict:
+    def overview(self, locale: str | None = None) -> dict:
         service = self.service
         player = self.require_player()
         identity = self.identity()
-        key = (service.session_id, service.observations.revision, service.observations.timeline, player)
+        key = (service.session_id, service.observations.revision, service.observations.timeline,
+               service.observations.name_revision, player)
         with self._lock:
             cached = self._overview_cache
         if cached and cached[0] == key:
@@ -311,14 +339,16 @@ class BridgeService:
             observed = self._observed_sections(player)
             with self._lock:
                 self._overview_cache = (key, observed)
-        config = service.store.get("config/" + service.session_id, str(player), {}) or {}
+        config = (service.execution_config(player) if service._desktop_native
+                  else service.store.get("config/" + service.session_id, str(player), {}) or {})
         selection = service.store.get("selection", service.session_id, {}) or {}
         governed = service.empire_enabled(player)
         result = {
             "schema": "ogas.bridge.overview.v1",
             "identity": identity,
             "observation": self.observation(),
-            **observed,
+            **{key: value for key, value in observed.items() if key != "_player_event_state"},
+            "player_events": self._player_events(observed.get("_player_event_state"), locale),
             "departments": self._departments(player, config, governed),
             "governance": {
                 "delegated": bool(selection.get("manage_player") and selection.get("player_country_id") == player),
@@ -332,6 +362,52 @@ class BridgeService:
         result["attention"] = [attention_messages(item) for item in self._attention(player, result)]
         return result
 
+    def _player_events(self, event_state, locale):
+        service = self.service
+        with service._lock:
+            rules = service._rules
+        game_version, saved = event_state if event_state is not None else (None, None)
+        matching = (saved is not None and rules is not None and rules.package.status == "ready"
+                    and normalized_version(game_version) == normalized_version(rules.package.game_version))
+        from .player_event_windows import observe_live_events
+
+        language = locale or service.settings().get("player_language")
+        player = self.player_country_id()
+        live = observe_live_events(service, player, language) if player is not None else None
+        return player_event_cards(saved, rules.event_choices if matching else None, language, live=live)
+
+    @staticmethod
+    def _fleet_rows(military_raw, display_name):
+        systems = military_raw.get("systems") or []
+        by_id = {s["system_id"]: s for s in systems}
+        fleets = []
+        for fleet in military_raw.get("fleets") or []:
+            movement = fleet.get("movement") or {}
+            system_id = movement.get("current_system_id")
+            route = movement.get("route_system_ids", [])
+            fleets.append(
+                {
+                    "fleet_id": fleet.get("fleet_id"),
+                    "name": fleet.get("display_name"),
+                    "saved_name": fleet.get("saved_name"),
+                    "kind": "military" if fleet.get("ship_class") == "shipclass_military" else "civilian",
+                    "ship_class": fleet.get("ship_class"),
+                    "ship_class_name": display_name(fleet.get("ship_class")),
+                    "system_id": system_id,
+                    "system_name": (by_id.get(system_id) or {}).get("display_name"),
+                    "target_system_id": movement.get("target_system_id"),
+                    "route_legs": [[a, b] for a, b in zip(route, route[1:])
+                                   if b in (by_id.get(a) or {}).get("hyperlane_neighbors", [])],
+                    "movement": movement.get("state"),
+                    "power": fleet.get("military_power"),
+                    "ships": fleet.get("ship_count"),
+                    "state": fleet.get("operational_state"),
+                    "in_combat": bool(fleet.get("in_combat_with")),
+                    "needs_repair": bool(fleet.get("needs_repair")),
+                }
+            )
+        return fleets
+
     def _observed_sections(self, player: int) -> dict:
         service = self.service
         try:
@@ -344,7 +420,9 @@ class BridgeService:
                 "territory": dict(unavailable), "game_diplomacy": dict(unavailable),
             }
         domains, errors = view["domains"], view.get("errors", {})
-        names = {c["country_id"]: c["name"] for c in service.observations.countries()}
+        display_name = service.observations.name_resolver()
+        names = {c["country_id"]: {k: c[k] for k in ("name", "name_key", "name_resolution")}
+                 for c in service.observations.countries()}
         economy_raw = domains.get("economy") or {}
         military_raw = domains.get("military") or {}
         research_raw = domains.get("research") or {}
@@ -363,7 +441,6 @@ class BridgeService:
         stockpile = country.get("stockpile") or {}
         balance = country.get("monthly_balance") or {}
         keys = list(dict.fromkeys([*stockpile, *[k for k in balance if k != "research_total"]]))
-        planets = economy_raw.get("planets") or []
         economy = {
             "available": "economy" in domains and "economy" not in errors,
             "error": errors.get("economy"),
@@ -373,7 +450,8 @@ class BridgeService:
             ],
             "research_total_monthly": balance.get("research_total"),
             "colonies": colony_count,
-            "pops": sum(int(p.get("sapient_pops_raw") or 0) for p in planets) if planets else None,
+            "pops": country.get("num_sapient_pops_raw"),
+            "population_source": country.get("population_source", "unknown"),
             "power": country.get("power") or {},
         }
         fields = (research_raw.get("fields") or {})
@@ -386,6 +464,7 @@ class BridgeService:
                     "current": (
                         {
                             "technology_id": value["current"].get("technology_id"),
+                            "technology_name": display_name(value["current"].get("technology_id")),
                             "progress_points": value["current"].get("progress"),
                         }
                         if isinstance(value, dict) and isinstance(value.get("current"), dict)
@@ -397,6 +476,9 @@ class BridgeService:
                     "selection_started_at": value.get("selection_started_at"),
                     "stored_research_points": value.get("stored_research_points"),
                     "queue_observation": value.get("queue_observation"),
+                    "queue": value.get("queue"),
+                    "queue_reason": value.get("queue_reason"),
+                    "progress_unknown_reason": value.get("progress_unknown_reason"),
                     "monthly_output": balance.get(f"{area}_research"),
                 }
                 for area, value in fields.items()
@@ -404,28 +486,7 @@ class BridgeService:
             "known_technologies": len(research_raw.get("known_technologies") or []),
             "semantics": research_raw.get("semantics") or {},
         }
-        by_id = {s["system_id"]: s for s in systems}
-        fleets = []
-        for fleet in military_raw.get("fleets") or []:
-            movement = fleet.get("movement") or {}
-            system_id = movement.get("current_system_id")
-            fleets.append(
-                {
-                    "fleet_id": fleet.get("fleet_id"),
-                    "name": fleet.get("display_name_hint") or fleet.get("name_key"),
-                    "kind": "military" if fleet.get("ship_class") == "shipclass_military" else "civilian",
-                    "ship_class": fleet.get("ship_class"),
-                    "system_id": system_id,
-                    "system_name": (by_id.get(system_id) or {}).get("display_name_hint"),
-                    "target_system_id": movement.get("target_system_id"),
-                    "movement": movement.get("state"),
-                    "power": fleet.get("military_power"),
-                    "ships": fleet.get("ship_count"),
-                    "state": fleet.get("operational_state"),
-                    "in_combat": bool(fleet.get("in_combat_with")),
-                    "needs_repair": bool(fleet.get("needs_repair")),
-                }
-            )
+        fleets = self._fleet_rows(military_raw, display_name)
         military_fleets = [f for f in fleets if f["kind"] == "military"]
         military = {
             "available": "military" in domains and "military" not in errors,
@@ -440,7 +501,7 @@ class BridgeService:
             "error": errors.get("military"),
             "systems_owned": sum(1 for s in systems if s.get("owned_by_owner")),
             "systems_known": len(systems),
-            "systems_surveyed": sum(1 for s in systems if s.get("fully_surveyed_by_owner")),
+            "systems_surveyed": sum(1 for s in systems if s.get("survey_status") == "surveyed"),
             "colonies": colony_count,
             "starbases": sum(len(s.get("owned_starbase_indices") or []) for s in systems),
         }
@@ -449,12 +510,15 @@ class BridgeService:
         wars = [
             {
                 "war_id": war_id,
-                "opponents": [{"country_id": c, "name": names.get(c, str(c))} for c in opponents],
+                "opponents": [{"country_id": c, **names.get(c, {"name": None, "name_key": None,
+                                                               "name_resolution": "missing"})}
+                              for c in opponents],
             }
             for war_id in war_ids
         ]
         posture = "war" if war_ids else ("peace" if "military" in domains or "economy" in domains else "unknown")
         return {"posture": posture, "wars": wars, "economy": economy, "research": research, "military": military, "territory": territory,
+                "_player_event_state": (view.get("game_version"), view.get("player_events")),
                 "game_diplomacy": {"available": "diplomacy" in domains and "diplomacy" not in errors,
                                    "error": errors.get("diplomacy"), **(domains.get("diplomacy") or {})}}
 
@@ -485,7 +549,11 @@ class BridgeService:
             if job.get("session_id") == service.session_id and job.get("country_id") == player
         ]
         working = any(job["state"] in {"queued", "running"} for job in jobs)
-        last_failed = next((job for job in reversed(jobs) if job["state"] == "failed"), None)
+        latest = next((job for job in reversed(jobs) if job["state"] in {"completed", "failed"}), {})
+        failure = latest.get("error") if latest.get("state") == "failed" else None
+        if latest.get("kind") in {"governance", "chat"} and is_decision_window_hold(failure):
+            failure = None
+        reason, paused = service.desktop_window_state(player) if service._desktop_native else (None, None)
         departments = []
         for role, label in ROLE_LABELS.items():
             model = ((roles.get(role) or {}).get("model") or {})
@@ -495,24 +563,29 @@ class BridgeService:
                 state = "disabled"
             elif not configured:
                 state = "unconfigured"
+            elif reason == "multiplayer_locked":
+                state = "write_locked"
+            elif paused is False:
+                state = "waiting_pause"
             elif working:
                 state = "working"
-            elif last_failed or any(e.endswith(":" + harness_role) for e in setup_errors if not e.startswith("model_not_configured")):
+            elif failure or any(e.endswith(":" + harness_role) for e in setup_errors if not e.startswith("model_not_configured")):
                 state = "error"
             else:
                 state = "idle"
-            departments.append(
-                {
-                    "role": role,
-                    "label": label,
-                    "kind": "model",
-                    "configured": configured,
-                    "state": state,
-                    "model": f"{model.get('provider', '')}/{model.get('model')}" if configured else None,
-                    "active_plan": plans_by_role.get(harness_role),
-                    "error": (last_failed or {}).get("error") if state == "error" else None,
-                }
-            )
+            department = {
+                "role": role,
+                "label": label,
+                "kind": "model",
+                "configured": configured,
+                "state": state,
+                "model": f"{model.get('provider', '')}/{model.get('model')}" if configured else None,
+                "active_plan": plans_by_role.get(harness_role),
+                "error": failure if state == "error" else None,
+            }
+            if department["error"]:
+                department = tagged(department, error=error_message(failure) or message("platform.api.job_failed"))
+            departments.append(department)
         return departments
 
     def _diplomacy_availability(self) -> dict:
@@ -524,6 +597,7 @@ class BridgeService:
         counterparts = [
             e for e in service.empires()
             if e.get("enabled") and e["country_id"] != player
+            and (not service._desktop_native or service._diplomacy_peer(e["country_id"]))
         ]
         if not counterparts:
             return tagged({"available": False, "reason": "No other OGAS-managed empire takes part in diplomacy yet.", "counterparts": 0}, reason=message("platform.dip_no_peer"))
@@ -535,8 +609,8 @@ class BridgeService:
         if observation.get("error"):
             items.append({"id": "observation", "severity": "critical", "kind": "observation_error", "title": "Save observation is failing", "detail": observation["error"], "route": "settings", "refs": {}})
         for war in overview.get("wars", []):
-            names = ", ".join(o["name"] for o in war["opponents"]) or "unknown belligerents"
-            items.append(tagged({"id": f"war:{war['war_id']}", "severity": "warning", "kind": "war", "title": "At war", "detail": f"Active war against {names}.", "route": "military", "refs": {"war_id": war["war_id"]}}, detail=message("platform.war_detail", names=names if war["opponents"] else message("platform.unknown_belligerents"))))
+            names = ", ".join(o["name"] for o in war["opponents"] if o.get("name"))
+            items.append(tagged({"id": f"war:{war['war_id']}", "severity": "warning", "kind": "war", "title": "At war", "detail": f"Active war against {names or 'unknown belligerents'}.", "route": "military", "refs": {"war_id": war["war_id"]}}, detail=message("platform.war_detail", names=names or message("platform.unknown_belligerents"))))
         for department in overview["departments"]:
             if department["state"] == "unconfigured" and overview["governance"]["governed"]:
                 items.append({"id": f"config:{department['role']}", "severity": "notice", "kind": "config_error", "title": f"{department['label']} has no model", "detail": "Configure a model endpoint so this department can work.", "route": "settings", "refs": {"role": department["role"]}})
@@ -581,7 +655,7 @@ class BridgeService:
         snapshot = service.observations.snapshot
         if snapshot is None:
             raise RuntimeError("No game observation is available.")
-        cache_key = f"{snapshot.identity.sha256}:{player}"
+        cache_key = (snapshot.identity.sha256, player, service.observations.name_revision)
         with self._lock:
             cached = self._galaxy_cache
         if not cached or cached[0] != cache_key:
@@ -591,6 +665,7 @@ class BridgeService:
         value = dict(cached[1])
         if since and since == value["geometry_key"]:
             value["geometry"] = None
+            value["chart"] = {**value["chart"], "geometry": None}
         return value
 
     def _build_galaxy(self, player: int) -> dict:
@@ -602,8 +677,9 @@ class BridgeService:
         known = {s["system_id"] for s in systems}
         index = snapshot.index
         raw_systems = index.optional_numeric_map("galactic_object")
-        owners = self._system_owners(known)
+        owners = {s["system_id"]: s.get("owner_country_id") for s in systems}
         geometry_systems, lanes, xs, ys = [], set(), [], []
+        display_name = service.observations.name_resolver()
         for system in systems:
             key = system["system_id"]
             coordinate = optional_section(raw_systems.get(key) or "", "coordinate")
@@ -613,16 +689,25 @@ class BridgeService:
             xs.append(x)
             ys.append(y)
             geometry_systems.append(
-                {"id": key, "name": system.get("display_name_hint") or str(key), "x": x, "y": y, "star_class": system.get("star_class")}
+                {"id": key, "name": system.get("display_name"), "saved_name": system.get("saved_name"),
+                 "x": x, "y": y, "star_class": system.get("star_class"),
+                 "star_class_name": display_name(system.get("star_class"))}
             )
             lanes.update(tuple(sorted((key, n))) for n in system.get("hyperlane_neighbors", []) if n in known)
+        chart = charted_geometry(index, player, geometry_systems, lanes, display_name=display_name)
         geometry_key = hashlib.sha256(
-            f"{service.session_id}|{service.observations.timeline}|{sorted(known)}".encode()
+            json.dumps([service.session_id, service.observations.timeline, geometry_systems, sorted(lanes), chart],
+                       ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()[:24]
         countries = {c["country_id"]: c for c in service.observations.countries()}
+        public_countries = [
+            {"country_id": row["country_id"], "name": row["name"]}
+            for row in (view["domains"].get("diplomacy") or {}).get("contacts", [])
+            if row.get("communications") is True
+        ]
         opponents = set(military.get("active_war_opponent_country_ids") or [])
         seen_countries = {player} | {o for o in owners.values() if o is not None}
-        overview_fleets = self._observed_sections(player)["military"].get("fleets", [])
+        overview_fleets = self._fleet_rows(military, display_name)
         fleets = [
             {**fleet, "owner_country_id": player, "hostile": False, "in_transit": fleet.get("movement") not in (None, "move_idle")}
             for fleet in overview_fleets
@@ -630,10 +715,11 @@ class BridgeService:
         for target in military.get("hostile_targets") or []:
             fleets.append(
                 {
-                    "fleet_id": target.get("fleet_id") or target.get("target_fleet_object"),
-                    "name": target.get("display_name_hint") or target.get("name_key") or "Hostile contact",
+                    "fleet_id": target.get("fleet_id", target.get("target_fleet_object")),
+                    "name": target.get("display_name"),
+                    "saved_name": target.get("saved_name"),
                     "owner_country_id": target.get("owner_country_id"),
-                    "system_id": target.get("system_id") or target.get("current_system_id"),
+                    "system_id": target.get("system_id", target.get("current_system_id")),
                     "power": target.get("military_power"),
                     "ships": target.get("ship_count"),
                     "kind": "military",
@@ -649,6 +735,7 @@ class BridgeService:
             "geometry_key": geometry_key,
             "snapshot_id": snapshot.identity.sha256,
             "game_date": service.observations.game_date,
+            "chart": {"geometry": chart, "countries": public_countries},
             "geometry": {
                 "bounds": {"min_x": min(xs, default=0), "max_x": max(xs, default=0), "min_y": min(ys, default=0), "max_y": max(ys, default=0)},
                 "systems": geometry_systems,
@@ -659,7 +746,8 @@ class BridgeService:
                 "systems": [
                     {
                         "id": s["system_id"],
-                        "surveyed": bool(s.get("fully_surveyed_by_owner")),
+                        "surveyed": s["survey_status"] == "surveyed",
+                        "survey_status": s["survey_status"],
                         "owner_country_id": player if s.get("owned_by_owner") else owners.get(s["system_id"]),
                         "owned_by_player": bool(s.get("owned_by_owner")),
                         "colonies": len(s.get("owned_colony_ids") or []),
@@ -670,7 +758,9 @@ class BridgeService:
                 "countries": [
                     {
                         "country_id": c,
-                        "name": (countries.get(c) or {}).get("name", str(c)),
+                        "name": (countries.get(c) or {}).get("name"),
+                        "name_key": (countries.get(c) or {}).get("name_key"),
+                        "name_resolution": (countries.get(c) or {}).get("name_resolution", "missing"),
                         "relation": "self" if c == player else ("at_war" if c in opponents else "known"),
                         "country_type": (countries.get(c) or {}).get("country_type"),
                     }
@@ -681,53 +771,105 @@ class BridgeService:
             "visibility": "player_known_systems_only",
         }
 
-    def _system_owners(self, known: set[int]) -> dict[int, int | None]:
-        """Resolve starbase owners of discovered systems from save structure."""
-        index = self.service.observations.snapshot.index
-        try:
-            starbases = index.starbases()
-        except ValueError:
-            return {}
-        fleet_owner: dict[int, int] = {}
-        for country_id, block in index.numeric_map("country").items():
-            if not block:
-                continue
-            manager = optional_section(optional_section(block, "fleets_manager"), "owned_fleets")
-            for fleet in OWNED_FLEET.findall(manager):
-                fleet_owner[int(fleet)] = country_id
-        queue_owner = {}
-        for queue_id, block in index.construction_queues().items():
-            match = QUEUE_OWNER.search(block or "")
-            if match:
-                queue_owner[queue_id] = int(match.group(1))
-        raw_systems = index.optional_numeric_map("galactic_object")
-        owners: dict[int, int | None] = {}
-        for system_id in known:
-            block = raw_systems.get(system_id) or ""
-            match = re.search(r"starbases=\s*\{([^}]*)\}", block)
-            owner = None
-            for value in (match.group(1).split() if match else []):
-                starbase = starbases.get(int(value)) or ""
-                station = re.search(r"(?m)^\s*station=(\d+)\s*$", starbase)
-                queue = re.search(r"(?m)^\s*build_queue=(\d+)\s*$", starbase)
-                owner = (
-                    fleet_owner.get(int(station.group(1))) if station else None
-                ) or (queue_owner.get(int(queue.group(1))) if queue else None)
-                if owner is not None:
-                    break
-            owners[system_id] = owner
-        return owners
-
     # ---------------------------------------------------------------- executions
+    def _execution_refusal(self, phase, receipt, backend=None):
+        if phase != "rejected" or not (raw := raw_native_refusal(receipt, backend)):
+            return {}
+        with self.service._lock:
+            rules = self.service._rules
+        labels = rules.event_choices if rules is not None and rules.package.status == "ready" else None
+        refusal = present_native_refusal(raw, self.service.settings().get("player_language"), labels)
+        return {"error": refusal["text"], "native_refusal": refusal}
+
+    def _ledger_saves(self, player, rows):
+        """Batch-join player-ledger receipts using the same scoped Native stores as diplomacy."""
+        from .game_diplomacy import ORIGIN
+        from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
+
+        requests, runs = {}, {}
+        galaxy = None
+        for row in rows:
+            payload = row.get("payload") or {}
+            entry = PRODUCT_ACTIONS.get(payload.get("action_type"))
+            if entry is None:
+                continue
+            if payload.get("origin") == ORIGIN and row["state"] == "accepted":
+                if payload.get("application_id") != entry.application:
+                    continue
+                run = (row.get("result") or {}).get("run_id")
+            elif row["request_id"].startswith("byoa-") and row["state"] in {
+                    "dispatched", "accepted_unverified", "indeterminate", "effect_verified"}:
+                scope = payload.get("execution_scope") or {}
+                if (scope.get("kind") != "local_player" or scope.get("campaign_id") != self.service.session_id
+                        or scope.get("identity", {}).get("country_id") != player):
+                    continue
+                if galaxy is None:
+                    galaxy = self.service._observed_galaxy_uuid() or ""
+                if not galaxy or payload.get("galaxy_uuid") != galaxy:
+                    continue
+                run = payload.get("native_id")
+            else:
+                continue
+            if run:
+                requests.setdefault(entry.application, []).append(run)
+                runs[row["request_id"]] = run
+        if not requests:
+            return {}
+        receipts = self.service.desktop_receipt_evidence(player, requests)
+        return {key: receipts.get(run, {}).get("evidence", {}).get("save_evidence") for key, run in runs.items()}
+
+    @staticmethod
+    def _save_state(raw, save, action_type):
+        from iag.stellaris.execution.native_capabilities import is_pending_save_stage
+
+        if raw in {"accepted", "dispatched", "accepted_unverified"}:
+            raw = "provisional_pending_save"
+        if not save:
+            return raw
+        if save.get("verified") is True and is_pending_save_stage(action_type, save.get("effect_stage")):
+            return "provisional_pending_save"
+        if save.get("settlement_tier") == "consumption_verified":
+            return "provisional_pending_save"
+        if save.get("verified") is True:
+            return "confirmed_by_save"
+        if save.get("verified") is False:
+            return "effect_refuted_by_save"
+        return raw
+
     def executions(self, limit: int = 50) -> dict:
         player = self.require_player()
-        rows = self.service.store.executions(self.service.session_id, player, limit=min(max(limit, 1), 200))
+        limit = min(max(limit, 1), 200)
+        rows = self.service.store.executions(self.service.session_id, player, limit=limit)
+        ledger_saves = self._ledger_saves(player, rows)
         output = []
         for row in rows:
             payload = row.get("payload") or {}
             action = payload.get("action", payload) if isinstance(payload, dict) else {}
-            phase, tier = EXECUTION_PHASES.get(row["state"], ("uncertain", None))
             receipt = row.get("result") or {}
+            raw = row["state"]
+            verified = (receipt.get("evidence") or {}).get("native_effect_verified")
+            provenance = {}
+            if row["request_id"] in ledger_saves:
+                from .game_diplomacy import response_status
+                save = ledger_saves[row["request_id"]] or {}
+                raw = self._save_state(raw, save, action.get("action_type"))
+                verified = {"confirmed_by_save": True, "effect_refuted_by_save": False}.get(raw)
+                provenance = {k: save[k] for k in ("save_date", "posted_game_date", "save_sha256", "effect_stage")
+                              if k in save}
+                provenance["verified"] = verified
+                if (action.get("action_type") == "merge_fleets" and verified
+                        and save.get("surviving_fleet_id") is not None):
+                    # BYOA exposes only a summary of the two fleets, never the store's full observation.
+                    pair = {k: save["expected"][k] for k in ("fleet_id", "other_fleet_id")}
+                    provenance.update(expected=pair, surviving_fleet_id=save["surviving_fleet_id"],
+                                      consumed_fleet_ids=save["consumed_fleet_ids"],
+                                      participant_ship_counts={
+                                          str(i): {phase: len(save["observed"][phase]["fleets"][str(i)]["ships"])
+                                                   for phase in ("before", "after")} for i in pair.values()})
+                status = response_status(save, (payload.get("target") or {}).get("proposal"))
+                if status in {"sent", "accepted", "consumed"} or save.get("effect_stage") == "proposal_declined":
+                    provenance["response_status"] = status
+            phase, tier = EXECUTION_PHASES.get(raw, ("uncertain", None))
             output.append(
                 {
                     "request_id": row["request_id"],
@@ -737,16 +879,75 @@ class BridgeService:
                     "origin": "domain" if row["request_id"].startswith("domain-") else "native",
                     "phase": phase,
                     "verification_tier": tier,
-                    "raw_state": row["state"],
+                    "raw_state": raw,
                     "error": receipt.get("error"),
-                    "summary": receipt.get("status") or row["state"],
+                    "summary": raw if provenance else receipt.get("status") or raw,
                     "receipt": receipt,
                     "effect_scope": (receipt.get("evidence") or {}).get("effect_scope"),
-                    "native_effect_verified": (receipt.get("evidence") or {}).get("native_effect_verified"),
+                    "native_effect_verified": verified,
+                    **({"save_evidence": provenance} if provenance else {}),
                     "arguments": action.get("arguments") or action.get("target"),
+                    **self._execution_refusal(phase, receipt),
                 }
             )
-        return {"executions": output}
+        if self.service._desktop_native:
+            output.extend(self._desktop_executions(player))
+        return {"executions": sorted(output, key=lambda row: row["created_at"], reverse=True)[:limit]}
+
+    def _desktop_executions(self, player, *, plan_id=None):
+        from .native_composition import DESKTOP_APPLICATIONS
+
+        service = self.service
+        if not (service.data_dir / "harness.sqlite3").is_file():
+            return []
+        from iag.harness.storage import HarnessStore
+
+        actions = {action: app for app, _, names in DESKTOP_APPLICATIONS for action in names}
+        harness = service._harness
+        store = harness.store if harness is not None and not service.read_only_planning else HarnessStore(
+            service.data_dir / "harness.sqlite3")
+        intents = [row for row in store.intents(service.session_id, str(player), plan_id=plan_id)
+                   if actions.get(row["request"].get("action_type")) == row["request"].get("application_id")
+                   and row["state"] in {"submitting", "accepted", "verified", "rejected", "failed", "uncertain"}]
+        requests = {}
+        for row in intents:
+            request, receipt = row["request"], row["receipt"]
+            handle = request["arguments"].get("instance_id")
+            run_id = receipt.get("run_id") or (f"play-{handle}" if handle else None)
+            if run_id:
+                requests.setdefault(request["application_id"], []).append(run_id)
+        evidence = service.desktop_receipt_evidence(player, requests)
+        audit = store.verification_audit(service.session_id, str(player), [row["intent_id"] for row in intents])
+        output = []
+        for row in intents:
+            request, receipt = row["request"], row["receipt"]
+            handle = request["arguments"].get("instance_id")
+            run_id = receipt.get("run_id") or (f"play-{handle}" if handle else None)
+            native = receipt.get("evidence", {})
+            recorded = audit.get(row["intent_id"], {}).get("evidence", {})
+            verification = recorded.get("native_result") or native.get("native_result", {})
+            backend = verification.get("evidence", {}).get("backend_evidence", {})
+            native_evidence = evidence.get(run_id, {}).get("evidence", {}) or backend
+            save = native_evidence.get("save_evidence")
+            price = (native_evidence.get("execution_receipt") or {}).get("validated_price")
+            raw = {"submitting": "dispatching", "accepted": "provisional_pending_save",
+                   "verified": verification.get("status") or "uncertain"}.get(row["state"], row["state"])
+            if save:
+                raw = self._save_state(raw, save, request["action_type"])
+            elif native.get("outcome_tier") in {"rejected_before_post", "discarded_after_revalidation"}:
+                raw = native["outcome_tier"]
+            phase, tier = EXECUTION_PHASES.get(raw, ("uncertain", None))
+            output.append({"request_id": row["intent_id"], "native_request_id": run_id,
+                           "plan_id": row["plan_id"], "node_id": row["node_id"], "role": row["role"],
+                           "created_at": row["created_at"], "application_id": request["application_id"],
+                           "action_type": request["action_type"], "origin": "native", "phase": phase,
+                           "raw_state": raw, "verification_tier": tier, "summary": raw,
+                           "error": row["error"] or (save["reason"] if raw == "effect_refuted_by_save" else None),
+                           "native_effect_verified": raw in {"confirmed_by_save", "confirmed_by_packet"},
+                           "save_evidence": save, "receipt": receipt, "arguments": request["arguments"],
+                           **({"validated_price": price} if price else {}),
+                           **self._execution_refusal(phase, {**receipt, "error": row["error"] or receipt.get("error")}, backend)})
+        return output
 
     # ------------------------------------------------------------------- startup
     def startup(self) -> dict:
@@ -766,7 +967,7 @@ class BridgeService:
         try:
             if self._diplomacy_availability()["available"]:
                 service.diplomacy()
-                steps.append({"id": "diplomacy", "label": "Galaxy Meeting diplomacy", "state": "ok", "detail": f"transport {service._diplomacy.transport_mode}", "at": now_iso()})
+                steps.append({"id": "diplomacy", "label": "Galaxy Meeting diplomacy", "state": "ok", "detail": "Embedded local rooms", "at": now_iso()})
             else:
                 steps.append({"id": "diplomacy", "label": "Galaxy Meeting diplomacy", "state": "unavailable", "detail": self._diplomacy_availability()["reason"], "at": None})
         except Exception as error:  # noqa: BLE001 - shown as a real startup failure
@@ -810,7 +1011,7 @@ class BridgeService:
             elif step["id"] == "scheduler" and service._thread:
                 step["_messages"]["detail"] = message("platform.poll_interval", seconds=service.settings().get("poll_seconds", 3))
             elif step["id"] == "diplomacy" and step["state"] == "ok":
-                step["_messages"]["detail"] = message("platform.transport", mode=message("dip.mode." + service._diplomacy.transport_mode))
+                step["_messages"]["detail"] = message("platform.diplomacy_local")
             elif step["id"] == "modules" and not broken:
                 step["_messages"]["detail"] = message("platform.modules_count", loaded=sum(bool(m.get("loaded")) for m in modules), total=len(modules))
         return {"steps": localized_steps, "ready": ready}
@@ -824,8 +1025,20 @@ class BridgeService:
         for role in ROLE_LABELS:
             model = ((config.get("roles", {}).get(role) or {}).get("model") or {})
             roles[role] = {"configured": bool(model.get("model") and model.get("base_url")), "has_api_key": bool(model.get("has_api_key"))}
+        tool_schema_limit = None
         try:
-            errors = service._harness_config(country_id).setup_errors()
+            harness = service._harness_config(country_id)
+            errors = harness.setup_errors()
+            tool_schema_limit = harness.max_tool_schemas
+            for name, status in roles.items():
+                role = getattr(harness, HARNESS_ROLE.get(name, name))
+                if role:
+                    endpoint = role.endpoint
+                    status["model_budget"] = {
+                        "model_context_window_tokens": endpoint.model_context_window_tokens,
+                        "max_input_tokens": endpoint.input_token_limit(),
+                        "max_output_tokens": endpoint.max_output_tokens,
+                    }
         except Exception as error:  # noqa: BLE001 - invalid configuration is health information
             errors = [f"invalid_configuration: {error}"]
         return {
@@ -835,7 +1048,9 @@ class BridgeService:
             "is_player": self.is_player(country_id),
             "config_setup_errors": errors,
             "roles": roles,
-            "execution_authorized": bool(config.get("execution_authorized")),
+            "max_tool_schemas": tool_schema_limit,
+            "execution_authorized": bool((service.execution_config(country_id) if service._desktop_native
+                                          else config).get("execution_authorized")),
         }
 
     # -------------------------------------------------------------------- events
@@ -864,6 +1079,31 @@ class BridgeService:
             "country_id": row["country_id"], "read": bool(row.get("read_at")), "acknowledged": bool(row.get("acknowledged_at")),
             "refs": {},
         }
+        if kind == "automatic_turn":
+            warning = payload.get("phase") in {"not_resumed", "interrupted", "pause_unconfirmed"}
+            return {**base, "kind": kind, "category": "execution", "severity": "warning" if warning else "info",
+                    "requires_attention": warning, "title": "Automatic turn", "detail": "", "automatic_pause": payload}
+        if kind == "automatic_external_pause":
+            return {**base, "kind": kind, "category": "execution", "severity": "warning",
+                    "requires_attention": True, "title": "Stellaris paused", "detail": "",
+                    "automatic_pause": {"phase": "external_pause", "waiting": payload["waiting"],
+                                        "cause": payload.get("cause", {"kind": "unknown", "event_key": None})}}
+        if kind == "automatic_planning" and payload.get("phase") == "deadline":
+            return {**base, "kind": "automatic_turn", "category": "execution", "severity": "warning",
+                    "requires_attention": False, "title": "Automatic turn", "detail": "",
+                    "automatic_pause": {**payload, "phase": "planning_deadline"}}
+        if kind == "automatic_review" and payload.get("limit"):
+            token_limit = payload["limit"] == "department_model_token_budget_exhausted"
+            chinese = self.service.settings().get("player_language") == "zh-CN"
+            if chinese:
+                title = "部门审议已达到模型用量上限" if token_limit else "部门审议已达到模型请求次数上限"
+                detail = "游戏暂停时，OGAS 仍会核对已经就绪的决定。"
+            else:
+                title = "Department review reached its token limit" if token_limit else "Department review reached its request limit"
+                detail = "Ready decisions will still be checked when the game is paused."
+            return {**base, "kind": "automatic_review_limit", "category": "department", "severity": "info",
+                    "requires_attention": False, "title": title, "detail": detail,
+                    "review_limit": {"batch_id": payload["batch_id"], "role": payload["role"], "reason": payload["limit"]}}
         if kind == "harness_tick":
             if not (payload.get("planned_roles") or payload.get("submitted") or payload.get("verified") or payload.get("corrections") or payload.get("errors")):
                 return None
@@ -886,9 +1126,20 @@ class BridgeService:
             label = {"verified": "verified" if tier != "domain_state" else "recorded", "accepted": "accepted by the runtime (effect not yet verified)", "submitted": "submitted", "uncertain": "outcome uncertain", "failed": "failed", "rejected": "rejected", "cancelled": "cancelled"}[phase]
             return {**base, "kind": "execution_uncertain" if phase == "uncertain" else "execution_finished", "category": "execution", "severity": severity, "requires_attention": phase in {"uncertain", "failed"}, "title": f"{payload.get('action_type') or 'Action'} {label}", "detail": str(payload.get("error") or ""), "refs": {"request_id": payload.get("request_id")}, "phase": phase, "verification_tier": tier}
         if kind == "job_failed":
+            if payload.get("job_kind") in {"governance", "chat"} and is_decision_window_hold(payload.get("error")):
+                return None
             return {**base, "kind": kind, "category": "system", "severity": "warning", "requires_attention": False, "title": f"{payload.get('job_kind', 'Background work')} failed", "detail": str(payload.get("error") or ""), "refs": {"job_id": payload.get("job_id")}}
         if kind == "observation_changed":
             return {**base, "kind": kind, "category": "system", "severity": "info", "requires_attention": False, "title": "New observation", "detail": f"Save observed at {payload.get('game_date')}", "game_date": payload.get("game_date")}
+        if kind in {"campaign_mismatch", "campaign_binding_restored"}:
+            # Older backends could mark a return to the main menu as restored.
+            if kind == "campaign_binding_restored" and not payload.get("actual"):
+                return None
+            mismatch = kind == "campaign_mismatch"
+            return {**base, "kind": kind, "category": "connection",
+                    "severity": "warning" if mismatch else "info", "requires_attention": False,
+                    "title": "Campaign mismatch" if mismatch else "Campaign binding verified",
+                    "detail": "", "refs": {"route": "settings/launch"}}
         if kind == "identity_confirmed":
             return {**base, "kind": "connection", "category": "connection", "severity": "info", "requires_attention": False, "title": "Empire identity confirmed", "detail": str(payload.get("name") or "")}
         if kind.startswith("diplomacy_"):

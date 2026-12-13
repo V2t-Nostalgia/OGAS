@@ -1,10 +1,12 @@
 from copy import deepcopy
+import json
 
 import pytest
 
 from iag.harness.contracts import AgentRole
 from iag.harness.economic_query import DESCRIBE, QUERY, EconomicStateQueryProvider
 from iag.harness.planner import HimaPlanningService
+from iag.harness.query_output import bound_named_query
 from iag.harness.tests._fixtures import full_config
 from iag.harness.tests.test_economic_detail import Provider
 from iag.harness.tests.test_economic_detail import setup as detail_setup
@@ -194,3 +196,64 @@ def test_planner_query_mode_and_old_modes_unchanged():
         session = planner._tool_session(obs, AgentRole.ECONOMY)
         assert (QUERY in session.loaded) == (mode == 'summary_query')
         assert ('economy_governance__inspect_economic_observation' in session.loaded) == (mode == 'summary_detail')
+
+
+def test_catalog_pages_fit_in_monty_and_preserve_omitted_fields():
+    _, provider, session = setup()
+    session.sandbox.max_output_chars = 2500
+    arguments = {"dataset": "colonies", "window": {"limit": 100}}
+    unbounded = provider.invoke(session_id="s", country_id="c", name=DESCRIBE, arguments=arguments)
+    default_page = session.handle(DESCRIBE, {"dataset": "colonies"})["result"]
+    assert default_page["next_offset"] == len(default_page["variables"])
+    first = session.handle("run_readonly_query", {
+        "code": "result = call_tool(tool_name, arguments)",
+        "tools": [DESCRIBE],
+        "inputs": {"tool_name": DESCRIBE, "arguments": arguments},
+    })
+    assert first["success"]
+    page = first["result"]
+    assert session.evidence()[-1]["result"] == page
+    assert page["total"] == unbounded["total"]
+    assert page["omitted_count"] == page["total"] - len(page["variables"])
+    seen = list(page["variables"])
+    while page["next_offset"] is not None:
+        offset = page["next_offset"]
+        page = session.handle(DESCRIBE, {**arguments, "window": {"offset": offset, "limit": 100}})["result"]
+        assert page["variables"]
+        seen.extend(page["variables"])
+    assert seen == list(unbounded["variables"])
+
+
+def test_oversized_batch_preserves_complete_batches_and_paged_row_provenance():
+    _, provider, session = setup()
+    query = {"dataset": "colonies", "select": ["planet_id", "name", "unemployed_pops"]}
+    args = {"queries": [query] * 4}
+    raw = provider.invoke(session_id="s", country_id="c", name=QUERY, arguments=args)
+    session.sandbox.max_output_chars = 2400
+    partial = session.handle(QUERY, args)["result"]
+    assert partial["results"] == raw["results"][:len(partial["results"])]
+    assert 1 <= len(partial["results"]) < 4
+    pending = partial["continuation"]["remaining_batches"]
+    assert [row["batch_index"] for row in pending] == list(range(len(partial["results"]), 4))
+    assert session.evidence()[-1]["result"] == partial
+    for row in pending:
+        assert row["omitted_count"] == 3
+        again = session.handle(QUERY, {"queries": [{**query, "window": row["window"]}]})["result"]
+        assert again["results"] == [raw["results"][row["batch_index"]]]
+
+    rows = raw["results"][0]
+    # Keep roughly one row worth of data available after continuation metadata.
+    long_batch = {**rows, "rows": [[7, "colony" + "界" * 240, None]] * 3,
+                  "row_sources": ["/0", "/1", "/2"], "unknown_cells": [[0, 2], [1, 2], [2, 2]]}
+    synthetic = {**raw, "results": [long_batch]}
+    forced = len(json.dumps({**raw, "results": [rows]}, ensure_ascii=False).encode()) + 950
+    result = bound_named_query(QUERY, {"queries": [query]}, synthetic, forced)
+    page, = result["results"]
+    returned = page["coverage"]["returned"]
+    assert 0 < returned < 3
+    assert page["row_sources"] == long_batch["row_sources"][:returned]
+    assert page["unknown_cells"] == long_batch["unknown_cells"][:returned]
+    assert page["coverage"]["next_offset"] == returned
+    assert result["continuation"]["remaining_batches"][0]["window"] == {
+        "offset": returned, "limit": 3 - returned,
+    }

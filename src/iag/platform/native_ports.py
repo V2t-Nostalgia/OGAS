@@ -14,7 +14,8 @@ def serialized(method):
 
 
 class NativePorts:
-    def __init__(self, adapters=()):
+    def __init__(self, adapters=(), *, edition_actions=None):
+        self._edition_actions = edition_actions
         adapters = tuple(adapters)
         self.adapters = {adapter.application_id: adapter for adapter in adapters}
         # Model planning can overlap, but one Runtime's query/Post windows cannot.
@@ -84,6 +85,7 @@ class NativePorts:
 
     @serialized
     def catalog(self, session_id, country_id):
+        actions = self._edition_actions(int(country_id)) if self._edition_actions is not None else None
         result = []
         for app, adapter in self.adapters.items():
             try:
@@ -94,6 +96,10 @@ class NativePorts:
                 row = tool.model_dump(mode="json")
                 if row.get("read_only", True):
                     row["name"] = f"{app}__{row['name']}"
+                elif actions is not None and row["name"] not in actions:
+                    continue
+                elif tool.native_target_fields is not None:
+                    row["native_target_fields"] = tool.native_target_fields
                 result.append(row)
         return result
 
@@ -113,12 +119,42 @@ class NativePorts:
                                          name=query, arguments=arguments)
 
     @serialized
-    def prepare_action(self, session_id, country_id, action):
-        return self.adapters[action.application_id].prepare_action(session_id, country_id, action)
+    def prepare_action(self, session_id, country_id, action, **options):
+        return self.adapters[action.application_id].prepare_action(session_id, country_id, action, **options)
 
     @serialized
-    def submit(self, request):
-        return self.adapters[request.application_id].submit(request)
+    def external_quote(self, session_id, country_id, application_id, action_type, target):
+        """Resolve an exact target from the already-paused, bound Native session."""
+        from iag.applications.native_discovery import PauseRequired, query_native_actions
+
+        play = self.adapters[application_id].service(session_id, country_id)
+        try:
+            result = query_native_actions(play, action_type=action_type, target=target, allow_pause=False)
+        except PauseRequired:
+            return {"status": "unavailable", "reason": "game_not_paused",
+                    "action_type": action_type, "instances": []}
+        # Emit the public offer, never the underlying Native bind, logs or raw rejection.
+        fields = ("instance_id", "parameters", "evidence_tier")
+        return {"status": result["status"], "action_type": action_type,
+                "instances": [{key: row[key] for key in fields if key in row}
+                              for row in result.get("instances", [])]}
+
+    @serialized
+    def submit(self, request, *, execution_scope=None):
+        adapter = self.adapters[request.application_id]
+        return (adapter.submit(request, execution_scope=execution_scope) if execution_scope is not None
+                else adapter.submit(request))
+
+    @serialized
+    def external_offer(self, session_id, country_id, application_id, instance_id, source):
+        from iag.stellaris.execution.execution_scope import session_scope
+
+        play = self.adapters[application_id].service(session_id, country_id)
+        scope = session_scope(play.provider.context, session_id).model_copy(update={"source": source})
+        action = play._offer_action(instance_id)
+        if action.authority.actor_country_id != int(country_id) or scope.identity.country_id != int(country_id):
+            raise ValueError("External quote actor differs from its scope")
+        return scope, action, play.broker._execution_fingerprint(action), play.store.path
 
     @serialized
     def verify(self, request, receipt):

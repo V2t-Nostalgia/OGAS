@@ -50,6 +50,7 @@ def role(name: str, *, supports_tools: bool = True) -> ModelRoleConfig:
 
 def full_config(**updates: Any) -> HarnessConfig:
     values: dict[str, Any] = {
+        "economic_observation_mode": "full",
         "supreme": role("supreme"),
         "economy": role("economy"),
         "diplomacy": role("diplomacy"),

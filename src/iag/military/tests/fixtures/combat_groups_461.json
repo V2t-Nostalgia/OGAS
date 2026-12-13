@@ -1,0 +1,465 @@
+{
+  "source": ".ogas-team/theaters/actions/S-5/r730-reference461/repair01/before.sav",
+  "source_sha256": "3a2e6bcdae102f57b24c3522a1dadb276c36f98e3ef2cc384676ec7e90e2e960",
+  "gamestate_sha256": "3be931ba111ade18c753d34830fe0922fdbb2a19aa60618aaf6f64f1bc523668",
+  "version": "version=\"Corona Borealis v4.6.1\"",
+  "game_date": "2206.02.01",
+  "owner_country_id": 0,
+  "selection": "Exact owned fleet IDs; no injected settings or Native evidence. Fleet 3 covers both combat category and actual missing movement proof.",
+  "projection": "extract_fleet_profiles(gamestate, owner=0), selected PROFILE_KEYS",
+  "start_system_id": 0,
+  "endpoint_system_id": 110,
+  "systems": [
+    {
+      "system_id": 0,
+      "hyperlane_neighbors": [
+        110,
+        130,
+        287,
+        365
+      ],
+      "owned_by_owner": true
+    },
+    {
+      "system_id": 110,
+      "hyperlane_neighbors": [
+        0,
+        236,
+        252,
+        287
+      ],
+      "owned_by_owner": true
+    }
+  ],
+  "examples": [
+    {
+      "case": "starbase",
+      "fleet_id": 0,
+      "original_fleet_block": "\t\tname=\n\t\t{\n\t\t\tkey=\"shipclass_starbase_name\"\n\t\t\tvariables=\n\t\t\t{\n\t\t\t\t\n\t\t\t\t{\n\t\t\t\t\tkey=\"PLANET\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"NAME_Sol\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t}\n\t\t}\n\t\tships=\n\t\t{\n\t\t\t0 \n\t\t}\n\t\tcombat=\n\t\t{\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tformation_pos=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\tspeed=0\n\t\t\t\trotation=0\n\t\t\t\tforward_x=0\n\t\t\t\tforward_y=0\n\t\t\t}\n\t\t\tformation=\n\t\t\t{\n\t\t\t\troot=-1\n\t\t\t}\n\t\t\tstart_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstart_date=\t\t\t\"0.01.01\"\n\t\t}\n\t\tfleet_stats=\n\t\t{\n\t\t\tcombat_stats=\n\t\t\t{\n\t\t\t\tfleet=\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t}\n\t\tground_support_stance=\"selective\"\n\t\tship_class=shipclass_starbase\n\t\tspace_fauna_growth_stance=excessive\n\t\tmia_from=\n\t\t{\n\t\t\tx=0\n\t\t\ty=0\n\t\t\torigin=4294967295\n\t\t\trandomized=no\n\t\t}\n\t\tmovement_manager=\n\t\t{\n\t\t\tformation=\n\t\t\t{\n\t\t\t\tscale=1\n\t\t\t\tangle=0.78519\n\t\t\t\ttype=circle\n\t\t\t}\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=21.6\n\t\t\t\ty=-21.6\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\ttarget=\n\t\t\t{\n\t\t\t\tcoordinate=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t}\n\t\t\ttarget_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstate=move_idle\n\t\t\tpath=\n\t\t\t{\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t\torbit=\n\t\t\t{\n\t\t\t\torbitable=\n\t\t\t\t{\n\t\t\t\t\tplanet=3221225472\n\t\t\t\t}\n\t\t\t\tindex=-1\n\t\t\t}\n\t\t\tlast_ftl_jump=\n\t\t\t{\n\t\t\t\tfrom=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t\tto=0\n\t\t\t\tfleet=0\n\t\t\t\tjump_method=jump_count\n\t\t\t\tbypass_from=4294967295\n\t\t\t\tbypass_to=4294967295\n\t\t\t}\n\t\t}\n\t\tproperties=\n\t\t{\n\t\t\tstation=yes\n\t\t\tweapon=yes\n\t\t\tvalid_for_combat=yes\n\t\t\torbital_station=yes\n\t\t\tdirty_cloaking_strength=yes\n\t\t}\n\t\thit_points=11000.00000\n\t\tmilitary_power=905.59375\n\t\tdiplomacy_weight=905.59375\n\t\tcached_killed_ships=0\n\t\tcached_disabled_ships=0\n\t\tcached_disengaged_ships=0\n\t\tcached_combined_removed_ships=0\n\t\tcommanding_armada=none",
+      "original_fields": {
+        "ship_class": "shipclass_starbase",
+        "military_power": "905.59375",
+        "settings_block": ""
+      },
+      "profile": {
+        "fleet_id": 0,
+        "ship_class": "shipclass_starbase",
+        "ship_ids": [
+          0
+        ],
+        "ship_count": 1,
+        "military_power": 905.59375,
+        "mobile": null,
+        "valid_for_combat": null,
+        "stationary_installation": false,
+        "player_controllable": true,
+        "availability": "UNKNOWN",
+        "availability_reasons": [
+          "mobile_not_recorded_in_save"
+        ],
+        "move_callable_now": null,
+        "attack_callable_now": null,
+        "callable_capabilities": {
+          "move": null,
+          "attack": null,
+          "bombard": null,
+          "land_armies": false,
+          "reinforce": null,
+          "repair": null,
+          "upgrade": null
+        },
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 21.6,
+            "y": -21.6,
+            "origin": 0
+          },
+          "target_coordinate": null,
+          "current_system_id": 0,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "needs_repair": false,
+        "native_availability": {
+          "status": "not_queried",
+          "query": "fleet_operations__inspect_native_instances",
+          "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+        },
+        "callability_scope": "legacy_save_projection_not_native_IsValid",
+        "mia_from_system_id": null,
+        "in_combat_with": [],
+        "has_current_order": false
+      }
+    },
+    {
+      "case": "science",
+      "fleet_id": 1,
+      "original_fleet_block": "\t\tname=\n\t\t{\n\t\t\tkey=\"PREFIX_NAME_FORMAT\"\n\t\t\tvariables=\n\t\t\t{\n\t\t\t\t\n\t\t\t\t{\n\t\t\t\t\tkey=\"NAME\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"HUMAN1_SHIP_Hubble\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t\t{\n\t\t\t\t\tkey=\"PREFIX\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"PRESCRIPTED_ship_prefix_humans1\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t}\n\t\t}\n\t\tships=\n\t\t{\n\t\t\t1 \n\t\t}\n\t\tcombat=\n\t\t{\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tformation_pos=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\tspeed=0\n\t\t\t\trotation=0\n\t\t\t\tforward_x=0\n\t\t\t\tforward_y=0\n\t\t\t}\n\t\t\tformation=\n\t\t\t{\n\t\t\t\troot=-1\n\t\t\t}\n\t\t\tstart_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstart_date=\t\t\t\"0.01.01\"\n\t\t}\n\t\tfleet_stats=\n\t\t{\n\t\t\tcombat_stats=\n\t\t\t{\n\t\t\t\tfleet=\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t}\n\t\tground_support_stance=\"selective\"\n\t\tship_class=shipclass_science_ship\n\t\tspace_fauna_growth_stance=excessive\n\t\tmia_from=\n\t\t{\n\t\t\tx=0\n\t\t\ty=0\n\t\t\torigin=4294967295\n\t\t\trandomized=no\n\t\t}\n\t\tmovement_manager=\n\t\t{\n\t\t\tformation=\n\t\t\t{\n\t\t\t\tscale=1\n\t\t\t\tangle=-1.32073\n\t\t\t\ttype=wedge\n\t\t\t}\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=20.6\n\t\t\t\ty=-22.6\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\ttarget=\n\t\t\t{\n\t\t\t\tcoordinate=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t}\n\t\t\ttarget_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\ttime_since_last_path_update=1\n\t\t\tstate=move_idle\n\t\t\tpath=\n\t\t\t{\n\t\t\t\tdate=\t\t\t\t\"2205.04.02\"\n\t\t\t}\n\t\t\torbit=\n\t\t\t{\n\t\t\t\torbitable=\n\t\t\t\t{\n\t\t\t\t\tstarbase=0\n\t\t\t\t}\n\t\t\t\tindex=0\n\t\t\t}\n\t\t\tlast_ftl_jump=\n\t\t\t{\n\t\t\t\tfrom=\n\t\t\t\t{\n\t\t\t\t\tx=216.94929\n\t\t\t\t\ty=58.93552\n\t\t\t\t\torigin=110\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t\tto=0\n\t\t\t\tfleet=1\n\t\t\t\tjump_method=jump_hyperlane\n\t\t\t\tbypass_from=4294967295\n\t\t\t\tbypass_to=4294967295\n\t\t\t}\n\t\t}\n\t\torder_id=22\n\t\tproperties=\n\t\t{\n\t\t\tcivilian=yes\n\t\t\tmobile=yes\n\t\t\tvalid_for_combat=yes\n\t\t\tdirty_cloaking_strength=yes\n\t\t\tcan_orbitable_repair_ships=yes\n\t\t}\n\t\thit_points=300.00000\n\t\tmilitary_power=0.00000\n\t\tdiplomacy_weight=0.00000\n\t\tcached_killed_ships=0\n\t\tcached_disabled_ships=0\n\t\tcached_disengaged_ships=0\n\t\tcached_combined_removed_ships=0\n\t\tcommanding_armada=none",
+      "original_fields": {
+        "ship_class": "shipclass_science_ship",
+        "military_power": "0.00000",
+        "settings_block": ""
+      },
+      "profile": {
+        "fleet_id": 1,
+        "ship_class": "shipclass_science_ship",
+        "ship_ids": [
+          1
+        ],
+        "ship_count": 1,
+        "military_power": 0.0,
+        "mobile": null,
+        "valid_for_combat": null,
+        "stationary_installation": false,
+        "player_controllable": true,
+        "availability": "UNKNOWN",
+        "availability_reasons": [
+          "mobile_not_recorded_in_save"
+        ],
+        "move_callable_now": null,
+        "attack_callable_now": null,
+        "callable_capabilities": {
+          "move": null,
+          "attack": null,
+          "bombard": null,
+          "land_armies": false,
+          "reinforce": null,
+          "repair": null,
+          "upgrade": null
+        },
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 20.6,
+            "y": -22.6,
+            "origin": 0
+          },
+          "target_coordinate": null,
+          "current_system_id": 0,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": 0
+        },
+        "needs_repair": false,
+        "native_availability": {
+          "status": "not_queried",
+          "query": "fleet_operations__inspect_native_instances",
+          "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+        },
+        "callability_scope": "legacy_save_projection_not_native_IsValid",
+        "mia_from_system_id": null,
+        "in_combat_with": [],
+        "has_current_order": false
+      }
+    },
+    {
+      "case": "constructor",
+      "fleet_id": 2,
+      "original_fleet_block": "\t\tname=\n\t\t{\n\t\t\tkey=\"PREFIX_NAME_FORMAT\"\n\t\t\tvariables=\n\t\t\t{\n\t\t\t\t\n\t\t\t\t{\n\t\t\t\t\tkey=\"NAME\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"HUMAN1_SHIP_Danube\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t\t{\n\t\t\t\t\tkey=\"PREFIX\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"PRESCRIPTED_ship_prefix_humans1\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t}\n\t\t}\n\t\tlast_automation_settings=\n\t\t{\n\t\t\t\"AUTOMATION_MINING_STATIONS\"\n\t\t\t\"AUTOMATION_RESEARCH_STATIONS\"\n\t\t\t\"AUTOMATION_OBSERVATION_POSTS\"\n\t\t}\n\t\tships=\n\t\t{\n\t\t\t2 \n\t\t}\n\t\tcombat=\n\t\t{\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tformation_pos=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\tspeed=0\n\t\t\t\trotation=0\n\t\t\t\tforward_x=0\n\t\t\t\tforward_y=0\n\t\t\t}\n\t\t\tformation=\n\t\t\t{\n\t\t\t\troot=-1\n\t\t\t}\n\t\t\tstart_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstart_date=\t\t\t\"0.01.01\"\n\t\t}\n\t\tfleet_stats=\n\t\t{\n\t\t\tcombat_stats=\n\t\t\t{\n\t\t\t\tfleet=\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t}\n\t\tground_support_stance=\"selective\"\n\t\tfleet_stance=evasive\n\t\tship_class=shipclass_constructor\n\t\tspace_fauna_growth_stance=excessive\n\t\tmia_from=\n\t\t{\n\t\t\tx=0\n\t\t\ty=0\n\t\t\torigin=4294967295\n\t\t\trandomized=no\n\t\t}\n\t\tmovement_manager=\n\t\t{\n\t\t\tformation=\n\t\t\t{\n\t\t\t\tscale=1\n\t\t\t\tangle=-2.04914\n\t\t\t\ttype=wedge\n\t\t\t}\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=30.69951\n\t\t\t\ty=-243.28712\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\ttarget=\n\t\t\t{\n\t\t\t\tcoordinate=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t}\n\t\t\ttarget_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstate=move_idle\n\t\t\tpath=\n\t\t\t{\n\t\t\t\tdate=\t\t\t\t\"2205.04.08\"\n\t\t\t}\n\t\t\torbit=\n\t\t\t{\n\t\t\t}\n\t\t\tlast_ftl_jump=\n\t\t\t{\n\t\t\t\tfrom=\n\t\t\t\t{\n\t\t\t\t\tx=217.23688\n\t\t\t\t\ty=58.90146\n\t\t\t\t\torigin=110\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t\tto=0\n\t\t\t\tfleet=2\n\t\t\t\tjump_method=jump_hyperlane\n\t\t\t\tbypass_from=4294967295\n\t\t\t\tbypass_to=4294967295\n\t\t\t}\n\t\t}\n\t\torder_id=13\n\t\tproperties=\n\t\t{\n\t\t\tcivilian=yes\n\t\t\tmobile=yes\n\t\t\tvalid_for_combat=yes\n\t\t\tcan_construct_megastructures=yes\n\t\t\tdirty_cloaking_strength=yes\n\t\t}\n\t\thit_points=300.00000\n\t\tmilitary_power=0.00000\n\t\tdiplomacy_weight=0.00000\n\t\tcached_killed_ships=0\n\t\tcached_disabled_ships=0\n\t\tcached_disengaged_ships=0\n\t\tcached_combined_removed_ships=0\n\t\tcommanding_armada=none",
+      "original_fields": {
+        "ship_class": "shipclass_constructor",
+        "military_power": "0.00000",
+        "settings_block": ""
+      },
+      "profile": {
+        "fleet_id": 2,
+        "ship_class": "shipclass_constructor",
+        "ship_ids": [
+          2
+        ],
+        "ship_count": 1,
+        "military_power": 0.0,
+        "mobile": null,
+        "valid_for_combat": null,
+        "stationary_installation": false,
+        "player_controllable": true,
+        "availability": "UNKNOWN",
+        "availability_reasons": [
+          "mobile_not_recorded_in_save"
+        ],
+        "move_callable_now": null,
+        "attack_callable_now": null,
+        "callable_capabilities": {
+          "move": null,
+          "attack": null,
+          "bombard": null,
+          "land_armies": false,
+          "reinforce": null,
+          "repair": null,
+          "upgrade": null
+        },
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 30.69951,
+            "y": -243.28712,
+            "origin": 0
+          },
+          "target_coordinate": null,
+          "current_system_id": 0,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "needs_repair": false,
+        "native_availability": {
+          "status": "not_queried",
+          "query": "fleet_operations__inspect_native_instances",
+          "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+        },
+        "callability_scope": "legacy_save_projection_not_native_IsValid",
+        "mia_from_system_id": null,
+        "in_combat_with": [],
+        "has_current_order": false
+      }
+    },
+    {
+      "case": "combat_and_unknown_movement",
+      "fleet_id": 3,
+      "original_fleet_block": "\t\tname=\n\t\t{\n\t\t\tkey=\"%SEQ%\"\n\t\t\tvariables=\n\t\t\t{\n\t\t\t\t\n\t\t\t\t{\n\t\t\t\t\tkey=\"fmt\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"HUMAN1_FLEET\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t\t{\n\t\t\t\t\tkey=\"num\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"1\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t}\n\t\t}\n\t\tfleet_template=0\n\t\tships=\n\t\t{\n\t\t\t3 4 5 \n\t\t}\n\t\tcombat=\n\t\t{\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tformation_pos=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\tspeed=0\n\t\t\t\trotation=0\n\t\t\t\tforward_x=0\n\t\t\t\tforward_y=0\n\t\t\t}\n\t\t\tformation=\n\t\t\t{\n\t\t\t\troot=-1\n\t\t\t}\n\t\t\tstart_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstart_date=\t\t\t\"0.01.01\"\n\t\t}\n\t\tfleet_stats=\n\t\t{\n\t\t\tcombat_stats=\n\t\t\t{\n\t\t\t\tfleet=\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t}\n\t\tground_support_stance=\"selective\"\n\t\tship_class=shipclass_military\n\t\tspace_fauna_growth_stance=excessive\n\t\tmia_from=\n\t\t{\n\t\t\tx=0\n\t\t\ty=0\n\t\t\torigin=4294967295\n\t\t\trandomized=no\n\t\t}\n\t\tmovement_manager=\n\t\t{\n\t\t\tformation=\n\t\t\t{\n\t\t\t\tscale=1\n\t\t\t\tangle=-2.74908\n\t\t\t\ttype=wedge\n\t\t\t}\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=20.6\n\t\t\t\ty=-18.6\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\ttarget=\n\t\t\t{\n\t\t\t\tcoordinate=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t}\n\t\t\ttarget_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstate=move_idle\n\t\t\tpath=\n\t\t\t{\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t\torbit=\n\t\t\t{\n\t\t\t\torbitable=\n\t\t\t\t{\n\t\t\t\t\tstarbase=0\n\t\t\t\t}\n\t\t\t\tindex=2\n\t\t\t}\n\t\t\tlast_ftl_jump=\n\t\t\t{\n\t\t\t\tfrom=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t\tto=0\n\t\t\t\tfleet=3\n\t\t\t\tjump_method=jump_count\n\t\t\t\tbypass_from=4294967295\n\t\t\t\tbypass_to=4294967295\n\t\t\t}\n\t\t}\n\t\torder_id=62\n\t\tproperties=\n\t\t{\n\t\t\tweapon=yes\n\t\t\tmobile=yes\n\t\t\tvalid_for_combat=yes\n\t\t\tdirty_cloaking_strength=yes\n\t\t\tcan_orbitable_repair_ships=yes\n\t\t}\n\t\thit_points=570.00000\n\t\tmilitary_power=163.61718\n\t\tdiplomacy_weight=163.61718\n\t\tcached_killed_ships=0\n\t\tcached_disabled_ships=0\n\t\tcached_disengaged_ships=0\n\t\tcached_combined_removed_ships=0\n\t\tcommanding_armada=none",
+      "original_fields": {
+        "ship_class": "shipclass_military",
+        "military_power": "163.61718",
+        "settings_block": ""
+      },
+      "profile": {
+        "fleet_id": 3,
+        "ship_class": "shipclass_military",
+        "ship_ids": [
+          3,
+          4,
+          5
+        ],
+        "ship_count": 3,
+        "military_power": 163.61718,
+        "mobile": null,
+        "valid_for_combat": null,
+        "stationary_installation": false,
+        "player_controllable": true,
+        "availability": "UNKNOWN",
+        "availability_reasons": [
+          "mobile_not_recorded_in_save"
+        ],
+        "move_callable_now": null,
+        "attack_callable_now": null,
+        "callable_capabilities": {
+          "move": null,
+          "attack": null,
+          "bombard": null,
+          "land_armies": false,
+          "reinforce": null,
+          "repair": null,
+          "upgrade": null
+        },
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 20.6,
+            "y": -18.6,
+            "origin": 0
+          },
+          "target_coordinate": null,
+          "current_system_id": 0,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": 0
+        },
+        "needs_repair": true,
+        "native_availability": {
+          "status": "not_queried",
+          "query": "fleet_operations__inspect_native_instances",
+          "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+        },
+        "callability_scope": "legacy_save_projection_not_native_IsValid",
+        "mia_from_system_id": null,
+        "in_combat_with": [],
+        "has_current_order": false
+      }
+    },
+    {
+      "case": "mining_facility",
+      "fleet_id": 307,
+      "original_fleet_block": "\t\tname=\n\t\t{\n\t\t\tkey=\"shipclass_mining_station_name\"\n\t\t\tvariables=\n\t\t\t{\n\t\t\t\t\n\t\t\t\t{\n\t\t\t\t\tkey=\"PLANET\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"NAME_Sol\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t}\n\t\t}\n\t\tships=\n\t\t{\n\t\t\t1628 \n\t\t}\n\t\tcombat=\n\t\t{\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tformation_pos=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\tspeed=0\n\t\t\t\trotation=0\n\t\t\t\tforward_x=0\n\t\t\t\tforward_y=0\n\t\t\t}\n\t\t\tformation=\n\t\t\t{\n\t\t\t\troot=-1\n\t\t\t}\n\t\t\tstart_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstart_date=\t\t\t\"0.01.01\"\n\t\t}\n\t\tfleet_stats=\n\t\t{\n\t\t\tcombat_stats=\n\t\t\t{\n\t\t\t\tfleet=\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t}\n\t\tground_support_stance=\"selective\"\n\t\tship_class=shipclass_mining_station\n\t\tspace_fauna_growth_stance=excessive\n\t\tmia_from=\n\t\t{\n\t\t\tx=0\n\t\t\ty=0\n\t\t\torigin=4294967295\n\t\t\trandomized=no\n\t\t}\n\t\tmovement_manager=\n\t\t{\n\t\t\tformation=\n\t\t\t{\n\t\t\t\tscale=1\n\t\t\t\tangle=-0.78561\n\t\t\t\ttype=wedge\n\t\t\t}\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=-12.6\n\t\t\t\ty=-12.6\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\ttarget=\n\t\t\t{\n\t\t\t\tcoordinate=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t}\n\t\t\ttarget_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstate=move_idle\n\t\t\tpath=\n\t\t\t{\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t\torbit=\n\t\t\t{\n\t\t\t\torbitable=\n\t\t\t\t{\n\t\t\t\t\tplanet=3221225472\n\t\t\t\t}\n\t\t\t\tindex=-1\n\t\t\t}\n\t\t\tlast_ftl_jump=\n\t\t\t{\n\t\t\t\tfrom=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t\tto=0\n\t\t\t\tfleet=307\n\t\t\t\tjump_method=jump_count\n\t\t\t\tbypass_from=4294967295\n\t\t\t\tbypass_to=4294967295\n\t\t\t}\n\t\t}\n\t\tproperties=\n\t\t{\n\t\t\tstation=yes\n\t\t\tvalid_for_combat=yes\n\t\t\torbital_station=yes\n\t\t\tdirty_cloaking_strength=yes\n\t\t}\n\t\thit_points=2000.00000\n\t\tmilitary_power=0.00000\n\t\tdiplomacy_weight=0.00000\n\t\tcached_killed_ships=0\n\t\tcached_disabled_ships=0\n\t\tcached_disengaged_ships=0\n\t\tcached_combined_removed_ships=0\n\t\tcommanding_armada=none",
+      "original_fields": {
+        "ship_class": "shipclass_mining_station",
+        "military_power": "0.00000",
+        "settings_block": ""
+      },
+      "profile": {
+        "fleet_id": 307,
+        "ship_class": "shipclass_mining_station",
+        "ship_ids": [
+          1628
+        ],
+        "ship_count": 1,
+        "military_power": 0.0,
+        "mobile": null,
+        "valid_for_combat": null,
+        "stationary_installation": false,
+        "player_controllable": true,
+        "availability": "UNKNOWN",
+        "availability_reasons": [
+          "mobile_not_recorded_in_save"
+        ],
+        "move_callable_now": null,
+        "attack_callable_now": null,
+        "callable_capabilities": {
+          "move": null,
+          "attack": null,
+          "bombard": null,
+          "land_armies": false,
+          "reinforce": null,
+          "repair": null,
+          "upgrade": null
+        },
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": -12.6,
+            "y": -12.6,
+            "origin": 0
+          },
+          "target_coordinate": null,
+          "current_system_id": 0,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "needs_repair": false,
+        "native_availability": {
+          "status": "not_queried",
+          "query": "fleet_operations__inspect_native_instances",
+          "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+        },
+        "callability_scope": "legacy_save_projection_not_native_IsValid",
+        "mia_from_system_id": null,
+        "in_combat_with": [],
+        "has_current_order": false
+      }
+    },
+    {
+      "case": "research_facility",
+      "fleet_id": 311,
+      "original_fleet_block": "\t\tname=\n\t\t{\n\t\t\tkey=\"shipclass_research_station_name\"\n\t\t\tvariables=\n\t\t\t{\n\t\t\t\t\n\t\t\t\t{\n\t\t\t\t\tkey=\"PLANET\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"NAME_Triton\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t}\n\t\t}\n\t\tships=\n\t\t{\n\t\t\t1632 \n\t\t}\n\t\tcombat=\n\t\t{\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tformation_pos=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\tspeed=0\n\t\t\t\trotation=0\n\t\t\t\tforward_x=0\n\t\t\t\tforward_y=0\n\t\t\t}\n\t\t\tformation=\n\t\t\t{\n\t\t\t\troot=-1\n\t\t\t}\n\t\t\tstart_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstart_date=\t\t\t\"0.01.01\"\n\t\t}\n\t\tfleet_stats=\n\t\t{\n\t\t\tcombat_stats=\n\t\t\t{\n\t\t\t\tfleet=\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t}\n\t\tground_support_stance=\"selective\"\n\t\tship_class=shipclass_research_station\n\t\tspace_fauna_growth_stance=excessive\n\t\tmia_from=\n\t\t{\n\t\t\tx=0\n\t\t\ty=0\n\t\t\torigin=4294967295\n\t\t\trandomized=no\n\t\t}\n\t\tmovement_manager=\n\t\t{\n\t\t\tformation=\n\t\t\t{\n\t\t\t\tscale=1\n\t\t\t\tangle=-0.78561\n\t\t\t\ttype=wedge\n\t\t\t}\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=244.74406\n\t\t\t\ty=-100.53588\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\ttarget=\n\t\t\t{\n\t\t\t\tcoordinate=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t}\n\t\t\ttarget_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstate=move_idle\n\t\t\tpath=\n\t\t\t{\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t\torbit=\n\t\t\t{\n\t\t\t\torbitable=\n\t\t\t\t{\n\t\t\t\t\tplanet=19\n\t\t\t\t}\n\t\t\t\tindex=-1\n\t\t\t}\n\t\t\tlast_ftl_jump=\n\t\t\t{\n\t\t\t\tfrom=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t\tto=0\n\t\t\t\tfleet=311\n\t\t\t\tjump_method=jump_count\n\t\t\t\tbypass_from=4294967295\n\t\t\t\tbypass_to=4294967295\n\t\t\t}\n\t\t}\n\t\tproperties=\n\t\t{\n\t\t\tstation=yes\n\t\t\tvalid_for_combat=yes\n\t\t\torbital_station=yes\n\t\t\tdirty_cloaking_strength=yes\n\t\t}\n\t\thit_points=2000.00000\n\t\tmilitary_power=0.00000\n\t\tdiplomacy_weight=0.00000\n\t\tcached_killed_ships=0\n\t\tcached_disabled_ships=0\n\t\tcached_disengaged_ships=0\n\t\tcached_combined_removed_ships=0\n\t\tcommanding_armada=none",
+      "original_fields": {
+        "ship_class": "shipclass_research_station",
+        "military_power": "0.00000",
+        "settings_block": ""
+      },
+      "profile": {
+        "fleet_id": 311,
+        "ship_class": "shipclass_research_station",
+        "ship_ids": [
+          1632
+        ],
+        "ship_count": 1,
+        "military_power": 0.0,
+        "mobile": null,
+        "valid_for_combat": null,
+        "stationary_installation": false,
+        "player_controllable": true,
+        "availability": "UNKNOWN",
+        "availability_reasons": [
+          "mobile_not_recorded_in_save"
+        ],
+        "move_callable_now": null,
+        "attack_callable_now": null,
+        "callable_capabilities": {
+          "move": null,
+          "attack": null,
+          "bombard": null,
+          "land_armies": false,
+          "reinforce": null,
+          "repair": null,
+          "upgrade": null
+        },
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 244.74406,
+            "y": -100.53588,
+            "origin": 0
+          },
+          "target_coordinate": null,
+          "current_system_id": 0,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": null
+        },
+        "needs_repair": false,
+        "native_availability": {
+          "status": "not_queried",
+          "query": "fleet_operations__inspect_native_instances",
+          "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+        },
+        "callability_scope": "legacy_save_projection_not_native_IsValid",
+        "mia_from_system_id": null,
+        "in_combat_with": [],
+        "has_current_order": false
+      }
+    },
+    {
+      "case": "colony",
+      "fleet_id": 472,
+      "original_fleet_block": "\t\tname=\n\t\t{\n\t\t\tkey=\"PREFIX_NAME_FORMAT\"\n\t\t\tvariables=\n\t\t\t{\n\t\t\t\t\n\t\t\t\t{\n\t\t\t\t\tkey=\"NAME\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"HUMAN1_SHIP_Memphis\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t\t{\n\t\t\t\t\tkey=\"PREFIX\"\n\t\t\t\t\tvalue=\n\t\t\t\t\t{\n\t\t\t\t\t\tkey=\"PRESCRIPTED_ship_prefix_humans1\"\n\t\t\t\t\t}\n\t\t\t\t}\n \n\t\t\t}\n\t\t}\n\t\tships=\n\t\t{\n\t\t\t1830 \n\t\t}\n\t\tcombat=\n\t\t{\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tformation_pos=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\tspeed=0\n\t\t\t\trotation=0\n\t\t\t\tforward_x=0\n\t\t\t\tforward_y=0\n\t\t\t}\n\t\t\tformation=\n\t\t\t{\n\t\t\t\troot=-1\n\t\t\t}\n\t\t\tstart_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstart_date=\t\t\t\"0.01.01\"\n\t\t}\n\t\tfleet_stats=\n\t\t{\n\t\t\tcombat_stats=\n\t\t\t{\n\t\t\t\tfleet=\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t}\n\t\tground_support_stance=\"selective\"\n\t\tfleet_stance=evasive\n\t\tship_class=shipclass_colonizer\n\t\tspace_fauna_growth_stance=excessive\n\t\tmia_from=\n\t\t{\n\t\t\tx=0\n\t\t\ty=0\n\t\t\torigin=4294967295\n\t\t\trandomized=no\n\t\t}\n\t\tmovement_manager=\n\t\t{\n\t\t\tformation=\n\t\t\t{\n\t\t\t\tscale=1\n\t\t\t\tangle=-2.35639\n\t\t\t\ttype=wedge\n\t\t\t}\n\t\t\tcoordinate=\n\t\t\t{\n\t\t\t\tx=20.6\n\t\t\t\ty=-20.6\n\t\t\t\torigin=0\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\ttarget=\n\t\t\t{\n\t\t\t\tcoordinate=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t}\n\t\t\ttarget_coordinate=\n\t\t\t{\n\t\t\t\tx=0\n\t\t\t\ty=0\n\t\t\t\torigin=4294967295\n\t\t\t\trandomized=no\n\t\t\t}\n\t\t\tstate=move_idle\n\t\t\tpath=\n\t\t\t{\n\t\t\t\tdate=\t\t\t\t\"0.01.01\"\n\t\t\t}\n\t\t\torbit=\n\t\t\t{\n\t\t\t\torbitable=\n\t\t\t\t{\n\t\t\t\t\tstarbase=0\n\t\t\t\t}\n\t\t\t\tindex=1\n\t\t\t}\n\t\t\tlast_ftl_jump=\n\t\t\t{\n\t\t\t\tfrom=\n\t\t\t\t{\n\t\t\t\t\tx=0\n\t\t\t\t\ty=0\n\t\t\t\t\torigin=4294967295\n\t\t\t\t\trandomized=no\n\t\t\t\t}\n\t\t\t\tto=0\n\t\t\t\tfleet=472\n\t\t\t\tjump_method=jump_count\n\t\t\t\tbypass_from=4294967295\n\t\t\t\tbypass_to=4294967295\n\t\t\t}\n\t\t}\n\t\tproperties=\n\t\t{\n\t\t\tcivilian=yes\n\t\t\tmobile=yes\n\t\t\tvalid_for_combat=yes\n\t\t\tdirty_cloaking_strength=yes\n\t\t\tcan_orbitable_repair_ships=yes\n\t\t}\n\t\thit_points=500.00000\n\t\tmilitary_power=0.00000\n\t\tdiplomacy_weight=0.00000\n\t\tcached_killed_ships=0\n\t\tcached_disabled_ships=0\n\t\tcached_disengaged_ships=0\n\t\tcached_combined_removed_ships=0\n\t\tcommanding_armada=none",
+      "original_fields": {
+        "ship_class": "shipclass_colonizer",
+        "military_power": "0.00000",
+        "settings_block": ""
+      },
+      "profile": {
+        "fleet_id": 472,
+        "ship_class": "shipclass_colonizer",
+        "ship_ids": [
+          1830
+        ],
+        "ship_count": 1,
+        "military_power": 0.0,
+        "mobile": null,
+        "valid_for_combat": null,
+        "stationary_installation": false,
+        "player_controllable": true,
+        "availability": "UNKNOWN",
+        "availability_reasons": [
+          "mobile_not_recorded_in_save"
+        ],
+        "move_callable_now": null,
+        "attack_callable_now": null,
+        "callable_capabilities": {
+          "move": null,
+          "attack": null,
+          "bombard": null,
+          "land_armies": false,
+          "reinforce": null,
+          "repair": null,
+          "upgrade": null
+        },
+        "movement": {
+          "state": "move_idle",
+          "current_coordinate": {
+            "x": 20.6,
+            "y": -20.6,
+            "origin": 0
+          },
+          "target_coordinate": null,
+          "current_system_id": 0,
+          "target_system_id": null,
+          "route_system_ids": [],
+          "orbit_starbase_index": 0
+        },
+        "needs_repair": false,
+        "native_availability": {
+          "status": "not_queried",
+          "query": "fleet_operations__inspect_native_instances",
+          "meaning": "Save projections do not establish current native legality. Resolve authorized current offers before planning an operation."
+        },
+        "callability_scope": "legacy_save_projection_not_native_IsValid",
+        "mia_from_system_id": null,
+        "in_combat_with": [],
+        "has_current_order": false
+      }
+    }
+  ]
+}

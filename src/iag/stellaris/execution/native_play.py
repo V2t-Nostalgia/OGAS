@@ -5,6 +5,8 @@ Offers are current tuples, not promoted historical examples or replay permits.
 """
 from __future__ import annotations
 
+from iag.stellaris.execution.session_admission import player_session
+
 import hashlib
 import json
 import re
@@ -23,6 +25,7 @@ from .broker import (
     _runtime_target_model,
 )
 from .capability_provider import PhaseTwoCapabilityProvider, NativeRuleRejected
+from .construction_search import DEFAULT_OFFER_LIMIT
 from .native_capabilities import canonical, NativeCapabilityStore
 from .native_instances import current_variant_targets, InstanceSourceGap
 from .native_candidates import NativeCandidateService
@@ -57,6 +60,8 @@ class NativePlayProvider(PhaseTwoCapabilityProvider):
         self.invocation_lock = threading.RLock()
         self.assignments = dict(assignments or {})
         self._managed_native_domain = False
+        from .live_receipts import LiveReceiptReader
+        self.store.live_receipts = LiveReceiptReader(self.client, self.context, self.sdk)
 
     def enable_native_domain(self, *, area_for=None, effect_reader=None, effect_checker=None):
         from .native_domain import NativeDomainProvider
@@ -80,10 +85,39 @@ class NativePlayProvider(PhaseTwoCapabilityProvider):
                 if self._managed_native_domain:
                     self.native_domain_provider.operator = None
 
+    def execute_compiled_candidate(self, action):
+        from .native_windows import is_windows_session
+        from .windows_fleet import execute_move
+
+        if is_windows_session(self.context) and action.action_type == 'move_fleet':
+            return execute_move(self, action)
+        from .windows_player_events import SOURCE as EVENT_SOURCE, execute as execute_event
+        if action.action_type == "select_event_option" and self.store.get(action.candidate.candidate_id).construction_source == EVENT_SOURCE:
+            return execute_event(self.department_service, action)
+        from .managed_pending_product import SOURCE as PENDING_SOURCE, execute as execute_pending
+        if self.store.get(action.candidate.candidate_id).construction_source == PENDING_SOURCE:
+            return execute_pending(self.department_service, action)
+        from .windows_department import COMMANDS, supported
+        from .product_actions import PRODUCT_ACTIONS, hook
+        if supported(self) and action.action_type in COMMANDS:
+            entry = PRODUCT_ACTIONS[action.action_type]
+            if entry.route == "native_domain":
+                from .windows_department import execute as exact_execute
+                return exact_execute(self.department_service, action)
+            return hook(entry.runtime_entry)(self.department_service, action)
+        return None
+
     def manifest(self, compiled):
         manifest = super().manifest(compiled)
         if self.native_domain_provider is not None:
             manifest = self.native_domain_provider.add_discovery_tools(manifest)
+        from .windows_department import tools
+        from .windows_player_events import tools as event_tools
+        from .managed_pending_product import tools as pending_tools
+        department_tools = tools(self) + event_tools(self) + pending_tools(self)
+        department_actions = {tool.action_type for tool in department_tools}
+        manifest = manifest.model_copy(update={'tools': tuple(
+            tool for tool in manifest.tools if tool.action_type not in department_actions) + department_tools})
         missing_domains = {candidate.tool.action_type for _, candidate in self.store.contracts()
                            if candidate.construction_source == 'native_domain'
                            and self.native_domain_provider is None}
@@ -104,27 +138,39 @@ class NativePlayService:
         if authority.actor_country_id is None:
             raise ValueError('Native play requires a trusted invocation Country')
         self.provider, self.authority, self.campaign_id = provider, authority, campaign_id
+        provider.department_service = self
         self.client, self.store = provider.client, provider.store
         self.evidence_enricher = evidence_enricher
         self.construction_rules = None
         self.construction_rules_config = None
         self.construction_binding = {}
+        # Optional callable(country_id) -> save-backed construction queue context.
+        self.construction_queue_source = None
+        self.windows_fleet_source = None
+        self.edition_actions = None
+        self.event_window_source = None
+        self.event_categories_source = None
         self._lock = provider.invocation_lock
         self.offers = provider.output / 'offers'
         self.offers.mkdir(exist_ok=True)
         self.instance_pages = provider.output / 'instance-pages'
         self.instance_pages.mkdir(exist_ok=True)
+        from .execution_scope import is_managed_session, session_scope
+        self.execution_scope = session_scope(provider.context, campaign_id) if is_managed_session(provider.context) else None
         self.broker = compose_native_broker(provider,
             application_action_types={authority.application_id: frozenset(authority.granted_action_types)},
             snapshot_validator=self._validate_snapshot, candidate_validator=self._validate_candidate)
+        self.broker.execution_scope = self.execution_scope
 
-    def _frame(self):
+    def _frame(self, *, allow_unauthorized_running=False):
         operator = self.provider._operator
         if operator is None:
             raise ValueError('A native session window must be held')
         frame = operator.status()
         context = self.store.context
-        if (frame.get('single_player') is not True or frame.get('authorized') is not True
+        if (not player_session(frame)
+                or (frame.get('authorized') is not True
+                    and not (allow_unauthorized_running and frame.get('paused') is False))
                 or frame.get('world_identity') != context.world_identity
                 or frame.get('instance_id') != context.instance_id):
             raise ValueError('Current native session authority/identity changed')
@@ -133,6 +179,8 @@ class NativePlayService:
     def _snapshot(self, frame):
         context = self.store.context
         identity = context.model_dump(mode='json')
+        if self.execution_scope is not None:
+            identity["execution_scope"] = self.execution_scope.model_dump(mode="json")
         return SourceSnapshot(campaign_id=self.campaign_id, revision=frame['game_date'],
             game_date=str(frame['game_date']), source_kind='native_state',
             native_state_sha256=hashlib.sha256(canonical(identity).encode()).hexdigest(),
@@ -149,18 +197,63 @@ class NativePlayService:
                 or candidate.tool.action_type != action.action_type
                 or canonical(candidate.target) != canonical(action.target.model_dump(mode='json'))):
             raise ValueError('Native candidate authority/target changed')
+        if action.action_type == 'select_event_option':
+            from .windows_player_events import authorize
+            authorize(self, action, candidate)
 
     @_serialized
     def capabilities(self):
+        actions = self.edition_actions() if self.edition_actions is not None else None
         return [tool.model_dump(mode='json') for tool in self.broker.capabilities().tools
-                if tool.application_id == self.authority.application_id
+                if (actions is None or tool.action_type in actions)
+                and tool.application_id == self.authority.application_id
                 and tool.action_type in self.authority.granted_action_types
                 and tool.risk_class in self.authority.allowed_risk_classes]
 
+    def _managed_control(self, *, pause=False, require_active=True):
+        from .execution_scope import qualify_managed_capabilities
+        context = self.provider.context
+        capabilities = qualify_managed_capabilities(self.client.describe_managed_empire_control(),
+            build_id=context["build_id"], sdk_fingerprint=context["sdk_fingerprint"])
+        if (capabilities["control"].get("process_id"), capabilities["control"].get("world_ptr")) != (
+                self.execution_scope.identity.process_id, self.execution_scope.identity.world_identity):
+            raise ValueError("Managed claim process or world changed")
+        rows = [row for row in capabilities["control"]["claimed"]
+                if row["country_id"] == self.authority.actor_country_id]
+        if (len(rows) != 1 or rows[0]["generation"] != self.execution_scope.world_generation
+                or rows[0]["claim_sequence"] != self.execution_scope.claim_sequence):
+            raise ValueError("Managed claim identity changed")
+        if pause and rows[0]["state"] != "decision_paused":
+            state = self.client.managed_empire_control(context=context,
+                country_id=self.authority.actor_country_id, operation="pause")
+            rows = [row for row in state["claimed"] if row["country_id"] == self.authority.actor_country_id]
+            if ((state.get("process_id"), state.get("world_ptr"), state.get("world_generation")) != (
+                    self.execution_scope.identity.process_id, self.execution_scope.identity.world_identity,
+                    self.execution_scope.world_generation) or len(rows) != 1
+                    or rows[0]["generation"] != self.execution_scope.world_generation
+                    or rows[0]["claim_sequence"] != self.execution_scope.claim_sequence
+                    or rows[0]["state"] != "decision_paused"):
+                raise ValueError("Managed pause acknowledgement changed scope or state")
+        if require_active and not pause and rows[0]["state"] != "active":
+            raise ValueError("Managed empire decisions are paused")
+        return {**rows[0], "registered": True, "active": rows[0]["state"] == "active",
+                "world_generation": capabilities["world_generation"],
+                "event_auto_answer_covered": False}
+
     @_serialized
     def control_native_ai(self, *, release=False):
+        from .native_windows import is_windows_session
+
         if not release and not self.authority.execution_authorized:
             raise ValueError('Native AI management requires explicit execution authority')
+        if getattr(self, "execution_scope", None) is not None:
+            return self._managed_control(pause=release)
+        if is_windows_session(getattr(self.provider, 'context', None)):
+            # Windows has no native-AI dispatch guard to claim. The runtime admits a
+            # submission only for the local human player's own country, which the
+            # native AI does not drive (accepted rule, R-T-063); nothing to toggle here.
+            return {'schema': 'ogas.native_ai_control.v1', 'method': 'windows_local_player_rule',
+                    'active': False, 'registered': False, 'enforced_by': 'runtime_submission_gate'}
         domain = self.provider.native_domain_provider
         if domain is None:
             raise ValueError('Native AI management requires the actor-status provider')
@@ -191,6 +284,12 @@ class NativePlayService:
     @_serialized
     def observe_native_ai(self):
         """Fresh authenticated actor identity, including an unclaimed generation."""
+        from .native_windows import is_windows_session
+
+        if getattr(self, "execution_scope", None) is not None:
+            return self._managed_control(require_active=False)
+        if is_windows_session(self.provider.context):
+            return self.control_native_ai(release=True)
         domain = self.provider.native_domain_provider
         if domain is None:
             raise ValueError('Native AI management requires the actor-status provider')
@@ -220,6 +319,21 @@ class NativePlayService:
     @_serialized
     def retire_native_ai(self, previous, *, replacements=()):
         """Release a live claim, or record positive evidence that it cannot act."""
+        from .native_windows import is_windows_session
+
+        if getattr(self, "execution_scope", None) is not None:
+            capability = self.client.describe_managed_empire_control()
+            control = capability.get("control") or {}
+            current = next((r for r in control.get("claimed", ())
+                if r["country_id"] == self.authority.actor_country_id), None)
+            if (control.get("process_id") != self.execution_scope.identity.process_id
+                    or control.get("world_ptr") != self.execution_scope.identity.world_identity
+                    or current is None or current["generation"] != self.execution_scope.world_generation
+                    or current["claim_sequence"] != self.execution_scope.claim_sequence):
+                return {"registered": False, "active": False, "reason": "scope_incarnation_retired"}
+            return self._managed_control(pause=True)
+        if is_windows_session(self.provider.context):
+            return None
         proof = None
         if sys.platform == 'linux':
             # NativePlay already requires local /proc memory. Distinguish a gone
@@ -254,10 +368,16 @@ class NativePlayService:
         return None
 
     @_serialized
-    def inspect_market_trade(self, *, direction, resource, lots):
+    def inspect_market_trade(self, *, direction, resource, lots, allow_pause=True):
+        from iag.applications.native_discovery import PauseRequired
         from .market_intent import market_action
+        from .windows_department import supported
 
         action = market_action(direction, resource, lots)
+        if supported(self.provider):
+            from iag.applications.native_discovery import query_native_actions
+            return query_native_actions(self, action_type=action,
+                target={'resource_key': resource, 'lots': lots}, allow_pause=allow_pause)
         tools = {row['action_type']: row for row in self.capabilities()}
         if action not in tools:
             raise ValueError('Market direction is outside Application assignment/risk/authority')
@@ -272,9 +392,14 @@ class NativePlayService:
         try:
             with self.provider.using_operator(op) if owns else nullcontext(self.provider):
                 frame = self._frame()
-                if not frame['paused'] and not op.pause():
-                    raise ValueError('Unable to freeze authorized market query')
+                if not frame['paused']:
+                    if not allow_pause:
+                        raise PauseRequired('game_not_paused')
+                    if not op.pause():
+                        raise ValueError('Unable to freeze authorized market query')
                 frame = self._frame()
+                if not allow_pause and not frame['paused']:
+                    raise PauseRequired('game_not_paused')
                 self.provider.world.invalidate_observations()
                 self.provider.world.context['game_date'] = frame['game_date']
                 try:
@@ -292,7 +417,10 @@ class NativePlayService:
                 except ValueError as error:
                     return {**result, 'status': 'resolver_gap', 'native_is_valid': None,
                             'reason': str(error)}
-                if self._snapshot(self._frame()) != self._snapshot(frame):
+                after = self._frame()
+                if not allow_pause and not after['paused']:
+                    raise PauseRequired('game_not_paused')
+                if self._snapshot(after) != self._snapshot(frame):
                     raise ValueError('Market intent crossed a state boundary; no offer issued')
                 offer = self._record_offer(action, candidate, frame, tools[action],
                     {'source': 'explicit_market_intent', 'trade': terms})
@@ -301,7 +429,7 @@ class NativePlayService:
         finally:
             if owns:
                 try:
-                    if not self.provider.native_suspended:
+                    if allow_pause and not self.provider.native_suspended:
                         op.resume()
                 finally:
                     op.close()
@@ -331,7 +459,7 @@ class NativePlayService:
         return public
 
     @_serialized
-    def search_construction_candidates(self, *, resource, objective='balanced', limit=8):
+    def search_construction_candidates(self, *, resource, objective='balanced', limit=DEFAULT_OFFER_LIMIT):
         from .construction_search import (
             present_search,
             search_candidates,
@@ -374,6 +502,17 @@ class NativePlayService:
                 if (self._snapshot(self._frame()) != self._snapshot(frame)
                         or world.construction_positions(self.authority.actor_country_id) != positions):
                     raise ValueError('Construction search crossed a state boundary; no result offered')
+                if self.construction_queue_source is not None:
+                    from .construction_search import annotate_queue_context
+                    annotate_queue_context(result, self.construction_queue_source(self.authority.actor_country_id))
+                if getattr(self, "department_snapshot_source", None) is not None:
+                    from .construction_cost import annotate_construction_cost, cost_context
+
+                    actor = self.authority.actor_country_id
+                    saved = self.department_snapshot_source(actor)
+                    if saved and saved.same_version:
+                        annotate_construction_cost(result, cost_context(
+                            saved.snapshot.index, actor, saved.visible, rules.load_plan))
                 scope = {'snapshot':self._snapshot(frame).model_dump(mode='json'),
                          'authority':self.authority.model_dump(mode='json'), 'campaign':self.campaign_id}
                 record = {'scope':scope, 'result':result}
@@ -425,7 +564,7 @@ class NativePlayService:
 
     @_serialized
     def available_instances(self, action_type, *, caller_values=None, offset=0, limit=4, budget=32,
-                            continuation=None):
+                            continuation=None, indices=None, allow_pause=True):
         if (type(limit) is not int or not 1 <= limit <= 16 or type(offset) is not int or offset < 0
                 or type(budget) is not int or not 1 <= budget <= 256):
             raise ValueError('Invalid available-instance limit')
@@ -436,6 +575,11 @@ class NativePlayService:
                 'not a workflow or query name. Current assigned action_type values: '
                 + json.dumps(sorted(tools)) + '. Assignment is not current native legality; '
                 'query instances before planning a submission.')
+        if action_type == 'move_fleet' and self.windows_fleet_source is not None:
+            from .native_windows import is_windows_session
+            if is_windows_session(self.provider.context):
+                from iag.applications.native_discovery import query_native_actions
+                return query_native_actions(self, action_type=action_type, caller_values=caller_values, limit=limit)
         domain = self.provider.native_domain_provider
         native_command = (domain.command_for_action(action_type)
             if callable(getattr(domain, 'command_for_action', None)) else None)
@@ -451,9 +595,14 @@ class NativePlayService:
         try:
             with manager:
                 frame = self._frame()
-                if not frame['paused'] and not op.pause():
-                    raise ValueError('Unable to freeze authorized invocation window')
+                if not frame['paused']:
+                    if not allow_pause:
+                        raise ValueError('The authorized invocation window is no longer paused')
+                    if not op.pause():
+                        raise ValueError('Unable to freeze authorized invocation window')
                 frame = self._frame()
+                if not allow_pause and not frame['paused']:
+                    raise ValueError('The authorized invocation window is no longer paused')
                 self.provider.world.context['game_date'] = frame['game_date']
                 self.provider.world.invalidate_observations()
                 native_page = None
@@ -467,7 +616,10 @@ class NativePlayService:
                         try:
                             arguments = {'country_id':self.authority.actor_country_id, 'offset':offset, 'budget':budget,
                                 'limit':limit, 'output':self.provider.output/'native-domain-pages'}
-                            native_page = (domain.command_candidate_page(command=native_command, **arguments)
+                            if indices is not None and native_command is None:
+                                raise ValueError('Explicit indices require a Runtime native-domain enumerator')
+                            native_page = (domain.command_candidate_page(command=native_command, **arguments,
+                                    **({'indices': tuple(indices)} if indices is not None else {}))
                                 if native_command is not None else domain.candidate_page(action_type=action_type, **arguments))
                         finally:
                             self.provider.native_suspended |= domain.native_suspended
@@ -577,7 +729,7 @@ class NativePlayService:
         finally:
             if owns:
                 try:
-                    if not self.provider.native_suspended:
+                    if allow_pause and not self.provider.native_suspended:
                         op.resume()
                 finally:
                     op.close()
@@ -616,18 +768,98 @@ class NativePlayService:
             instance_id = self.resolve_instance_reference(instance_id, receipt_only=True)
         return self.execute_recorded_instance(instance_id)
 
+    def current_policy_target(self, target):
+        """Resolve the policy member from the effective rules for this decision window."""
+        date = self.client.inspect_campaign_identity().get("date")
+        source = getattr(self, "department_snapshot_source", None)
+        saved = source(self.authority.actor_country_id) if source and date else None
+        if saved is None or saved.visible["game_date"] != date:
+            raise ValueError("Policy quotation requires a current scoped save and its effective rules.")
+        resolved = saved.policy_target(target["policy_group_key"], target["policy_option_key"])
+        if "policy_option_index" in target and target["policy_option_index"] != resolved["policy_option_index"]:
+            raise ValueError("Policy option index differs from the effective rules for this window.")
+        return resolved
+
+    def windows_save_basis(self, candidate):
+        """Record pre-Post save evidence while the operator holds the decision window."""
+        import zipfile
+
+        date = self.client.inspect_campaign_identity().get("date")
+        basis = {"posted_save_game_date": date}
+        from .department_actions import DEPARTMENT_ACTIONS
+        action = candidate.tool.action_type
+        from .product_actions import department_actions, hook
+        descriptions = department_actions()
+        from .product_actions import PRODUCT_ACTIONS
+        description = PRODUCT_ACTIONS.get(action)
+        if description and description.route in {"windows_managed_pending", "native_domain"}:
+            source = getattr(self, "department_snapshot_source", None)
+            saved = source(candidate.actor_country_id) if source and date else None
+            if saved and saved.same_version and saved.visible["game_date"] == date:
+                basis["department_effect_basis"] = hook(description.effect_basis)(
+                    action, candidate.target, candidate.actor_country_id, saved,
+                    save_sha256=saved.visible["snapshot_id"])
+            return basis
+        if action in DEPARTMENT_ACTIONS:
+            from .department_save_effects import capture_department_effect_basis
+            source = getattr(self, "department_snapshot_source", None)
+            saved = source(candidate.actor_country_id) if source and date else None
+            if saved and saved.same_version and saved.visible["game_date"] == date:
+                proof = {"save_sha256": saved.visible["snapshot_id"]}
+                if action == "activate_accord":
+                    proof["native_bindings"] = [b.model_dump(mode="json") for b in candidate.bindings]
+                if action == "sell_specimen":
+                    state = candidate.validation.get("native_cost_state") or {}
+                    if state.get("schema") == "ogas.science_next_sale_credit.v1":
+                        proof["quoted_credit_native_fixed"] = state.get("credit_native_fixed")
+                if action == "dismantle_megastructure_module":
+                    state = candidate.validation.get("native_cost_state") or {}
+                    if state.get("schema") == "ogas.megastructure_refund.v1":
+                        proof["quoted_refund_native_fixed"] = state.get("refund_native_fixed")
+                if action == "select_event_option":
+                    proof.update(candidate.construction_evidence.get("event_choice", {}))
+                    if candidate.construction_source == "windows_player_event":
+                        proof["human_id"] = candidate.validation["event_quote"]["native_validation"]["human"]
+                        proof["managed_empire"] = candidate.validation["event_quote"]["native_validation"].get("managed_empire") is True
+                if action in descriptions:
+                    basis["department_effect_basis"] = hook(descriptions[action].effect_basis)(
+                        action, candidate.target, candidate.actor_country_id, saved, **proof)
+                else:
+                    basis["department_effect_basis"] = capture_department_effect_basis(
+                        action, candidate.target, candidate.actor_country_id, saved.snapshot.index, **proof)
+            return basis
+        if candidate.tool.action_type != "build_building":
+            return basis
+        try:
+            queue = self.construction_queue_source(candidate.actor_country_id)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            queue = None
+        baseline = None
+        if date and queue and queue["observed_game_date"] == date:
+            colony = queue["colonies"].get(candidate.target["colony_id"], {})
+            baseline = colony.get("queued_by_building", {}).get(candidate.target["building_id"], 0)
+        return {**basis, "baseline_queued": baseline}
+
     def execute_recorded_instance(self, instance_id, *, request_id=None):
-        """The same durable Broker projection, with no live-session interaction."""
+        """Durable Broker projection; interrupted Posts may inspect their original ticket."""
         action = self._offer_action(instance_id, request_id)
-        found, saved = self.store.broker_result(action.request_id, self.broker._fingerprint(action))
+        found, saved = self.store.broker_result(action.request_id, self.broker._execution_fingerprint(action))
         if not found:
             raise ValueError('No execution reservation for this offer')
+        from .windows_department import COMMANDS, supported
+        if action.action_type in COMMANDS and supported(self.provider):
+            from .windows_dispatch_recovery import recover
+            if recover(self, action, saved):
+                _, saved = self.store.broker_result(action.request_id, self.broker._execution_fingerprint(action))
         return self.broker._native_receipt(action, self.store, saved)
 
     @_serialized
     def verify_movement_instance(self, instance_id, *, request_id=None):
         """Read a current arrival observation only for this Application's dispatched intent."""
         from iag.applications.native_discovery import _window
+        from .native_windows import is_windows_session
+        if is_windows_session(self.provider.context):
+            return None  # The Windows compiled move settles from a later save.
         action = self._offer_action(instance_id, request_id)
         outcome = self.execute_recorded_instance(instance_id, request_id=action.request_id)
         if outcome.outcome_tier not in {'dispatched', 'effect_verified'} or action.action_type not in {
@@ -659,14 +891,27 @@ class NativePlayService:
             source_snapshot=SourceSnapshot.model_validate_json(json.dumps(offer['snapshot'])), authority=self.authority)
 
     @_serialized
-    def execute_instance(self, instance_id, *, request_id=None):
+    def execute_instance(self, instance_id, *, request_id=None, execution_scope=None):
+        if execution_scope is not None:
+            from .execution_scope import session_scope
+
+            current = session_scope(self.provider.context, self.campaign_id)
+            if (execution_scope.source.kind != "external_token"
+                    or execution_scope.model_copy(update={"source": current.source}) != current):
+                raise ValueError("External execution scope changed")
         construction_reference = instance_id if isinstance(instance_id, str) and instance_id.startswith('B') else None
         if construction_reference:
             instance_id = self.resolve_instance_reference(construction_reference, receipt_only=True)
         action = self._offer_action(instance_id, request_id)
+        if execution_scope is not None and execution_scope.kind == "local_player":
+            from .managed_pending_product import descriptions as pending_descriptions
+
+            if action.action_type in pending_descriptions():
+                return self.broker._result(action, "rejected", error="desktop_action_requires_platform",
+                    evidence={"outcome_tier": "rejected_before_post"})
         offer = json.loads((self.offers / (instance_id + '.json')).read_text(encoding='utf-8'))
         # Durable truth is checked by the Broker before any live snapshot query.
-        recorded, _ = self.store.broker_result(action.request_id, self.broker._fingerprint(action))
+        recorded, _ = self.store.broker_result(action.request_id, self.broker._execution_fingerprint(action))
         if recorded:
             return self.broker.execute(action)
         if construction_reference:
@@ -678,7 +923,11 @@ class NativePlayService:
         try:
             with manager:
                 self.provider.world.invalidate_observations()
-                frame = self._frame()
+                frame = (self._frame(allow_unauthorized_running=True) if execution_scope is not None
+                         else self._frame())
+                if execution_scope is not None and frame.get("paused") is not True:
+                    return self.broker._result(action, "rejected", error="game_not_paused",
+                        evidence={"outcome_tier": "rejected_before_post"})
                 try:
                     self.broker._validate_action(action)
                 except (ValueError, ExecutionBrokerError) as error:
@@ -686,7 +935,21 @@ class NativePlayService:
                         evidence={'outcome_tier': 'rejected_before_post'})
                 if not frame['paused'] and not op.pause():
                     raise ValueError('Unable to freeze execution window')
+                if action.action_type == "set_empire_policy" and "policy_option_index" in offer["parameters"]:
+                    try:
+                        self.current_policy_target(offer["parameters"])
+                    except ValueError as error:
+                        return self.broker._result(action, "rejected", error=str(error),
+                            evidence={"outcome_tier": "rejected_before_post"})
                 if str(frame['game_date']) != action.source_snapshot.game_date:
+                    if execution_scope is not None:
+                        return self.broker._result(action, "rejected", error="quote_expired",
+                            evidence={"outcome_tier": "rejected_before_post"})
+                    if (self.store.get(action.candidate.candidate_id).construction_source in {'windows_compiled_move', 'windows_player_event', 'windows_managed_pending'}
+                            or self.store.get(action.candidate.candidate_id).scope == 'windows_department_exact'
+                            or self.store.get(action.candidate.candidate_id).scope.startswith('windows_department_exact:')):
+                        return self.broker._result(action, 'rejected', error='Fleet offer is from an earlier decision window.',
+                            evidence={'outcome_tier': 'rejected_before_post'})
                     self.provider.world.context['game_date'] = self._frame()['game_date']
                     try:
                         self.provider.prepare(action_type=action.action_type,
@@ -694,13 +957,23 @@ class NativePlayService:
                     except ValueError as error:
                         return self.broker._result(action, 'rejected', error=str(error),
                             evidence={'outcome_tier': 'rejected_before_post', 'date_reprepared': True})
+                if (action.action_type == "build_building"
+                        and getattr(self.provider.native_domain_provider, "windows_save_basis", None)):
+                    target = offer["parameters"]
+                    for row in self.store.pending():
+                        prior = self.store.get(row["candidate_id"])
+                        if (prior.tool.action_type == "build_building"
+                                and all(prior.target[key] == target[key] for key in ("colony_id", "building_id"))):
+                            return self.broker._result(action, "rejected",
+                                error="A matching construction order is still awaiting save evidence.",
+                                evidence={"outcome_tier": "rejected_before_post"})
                 self.control_native_ai()
                 return self.broker.execute(action)
         finally:
             self.provider.world.invalidate_observations()
             if owns:
                 try:
-                    if not self.provider.native_suspended:
+                    if execution_scope is None and not self.provider.native_suspended:
                         op.resume()
                 finally:
                     op.close()
@@ -711,14 +984,24 @@ def build_native_play_service(config, application_id, permissions):
     from .native_runtime import NativeRuntimeClient
     from .capability_provider import capability_context
 
+    from .native_windows import RuntimeWorld, WindowsPlayOperator, is_windows_session, windows_sdk
+
     context = json.loads(Path(config['native_capability_session_path']).read_text(encoding='utf-8'))
-    sdk = json.loads(Path(config['native_capability_sdk_path']).read_text(encoding='utf-8'))
+    windows = is_windows_session(context)
+    # Windows: the runtime holds the SDK; the session file names its build.
+    sdk = (windows_sdk(context['build_id']) if windows else
+           json.loads(Path(config['native_capability_sdk_path']).read_text(encoding='utf-8')))
     store = NativeCapabilityStore(config['native_capability_ledger_path'], capability_context(context, sdk))
     client = NativeRuntimeClient(config.get('native_runtime_endpoint'),
         timeout_seconds=float(config.get('native_runtime_timeout_seconds', 20)))
+    platform = ({'world': RuntimeWorld(client, context), 'operator_factory': WindowsPlayOperator}
+                if windows else {})
     provider = NativePlayProvider(client, context, sdk, store, config['native_capability_evidence_path'],
-        assignments=config.get('native_capability_assignments', {}))
-    provider.enable_native_domain()
+        assignments=config.get('native_capability_assignments', {}), **platform)
+    # Windows has no process view to map a technology to its area; the game's
+    # definitions do. Linux keeps its evidence-based mapping.
+    provider.enable_native_domain(**({'area_for': lambda technology, *_: platform['world'].technology_area(technology)}
+                                     if windows else {}))
     tools = provider.manifest(client.describe_tools()).tools
     granted = permissions.get('action_types', ())
     actions = tuple(tool.action_type for tool in tools if tool.application_id == application_id

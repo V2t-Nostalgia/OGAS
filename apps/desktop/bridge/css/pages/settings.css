@@ -15,3 +15,39 @@
 .role-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(26rem, 1fr)); gap: .9rem; }
 .role-card { background: color-mix(in srgb, var(--void) 30%, transparent); }
 .recip .check { font-size: .84rem; padding: .15rem 0; }
+.execution-grant-group .check.disabled { opacity: 1; }
+.execution-grant-group .check.disabled input { opacity: .5; }
+/* Settings › Launch Stellaris */
+.launch-mode, .launch-outcome { display: flex; gap: .7rem; align-items: flex-start; padding: .7rem .8rem; border-radius: 2px; border: 1px solid var(--edge); }
+.launch-mode .lamp, .launch-outcome .lamp { margin-top: .3rem; }
+.launch-mode .ttl, .launch-outcome .ttl { font-family: var(--font-display); font-stretch: 87.5%; font-size: .8rem; letter-spacing: .2em; text-transform: uppercase; }
+.launch-mode.read-only { border-color: color-mix(in srgb, var(--caution) 45%, transparent); background: color-mix(in srgb, var(--caution) 7%, transparent); }
+.launch-mode.read-only .ttl { color: var(--caution); }
+.launch-outcome.s-launched { border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+.launch-outcome.s-not_launched, .launch-outcome.s-uncertain { border-color: color-mix(in srgb, var(--alert) 40%, transparent); background: color-mix(in srgb, var(--alert) 6%, transparent); }
+.launch-outcome.s-launched_plain, .launch-outcome.s-launched_degraded { border-color: color-mix(in srgb, var(--caution) 40%, transparent); }
+.feature-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .25rem; font-size: .8rem; }
+.feature-list li { display: flex; align-items: center; gap: .5rem; }
+.feature-list.off li { color: var(--ink-3); }
+.preflight { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .35rem; }
+.preflight li { display: flex; gap: .6rem; align-items: flex-start; font-size: .84rem; }
+.preflight li .lamp { margin-top: .32rem; }
+.preflight li[data-state="failed"] > .col > span:first-child { color: var(--alert); }
+.preflight .fix { color: var(--ink-2); }
+.launch-playset .nm { font-weight: 600; }
+/* Settings › Mod playsets */
+.playset-list { display: flex; flex-direction: column; max-height: 18rem; overflow: auto; border-top: 1px solid color-mix(in srgb, var(--edge) 60%, transparent); }
+.playset-list .op-card .row { gap: .5rem; }
+.mod-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.mod-row { display: grid; grid-template-columns: 2rem auto 1fr auto; gap: .55rem; align-items: center; padding: .4rem .3rem; border-bottom: 1px solid color-mix(in srgb, var(--edge) 55%, transparent); }
+.mod-row .pos { color: var(--ink-3); font-size: .74rem; }
+.mod-row .nm { overflow-wrap: anywhere; }
+.mod-row.off .nm { color: var(--ink-3); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--ink-3) 60%, transparent); }
+.mod-row[data-status="missing"], .mod-row[data-status="descriptor_invalid"], .mod-row[data-status="content_missing"] { box-shadow: inset 2px 0 0 var(--alert); }
+.mod-row .mod-acts { gap: .1rem; }
+.mod-row .check { padding: 0; }
+.badge-s.src-steam { color: var(--signal-2); border-color: color-mix(in srgb, var(--signal) 40%, transparent); }
+.add-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; max-height: 16rem; overflow: auto; }
+.add-list li { display: flex; align-items: center; gap: .5rem; padding: .3rem .2rem; border-bottom: 1px solid color-mix(in srgb, var(--edge) 45%, transparent); font-size: .82rem; }
+.add-mods input[type="search"] { min-width: 16rem; }
+.warn-text { color: var(--caution); }

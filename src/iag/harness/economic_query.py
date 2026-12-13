@@ -11,10 +11,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from iag.harness.contracts import ToolDefinition
 from iag.harness.economic_detail import DEFINITIONS, EconomicDetailProvider
 from iag.harness.economic_observation import mapping, number
+from iag.harness.query_output import ECONOMIC_CATALOG, ECONOMIC_QUERY
 
-QUERY = 'economy_governance__query_economic_state'
-DESCRIBE = 'economy_governance__describe_economic_variables'
-Dataset = Literal['colonies', 'empire_resources']
+QUERY = ECONOMIC_QUERY
+DESCRIBE = ECONOMIC_CATALOG
+Dataset = Literal['colonies', 'empire_resources', 'governance', 'species_megastructures']
 
 
 class QueryModel(BaseModel):
@@ -72,12 +73,13 @@ class Variable:
     kind: str
     path: tuple[str, ...]
     divisor: int = 1
+    scope: str | None = None
 
     def metadata(self):
         return {'definition': self.definition, 'unit': self.unit, 'type': self.kind,
                 'source': ('{stockpile,monthly_balance} keys' if len(self.path) == 1 else self.path[1]+'/{resource}')
                 if self.path[0] == '$resource' else '/'.join(self.path), 'time_basis': 'snapshot game_date',
-                'scope': 'colony' if self.path[0] != '$resource' else 'empire',
+                'scope': self.scope or ('colony' if self.path[0] != '$resource' else 'empire'),
                 'permission': 'economy_governance / economy',
                 'quality': 'derived' if self.divisor != 1 else 'observed_when_present'}
 
@@ -105,7 +107,8 @@ class EconomicStateQueryProvider(EconomicDetailProvider):
         for key, (definition, unit, path, divisor) in DEFINITIONS.items():
             if key.startswith('resource_'):
                 continue
-            kind = 'object' if key == 'construction' else 'array' if key in ('active_jobs', 'zones', 'districts') else 'number'
+            kind = ('object' if key in ('construction', 'population_by_category')
+                    else 'array' if key in ('active_jobs', 'zones', 'districts') else 'number')
             colony[key] = Variable(definition, unit, kind, tuple(path.split('.')), divisor)
         colony['queue_depth'] = Variable('Recorded construction queue item count', 'items', 'number', ('construction', 'queue_depth'))
         planets = raw.get('planets')
@@ -139,19 +142,29 @@ class EconomicStateQueryProvider(EconomicDetailProvider):
         for resource in sorted(k for k in set(mapping(country.get('stockpile'))) | set(mapping(country.get('monthly_balance'))) if isinstance(k, str)):
             self.rows['empire_resources'].append(({'resource': resource, **{k: mapping(country.get(k)).get(resource)
                                                        for k in ('stockpile', 'monthly_balance')}}, '/domains/economy/country'))
+        from iag.harness.governance_observations_t378_query import install_governance
+        install_governance(self, Variable)
+        from iag.harness.governance_query_completion_t378_query import install_colony_fields
+        install_colony_fields(self, Variable)
+        from iag.harness.species_mega_observations_t378_query import install_species_mega
+        install_species_mega(self, Variable)
         self._cells: dict[tuple[str, int, str], Any] = {}
 
     def catalog(self, *, session_id, country_id):
         existing = list(self.registry.catalog(session_id, country_id))
         if self._authorized(session_id, country_id):
             for name, model, description in (
-                (DESCRIBE, DescribeRequest, 'Discover economic state variables, definitions, units and source paths on demand. Search matches variable names or definitions. Datasets: colonies, empire_resources. No other department data.'),
-                (QUERY, QueryRequest, 'Batch deterministic reads of this frozen snapshot. Select variables, AND where predicates, order_by (nulls last), aggregate and group_by. window is result-row offset/limit, NOT time history. Common colony variables: planet_id, name, unemployed_pops, queue_depth, resource_production.minerals, resource_upkeep.minerals. Discover other variables with describe_economic_variables. Empty select returns planet_id/name (colonies) or resource (empire_resources). Aggregates operate BEFORE window, over all matching rows; use group_by, not select, with aggregate. No arbitrary code, live refresh, Native legality or execution.'),
+                (DESCRIBE, DescribeRequest, 'Discover economic state variables, definitions, units and source paths on demand. Search matches variable names or definitions. Datasets: colonies, empire_resources, governance, species_megastructures. The latter contains selected-country species rights/defaults/templates/traits, owned megastructures and source-backed definitions. Current menus, ability, prices and ETA are unknown without current engine evidence. Governance contains selected-country government, agendas, traditions, edicts, sectors, leaders and situation-log evidence. Filter kind and select details/provenance; current engine costs, time and eligibility remain unknown unless separately observed. No other department data. Use next_offset for the next window, or search for specific fields.'),
+                (QUERY, QueryRequest, 'Batch deterministic reads of this frozen snapshot. Select variables, AND where predicates, order_by (nulls last), aggregate and group_by. window is result-row offset/limit, NOT time history. Common colony variables: planet_id, name, unemployed_pops, queue_depth, resource_production.minerals, resource_upkeep.minerals. Discover other variables with describe_economic_variables. Empty select returns planet_id/name (colonies), resource (empire_resources), or kind/identity/details/provenance (governance). Governance kinds include government, agenda, tradition_adoptions, edict_state, sector, leader, anomaly, special_project and source-backed *_definition rows. Additional saved kinds: council_capacity, council_position, leader_auto_traits, election, election_candidate, pop_faction, country_action_state, country_situation, colony_governance_link, job_limits, pending_colony_ship, ideology_action_state, active_tenet_slot, pending_tenet_group. Pending definition keys do not establish a selectable tier. Definitions do not imply current eligibility. species_megastructures defaults to kind/identity/details/provenance/current_engine; filter kind: species, species_rights_defaults, megastructure or *_definition. Aggregates operate BEFORE window, over all matching rows; use group_by, not select, with aggregate. No arbitrary code, live refresh, Native legality or execution.'),
             ):
                 schema = model.model_json_schema()
                 if name == QUERY:
                     schema['properties']['snapshot_id']['enum'] = [self.observation.snapshot_id]
-                    description += (' Complete empire_resources variables: '
+                    schema['required'].remove('snapshot_id')
+                    description += (' The backend pins the snapshot; omit snapshot_id. '
+                                    'If continuation is present, it identifies omitted batches and row windows. '
+                                    'Select at most 16 fields per query. Use districts and zones for saved layout. '
+                                    'Complete empire_resources variables: '
                                     + ', '.join(sorted(self.variables['empire_resources']))
                                     + '. Resource names are row values of resource, not variable names. '
                                     'Use already provided observations when they answer the question.')
@@ -178,7 +191,7 @@ class EconomicStateQueryProvider(EconomicDetailProvider):
             for part in path:
                 value = mapping(value).get(part)
             valid = (number(value) if variable.kind == 'number' else
-                     isinstance(value, {'string': str, 'array': list, 'object': dict}[variable.kind]))
+                     isinstance(value, {'string': str, 'array': list, 'object': dict, 'boolean': bool}[variable.kind]))
             self._cells[token] = (value / variable.divisor if variable.divisor != 1 else value) if valid else None
         return self._cells[token]
 
@@ -198,9 +211,17 @@ class EconomicStateQueryProvider(EconomicDetailProvider):
                 'lt': lambda: left < right, 'le': lambda: left <= right}[predicate.op]()
 
     def _default_select(self, dataset):
+        if dataset == 'species_megastructures':
+            return ['kind', 'identity', 'details', 'provenance', 'current_engine']
+        if dataset == 'governance':
+            return ['kind', 'identity', 'details', 'provenance']
         return ['planet_id', 'name'] if dataset == 'colonies' else ['resource']
 
     def _source_coverage(self, dataset):
+        if dataset == 'species_megastructures':
+            return self.species_mega_complete, 0
+        if dataset == 'governance':
+            return self.governance_complete, 0
         complete = (self.source_complete if dataset == 'colonies' else
                     all(isinstance(mapping(mapping(self.raw).get('country')).get(key), dict)
                         for key in ('stockpile', 'monthly_balance')))
@@ -325,7 +346,7 @@ class EconomicStateQueryProvider(EconomicDetailProvider):
             return {'dataset': request.dataset, 'variables': {key: matches[key] for key in names},
                     'total': len(matches), 'next_offset': request.window.offset+len(names)
                     if request.window.offset+len(names) < len(matches) else None}
-        request = QueryRequest.model_validate(arguments)
+        request = QueryRequest.model_validate({'snapshot_id': self.observation.snapshot_id, **arguments})
         if request.snapshot_id != self.observation.snapshot_id:
             raise ValueError('Snapshot mismatch; use this observation snapshot_id')
         return {'schema': 'economic_query.v1', 'snapshot_id': self.observation.snapshot_id,

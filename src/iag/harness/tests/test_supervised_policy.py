@@ -5,27 +5,29 @@ import pytest
 
 from iag.harness.contracts import HarnessConfig, HarnessEvent
 from iag.harness.planner import PlanningError, RoleModelInvoker
-from iag.harness.profiles import qwopus_platform_profile
+from iag.harness.experiment_deployments import local_multi_instance_platform_config
+from iag.harness.governance import expert_planning_prompt, role_planning_prompt
 from iag.harness.runtime import AgentHarness
 from iag.harness.tests._fixtures import full_config, observation
 
 
-def test_qwopus_roles_and_expert_lenses_are_distinct_not_distinct_weights():
-    profile = qwopus_platform_profile()
-    prompts = [role['system_prompt'] for role in profile['roles'].values()]
-    assert len(set(prompts)) == 4
-    assert 'construction queues' in profile['roles']['economy']['system_prompt']
-    assert 'operational control' in profile['roles']['military']['system_prompt']
-    assert "another country's acceptance" in profile['roles']['diplomacy']['system_prompt']
-    assert len({e['system_prompt'] for e in profile['experts']}) == 3
+def test_shared_checkpoint_roles_and_expert_lenses_keep_separate_prompts():
+    profile = local_multi_instance_platform_config()
+    mode = profile["expert_mode"]
+    prompts = {name: role_planning_prompt(name, mode) for name in profile["roles"]}
+    assert len(set(prompts.values())) == 4
+    assert 'construction queues' in prompts['economy']
+    assert 'operational control' in prompts['military']
+    assert "another country's acceptance" in prompts['diplomacy']
+    assert len({expert_planning_prompt(index, mode) for index in range(3)}) == 3
     assert len({e['checkpoint_id'] for e in profile['experts']}) == 1
 
 
-def test_direct_qwopus_endpoints_preserve_roles_context_and_no_authority():
-    original = qwopus_platform_profile()
+def test_explicit_instances_preserve_roles_context_and_no_authority():
+    original = local_multi_instance_platform_config()
     urls = {role['model']['model']: f'http://127.0.0.1:{12401+i}/v1'
             for i, role in enumerate([original['roles']['supreme_leader'], *original['experts']])}
-    profile = qwopus_platform_profile(instance_urls=urls)
+    profile = local_multi_instance_platform_config(instance_urls=urls)
     for role in [*profile['roles'].values(), *profile['experts']]:
         assert role['model']['base_url'] == urls[role['model']['model']]
         assert role['model']['model_context_window_tokens'] == 120000
@@ -38,20 +40,16 @@ def test_direct_qwopus_endpoints_preserve_roles_context_and_no_authority():
     assert original['roles']['economy']['model']['base_url'] == 'http://127.0.0.1:1234/v1'
     assert original['roles']['economy']['model']['timeout_seconds'] == 180
     assert original['roles']['economy']['model']['max_output_tokens'] == 4096
-    assert original['query_max_output_chars'] == HarnessConfig().query_max_output_chars == 16_000
-    assert profile['query_max_output_chars'] == 65_536
-    assert all(profile['roles'][name]['system_prompt'] == role['system_prompt']
-               for name, role in original['roles'].items())
-    assert [e['system_prompt'] for e in profile['experts']] == [
-        e['system_prompt'] for e in original['experts']]
+    assert HarnessConfig().query_max_output_chars == 16_000
+    assert 'query_max_output_chars' not in original and 'query_max_output_chars' not in profile
 
 
-@pytest.mark.parametrize('urls', [{}, {'qwopus3.5-9b-v3': 'http://localhost:12401/v1'},
-                                  dict.fromkeys(['qwopus3.5-9b-v3' + (f':{i}' if i > 1 else '')
-                                                 for i in range(1, 5)], 'file:///tmp/api')])
-def test_direct_qwopus_rejects_partial_or_invalid_routing(urls):
+
+@pytest.mark.parametrize('urls', [{}, {'missing-other-aliases': 'http://localhost:12401/v1'},
+                                  dict.fromkeys((row['model']['model'] for row in local_multi_instance_platform_config()['roles'].values()), 'file:///tmp/api')])
+def test_explicit_instances_reject_partial_or_invalid_routing(urls):
     with pytest.raises(ValueError):
-        qwopus_platform_profile(instance_urls=urls)
+        local_multi_instance_platform_config(instance_urls=urls)
 
 
 def test_model_owned_research_does_not_fall_back_to_autopicker(tmp_path):

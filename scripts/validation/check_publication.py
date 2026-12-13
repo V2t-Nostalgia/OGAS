@@ -11,10 +11,14 @@ import posixpath
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from iag.version import semver  # noqa: E402 - only the version form helper
 LANGUAGE_PAIRS = [("README.md", "README.zh-CN.md"),
                   ("CONTRIBUTING.md", "CONTRIBUTING.zh-CN.md"),
                   ("docs/DEVELOPMENT.md", "docs/DEVELOPMENT.zh-CN.md")]
@@ -45,7 +49,16 @@ def relative_links(name: str, text: str):
             yield posixpath.normpath(posixpath.join(posixpath.dirname(name), target)), target
 
 
+def staged_version(files: dict[str, bytes]) -> str | None:
+    """The release version declared by the staged ``src/iag/__init__.py`` (the single source)."""
+    match = re.search(r'(?m)^__version__ = "([^"]+)"$', files.get("src/iag/__init__.py", b"").decode())
+    return match.group(1) if match else None
+
+
 def audit(files: dict[str, bytes]) -> dict:
+    python_version = staged_version(files)
+    release = semver(python_version) if python_version else None
+    tag = f"v{release}" if release else None
     errors, historical, links = [], [], 0
     for name, body in files.items():
         path = Path(name)
@@ -56,7 +69,7 @@ def audit(files: dict[str, bytes]) -> dict:
         if path.suffix.lower() != ".md":
             continue
         text = body.decode("utf-8")
-        old = name.startswith("docs/reference/") or (name.startswith("docs/releases/") and "v0.6.0-alpha.1" not in name)
+        old = name.startswith("docs/reference/") or (name.startswith("docs/releases/") and (tag is None or tag not in name))
         for resolved, target in relative_links(name, text):
             links += 1
             exists = resolved in files or any(p.startswith(resolved.rstrip("/") + "/") for p in files)
@@ -71,13 +84,14 @@ def audit(files: dict[str, bytes]) -> dict:
             relative = posixpath.relpath(right, posixpath.dirname(left) or ".")
             if f"]({relative})" not in files[left].decode():
                 errors.append({"file": left, "reason": "missing_language_switch"})
-            if "v0.6.0-alpha.1" not in files[left].decode():
+            if tag is None or tag not in files[left].decode():
                 errors.append({"file": left, "reason": "missing_current_version"})
-    for name in ("pyproject.toml", "src/iag/__init__.py"):
-        if "0.6.0a1" not in files.get(name, b"").decode():
-            errors.append({"file": name, "reason": "python_version_mismatch"})
+    if python_version is None:
+        errors.append({"file": "src/iag/__init__.py", "reason": "python_version_missing"})
+    if 'version = {attr = "iag.__version__"}' not in files.get("pyproject.toml", b"").decode():
+        errors.append({"file": "pyproject.toml", "reason": "python_version_not_derived"})
     for name in ("CITATION.cff", ".zenodo.json"):
-        if "0.6.0-alpha.1" not in files.get(name, b"").decode():
+        if release is None or release not in files.get(name, b"").decode():
             errors.append({"file": name, "reason": "publication_version_mismatch"})
     return {"source_files": len(files), "markdown_links_checked": links, "errors": errors,
             "historical_links_not_rewritten": historical}

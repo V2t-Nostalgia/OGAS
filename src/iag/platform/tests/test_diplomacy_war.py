@@ -1,4 +1,4 @@
-"""Offline execution/recovery tests; no claim of a real game or Matrix send."""
+"""Offline execution/recovery tests; no game writes."""
 from __future__ import annotations
 
 import copy

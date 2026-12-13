@@ -5,13 +5,13 @@ from unittest.mock import AsyncMock, Mock
 
 from ogas_galaxy_meeting.service import SessionConfig, create_service
 from ogas_galaxy_meeting.system.gameDate import GameDate
-from ogas_galaxy_meeting.transport import MemoryMatrixTransport
+from ogas_galaxy_meeting.transport import MemoryRoomTransport
 
 
 class ProcessGuardTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.allowed = True
-        self.transport = MemoryMatrixTransport()
+        self.transport = MemoryRoomTransport()
         self.service = create_service(transport=self.transport, write_allowed=lambda: self.allowed)
         self.service.configure_session(SessionConfig(session_id="fixture",
             start_date=GameDate(year=2200, month=1, day=1), countries=[
@@ -42,11 +42,11 @@ class ProcessGuardTests(unittest.IsolatedAsyncioTestCase):
             self.allowed = False
             return {"events": [{"event_id": "new"}], "next_batch": "advance"}
         self.transport.sync = AsyncMock(side_effect=sync)
-        self.service.record_matrix_message = AsyncMock()
+        self.service.record_room_event = AsyncMock()
         cursor = self.service.sync_cursor
         with self.assertRaises(PermissionError):
             await self.service.poll_transport_once()
-        self.service.record_matrix_message.assert_not_called()
+        self.service.record_room_event.assert_not_called()
         self.assertEqual(self.service.sync_cursor, cursor)
 
     async def test_reconciliation_does_not_publish_after_network_wait(self):

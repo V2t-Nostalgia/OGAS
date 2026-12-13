@@ -70,5 +70,5 @@ class Meeting(BaseModel):
                 raise ValueError("ad-hoc meetings must be active or completed without a formal request")
 
         if self.meeting_status in {MeetingStatus.ACTIVE, MeetingStatus.COMPLETED} and not self.room_id:
-            raise ValueError("active/completed meetings require a Matrix room")
+            raise ValueError("active/completed meetings require a transport room")
         return self

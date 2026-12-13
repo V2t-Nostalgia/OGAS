@@ -32,6 +32,13 @@ venv/
 /.runtime-evidence/
 /.publication/
 /.runtime-analysis/
+/.ogas-team/
+/.devin/
+
+# Not part of the public tree: the native runtime ships only as compiled files.
+/services/stellaris_native_runtime/
+/docs/runtime/
+/experiments/
 
 # Optional prototype art: redistribution rights are not cleared.
 /services/stellaris_native_runtime/research/ui_bridge/assets/assistant_portrait_source.png

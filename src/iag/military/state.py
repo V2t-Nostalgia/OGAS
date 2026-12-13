@@ -146,6 +146,11 @@ class GroupRuntime:
     anchor_target_system_id: int | None = None
     warnings: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if self.anchor_system_id is None:
+            raise StateError("group runtime requires a resolved anchor")
+        self.anchor_system_id = int(self.anchor_system_id)
+
     @classmethod
     def from_spec(cls, spec: ArmyGroupSpec) -> GroupRuntime:
         return cls(
@@ -180,7 +185,7 @@ class GroupRuntime:
             flagship_fleet_id=int(value.get("flagship_fleet_id", 0)),
             member_fleet_ids=tuple(int(v) for v in value.get("member_fleet_ids", ())),
             formation_level=int(value.get("formation_level", 2)),
-            anchor_system_id=int(value.get("anchor_system_id", 0)),
+            anchor_system_id=value.get("anchor_system_id"),
             operational_state=GroupOperationalState(
                 str(value.get("operational_state") or "READY")
             ),
