@@ -73,7 +73,7 @@ def qualify(base_url, *, instance_urls=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default="http://127.0.0.1:1234/v1")
+    parser.add_argument("--base-url", required=True, help="API base URL of the endpoint to qualify")
     parser.add_argument("--instance-urls", type=Path, help="JSON mapping of all four aliases to API base URLs")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

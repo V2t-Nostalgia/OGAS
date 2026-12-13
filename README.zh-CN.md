@@ -7,119 +7,91 @@
 
 为 **Stellaris（群星）**提供持续帝国治理能力的专业 AI Agent 平台。
 
-OGAS 将游戏状态观察、领域 Agent、持久计划与受控执行连接起来。目标是让 AI
-在整场战役中持续治理帝国、解释决策，并用证据说明实际发生了什么，而不仅是在
-聊天窗口里给出操作建议。
+OGAS 让 AI 在整场战役里持续治理一个帝国：读取局面、制定并保持计划、在你授权的范围内
+实际下达指令，并用新的存档证明每一条指令确实生效。它不是在聊天窗口里给操作建议的助手。
 
-**当前版本：`v0.6.0-alpha.1`**，Python 版本为 `0.6.0a1`。这是源码 alpha 与研究
-检查点，不是面向最新游戏版本的即装即用发行版。该 Tag 不提供新的安装包或
-GitHub Release 附件。
+**当前版本：`v0.6.0-alpha.7`**（预发布）。支持 Windows 上的 Stellaris 4.6.2（Steam 构建 27144646）。
+正式版 `v0.6.0` 和安装包在实机游玩验收之后发布。
 
-## 已实现的能力
+> [!WARNING]
+> OGAS 是非官方项目，与 Paradox Interactive 没有隶属或背书关系。它通过在游戏进程里加载自己的
+> 运行库来下达指令，不模拟鼠标键盘。使用前请备份存档。
 
-| 领域 | 已有实现 | 必须注意的边界 |
+## 能做什么
+
+| 领域 | 能力 | 边界 |
 | --- | --- | --- |
-| 经济与建设 | 读取殖民地、生成合法建设候选、规划建筑/区划/区域并预留支出 | 执行仅限经过审查的动作与支持的精确游戏构建 |
-| 科研 | 独立科研 Agent、当前任务与备选科技、准备/执行流程及证据跟踪 | 原生合法性测试不等于科技已实际选中 |
-| 舰队与扩张 | 逐舰队授权、移动和作战规划、维修升级、民用船自动化、殖民、恒星基地、舰船设计与增援 | 覆盖取决于 backend 和精确版本；捕获到的命令不一定是已启用工具 |
-| 长期协调 | 独立 Application 历史、持久计划书、本地事实检查、有界重规划和确定性存档续接 | 游戏副作用串行执行；有序序列不承诺失败回滚 |
-| 玩家交互 | Web 控制台与可选 Qt 叠加层，按 Application 隔离对话 | 原生游戏内聊天仍是独立、绑定版本的研究原型 |
-| 原生执行研究 | 类型化动作模块、游戏线程构造、原生 `IsValid`、session 提交及后置条件接口 | 当前 4.5.2 原生动作仍受执行证据准入限制 |
-| SDK 与性能研究 | Linux 符号/序列化器恢复、Windows 匹配、候选规划、批量合法性探测、长期 Observe 捕获与 CPU 火焰图 | 发现、离线构造、合法性与执行是不同证据等级 |
+| 桌面端 | 启动游戏、读取指定存档、暂停与调速、推进到指定日期、退回主菜单；银河地图、帝国设计、开局设置 | 默认自动探测 Steam 里的安装，可以在设置里改成指定的安装 |
+| 部门治理 | 经济与科研、舰队行动、外交与其它事务各自有独立的对话、计划和模型配置；事件弹窗可交给部门选择 | 部门只在自己被授权的范围内行动，互相之间没有越权 |
+| 指令执行 | 238 个动作类型，覆盖建设、科研、舰队、陆军、领袖、物种、外交、联邦、星海共同体、谍报、巨构等 | 每一类授权默认关闭；先报价、你确认、再执行；回执以之后的新存档为准 |
+| 接管 AI 帝国 | 认领局内的 AI 帝国交给 OGAS 治理，认领期间游戏自带的 AI 不再替它做决定；可以暂停、恢复、交还 | 在单人局里可用 |
+| 多人游戏 | 默认锁定一切写入；满足受控条件的多人局里按单人权限开放 | 公开房间、陌生人房间始终锁定，进过之后要重启 OGAS 才恢复 |
+| 模型 | 不绑定任何供应商：OpenAI 兼容接口（Chat Completions / Responses）和 Anthropic Messages 接口都可以接 | 模型的身份不决定授权和预算 |
+| 接入你自己的 Agent（BYOA） | 不限定任何 Agent 产品：能发 HTTP 请求或支持 MCP 的 Agent 都可以凭一枚外部令牌接入本机接口，读取帝国身份、观察、工具目录、当前报价、决策窗口和回执。它可以作为某个部门的代理交回计划，也可以作为整个帝国的治理者；开了提交权限的令牌可以提交动作 | 令牌只对当前战役里选定的帝国有效；外部提交的每个动作仍要你逐项授权 |
+| 可选模块 | 星际会议：由 OGAS 治理的帝国之间的外交会议 | 模块单独启用 |
 
-经济、科研和舰队 Agent 拥有独立工具、历史与模型绑定；共享观察和执行安全边界，
-而不是任意接管其他 Agent 的权限。`etc` 用于暂存尚未归类的能力，不是一个拥有
-所有权限的自主 Agent。
-
-在同一游戏中自主治理多个 AI 帝国、并与人类玩家共同参与，是**发展方向**。
-观察者国家实验验证了其中部分链路，不代表完整的多帝国产品已经完成。
-
-## 技术体系
+## 怎么工作
 
 ```mermaid
 flowchart LR
-    S[存档 / 已审查的运行时查询] --> O[世界快照与领域候选]
-    O --> A[专业 Agent 与持久计划]
-    A --> B[Execution Broker / 语义动作]
-    B --> P[Session Proxy / Carrier Click]
-    B --> N[Native Runtime]
-    D[精确版本 SDK 恢复] --> N
-    N --> C[CGameIdler: 构造 / IsValid / PostCommandToSession]
-    P --> G[Stellaris 权威处理]
-    C --> G
-    G --> V[动作证据 / 后续存档]
+    S[存档与只读查询] --> O[局面快照与候选]
+    O --> A[部门 Agent 与持久计划]
+    A --> B[Execution Broker：授权、报价、候选校验]
+    B --> N[原生运行库：按精确游戏版本适配]
+    N --> G[游戏自己的指令管线]
+    G --> V[新存档：读取声明的效果]
     V --> A
 ```
 
-Application 表达行动意图，不负责 opcode、网络分帧或 Hook 地址。Broker 检查契约、
-能力、权限、候选和快照新鲜度。Native backend 复用游戏自身的 Command/session
-链；Session Proxy 与 Carrier Click 保留各自经过验证的传输实现。经济与舰队的
-部分旧调用仍处在明确 allowlist 保护的 Broker 渐进迁移中。
+部门表达的是意图，不是操作码或内存地址。Broker 检查授权、候选是否仍然有效、快照是否
+过期，再把指令交给运行库；运行库在游戏线程上走游戏自己的指令管线。运行库只认精确
+匹配的游戏可执行文件，版本不匹配时 OGAS 只观察、不执行。一条指令是否成功，看的是之后
+存档里有没有它声明的效果，不看调用是否返回成功。
 
-值得关注的是已有证据支撑的工程机制：严格 target、有界候选、精确二进制指纹
-与 SDK 元数据、游戏线程执行、资源预留、请求身份关联、持久计划，以及 backend
-证据或后续存档确认。`IsValid=true` 本身从不代表动作已经执行成功。
+## 验证到了哪一步
 
-## 成熟度与证据
+| 级别 | 现状 |
+| --- | --- |
+| 无界面回归 | 在真实游戏里逐项执行并读取新存档：238 个动作类型里 217 个通过，其余 21 个尚未通过 |
+| 实机游玩验收 | 尚未完成。界面路径、保护锁、接管帝国和受控多人的独立验收在正式版发布之前进行 |
+| 尚未包含 | 银河金融系统仍在实验中，不在这一版里；Stellaris 的其它版本和 Linux 需要各自的适配 |
 
-- **历史执行实证：**4.4.6 已记录 Session Proxy、Carrier Click 及部分 Linux/Windows
-  原生执行实验；不能直接外推为 4.5.2 或所有 Mod 已兼容。
-- **4.5.2 原生合法性研究：**已记录的 Linux 累计实验构造过 310 种 Command，
-  对 174 种完成填参和 `IsValid`，105 种至少有一个 true 候选。这些是不提交命令的
-  研究探测，不是 105 个生产动作。
-- **离线恢复：**目录包含 351 种 Linux Command；最新坐标/constraint codec 预检
-  接受 166 种、2,548 份候选计划。这两个数字都不是实机执行覆盖率。
-- **仍在研究：**当前版本原生执行准入、完整 Broker 迁移、更广泛的合法参数生成、
-  Mod 规则解释，以及通用多帝国自主治理。
+每个动作的报价只核对报价里列出的资源，效果只核对它声明的那一项。
 
-详见 [alpha 说明](docs/releases/v0.6.0-alpha.1.md)、
-[4.5.2 验收记录](docs/runtime/PRODUCER_VALIDATION_ACCEPTANCE_4_5_2.md)与
-[研究证据访问指南](docs/research/EVIDENCE_ARCHIVE.md)。归档区分公开原件、脱敏副本
-和受限原件；缺失的来源关系标为未知，不补写成事实。
-[独立证据仓库](https://github.com/V2t-Nostalgia/OGAS-research-evidence)提供签名索引、
-原始哈希和 13,584 条可下载研究路径；受限游戏输入与私人资料明确标注，不予再分发。
+## 安装与上手
 
-## 从源码开始
+安装包随正式版 `v0.6.0` 提供。
 
-需要 Python 3.11+，以及自行合法安装的 Stellaris。仓库不附带游戏二进制、存档、
-私人配置和凭据。
+从源码运行需要 Python 3.11+ 和你自己合法拥有的 Stellaris：
 
 ```bash
 git clone https://github.com/V2t-Nostalgia/OGAS.git
 cd OGAS
 python -m venv .venv
-# 按所用 shell 激活 .venv，然后：
-python -m pip install -e .
-python -m apps.control_center.web_console --help
+# 激活 .venv 后：
+python -m pip install -e ".[harness]"
 python scripts/validation/run_tests.py --quiet
 ```
 
-先阅读[开发指南](docs/DEVELOPMENT.zh-CN.md)，再查看
-[控制台](apps/control_center/README.md)和[房主桥](apps/host_bridge/README.md)。
-Linux 抓包能力需要系统依赖，安装前请阅读部署说明。可选叠加层安装命令为
-`python -m pip install -e ".[overlay]"`，预览入口为
-`python -m apps.game_overlay.main --preview`。
+桌面端见 [Bridge 桌面端](apps/desktop/README.md)，开发环境见[开发指南](docs/DEVELOPMENT.zh-CN.md)。
+只有源码而没有运行库时，OGAS 可以观察和规划，不能在游戏里执行指令。
 
-不要为了阅读源码而直接加载原生探针。实机研究必须匹配精确版本、平台、验证
-等级，并单独取得可丢弃会话授权。不得把历史抓包直接重放到另一个游戏会话。
+## 这个仓库里有什么
 
-## 阅读与贡献
+这里是治理核心、平台后端、桌面端、协议、配套 Mod 和测试的源码。**原生运行库不以源码
+公开**，只以编译好的文件随安装包分发；各游戏版本的适配数据和适配工具同样不在这里。
 
-- [架构](docs/ARCHITECTURE.md)与 [Execution Broker](docs/EXECUTION_BROKER.md)
-- [Native Runtime](services/stellaris_native_runtime/README.md)与[原生动作贡献](docs/runtime/NATIVE_RUNTIME_ACTION_CONTRIBUTING.md)
-- [SDK 恢复](services/stellaris_native_runtime/tools/sdk_recovery/README.md)与[候选研究](services/stellaris_native_runtime/tools/script_candidates/README.md)
-- [Observe 与性能分析](docs/runtime/OBSERVE_PERFORMANCE_MOD_ANALYSIS.md)
-- [文件索引](docs/code-map/FILE_INDEX.md)、[贡献指南](CONTRIBUTING.zh-CN.md)、[安全政策](SECURITY.md)
+## 延伸阅读与参与
 
-欢迎独立审计、可复现的缺陷报告和更高效的自动恢复方法，包括能够推翻现有结论的证据。
+- [架构](docs/ARCHITECTURE.md)、[Execution Broker](docs/EXECUTION_BROKER.md)、[Harness](docs/integration/HARNESS.md)
+- 接入你自己的 Agent：经本机 HTTP 接口或 MCP 适配器。[以 Hermes 为例的接入步骤](docs/integration/BYOA_HERMES_MCP.md)，其它 Agent 做法相同
+- [文件索引](docs/code-map/FILE_INDEX.md)、[贡献指南](CONTRIBUTING.zh-CN.md)、[安全策略](SECURITY.md)
+- 更早的研究记录见 [v0.6.0-alpha.1 说明](docs/releases/v0.6.0-alpha.1.md)
 
-## 许可与历史
+欢迎独立审计、可复现的缺陷报告，也欢迎与现有结论相反的发现。
 
-代码采用 **GPL-3.0-only**，原创文档采用 **CC-BY-SA-4.0**；第三方 MIT 组件保留
-各自声明。详见 [NOTICE](NOTICE)、[许可证](LICENSES)、[DCO](DCO)及[项目起源](ORIGIN.md)。
-项目独立、非官方，不代表 Paradox Interactive 或其他厂商背书。
+## 许可与来历
 
-项目历史名称为 **Imperial Auto Governor**。稳定的 `iag` 导入、协议标识和配置
-位置有意保留。原有详尽的
-[v0.5.10 项目说明](https://github.com/V2t-Nostalgia/OGAS/blob/v0.5.10/README.md)及
-[版本记录](docs/releases/v0.5.10.md)继续作为历史参考。
+代码采用 **GPL-3.0-only**，原创文档采用 **CC-BY-SA-4.0**，第三方 MIT 组件保留各自的声明。
+见 [NOTICE](NOTICE)、[LICENSES](LICENSES)、[DCO](DCO) 与[来历](ORIGIN.md)。OGAS 是非官方
+项目，与 Paradox Interactive 及文中提到的其它厂商无关，也未获其认可。

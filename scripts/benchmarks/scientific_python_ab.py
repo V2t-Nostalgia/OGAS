@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -9,16 +10,17 @@ from pathlib import Path
 from military_runtime_ab import ROOT, run, write
 
 OUTPUT = ROOT / ".runtime-evidence/hima-r3-20261113/scientific"
-SSH = [
-    "ssh",
-    "-i",
-    str(Path.home() / ".ssh/id_ed25519_ogas"),
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=15",
-    "nostalgia@100.86.173.72",
-]
+
+
+def ssh_command():
+    """The sandbox host is supplied by whoever runs the benchmark; none is built in."""
+    target = os.environ.get("OGAS_BENCH_SSH_TARGET", "").strip()
+    if not target:
+        raise SystemExit("Set OGAS_BENCH_SSH_TARGET to the user@host that runs the sandbox driver.")
+    key = os.environ.get("OGAS_BENCH_SSH_KEY", "").strip()
+    return ["ssh", *(["-i", key] if key else []), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", target]
+
+
 DRIVER = "/tmp/ogas-scientific-r3-20261113/scientific_python.py"
 TASK = (
     "Prepare a topology-based staging analysis, not an order. On the largest connected "
@@ -49,7 +51,7 @@ class RemoteExecutor:
         write(self.output / f"execution-{number:03}-input.json", payload)
         start = time.perf_counter()
         result = subprocess.run(
-            [*SSH, "python3", DRIVER, "--image", self.image],
+            [*ssh_command(), "python3", DRIVER, "--image", self.image],
             input=json.dumps(payload).encode(),
             capture_output=True,
             timeout=120,

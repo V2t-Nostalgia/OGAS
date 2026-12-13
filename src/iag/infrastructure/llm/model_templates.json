@@ -33,7 +33,7 @@
         "model_transport": "anthropic_sdk",
         "provider": "anthropic_messages_compatible",
         "base_url": "https://api.anthropic.com",
-        "model": "claude-sonnet-4-6",
+        "model": "",
         "chat_completions_path": "/chat/completions",
         "responses_path": "/responses",
         "messages_path": "/v1/messages",

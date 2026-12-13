@@ -62,7 +62,8 @@ hiddenimports.extend([
     "anthropic",
 ])
 
-datas = collect_data_files("iag")
+# Test fixtures are development material and stay out of the shipped backend.
+datas = collect_data_files("iag", excludes=["**/tests/**"])
 datas.extend([
     (str(PROJECT_ROOT / "content_packs"), "content_packs"),
 ])

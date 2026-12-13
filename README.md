@@ -7,96 +7,70 @@
 
 Specialist AI agents for sustained empire governance in **Stellaris**.
 
-OGAS connects game-state observation, domain-specific agents, persistent plans,
-and guarded execution. The aim is an AI partner that can keep governing an
-empire over a campaign, explain its decisions, and demonstrate what actually
-happened, rather than merely suggest actions in a chat window.
+OGAS lets an AI govern an empire across a whole campaign: it reads the game
+state, keeps persistent plans, issues real commands within the authority you
+grant, and shows from a later save that each command took effect. It is not a
+chat assistant that only suggests what to click.
 
-**Current version: `v0.6.0-alpha.1`** (`0.6.0a1` in Python). This is a source
-alpha and research checkpoint, not a turnkey release for the latest game.
-There are no new installers or GitHub Release assets for this tag.
+**Current version: `v0.6.0-alpha.7`** (pre-release). Supports Stellaris 4.6.2 on
+Windows (Steam build 27144646). The `v0.6.0` release and its installer follow
+after real-play acceptance.
+
+> [!WARNING]
+> OGAS is an unofficial project and is not affiliated with or endorsed by Paradox Interactive.
+> It issues commands by loading its own runtime into the game process, not by simulating mouse
+> and keyboard input. Back up your saves before use.
 
 ## What It Can Do
 
-| Area | Implemented capabilities | Important boundary |
+| Area | Capability | Boundary |
 | --- | --- | --- |
-| Economy and construction | Read colonies, generate legal construction candidates, plan buildings/districts/zones and reserve spending | Execution is limited to reviewed actions and supported game builds |
-| Research within Economy | Economy owns technology choices, current tasks and alternatives, prepare/execute workflow and evidence tracking | Native legality tests do not prove actual technology selection |
-| Fleets and expansion | Fleet permissions, movement/combat planning, repair/upgrade, civilian automation, colonization, starbases, ship designs and reinforcement workflows | Coverage varies by backend and exact build; captured commands are not automatically enabled tools |
-| Long-term coordination | Private application histories, persistent plan books, local fact checks, bounded replanning and deterministic save continuations | Side effects are serialized; ordered sequences do not promise rollback |
-| Player interaction | Bridge: the official Electron frontend and integrated overlay, with application-specific conversations | Native in-game chat is a separate, build-specific research prototype |
-| Native execution research | Typed action modules, game-thread command construction, native `IsValid`, session submission and postcondition interfaces | Current 4.5.2 native actions remain gated pending execution evidence |
-| SDK and performance research | Linux symbol/serializer recovery, Windows matching, candidate planning, batch legality probes, long-running Observe capture and CPU flame graphs | Discovery, offline construction, legality and execution are separate evidence levels |
-
-Economy and fleet agents have separate tools, histories and model
-bindings. Research uses Economy's model, history and plan; there is no independent
-research decision department. They share observations and execution safeguards, not unrestricted
-authority over one another. `etc` stages unclassified capabilities; it is not
-an autonomous catch-all agent.
-
-Autonomous governance of multiple AI empires, including games alongside human
-players, is a **development direction**. Observer-country experiments establish
-parts of that route, not a finished multi-empire product.
+| Desktop app | Launch the game, load a chosen save, pause and set speed, run to a date, return to the main menu; galaxy map, empire designs, new-game settings | Detects the Steam installation by default; you can point it at a specific installation in Settings |
+| Departments | Economy and research, fleet operations, diplomacy and other affairs each have their own conversation, plan and model binding; event pop-ups can be delegated | A department acts only within its own granted authority |
+| Command execution | 238 action types across construction, research, fleets, armies, leaders, species, diplomacy, federations, the Galactic Community, espionage and megastructures | Every authorization is off by default; quote first, you confirm, then execute; receipts are settled against a later save |
+| Managed AI empires | Claim an AI empire and let OGAS govern it; the game's own AI stops deciding for it while claimed; pause, resume or hand it back | Single-player games |
+| Multiplayer | All writes are locked by default; a controlled multiplayer session is opened under single-player permissions | Public and unknown lobbies stay locked; after entering one, restart OGAS to recover |
+| Models | Vendor-neutral: OpenAI-compatible endpoints (Chat Completions / Responses) and the Anthropic Messages API | Model identity never decides authority or budgets |
+| Bring your own agent (BYOA) | Not tied to any agent product: any agent that can make HTTP requests or speak MCP connects to the local API with an external token and reads identity, observations, the tool directory, current quotes, decision windows and receipts. It can act as the delegate of one department and return plans, or as the governor of a whole empire; a token with the submit profile can submit actions | A token is valid only for the chosen empire in the current campaign; every externally submitted action still needs your per-action authorization |
+| Optional modules | Galaxy Meeting: diplomacy sessions among OGAS-governed empires | Enabled separately |
 
 ## How It Works
 
 ```mermaid
 flowchart LR
-    S[Save / reviewed runtime queries] --> O[World snapshot and domain candidates]
-    O --> A[Specialist agents and persistent plans]
-    A --> B[Execution Broker / semantic actions]
-    B --> P[Session Proxy / Carrier Click]
-    B --> N[Native Runtime]
-    D[Version-bound SDK recovery] --> N
-    N --> C[CGameIdler: construct / IsValid / PostCommandToSession]
-    P --> G[Stellaris authoritative processing]
-    C --> G
-    G --> V[Action-specific evidence / later save]
+    S[Saves and read-only queries] --> O[World snapshot and candidates]
+    O --> A[Department agents and persistent plans]
+    A --> B[Execution Broker: authority, quotes, candidate checks]
+    B --> N[Native runtime: bound to the exact game build]
+    N --> G[The game's own command pipeline]
+    G --> V[Later save: read the declared effect]
     V --> A
 ```
 
-Applications express intent, not opcodes, packet framing or hook addresses.
-The Broker checks contracts, capabilities, authority, candidates and snapshot
-freshness. Native backends reuse the game's command/session pipeline; Session
-Proxy and Carrier Click retain their separate verified transport logic. Some
-economy/fleet callers still have explicitly allowlisted legacy dependencies
-during the Broker migration.
+Departments express intent, not opcodes or memory addresses. The Broker checks
+authority, candidate validity and snapshot freshness before handing a command to
+the runtime, which runs on the game thread through the game's own command
+pipeline. The runtime accepts only an exactly matching game executable; on any
+other build OGAS observes and does not execute. Whether a command succeeded is
+decided by its declared effect appearing in a later save, never by a call
+returning success.
 
-The engineering choices are concrete: strict targets and bounded candidates;
-exact binary fingerprints and SDK metadata; execution on the game thread;
-resource reservations; correlated request identities; persistent plans; and
-confirmation from backend evidence or a subsequent save. `IsValid=true` alone
-never means an action executed successfully.
+## What Has Been Verified
 
-## Maturity and Evidence
+| Level | Status |
+| --- | --- |
+| Headless regression | Executed one by one in the real game and read back from a new save: 217 of 238 action types pass; the other 21 do not pass yet |
+| Real-play acceptance | Not finished. Independent acceptance of UI paths, protection locks, managed empires and controlled multiplayer happens before the release |
+| Not included | The galactic finance system is still experimental and is not part of this version; other Stellaris versions and Linux need their own adaptation |
 
-- **Historical execution evidence:** Stellaris 4.4.6 has recorded Session Proxy,
-  Carrier Click and selected Linux/Windows native execution trials. Results do
-  not automatically transfer to 4.5.2 or every mod.
-- **4.5.2 native legality research:** documented cumulative Linux trials
-  constructed 310 distinct Command classes, populated and called `IsValid` for
-  174, and found a true candidate for 105. These were non-submitting probes,
-  not 105 production actions.
-- **Offline recovery:** the catalog contains 351 Linux Commands. The latest
-  coordinate/constraint codec preflight accepts 166 types / 2,548 candidate
-  plans. Neither number describes live execution coverage.
-- **Still experimental:** current-build native execution admission, complete
-  Broker migration, broader legal-parameter generation, mod rule interpretation
-  and general multi-empire governance.
+For each action, cost is compared only against the resources in its quote, and
+effect only against the one effect it declares.
 
-Read the [alpha notes](docs/releases/v0.6.0-alpha.1.md),
-[4.5.2 acceptance record](docs/runtime/PRODUCER_VALIDATION_ACCEPTANCE_4_5_2.md)
-and [research evidence access guide](docs/research/EVIDENCE_ARCHIVE.md).
-The archive distinguishes public originals, redacted derivatives and withheld
-originals. Missing provenance is marked unknown, not reconstructed as fact.
-The [independent evidence repository](https://github.com/V2t-Nostalgia/OGAS-research-evidence)
-provides signed indexes, original hashes and 13,584 downloadable research paths;
-restricted game/private inputs are explicitly identified, not redistributed.
+## Install and Get Started
 
-## Get Started From Source
+The installer comes with the `v0.6.0` release.
 
-Use Python 3.11+ and your own legal Stellaris installation. Game binaries,
-saves, private configuration and credentials are not included.
+Running from source needs Python 3.11+ and your own legal Stellaris copy:
 
 ```bash
 git clone https://github.com/V2t-Nostalgia/OGAS.git
@@ -107,29 +81,26 @@ python -m pip install -e ".[harness]"
 python scripts/validation/run_tests.py --quiet
 ```
 
-Start with [Bridge desktop](apps/desktop/README.md), the official player frontend,
-and [Development](docs/DEVELOPMENT.md). The old Electron renderer is retired.
-The [control console](apps/control_center/README.md), Qt overlay and
-[host bridge](apps/host_bridge/README.md) remain legacy/operator utilities, not
-alternative official player frontends. Their independent deployment tools are
-not part of the Bridge baseline. Linux packet support requires system
-dependencies; read the deployment notes before installation.
+See the [Bridge desktop](apps/desktop/README.md) and [Development](docs/DEVELOPMENT.md).
+With the source alone and no runtime, OGAS can observe and plan but cannot
+execute commands in the game.
 
-Do not load a native probe just to explore the source. Exact game version,
-platform, verification level and a separately authorized disposable session
-are prerequisites for live research. Never replay a historical capture into
-another session.
+## What Is In This Repository
+
+The governance core, platform backend, desktop app, protocols, companion mod and
+tests. **The native runtime is not published as source**; it ships only as
+compiled files inside the installer. Per-version adaptation data and adaptation
+tooling are not here either.
 
 ## Explore and Contribute
 
-- [Architecture](docs/ARCHITECTURE.md) and [Execution Broker](docs/EXECUTION_BROKER.md)
-- [Native Runtime](services/stellaris_native_runtime/README.md) and [action contributions](docs/runtime/NATIVE_RUNTIME_ACTION_CONTRIBUTING.md)
-- [SDK recovery](services/stellaris_native_runtime/tools/sdk_recovery/README.md) and [candidate research](services/stellaris_native_runtime/tools/script_candidates/README.md)
-- [Observe and profiling](docs/runtime/OBSERVE_PERFORMANCE_MOD_ANALYSIS.md)
+- [Architecture](docs/ARCHITECTURE.md), [Execution Broker](docs/EXECUTION_BROKER.md), [Harness](docs/integration/HARNESS.md)
+- Connect your own agent through the local HTTP API or the MCP adapter. [Steps using Hermes as the example](docs/integration/BYOA_HERMES_MCP.md); other agents connect the same way
 - [File index](docs/code-map/FILE_INDEX.md), [contribution guide](CONTRIBUTING.md), [security policy](SECURITY.md)
+- Earlier research records: [v0.6.0-alpha.1 notes](docs/releases/v0.6.0-alpha.1.md)
 
-Independent audits, reproducible bug reports and better automated recovery
-methods are welcome, including findings that contradict existing conclusions.
+Independent audits, reproducible bug reports and findings that contradict
+existing conclusions are welcome.
 
 ## License and History
 
@@ -137,9 +108,3 @@ Code is **GPL-3.0-only**; original documentation is **CC-BY-SA-4.0**. Third-part
 MIT components retain their notices. See [NOTICE](NOTICE), [LICENSES](LICENSES),
 [DCO](DCO) and [origin](ORIGIN.md). OGAS is unofficial and is not endorsed by
 Paradox Interactive or other named vendors.
-
-The project was previously named **Imperial Auto Governor**. Stable `iag`
-imports, protocol identifiers and configuration locations are intentionally
-retained. The detailed
-[v0.5.10 overview](https://github.com/V2t-Nostalgia/OGAS/blob/v0.5.10/README.md)
-and [version notes](docs/releases/v0.5.10.md) remain historical references.

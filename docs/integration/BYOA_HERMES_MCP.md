@@ -1,9 +1,13 @@
 # Connect Hermes to OGAS through local MCP
 
+OGAS is not tied to any agent product. This page walks through one MCP client, Hermes, as an
+example; any agent that can speak MCP, or call the local HTTP API directly, connects the same way.
+
 The OGAS stdio adapter gives Hermes access to the bound empire's identity, save
 observations, tool directory, current Native quotes, decision windows, receipts
 and events. A registered department delegate can also read review offers and
-return a plan or `no_change`. Direct external action submission returns 501.
+return a plan or `no_change`. Submitting an action directly needs a token issued with the
+submit profile, and each action still needs its own authorization in OGAS.
 [Hermes MCP configuration reference](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/reference/mcp-config-reference.md)
 
 1. Start the OGAS desktop backend, confirm the single-player empire, and issue a
@@ -57,11 +61,11 @@ change. An expired or revoked token produces an MCP tool error with the
 backend's HTTP status. An offline save can report no open window and no Native
 quote. An unsubmitted request returns `receipt_not_found`.
 
-## R730 acceptance
+## Recorded acceptance run
 
-Hermes Agent 0.19.0 ran on R730 with stdio, per-session OGAS allowlists, and
+Hermes Agent 0.19.0 ran on a Linux host with stdio, per-session OGAS allowlists, and
 `--toolsets mcp-ogas`. A local OpenAI-compatible model connection through an
-SSH reverse forward supplied SWE-2. The model requests contained only the
+SSH reverse forward supplied the model. The model requests contained only the
 allowlisted OGAS tools.
 
 - In governor mode Hermes read identity and the empire overview. Its report of

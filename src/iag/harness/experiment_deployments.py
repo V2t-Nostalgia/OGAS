@@ -1,19 +1,22 @@
-"""Compose the established acceptance deployments with explicit experiment policies."""
-from iag.infrastructure.llm.deployment_endpoints import load_deployment_endpoints
+"""Compose recorded experiment deployments with explicit experiment policies.
+
+For acceptance and benchmark tooling only. The deployments come from a records file outside the
+installed package; nothing here chooses a model for a player.
+"""
+from iag.infrastructure.llm.deployment_endpoints import load_deployment_endpoints, recorded_deployments
 
 
 LOCAL_MULTI_INSTANCE = "local_multi_instance"
 HOSTED_SINGLE_MODEL = "hosted_single_model"
 
-# Read-only compatibility for selectors written into existing acceptance run JSON.
-_LEGACY_DEPLOYMENTS = {"qwopus": LOCAL_MULTI_INSTANCE, "deepseek": HOSTED_SINGLE_MODEL}
-
 
 def deployment_kind(config):
-    value = config.get("model_profile", LOCAL_MULTI_INSTANCE)
+    # Selectors and the fallback written into earlier run files are part of the records, not code.
+    records = recorded_deployments()
+    value = config.get("model_profile", records.get("default_selector"))
     if not isinstance(value, str):
         raise ValueError(f"Unknown model_profile: {value}")
-    kind = _LEGACY_DEPLOYMENTS.get(value, value)
+    kind = records.get("selector_aliases", {}).get(value, value)
     if kind not in (LOCAL_MULTI_INSTANCE, HOSTED_SINGLE_MODEL):
         raise ValueError(f"Unknown model_profile: {value}")
     return kind

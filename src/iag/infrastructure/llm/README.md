@@ -9,14 +9,14 @@
 - `model_pool_runtime.py` 按玩家设置的 `priority` 从小到大选择端点，记录本进程健康与冷却状态，并只对明确可安全换源的错误执行回退。
 - `endpoint_probe.py` 使用端点配置的 Models 路径做无聊天费用的可达性检查，兼容 `data[]`、`models[]` 与顶层数组响应，并把实际探测 URL、HTTP 状态和模型匹配结果返回控制台。
 - `providers.py` 实现传输层。`openai_sdk` 使用官方 `AsyncOpenAI`，`anthropic_sdk` 使用官方 `AsyncAnthropic`；`raw_http` 保留精确 URL 行为，只用于兼容特殊服务或诊断。
-- `deployment_endpoints.json` 记录验收实验的端点、路由和请求参数。`deployment_endpoints.py` 解析端点和地址覆盖。实验入口另行选定 OGAS 治理、观察和预算策略。
+- `deployment_endpoints.py` 只供验收与基准实验使用：按一份实验部署记录解析各角色的端点和地址覆盖。记录文件在安装包之外（源码树的 `scripts/benchmarks/recorded_deployments.json`，或由 `OGAS_EXPERIMENT_DEPLOYMENTS` 指定），产品运行时不读取它，玩家用到的模型只来自自己配置的模型池。实验入口另行选定 OGAS 治理、观察和预算策略。
 - `model_templates.py` 与 `model_templates.json` 提供玩家可切换的模型模板，不保存密钥。
 
 `model_transport` 必须由玩家为每个端点显式选择。一个端点不会在 SDK 与原始 HTTP 之间偷偷切换。模型池只会在 401/403、404、429 或尚未取得 HTTP 响应的连接错误后尝试下一端点；5xx、超时及未知错误可能已经被服务端处理，因此不会自动重放。
 
 429 冷却优先采用服务端 `Retry-After`，缺失时使用端点的 `rate_limit_cooldown_seconds`。这不是根据本地 token 数猜测供应商额度。显式 `/models` 探测失败也不会修改持久化的 `enabled`；它只更新当前进程的健康和冷却状态。
 
-玩家面向的预设只保留 `OpenAI Compatible` 和 `Anthropic API`。已保存的 DeepSeek 端点仍可继续通过 OpenAI Compatible 协议使用；只是不再提供绑定特定厂商或模型名的专用模板。供应商特有参数通过受控 `request_body_overrides` 进入 SDK 的 `extra_body`。DeepSeek 返回的 `reasoning_content` 会原样保留给本地会话账本，但不会作为普通回复展示。
+玩家面向的预设只保留 `OpenAI Compatible` 和 `Anthropic API` 两种协议模板，模板不预填任何模型名，也不提供绑定特定厂商或模型的专用模板。已保存的其它厂商端点仍可继续通过 OpenAI Compatible 协议使用。供应商特有参数通过受控 `request_body_overrides` 进入 SDK 的 `extra_body`。服务端返回的 `reasoning_content` 会原样保留给本地会话账本，但不会作为普通回复展示。
 
 测试：
 

@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import re
 
+from iag.infrastructure.llm.model_templates import load_model_templates
+
 
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE_DIRS = ("src", "apps", "services", "modules", "scripts", "content_packs")
@@ -31,10 +33,6 @@ LINE_EXCEPTIONS = {
         ('default=["devin/swe-2-1"]',
          "D-034 benchmark CLI endpoint routing; does not select governance policy or budgets."),
     ),
-    "src/iag/harness/experiment_deployments.py": (
-        ('_LEGACY_DEPLOYMENTS = {"qwopus": LOCAL_MULTI_INSTANCE, "deepseek": HOSTED_SINGLE_MODEL}',
-         "Read historic model_profile values."),
-    ),
     "src/iag/platform/service.py": (
         ('"openai": "chat_completions_compatible"', "Persisted provider protocol alias."),
         ('"anthropic": "anthropic_messages_compatible"', "Persisted provider protocol alias."),
@@ -59,6 +57,7 @@ PROTOCOL_FILES = {
     "scripts/release/iag_platform_backend.spec": "Bundles provider SDK dependencies.",
 }
 FROZEN_MODEL_FILES = {
+    "scripts/benchmarks/recorded_deployments.json": "Recorded acceptance deployments: experiment input, never a product default.",
     "scripts/benchmarks/military_runtime_ab.py": "Model identity in frozen experiment metadata.",
     "scripts/benchmarks/military_runtime_inquiry.py": "Model identity in frozen experiment metadata.",
     "services/stellaris_native_runtime/tools/market_intent_replay.py": "Frozen provider-specific replay.",
@@ -87,3 +86,15 @@ def test_formal_sources_keep_model_brands_at_provider_boundary():
                     if names:
                         violations.append(f"{path}:{number}: {', '.join(sorted(names))}")
     assert not violations, "Unexpected model brand references (D-021):\n" + "\n".join(sorted(violations))
+
+
+def test_installed_package_carries_no_recorded_experiment_deployment():
+    """Deployments once used for acceptance runs are experiment records, not shipped defaults."""
+    recorded = re.compile(r"qwopus|deepseek|r730", re.IGNORECASE)
+    shipped = [file for file in (ROOT / "src" / "iag").rglob("*.json") if "tests" not in file.parts]
+    assert shipped
+    offenders = [file.relative_to(ROOT).as_posix() for file in shipped
+                 if recorded.search(file.read_text(encoding="utf-8", errors="replace"))]
+    assert not offenders, offenders
+    assert not any(recorded.search(str(template)) for template in load_model_templates())
+    assert all(template["config"]["model"] == "" for template in load_model_templates())

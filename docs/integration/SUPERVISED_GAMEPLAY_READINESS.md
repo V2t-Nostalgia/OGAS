@@ -1,5 +1,9 @@
 # Harness Supervised Gameplay Readiness
 
+> Historical experiment record. The model deployment described here was the one used for this
+> qualification run. It is not a product configuration or a recommendation: OGAS uses whatever
+> models a player configures.
+
 Date: 2026-10-28. Base: main, `9b8a91dd3d9e118c869fb94c83eed2056da53885` plus the
 uncommitted integration changes described below. Existing desktop/Bridge work was
 retained. No commit, push, real game launch, Native Post, or game-date step is part
@@ -125,7 +129,7 @@ pausing a game, querying native legality, starting a scheduler or doing model ca
 
 ```sh
 python -m iag.harness.experiment_deployments --output /new/path/local-multi-instance.json
-python -m iag.harness.model_preflight --output /new/path/model-protocol.json
+python -m iag.harness.model_preflight --base-url http://HOST:PORT/v1 --output /new/path/model-protocol.json
 python -m apps.platform_backend --data-dir /new/path/platform --native-play-config /path/native-play.json --preflight
 ```
 
@@ -133,7 +137,8 @@ The first two output files are exclusive-create. The experiment configuration is
 the existing `save_empire_config` or authenticated empire-config API after an empire
 is selected. Native run configuration JSON uses `model_profile: "local_multi_instance"`
 or `model_profile: "hosted_single_model"`. Previously saved selectors remain readable.
-Endpoint presets supply model routes. Platform applies the same OGAS governance
+The recorded deployments in `scripts/benchmarks/recorded_deployments.json` (or the file named by
+`OGAS_EXPERIMENT_DEPLOYMENTS`) supply model routes; they are not part of the installed product. Platform applies the same OGAS governance
 and context defaults as desktop planning. Drivers can declare named policy overrides
 for a particular evidence run.
 `--no-scheduler` is **not** a general read-only safety mode: API requests may still
