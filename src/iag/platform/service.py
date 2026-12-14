@@ -358,22 +358,26 @@ class PlatformTools:
         raise ValueError("This tool is not an authorized read-only query.")
 
 
-def _probe_runtime_guard(pipe):
-    from iag.platform.launch_host import wait_for_pipe
-    from iag.stellaris.execution.native_runtime import NativeRuntimeClient
+def _probe_client(pipe):
+    from iag.platform.launch_host import pipe_busy, wait_for_pipe
+    from iag.stellaris.execution.native_runtime import NativeRuntimeBusy, NativeRuntimeClient
 
     if not wait_for_pipe(pipe):
+        if pipe_busy(pipe):
+            raise NativeRuntimeBusy("runtime pipe is serving another request")
         raise RuntimeError("runtime pipe is not listening")
-    return NativeRuntimeClient(pipe, timeout_seconds=5).inspect_multiplayer_guard()
+    return NativeRuntimeClient(pipe, timeout_seconds=5, response_seconds=5)
+
+
+def _probe_runtime_guard(pipe):
+    return _probe_client(pipe).inspect_multiplayer_guard()
 
 
 def _probe_runtime_campaign_identity(pipe):
-    from iag.platform.launch_host import wait_for_pipe
-    from iag.stellaris.execution.native_runtime import NativeRuntimeClient
+    return _probe_client(pipe).inspect_campaign_identity()
 
-    if not wait_for_pipe(pipe):
-        raise RuntimeError("runtime pipe is not listening")
-    return NativeRuntimeClient(pipe, timeout_seconds=5).inspect_campaign_identity()
+
+SESSION_HEARTBEAT_SECONDS = 1.5
 
 
 class PlatformService:
@@ -996,7 +1000,18 @@ class PlatformService:
         return {"OGAS_MANAGED_EMPIRE_CLAIMS_FILE": str(path)}
 
     def _desktop_grants(self, country_id):
-        return self.store.get("desktop_grants/" + self.session_id, str(country_id), [])
+        """The saved choice. Until the player saves one, their own empire has every
+        action this Edition offers; a claimed empire starts with none.
+
+        A grant never substitutes for the session, multiplayer or runtime gates.
+        """
+        stored = self.store.get("desktop_grants/" + self.session_id, str(country_id), None)
+        if stored is not None:
+            return stored
+        if not self._desktop_player_matches(country_id):
+            return []
+        from .native_composition import DESKTOP_ROLES
+        return sorted(a for a in (self._actor_native_actions(country_id) or ()) if a in DESKTOP_ROLES)
 
     def _desktop_role_names(self, country_id, actions):
         from .native_composition import desktop_roles
@@ -1100,7 +1115,10 @@ class PlatformService:
 
     def _read_grant_evidence(self, payload):
         """Collect fresh evidence without holding either the service or the writer lock."""
-        if payload.get("enabled") is not True:
+        if "grants" in payload:
+            if not self._grants_extend(payload):
+                return None
+        elif payload.get("enabled") is not True:
             return None
         launch = self._session_launch
         scope = self._desktop_grant_scope()
@@ -1114,9 +1132,22 @@ class PlatformService:
             bound, saves, game_started=bool(launch), runtime_identity=runtime[2] if runtime else None,
             observed_galaxy_uuid=self._observed_galaxy_uuid(),
         )
-        event = "event_category" in payload or "event_irreversible" in payload
+        grants = payload.get("grants") or {}
+        event = ("event_category" in payload or "event_irreversible" in payload
+                 or "event_categories" in grants or "event_irreversible" in grants)
         guard = self._require_own_runtime() if event or (self._selected_edition() and not self.read_only_planning) else None
         return launch, snapshot, scope, (binding, runtime), guard
+
+    def _grants_extend(self, payload):
+        """Does a whole-set save enable anything that is currently off?"""
+        from .player_event_windows import granted_categories, irreversible_granted
+
+        grants, country = payload["grants"], payload.get("country_id")
+        if not isinstance(grants, dict) or type(country) is not int:
+            raise ValueError("Choose the actions to authorize.")
+        return bool(set(grants.get("actions", ())) - set(self._desktop_grants(country))
+                    or set(grants.get("event_categories", ())) - set(granted_categories(self, country))
+                    or (grants.get("event_irreversible") is True and not irreversible_granted(self, country)))
 
     def save_desktop_execution(self, payload):
         if not self._desktop_native:
@@ -1134,6 +1165,9 @@ class PlatformService:
                     if guard is not None:
                         self.gate.observe_native_guard(guard)
                     self._refresh_campaign_binding(prepared=prepared)
+                elif "grants" in payload and self._grants_extend(payload):
+                    # The stored set changed between the evidence read and this write.
+                    raise SessionWriteDenied("campaign_identity_required")
                 self._change_desktop_grant(payload)
         return self.desktop_execution(payload["country_id"])
 
@@ -1151,6 +1185,9 @@ class PlatformService:
             raise SessionWriteDenied("multiplayer_locked")
         if type(country) is not int or (country != player and not (managed and (payload.get("enabled") is False or self._managed_actor_ready(country)))):
             raise SessionWriteDenied("campaign_identity_required")
+        if "grants" in payload:
+            self._replace_desktop_grants(country, player, payload["grants"])
+            return
         action, enabled = payload.get("action_type"), payload.get("enabled")
         if "event_irreversible" in payload:
             from .player_event_windows import change_irreversible_grant
@@ -1188,6 +1225,46 @@ class PlatformService:
         else:
             current.discard(action)
         self.store.put("desktop_grants/" + self.session_id, str(country), sorted(current))
+
+    def _replace_desktop_grants(self, country, player, grants):
+        """Save the whole authorization page at once: one evidence read, one write."""
+        from .native_composition import DESKTOP_ROLES
+        from .player_event_windows import (CATEGORIES, _require_event_grant_scope, granted_categories,
+                                            irreversible_granted)
+        from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
+
+        actions = grants.get("actions")
+        categories = grants.get("event_categories")
+        irreversible = grants.get("event_irreversible")
+        if (set(grants) - {"actions", "event_categories", "event_irreversible"}
+                or not isinstance(actions, list) or not all(isinstance(a, str) and a in DESKTOP_ROLES for a in actions)
+                or (categories is not None and (not isinstance(categories, list)
+                                                or not all(isinstance(c, str) and c in CATEGORIES for c in categories)))
+                or (irreversible is not None and type(irreversible) is not bool)):
+            raise ValueError("Choose known department actions and event categories.")
+        wanted = set(actions)
+        added = wanted - set(self._desktop_grants(country))
+        more_events = ((categories is not None and set(categories) - set(granted_categories(self, country)))
+                       or (irreversible is True and not irreversible_granted(self, country)))
+        if added or more_events:
+            # Permissions can be chosen before the empire is handed over; they act only afterwards.
+            reason = self._desktop_execution_reason(country)
+            if reason and reason != "governance_required":
+                raise SessionWriteDenied(reason)
+        if added:
+            if country != player and not all(PRODUCT_ACTIONS[a].managed_migrated for a in added):
+                raise SessionWriteDenied("managed_action_not_migrated")
+            if not added <= set(self._actor_native_actions(country) or ()):
+                raise SessionWriteDenied("edition_action_unavailable")
+        if more_events:
+            if irreversible is True and not self._desktop_player_matches(country):
+                raise SessionWriteDenied("campaign_identity_required")
+            _require_event_grant_scope(self, country, before_governance=True)
+        self.store.put("desktop_grants/" + self.session_id, str(country), sorted(wanted))
+        if categories is not None:
+            self.store.put("player_event_categories/" + self.session_id, str(country), sorted(set(categories)))
+        if irreversible is not None and self._desktop_player_matches(country):
+            self.store.put("player_event_irreversible/" + self.session_id, str(country), irreversible)
 
     def empire_enabled(self, country_id):
         empire = self.store.get("empires/" + self.session_id, str(country_id), {})
@@ -2472,8 +2549,13 @@ class PlatformService:
             try:
                 self._ensure_windows_native_session()
             except (OSError, ValueError, RuntimeError) as error:
-                self._desktop_window = (0.0, None)
-                self.gate.invalidate(str(error))
+                from iag.stellaris.execution.native_runtime import NativeRuntimeBusy
+
+                # While another request holds the one-client pipe, the last evidence keeps
+                # its own five-second life; a missed refresh is not a changed session.
+                if not isinstance(error, NativeRuntimeBusy):
+                    self._desktop_window = (0.0, None)
+                    self.gate.invalidate(str(error))
                 status = self.gate.status()
                 self.byoa.poll_window(status)
                 return status
@@ -4822,13 +4904,31 @@ class PlatformService:
                     interval = min(interval, RESEARCH_POLL_SECONDS)
                 self._stop.wait(interval)
 
+        def heartbeat():
+            # The scheduler tick also reads saves and runs departments, so one slow tick
+            # used to outlast the five-second life of the session evidence. Refresh the
+            # evidence on its own clock while an OGAS-launched game is running.
+            while not self._stop.wait(SESSION_HEARTBEAT_SECONDS):
+                launch = self._session_launch
+                if (self.read_only_planning or not self._desktop_native
+                        or not isinstance(launch, dict) or launch.get("status") != "launched"):
+                    continue
+                try:
+                    self._poll_session()
+                except Exception:  # noqa: BLE001 - the gate already recorded what it could not confirm
+                    pass
+
         self._thread = threading.Thread(target=loop, name="ogas-game-date", daemon=True)
         self._thread.start()
+        self._heartbeat = threading.Thread(target=heartbeat, name="ogas-session-heartbeat", daemon=True)
+        self._heartbeat.start()
 
     def close(self):
         self.prepare_shutdown()
         if self._thread:
             self._thread.join()
+        if getattr(self, "_heartbeat", None):
+            self._heartbeat.join()
         self.pool.shutdown(wait=True, cancel_futures=True)
         self.native_ports.close()
         if self._session_producer:

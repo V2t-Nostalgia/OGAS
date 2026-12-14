@@ -39,8 +39,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       if (Date.now() > deadline) throw new Error(`backend not ready (${phase})`);
       await sleep(250);
     }
-    await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord" }).first().click();
-    await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord  #0" }).click();
+    await page.locator('[name="open-save"]').click();
     await page.waitForSelector("#app .rail");
     await page.waitForFunction(() => !document.querySelector(".term"), null, { timeout: 180000 });
     report.versions = await app.evaluate(() => process.versions.electron);

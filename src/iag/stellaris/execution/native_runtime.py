@@ -127,6 +127,11 @@ class NativeRuntimeError(RuntimeError):
     """The native runtime was unavailable or violated its private contract."""
 
 
+class NativeRuntimeBusy(NativeRuntimeError):
+    """The runtime did not take or answer the request in time. This says nothing
+    about the game session: the pipe serves one client at a time."""
+
+
 class NativeValidationNotStarted(NativeRuntimeError):
     """Preflight rejection or explicit native cancellation before execution."""
 
@@ -1098,6 +1103,7 @@ class NativeRuntimeClient:
         endpoint: str | os.PathLike[str] | None = None,
         *,
         timeout_seconds: float = 20.0,
+        response_seconds: float | None = None,
     ) -> None:
         self.endpoint = str(
             endpoint
@@ -1110,6 +1116,11 @@ class NativeRuntimeClient:
         )
         self.socket_path = Path(self.endpoint)
         self.timeout_seconds = max(1.0, min(float(timeout_seconds), 60.0))
+        # The runtime answers an accepted request within its own budget: 20 s, or the
+        # requested clock or menu wait, which callers cover with timeout_seconds. A
+        # longer silence means the game is not serving the pipe, so the read ends.
+        self.response_seconds = (max(1.0, float(response_seconds)) if response_seconds
+                                 else max(self.timeout_seconds + 10.0, 30.0))
         self._manifest: NativeRuntimeManifest | None = None
         self._manifest_lock = threading.Lock()
         self._pipeline_lock = threading.Lock()
@@ -1206,6 +1217,40 @@ class NativeRuntimeClient:
                 raise OSError(None, ctypes.FormatError(code), endpoint, code)
             kernel32.WaitNamedPipeW(endpoint, min(remaining, 5000))
 
+    def _read_pipe(self, pipe, maximum: int) -> bytes:
+        """Read one reply line. A synchronous ReadFile has no timeout, so wait for
+        bytes with PeekNamedPipe and stop at the response deadline."""
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.PeekNamedPipe.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID,
+                                           ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID)
+        handle = msvcrt.get_osfhandle(pipe.fileno())
+        available = wintypes.DWORD()
+        deadline = time.monotonic() + self.response_seconds
+        payload, pause = bytearray(), 0.0005
+        while len(payload) <= maximum:
+            if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+                code = ctypes.get_last_error()
+                if code in (109, 233):  # The runtime closed its end; everything it wrote was read.
+                    break
+                raise OSError(None, ctypes.FormatError(code), self.endpoint, code)
+            if available.value:
+                chunk = pipe.read(min(available.value, 65536))
+                payload.extend(chunk)
+                if b"\n" in chunk:
+                    break
+                pause = 0.0005
+            elif time.monotonic() >= deadline:
+                raise NativeRuntimeBusy(
+                    f"Native runtime did not answer within {self.response_seconds:g} s.")
+            else:
+                time.sleep(pause)
+                pause = min(pause * 2, 0.02)
+        return bytes(payload)
+
     def _exchange(self, request: bytes) -> str:
         parts = request.split(b'\t', 3)
         maximum = (_MAX_BATCH_RESPONSE_BYTES if len(parts) == 4 and parts[2] in {
@@ -1228,19 +1273,12 @@ class NativeRuntimeClient:
             try:
                 with self._open_pipe() as pipe:
                     pipe.write(request)
-                    payload = bytearray()
-                    while len(payload) <= maximum:
-                        chunk = pipe.read(4096)
-                        if not chunk:
-                            break
-                        payload.extend(chunk)
-                        if b"\n" in chunk:
-                            break
-                return self._decode_line(bytes(payload), maximum)
+                    payload = self._read_pipe(pipe, maximum)
+                return self._decode_line(payload, maximum)
             except OSError as error:
-                raise NativeRuntimeError(
-                    f"Native runtime request failed: {error}"
-                ) from error
+                # 231: every pipe instance stayed busy for the whole wait.
+                kind = NativeRuntimeBusy if getattr(error, "winerror", None) == 231 else NativeRuntimeError
+                raise kind(f"Native runtime request failed: {error}") from error
         raise NativeRuntimeError("Native runtime transport is unsupported.")
 
     @staticmethod

@@ -79,8 +79,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
         window.__startupObserver.observe(document.body, { subtree: true, characterData: true, childList: true });
       });
     }
-    await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord" }).first().click();
-    await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord  #0" }).click();
+    await page.locator('[name="open-save"]').click();
     await page.waitForSelector("#app .rail");
     await page.waitForFunction(() => window.__ogasBridge?.store.get("link")?.state === "observing");
     await page.waitForFunction(() => !document.querySelector('.term'), null, { timeout: 120000 });
@@ -176,7 +175,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
       // not the old radio's checked state after navigation.
       await page.getByLabel('English', { exact: true }).click({ noWaitAfter: true });
       await page.waitForFunction(() => document.documentElement.lang === 'en' && Boolean(window.__ogasBridge));
-      await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord" }).first().click();
+      await page.locator('[name="resume"], [name="open-save"]').first().click();
       await page.waitForSelector("#app .rail");
       assert.equal((await page.locator('.rail [data-page="overview"]').textContent()).trim(), 'Overview');
       await assertPlayerLanguage(page, 'en');
@@ -191,7 +190,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
       await page.evaluate(() => { location.hash = '#/settings/language'; });
       await page.getByLabel('简体中文', { exact: true }).click({ noWaitAfter: true });
       await page.waitForFunction(() => document.documentElement.lang === 'zh-CN' && Boolean(window.__ogasBridge));
-      await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord" }).first().click();
+      await page.locator('[name="resume"], [name="open-save"]').first().click();
       await page.waitForSelector("#app .rail");
       await page.evaluate(() => window.ogasDesktop.overlay.setExpanded(false));
       await page.evaluate(() => window.ogasDesktop.overlay.setExpanded(true));
@@ -213,13 +212,13 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
     const restarted = await page.evaluate(() => window.ogasDesktop.backend.restart());
     assert.equal(restarted.ok, true);
     await page.reload();
-    await page.waitForSelector("button.term-opt");
+    await page.waitForSelector('[name="resume"], [name="open-save"]');
     report.resumeDiagnostics = await page.evaluate(async () => ({
       body: document.body.innerText.slice(0, 600),
       identity: await window.ogasDesktop.backend.request({ path: "/api/platform/identity" }),
       status: (await window.ogasDesktop.backend.request({ path: "/api/platform/status" }))?.data?.errors,
     }));
-    await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord" }).first().click();
+    await page.locator('[name="resume"], [name="open-save"]').first().click();
     await page.waitForSelector("#app .rail");
     assert.equal(await page.evaluate(() => window.__ogasBridge.identity.country_id), 0);
     await page.waitForFunction(() => window.__ogasBridge?.store.get("link")?.state === "observing");

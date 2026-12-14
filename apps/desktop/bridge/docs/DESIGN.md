@@ -119,7 +119,9 @@ console moves with the theme; shadows are cast away from the light.
   uppercase, +0.14em tracking, small sizes. Titles are quiet; data is loud.
 - Data: `"Cascadia Mono", "JetBrains Mono", Consolas, "DejaVu Sans Mono"`,
   tabular numerals for dates, quantities and ids.
-- Terminal era: monospace only, uppercase, no color other than phosphor.
+- Terminal era: monospace only, no color other than phosphor. The startup cinematic
+  is uppercase; the start console (continue / new game / empire designer) is sentence
+  case so file and empire names read as written. Its primary action is the inverted block.
 - Scale: root size `clamp(13px, 0.55vw + 7px, 17px)`; all spacing in rem.
 
 ## 5. Components

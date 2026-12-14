@@ -13,7 +13,7 @@ platform's own work.
 
 | Surface | Code | Data |
 |---|---|---|
-| Login terminal | `views/login.js` | `desktop.backend.state/onStateChanged/logs/restart`, `GET saves`, `POST identity/inspect`, `POST identity/confirm`, `GET identity`, `dialogs.chooseDirectory/chooseSave` |
+| Start console (continue · new game · empire designer) | `views/login.js`, `views/new-game.js`, `views/empire-editor.js`, `views/start-ui.js` | `desktop.backend.state/onStateChanged/logs/restart`, `GET saves`, `GET launch`, `GET launch/preflight`, `POST identity/inspect`, `POST identity/confirm`, `GET identity`, `POST launch/single-player` (`setup`, `catalog`, `design`, `design_check`, `create`, `edit`, `delete`, `configs`, `config_save`, `config_delete`, `new`, `load`, `status`, `save`), `POST launch`, `dialogs.chooseDirectory/chooseSave` |
 | Startup sequence | `engine/cinematic.js`, `logic/timeline.js` | cinematic pack (`desktop.packs`), `GET bridge/startup` (real initialization progress), backend logs |
 | Crown (identity, game date, posture, read-only planning chip, link) | `views/shell.js` | `GET status` (5 s), `GET identity` (10 s), `GET bridge/overview`, link state machine `logic/linkstate.js` |
 | Read-only dimming and recovery | `logic/linkstate.js`, `bridge.css` (`--illum`) | status + identity + `overview.observation`; reconnection re-checks `GET identity` |
@@ -37,18 +37,29 @@ platform's own work.
 | `#/modules` | Optional modules | module cards, install from bundled archive or file, restart notice, platform services | `GET modules` (15 s), `GET status`, `desktop.modules.bundled`, `dialogs.chooseModuleArchive`, `POST modules` (job), `desktop.backend.restart` |
 | `#/settings/<section>` | Settings | appearance, startup, sound, notifications, game overlay, performance, language, empires & AI, game session, launch Stellaris, mod playsets, Galaxy Meeting, advanced, developer tools, About (desktop version and build ID) | `desktop.app.info`, `desktop.preferences`, `desktop.packs`, `desktop.overlay.*`, `desktop.settings`, `GET/POST empire_selection`, `GET/POST empires/{id}/config`, `GET empires/{id}/health`, `GET/POST settings`, `GET capabilities`, `GET execution?country_id=`, `POST rules/query`, `desktop.backend.logs`, `GET launch` (5 s on Settings), `GET launch/preflight` (on demand), `POST launch` (job), `GET playsets` (15 s on Settings), `GET mods`, `POST playsets…`, `GET/POST playsets/launcher`, `GET playsets/dlc_load`, `POST playsets/dlc_load/restore` |
 
-The save-selection terminal also offers OGAS launch before the first save exists.
-It runs `GET launch/preflight`, shows the selected Edition and uses the current
-playset. On a fresh setup the player can explicitly choose an empty playset.
+The start console has three panes.
 
-**[E] Custom empires for new games** opens `views/empire-designs.js` beside
-the launch action. It reads `GET launch/empire-designs?locale=…` before save
-selection. Clicking a different setting posts the template key and spawn
-mode. Restore posts `{restore:true}` to recover the whole original file.
-Both actions require Stellaris to be closed. Rescan reloads the list.
+**Continue** lists saves by campaign with the newest preselected. The primary button
+identifies the player's empire (a save with one playable empire needs no extra
+choice), starts Stellaris through OGAS, loads that exact save and opens the bridge;
+each of these steps is shown while it runs. *Open the bridge only* skips the game.
 
-**Settings › Empires & AI** uses `status.session.desktop_execution` and posts
-changes to `bridge/execution-grants`. `paused` is live runtime evidence. Chat
+**New game** shows saved setups first (and *Last used*); one press starts the selected
+one. A setup is an empire plus the game's own galaxy settings. After the launch the
+console waits for day one, makes the first save through the game and identifies it.
+
+**Empire designer** edits an empire with the game's own lists (species, traits, ethics,
+authority, civics, origin, homeworld, flag colours). Every change is checked against
+the game's rules by `design_check`; saving writes the design file through the same
+writer and backup as before. The AI spawn setting (`views/empire-designs.js`,
+`GET/POST launch/empire-designs`) sits below the list.
+
+**Settings › Empires & AI** uses `status.session.desktop_execution`. Execution
+permissions (`views/execution-grants.js`) are edited as one page — all on, all off,
+a whole department, one action — and saved with a single
+`POST bridge/execution-grants {grants: {actions, event_categories, event_irreversible}}`.
+The player's own empire starts with every offered action on; the irreversible-event
+permission is separate and off. `paused` is live runtime evidence. Chat
 and plan results reuse the department card's details for current construction
 and fleet quotes. **AI Command › Execution evidence** uses the same save
 evidence as the plan's status and reminds the player to turn on Stellaris

@@ -49,8 +49,7 @@ async function main() {
     page.setDefaultTimeout(45000);
     page.on("pageerror", error => errors.push(error.message));
     await page.waitForFunction(async () => (await window.ogasDesktop?.backend.state())?.phase === "ready", null, { timeout: 120000 });
-    await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord" }).first().click();
-    await page.locator("button.term-opt").filter({ hasText: "Synthetic Fixture Concord  #0" }).click();
+    await page.locator('[name="open-save"]').click();
     await page.waitForFunction(() => !document.querySelector(".term"));
     const entry = page.locator('[data-page="game-diplomacy"]');
     const panel = page.locator("#page-game-diplomacy");

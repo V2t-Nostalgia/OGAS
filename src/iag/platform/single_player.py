@@ -226,6 +226,84 @@ def edit_design(user, work, action, key, script, existing):
     return dict(key=key, state='deleted' if action == 'delete' else 'pending_game_validation')
 
 
+CONFIG_ACTIONS = {'configs', 'config_save', 'config_delete'}
+
+
+def _game_names(service, root, locale):
+    from .game_names import game_names, name_sources
+    return game_names(name_sources(root.resolve(), service.settings(), ()), locale)
+
+
+def saved_configs(service):
+    return service.store.get('new_game', 'configs', [])
+
+
+def change_configs(service, body, dlcs):
+    """Named new-game setups. A config keeps only catalog values, like a launch does."""
+    import time
+    import uuid
+    configs = [dict(c) for c in saved_configs(service)]
+    if body['action'] == 'config_delete':
+        configs = [c for c in configs if c['id'] != body.get('config_id')]
+    elif body['action'] == 'config_save':
+        config = body.get('config') or {}
+        name = str(config.get('name') or '').strip()
+        empire = config.get('empire')
+        if not name or len(name) > 60 or not isinstance(empire, str) or not re.fullmatch(r'[\w. -]{1,120}', empire):
+            raise ValueError('A config needs a name and an empire')
+        randomize = config.get('randomize') or {}
+        values = normalize(config.get('values') or {}, randomize, dlcs)
+        ident = config.get('id') if any(c['id'] == config.get('id') for c in configs) else uuid.uuid4().hex
+        row = dict(id=ident, name=name, empire=empire, empire_label=str(config.get('empire_label') or empire)[:120],
+                   values=values, randomize=randomize, updated_at=time.time(),
+                   last_used_at=next((c.get('last_used_at') for c in configs if c['id'] == ident), None))
+        configs = [c for c in configs if c['id'] != ident and c['name'] != name] + [row]
+    service.store.put('new_game', 'configs', configs)
+    return {'configs': configs}
+
+
+def remember_launch(service, body, dlcs):
+    """Keep what the player just started with, so the next game is one click."""
+    import time
+    configs = [dict(c) for c in saved_configs(service)]
+    now = time.time()
+    used = next((c for c in configs if c['id'] == body.get('config_id')), None)
+    if used:
+        used['last_used_at'] = now
+    else:
+        last = dict(id='last', name='', empire=body['empire'],
+                    empire_label=str(body.get('empire_label') or body['empire'])[:120],
+                    values=normalize(body.get('values', {}), body.get('randomize', {}), dlcs),
+                    randomize=body.get('randomize', {}), updated_at=now, last_used_at=now, automatic=True)
+        configs = [c for c in configs if c['id'] != 'last'] + [last]
+    service.store.put('new_game', 'configs', configs)
+
+
+def _new_key(name, existing):
+    import uuid
+    slug = re.sub(r'[^a-z0-9]+', '_', str(name).lower()).strip('_')[:24] or 'empire'
+    taken = {d['key'].casefold() for d in existing}
+    while True:
+        key = f'ogas_{slug}_{uuid.uuid4().hex[:6]}'
+        if key not in taken:
+            return key
+
+
+def structured_design(service, root, dlcs, items, body):
+    """Turn the editor's fields into the script the existing writer validates and stores."""
+    from . import empire_catalog
+    names = _game_names(service, root, body.get('locale'))
+    template, = [d for d in items if d['key'] == body['template']]
+    script = empire_catalog.write_design(template['script'], body['draft'], names,
+                                         empire_catalog._raw(root, frozenset(dlcs)))
+    if not template['custom']:
+        # A prescripted empire's own availability rule does not belong in the player's copy.
+        script = empire_catalog.without_fields(script, ('playable',))
+    baseline = empire_catalog.read_design(template['script'], names)
+    report = empire_catalog.check(root, dlcs, empire_catalog.read_design(script, names), baseline)
+    return template, script, report
+
+
 def list_saves(user):
     root = user / 'save games'
     if not root.is_dir():
@@ -599,21 +677,34 @@ def dispatch(service, body):
 
     action = body.get('action')
     if action not in ('setup', 'design', 'create', 'edit', 'delete', 'new', 'saves', 'load',
-                      'menu', 'save', 'validate', 'pause', 'resume', 'status', 'speed', 'run_until') or body.get('authorize') != action:
+                      'menu', 'save', 'validate', 'pause', 'resume', 'status', 'speed', 'run_until',
+                      'catalog', 'design_check', *CONFIG_ACTIONS) or body.get('authorize') != action:
         raise ValueError('Explicit single-action authorization required')
     if action in {'load', 'menu', 'delete', 'edit', 'new'} and body.get('confirm') is not True:
         raise ValueError('Confirm the operation first')
     _check_revocation(service, action)
-    if service.read_only_planning and action not in {'setup', 'design', 'saves', 'status'}:
+    if service.read_only_planning and action not in {'setup', 'design', 'saves', 'status', 'catalog', 'design_check',
+                                                      *CONFIG_ACTIONS}:
         raise ValueError('Read-only planning')
     user = service._mod_environment().user_dir
     paths = service.launch_paths()
     root = paths.game_exe.parent
     launcher = service.launcher
+    if action in CONFIG_ACTIONS:
+        dlcs = active_dlc(root, user)
+        return {'configs': saved_configs(service)} if action == 'configs' else change_configs(service, body, dlcs)
+    if action in {'catalog', 'design_check'}:
+        # Reading the game's lists and checking a draft never touch a file, so the game may be running.
+        from . import empire_catalog
+        dlcs = active_dlc(root, user)
+        if action == 'catalog':
+            return empire_catalog.catalog(root, dlcs, _game_names(service, root, body.get('locale')))
+        _, script, report = structured_design(service, root, dlcs, list(designs(root, user, dlcs)), body)
+        return {**report, 'script': script}
     with launcher._lock:
         running = bool(configured_games(launcher.host.processes(), paths.game_exe))
         if action in {'setup', 'design', 'create', 'edit', 'delete', 'new'}:
-            if running:
+            if running and action not in {'setup', 'design'}:
                 raise ValueError('Close the game before changing setup')
             dlcs = active_dlc(root, user)
             items = list(designs(root, user, dlcs))
@@ -625,12 +716,21 @@ def dispatch(service, body):
                         name = next((x['script'].strip('"') for x in item['fields'] if x['name'] == 'name'), '')
                         label = names.get(name)
                         if label:
-                            item['label'] = label + ' · ' + item['key']
-                return dict(settings=catalog()['settings'], dlcs=sorted(dlcs),
+                            item['label'] = label
+                    else:
+                        from iag.stellaris.state.saved_names import name_projection, saved_object_name
+                        text = next((x['script'] for x in item['fields'] if x['name'] == 'name'), '')
+                        shown = saved_object_name('name=' + text) if text.startswith('{') else None
+                        item['label'] = (name_projection(shown, names, '')['name'] if shown else '') or item['key']
+                    item['owned'] = item['custom'] and bool(re.fullmatch(r'ogas_[a-z0-9_]{1,48}', item['key']))
+                return dict(settings=catalog()['settings'], dlcs=sorted(dlcs), running=running,
+                            configs=saved_configs(service),
                             empires=[{k: v for k, v in d.items() if k not in ('fields', 'script')} for d in items])
             if action == 'design':
+                from . import empire_catalog
                 item, = [d for d in items if d['key'] == body['key']]
-                return item
+                draft = empire_catalog.read_design(item['script'], _game_names(service, root, body.get('locale')))
+                return {**item, 'draft': draft, 'check': empire_catalog.check(root, dlcs, draft, draft)}
         if action == 'saves':
             session = _live(service, action)[1] if running else None
             return {'saves': list_saves(user), 'running': running,
@@ -648,8 +748,18 @@ def dispatch(service, body):
             raise ValueError('Request already recorded. Check its outcome before continuing.')
         service.store.put('single_player', ident, {'action': action, 'state': 'submitted'})
         if action in {'create', 'edit', 'delete'}:
-            return edit_design(user, launcher.work_dir / 'designs', action, body['key'], body.get('script', ''), items)
+            key, script = body.get('key'), body.get('script', '')
+            if action != 'delete' and 'draft' in body:
+                # The visual editor: fields in, validated script out. Refuse what the game's rules refuse.
+                _, script, report = structured_design(service, root, dlcs, items, body)
+                if report['problems']:
+                    raise ValueError('Empire design is not valid yet: ' + ', '.join(
+                        sorted({p['field'] + ':' + p['code'] for p in report['problems']})))
+                key = key or _new_key(body['draft'].get('name'), items)
+            return edit_design(user, launcher.work_dir / 'designs', action, key, script, items)
     if not running:
+        if action == 'new':
+            remember_launch(service, body, active_dlc(root, user))
         selected = service.playsets.store.current_playset_id
         if selected is None:
             vanilla = '原版' if body.get('locale') == 'zh-CN' else 'Vanilla'

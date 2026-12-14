@@ -85,8 +85,10 @@ def test_launch_via_api(install, tmp_path, monkeypatch):
     with platform_api(service) as call:
         assert not call(api, dict(action='saves', authorize='saves'))['running']
         host.procs.append(dict(pid=92, name="stellaris.exe", exe=str(paths.game_exe)))
+        # The lists can be read while the game runs; anything that changes the setup cannot.
+        assert sp.dispatch(service, dict(action='setup', authorize='setup'))['running'] is True
         with pytest.raises(ValueError, match="Close the game"):
-            sp.dispatch(service, dict(action='setup', authorize='setup'))
+            sp.dispatch(service, dict(id='c'*32, action='new', authorize='new', confirm=True, empire='demo'))
         host.procs.pop()
         got = call(api, {'action':'setup', 'authorize':'setup'})
         assert len(got['settings']) == 52 and got['empires'][0]['key'] == 'demo'

@@ -103,3 +103,7 @@
 .sp-control { display: inline-flex; margin: .5rem 1rem .5rem 0; }
 .sp-control label { display: flex; gap: .45rem; align-items: center; font-size: .9em; }
 .sp-panel .sp-warning { color: #ffc77b; opacity: 1; }
+
+.sp-panel h4 { margin: 1.2rem 0 .2rem; font-size: 1em; font-weight: 600; }
+.sp-panel .sp-armed:enabled { color: #ffc77b; border-color: #ffc77b; }
+.sp-panel button.sp-link { border: 0; background: none; padding: 0; text-decoration: underline; }

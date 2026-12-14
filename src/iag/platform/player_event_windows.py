@@ -23,13 +23,21 @@ class EventOptionUnavailable(SessionWriteDenied):
 
 
 def granted_categories(service, country):
-    return tuple(service.store.get("player_event_categories/" + service.session_id, str(country), []))
+    """The saved choice, or every category for the player's own empire.
+
+    The irreversible grant stays separate and off.
+    """
+    stored = service.store.get("player_event_categories/" + service.session_id, str(country), None)
+    if stored is None:
+        return tuple(CATEGORIES) if service._desktop_player_matches(country) else ()
+    return tuple(stored)
 
 
-def _require_event_grant_scope(service, country):
+def _require_event_grant_scope(service, country, *, before_governance=False):
     # save_desktop_execution refreshed the campaign and guard before dispatching
     # the action, category or irreversible grant under the same lock.
-    if reason := service._desktop_execution_reason(country):
+    reason = service._desktop_execution_reason(country)
+    if reason and not (before_governance and reason == "governance_required"):
         raise SessionWriteDenied(reason)
     if normalized_version(service._selected_edition()["game_version"]) not in SUPPORTED_46_SAVE_RULE_VERSIONS:
         raise SessionWriteDenied("edition_action_unavailable")

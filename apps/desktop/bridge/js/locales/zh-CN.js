@@ -5,6 +5,7 @@ import platform from './platform-zh-CN.js';
 import integration from './integration-zh-CN.js';
 import launch from './launch-zh-CN.js';
 import intentQuote from './intent-quote-zh-CN.js';
+import start from './start-zh-CN.js';
 export default {
   'gdip.operation.ask_to_leave_federation': '向主席申请退出联邦',
   'gdip.operation.form_waystation_pact': '提议驿站协定',
@@ -362,6 +363,7 @@ export default {
   ...integration,
   ...launch,
   ...intentQuote,
+  ...start,
   'common.close': '关闭', 'common.cancel': '取消', 'common.save': '保存', 'common.apply': '应用', 'common.back': '返回', 'common.next': '下一步',
   'common.refresh': '刷新', 'common.confirm': '确认', 'common.remove': '移除', 'common.edit': '编辑', 'common.open': '打开',
   'time.now': '刚刚', 'time.seconds': '{n} 秒前', 'time.minutes': '{n} 分钟前', 'time.hours': '{n} 小时前', 'time.days': '{n} 天前',

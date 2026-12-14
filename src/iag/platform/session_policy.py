@@ -306,8 +306,13 @@ class SessionEvidenceProducer:
                         SessionEvidenceKind.NATIVE_SESSION_STATE, "mainline_provider",
                         "Current provider status", countries if allowed else (),
                     ))
-        except Exception:  # noqa: BLE001 - loss of provider evidence must revoke writes.
-            self.gate.invalidate("Current provider status could not be confirmed")
+        except Exception as error:  # noqa: BLE001 - loss of provider evidence must revoke writes.
+            from iag.stellaris.execution.native_runtime import NativeRuntimeBusy
+
+            # A busy one-client runtime pipe teaches nothing about the session, so the
+            # last evidence simply runs out its five seconds. Anything else revokes now.
+            if not isinstance(error, NativeRuntimeBusy):
+                self.gate.invalidate("Current provider status could not be confirmed")
         return self.gate.status()
 
 

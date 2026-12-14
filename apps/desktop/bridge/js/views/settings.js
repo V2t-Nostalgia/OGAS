@@ -5,7 +5,8 @@
 import { h, mount } from '../core/dom.js';
 import { fmtNumber, fmtAgo, fmtBytes } from '../core/format.js';
 import { waitForJob } from '../core/api.js';
-import { canChangeDesktopGrant, desktopGrantGroups, desktopGrantText, revocationText } from '../logic/execution.js';
+import { revocationText } from '../logic/execution.js';
+import { createGrantsPanel } from './execution-grants.js';
 import { automaticPauseLabel } from '../logic/automatic-pause.js';
 import { needsRuntimeCheck, runtimeConnector, runtimeLabel } from '../logic/runtime-connection.js';
 import { managedLocked } from '../logic/overview.js';
@@ -299,44 +300,16 @@ export function createSettingsPage(ctx) {
   }
 
   let grantBusy = false;
-  let grantResult = null;
   let grantError = null;
+  const grantsPanel = createGrantsPanel(ctx, { onSaved: () => { for (const key of ['status', 'overview']) ctx.data.refresh(key); } });
 
   function executionGrants() {
     const slice = store.get('status');
-    const execution = grantResult || slice.data?.session?.desktop_execution;
+    const execution = slice.data?.session?.desktop_execution;
     if (!execution || execution.country_id !== countryId) return null;
     const canEnable = !slice.error && ctx.can('platform').ok;
-    const reason = revocationText(t, slice.data?.session?.autonomy_revocation_reason)
-      || (execution.reason && t(`execution.grant.${execution.reason}`, { default: execution.reason }));
-    const categories = execution.player_event_categories || [];
-    const irreversible = execution.player_event_irreversible;
-    const hasEventGrant = categories.some(row => row.granted) || irreversible?.granted;
-    const eventUsable = canEnable && !execution.reason && execution.player_event_selection_supported === true;
-    async function change(patch) {
-      const status = store.get('status');
-      const current = status.data?.session?.desktop_execution;
-      const { action_type, event_category, event_irreversible, enabled } = patch;
-      const action = current?.actions?.find(item => item.action_type === action_type);
-      const setting = event_irreversible ? current?.player_event_irreversible
-        : current?.player_event_categories?.find(item => item.category === event_category);
-      const online = !status.error && ctx.can('platform').ok;
-      if (grantBusy || !current || current.session_id !== execution.session_id || current.country_id !== countryId ||
-          (action_type && (!action || !canChangeDesktopGrant(current, action, online))) ||
-          ((event_category || event_irreversible) &&
-            (!setting || (enabled && (!online || current.reason || current.player_event_selection_supported !== true))))) {
-        render(); return;
-      }
-      grantBusy = true; grantError = null; render();
-      const { session_id, country_id } = current;
-      const r = await ctx.api.post('bridge/execution-grants', { session_id, country_id, ...patch }, { timeoutMs: 15000 });
-      if (r.ok) grantResult = r.data;
-      else if (r.error.kind === 'transport') grantError = t('set.grant_unconfirmed');
-      else grantError = t(`execution.grant.${r.error.message}`, { default: r.error.message });
-      grantBusy = false;
-      render();
-      for (const key of ['status', 'overview']) ctx.data.refresh(key);
-    }
+    // The panel itself says why switches cannot be turned on; only a revocation is repeated above it.
+    const reason = revocationText(t, slice.data?.session?.autonomy_revocation_reason);
     const currentExecution = slice.data?.session?.desktop_execution;
     const pause = currentExecution?.automatic_pause;
     const adapterUnsupported = pause?.capability?.supported === false
@@ -366,7 +339,8 @@ export function createSettingsPage(ctx) {
       grantBusy = false; render();
       ctx.data.refresh('status');
     }
-    return block(t('set.execution'), t('execution.grant.help'),
+    grantsPanel.update(execution, { online: canEnable });
+    return block(t('grants.title'), t('grants.lead'),
       reason ? gateNote(reason) : null,
       grantError ? h('div', { class: 'notice-line', role: 'alert' }, grantError,
         h('button', { type: 'button', class: 'btn small', disabled: grantBusy,
@@ -374,34 +348,7 @@ export function createSettingsPage(ctx) {
       needsRuntimeCheck(slice.data?.session) ? h('div', { class: 'notice-line', role: 'status' },
         t('set.native_recovery'), h('a', { class: 'btn small', href: '#/settings/session' }, t('set.connection_check'))) : null,
       slice.error ? errorState(t, slice.error) : null,
-      h('button', { type: 'button', class: 'btn small',
-        disabled: grantBusy || (!execution.granted_actions.length && !hasEventGrant),
-        on: { click: () => change({ action_type: null, enabled: false }) } }, t('execution.grant.revoke_all')),
-      ...desktopGrantGroups(execution).map((group) => h('div', { class: 'col execution-grant-group' },
-        h('span', { class: 'label' }, t(group.name_key, { default: group.name || roleLabel(t, group.department) })),
-        ...group.actions.map((a) => {
-          const { label, help } = desktopGrantText(t, a, ctx.i18n.locale);
-          if (a.action_type === 'select_event_option') {
-            return h('div', { class: 'col' }, h('span', null, label),
-              h('span', { class: 'tiny dim' }, t(execution.player_event_selection_supported === true && categories.length
-                ? 'execution.grant.event_scope' : 'execution.grant.event_unavailable')));
-          }
-          return check(label, a.granted, enabled => change({ action_type: a.action_type, enabled }), {
-            name: `execution-action-${a.action_type}`,
-            disabled: grantBusy || !canChangeDesktopGrant(execution, a, canEnable),
-            help,
-          });
-        }))),
-      execution.player_event_selection_supported === true || hasEventGrant ? h('div', { class: 'col execution-grant-group' },
-        h('span', { class: 'label' }, t('execution.grant.event_categories')),
-        ...categories.map(row => check(row.label, row.granted, enabled => change({ event_category: row.category, enabled }), {
-          name: `execution-event-${row.category}`, disabled: grantBusy || (!row.granted && !eventUsable),
-        })),
-        irreversible ? check(t('execution.grant.event_irreversible'), irreversible.granted,
-          enabled => change({ event_irreversible: true, enabled }), {
-            name: 'execution-event-irreversible', disabled: grantBusy || (!irreversible.granted && !eventUsable),
-            help: t('execution.grant.event_irreversible_help'),
-          }) : null) : null,
+      grantsPanel.el,
       pause?.supported ? h('div', { class: 'col' },
         !adapterUnsupported && pause.enabled && pause.permission_issue ? gateNote(pause.permission_issue === 'session_control_requires_bound_session'
           ? t('pause.reason.bind') : automaticPauseLabel(t, { phase: 'pause_rejected', reason: pause.permission_issue })) : null,
@@ -753,7 +700,6 @@ export function createSettingsPage(ctx) {
       }
     }
     updateRuntimeRow();
-    if (!store.get('status').loading) grantResult = null;
     refreshEmpires();
     if (!el.hidden && section === 'byoa' && shown.byoa !== byoaUi.statusSignature()) render();
   }), store.on('packs', () => {

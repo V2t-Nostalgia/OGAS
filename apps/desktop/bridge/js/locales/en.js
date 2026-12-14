@@ -5,6 +5,7 @@ import platform from './platform-en.js';
 import integration from './integration-en.js';
 import launch from './launch-en.js';
 import intentQuote from './intent-quote-en.js';
+import start from './start-en.js';
 export default {
   'gdip.operation.ask_to_leave_federation': 'Ask the president for permission to leave',
   'gdip.operation.form_waystation_pact': 'Offer a waystation pact',
@@ -362,6 +363,7 @@ export default {
   ...integration,
   ...launch,
   ...intentQuote,
+  ...start,
   // generic
   'common.close': 'Close', 'common.cancel': 'Cancel', 'common.save': 'Save', 'common.apply': 'Apply', 'common.back': 'Back', 'common.next': 'Next',
   'common.refresh': 'Refresh', 'common.yes': 'Yes', 'common.no': 'No', 'common.none': 'None', 'common.unknown': 'Unknown', 'common.details': 'Details',

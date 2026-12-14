@@ -716,15 +716,16 @@ for (const [locale, pending, confirmed, choice] of [
   unchanged(refresh);
 });
 
-test('after save selection a grant timeout shows a read-only retry without replaying the write', async t => {
+test('a permission save that times out keeps the edits and is not sent twice', async t => {
   const ctx = fixture(t);
   ctx.packs = { current: { themes: [], cinematics: [] } };
   ctx.themeEngine = { current: null };
   const grant = { country_id: 3, session_id: 'new-save', granted_actions: [], actions: [
     { action_type: 'start_research', role: 'economy', supported: true, granted: false },
+    { action_type: 'build_building', role: 'economy', supported: true, granted: false },
   ] };
-  const calls = [], reads = [];
-  ctx.data.refresh = key => reads.push(key);
+  const calls = [];
+  ctx.data.refresh = () => {};
   ctx.api.post = async (path, body, options) => {
     calls.push([path, body, options]);
     return { ok: false, error: { kind: 'transport' } };
@@ -732,24 +733,70 @@ test('after save selection a grant timeout shows a read-only retry without repla
   ctx.store.set('selection', slice({ manage_player: true, player_country_id: 3 }));
   ctx.store.set('status', slice({ session: { desktop_execution: grant } }));
   const page = createSettingsPage(ctx); t.after(() => page.destroy()); page.onShow(['empires']);
-  const box = () => page.el.querySelectorAll('input').find(n => n.getAttribute('name') === 'execution-action-start_research');
-  const element = box();
-  element.checked = true;
-  for (const handler of element.listeners.get('change')) await handler({ target: element });
-  assert.match(page.el.textContent, /set.grant_unconfirmed/);
-  assert.ok(!box().disabled);
-  reads.length = 0;
-  await click(named(page.el, 'button', 'set.grant_refresh'));
-  assert.deepEqual(reads, ['status']);
+  const input = name => page.el.querySelectorAll('input').find(n => n.getAttribute('name') === name);
+  const button = name => page.el.querySelectorAll('button').find(n => n.getAttribute('name') === name);
+  assert.equal(button('grants-save').disabled, true);
+  for (const action of ['start_research', 'build_building']) {
+    const element = input(`execution-action-${action}`);
+    element.checked = true;
+    for (const handler of element.listeners.get('change')) await handler({ target: element });
+  }
+  // Two switches changed and nothing has been sent: the page is saved as a whole.
+  assert.equal(calls.length, 0);
+  assert.match(page.el.textContent, /grants.dirty\{"n":2\}/);
+  await click(button('grants-save'));
   assert.equal(calls.length, 1);
-  assert.equal(calls[0][2].timeoutMs, 15000);
+  assert.deepEqual(calls[0].slice(0, 2), ['bridge/execution-grants',
+    { session_id: 'new-save', country_id: 3, grants: { actions: ['build_building', 'start_research'] } }]);
+  assert.equal(calls[0][2].timeoutMs, 20000);
+  assert.match(page.el.textContent, /set.grant_unconfirmed/);
+  assert.notEqual(input('execution-action-start_research').getAttribute('checked'), null);
+  assert.equal(button('grants-save').disabled, false);
+  await click(button('grants-discard'));
+  assert.equal(input('execution-action-start_research').getAttribute('checked'), null);
+  assert.equal(calls.length, 1);
 });
 
-test('event permissions follow the live category catalog and submit only one scoped permission', async t => {
+test('department, all-on and all-off switches change many permissions in one save', async t => {
+  const ctx = fixture(t);
+  ctx.packs = { current: { themes: [], cinematics: [] } };
+  ctx.themeEngine = { current: null };
+  const execution = { country_id: 3, session_id: 'campaign', granted_actions: ['move_fleet'], actions: [
+    { action_type: 'start_research', role: 'economy', supported: true, granted: false },
+    { action_type: 'build_building', role: 'economy', supported: true, granted: false },
+    { action_type: 'move_fleet', role: 'military', supported: true, granted: true },
+    { action_type: 'merge_fleets', role: 'military', supported: false, granted: false },
+  ] };
+  const sent = [];
+  ctx.data.refresh = () => {};
+  ctx.api.post = async (route, body) => {
+    sent.push(body.grants.actions);
+    return { ok: true, data: { ...execution, granted_actions: body.grants.actions } };
+  };
+  ctx.store.set('selection', slice({ manage_player: true, player_country_id: 3 }));
+  ctx.store.set('status', slice({ session: { desktop_execution: execution } }));
+  const page = createSettingsPage(ctx); t.after(() => page.destroy()); page.onShow(['empires']);
+  const input = name => page.el.querySelectorAll('input').find(n => n.getAttribute('name') === name);
+  const button = name => page.el.querySelectorAll('button').find(n => n.getAttribute('name') === name);
+  const department = input('grants-department-economy');
+  department.checked = true;
+  for (const handler of department.listeners.get('change')) await handler({ target: department });
+  await click(button('grants-save'));
+  await click(button('grants-all-off'));
+  await click(button('grants-save'));
+  await click(button('grants-all-on'));
+  await click(button('grants-save'));
+  // An action this version does not support is never switched on by a bulk control.
+  assert.deepEqual(sent, [['build_building', 'move_fleet', 'start_research'], [], ['build_building', 'move_fleet', 'start_research']]);
+  assert.match(page.el.textContent, /grants.saved/);
+});
+
+test('event permissions are part of the same save and the irreversible one stays separate', async t => {
   const ctx = fixture(t);
   ctx.packs = { current: { themes: [], cinematics: [] } };
   ctx.themeEngine = { current: null };
   ctx.store.set('selection', slice({ manage_player: true, player_country_id: 3 }));
+  ctx.data.refresh = () => {};
   const execution = {
     session_id: 'campaign', country_id: 3, actions: [], granted_actions: [],
     player_event_selection_supported: true,
@@ -762,7 +809,7 @@ test('event permissions follow the live category catalog and submit only one sco
   const sent = [];
   ctx.api.post = async (route, body) => {
     sent.push([route, body]);
-    execution.player_event_categories[0].granted = body.enabled;
+    execution.player_event_categories[0].granted = body.grants.event_categories.includes('colony');
     return { ok: true, data: structuredClone(execution) };
   };
   show();
@@ -770,17 +817,18 @@ test('event permissions follow the live category catalog and submit only one sco
   t.after(() => page.destroy());
   page.onShow(['empires']);
   const eventInput = name => page.el.querySelectorAll('input').find(element => element.getAttribute('name') === `execution-event-${name}`);
-  assert.match(page.el.textContent, /execution\.grant\.event_scope/);
+  const button = name => page.el.querySelectorAll('button').find(n => n.getAttribute('name') === name);
   assert.equal(page.el.querySelectorAll('input').some(el => el.getAttribute('name') === 'execution-action-select_event_option'), false);
   assert.equal(eventInput('colony').getAttribute('checked'), null);
-  const choice = eventInput('colony');
-  choice.checked = true;
-  for (const handler of choice.listeners.get('change')) await handler({ target: choice });
-  assert.deepEqual(sent, [['bridge/execution-grants', {
-    session_id: 'campaign', country_id: 3, event_category: 'colony', enabled: true,
-  }]]);
+  // "Turn all on" takes the categories but never the irreversible switch.
+  await click(button('grants-all-on'));
   assert.notEqual(eventInput('colony').getAttribute('checked'), null);
   assert.equal(eventInput('irreversible').getAttribute('checked'), null);
+  await click(button('grants-save'));
+  assert.deepEqual(sent, [['bridge/execution-grants', {
+    session_id: 'campaign', country_id: 3, grants: { actions: [], event_categories: ['colony'], event_irreversible: false },
+  }]]);
+  assert.notEqual(eventInput('colony').getAttribute('checked'), null);
   show();
   unchanged(show);
   execution.reason = 'multiplayer_locked';
@@ -1074,17 +1122,21 @@ for (const locale of ['zh-CN', 'en']) test(`campaign switch explains prior work 
   ];
   let posts = 0;
   ctx.api.post = async (route, body) => {
+    if (route === 'identity/confirm') return { ok: true, data: { identity: { name: 'New campaign', country_id: body.country_id, verified: true } } };
     assert.equal(route, 'identity/inspect'); assert.equal(body.save_path, file.path);
     return { ok: true, data: { job: { job_id: 'inspection', ...jobs[posts++] } } };
   };
   ctx.api.get = async path => ({ ok: true, data: path === 'identity' ? {} : path === 'jobs/last'
     ? { state: 'completed', result: { player_candidates: [{ name: 'New campaign', country_id: 0 }] } }
     : { saves: [file], roots: [] } });
-  runLogin(ctx);
+  const entered = runLogin(ctx);
   await flush();
   const terminal = document.body.querySelector('.term');
   t.after(() => terminal.remove());
-  await click(terminal.querySelectorAll('button').find(el => el.textContent.includes('Synthetic')));
+  const named = name => terminal.querySelectorAll('button').find(el => el.getAttribute('name') === name);
+  // The newest save is already selected; one press opens it.
+  assert.ok(terminal.textContent.includes('Synthetic'));
+  await click(named('open-save'));
   for (let i = 0; i < 2; i++) {
     assert.ok(terminal.textContent.includes(ctx.t('login.switch_timeout')));
     assert.ok(!terminal.textContent.includes(ctx.t('login.inspect_failed')));
@@ -1095,7 +1147,8 @@ for (const locale of ['zh-CN', 'en']) test(`campaign switch explains prior work 
     if (i === 1) assert.ok(terminal.textContent.includes(ctx.t('login.switch_wait', { seconds: 42, count: 2 })));
     await pending;
   }
-  assert.match(terminal.textContent, /New campaign/);
+  // A save with one playable empire needs no extra choice.
+  assert.equal((await entered).identity.name, 'New campaign');
   assert.equal(posts, 3);
 });
 

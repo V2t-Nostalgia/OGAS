@@ -18,7 +18,7 @@ export function menuModalNotice(t, result) {
     input_blocker: 'inputBlocker', gui_modal_counter: 'other',
   };
   const key = keys[result.modal_kind];
-  const name = key ? t('single.modal.' + key) : result.modal_window || t('single.modal.other');
+  const name = key ? t(`single.modal.${key}`) : result.modal_window || t('single.modal.other');
   return t('single.menuModalBlocked', { name });
 }
 
@@ -39,10 +39,10 @@ export function advanceNotice(t, data) {
       : state.terminal_pause_posted ? 'pausePosted' : 'advanceUnsafe');
   }
   if (!reasons.length) return '';
-  return [...reasons.map(key => t('single.' + key)), state.game_date].filter(Boolean).join(' ');
+  return [...reasons.map(key => t(`single.${key}`)), state.game_date].filter(Boolean).join(' ');
 }
 
-export function createSinglePlayer({ api, t, i18n, store, data: views }) {
+export function createSinglePlayer({ api, t, i18n, store, data: views, returnToLogin: returnToStart }) {
   const lang = i18n.locale.startsWith('zh') ? 'zh-CN' : 'en';
   const msg = (k) => t(`single.${k}`);
   const local = (v, fallback) => v?.[lang] || v?.en || fallback;
@@ -50,7 +50,6 @@ export function createSinglePlayer({ api, t, i18n, store, data: views }) {
   const field = (label, input) => h('label', { class: 'sp-field' }, h('span', null, label), input);
   const option = (value, label, selected, disabled) => h('option', { value, selected, disabled }, label);
   const status = h('output', { role: 'status', 'aria-live': 'polite' });
-  const setup = h('div');
   const session = h('div');
   const clock = h('div');
   const controls = h('fieldset', { class: 'sp-controls' });
@@ -77,26 +76,33 @@ export function createSinglePlayer({ api, t, i18n, store, data: views }) {
       h('details', null, h('summary', null, msg('details')), h('pre', null, detail)));
   }
 
-  function control(action, build = () => ({}), render, watch = [], validate = () => '') {
-    let approved;
-    const approve = h('input', { type: 'checkbox', 'aria-label': msg('allow') + ' ' + msg(action) });
+  // One button per operation. Pressing it is the player's decision; an operation that
+  // discards unsaved progress asks once more in place before it runs.
+  function control(action, build = () => ({}), render, watch = [], validate = () => '', { confirm = false } = {}) {
     const hint = h('small');
-    const reset = () => {
-      if (approve.checked) status.textContent = msg('review');
-      approve.checked = false;
-      approved = undefined;
-      button.disabled = true;
-      const warning = validate();
-      approve.disabled = !!warning;
-      if (hint.textContent !== warning) hint.textContent = warning;
+    let armed = null;
+    const disarm = () => {
+      clearTimeout(armed);
+      armed = null;
+      button.textContent = msg(action);
+      button.classList.remove('sp-armed');
     };
-    const button = h('button', { type: 'button', disabled: true, on: { click: async () => {
-      if (busy || !approve.checked) return;
+    const refresh = () => {
+      const warning = validate();
+      button.disabled = !!warning;
+      if (hint.textContent !== warning) hint.textContent = warning;
+      disarm();
+    };
+    const button = h('button', { type: 'button', on: { click: async () => {
+      if (busy || validate()) return refresh();
+      if (confirm && !armed) {
+        button.textContent = msg('confirm_' + action);
+        button.classList.add('sp-armed');
+        armed = setTimeout(disarm, 4500);
+        return;
+      }
+      disarm();
       const draft = build();
-      if (validate() || JSON.stringify(draft) !== approved) return reset();
-      approve.checked = false;
-      approved = undefined;
-      button.disabled = true;
       busy = controls.disabled = true;
       status.textContent = msg('working');
       try {
@@ -154,114 +160,21 @@ export function createSinglePlayer({ api, t, i18n, store, data: views }) {
       } catch (err) { failure(err); }
       finally { busy = controls.disabled = false; }
     } } }, msg(action));
-    approve.addEventListener('change', () => {
-      if (validate() || !approve.checked) return reset();
-      approved = JSON.stringify(build());
-      button.disabled = false;
-    });
     for (const input of watch) {
-      input.addEventListener('input', reset);
-      input.addEventListener('change', reset);
+      input.addEventListener('input', refresh);
+      input.addEventListener('change', refresh);
     }
-    reset();
-    return h('div', { class: 'sp-control', dataset: { action } }, h('label', null, approve, msg('allow')), button, hint);
-  }
-
-  function drawSetup({ settings, dlcs, empires }) {
-    const available = (needs) => !needs?.length || needs.some((name) => dlcs.includes(name));
-    const values = {};
-    const randomize = {};
-    const empire = h('select', null, ...[false, true].map((custom) => h('optgroup',
-      { label: msg(custom ? 'custom' : 'preset') }, empires.filter(d => d.custom === custom).map(d =>
-        option(d.key, (d.label || d.key) + (d.playable === false ? ' · ' + msg('unplayable') :
-          d.playable == null ? ' · ' + msg('unverified') : ''), false, d.playable === false)))));
-    const groups = h('div', { class: 'sp-groups' });
-    const editor = h('div');
-    const key = h('input', { type: 'text', value: 'ogas_', spellcheck: false });
-    const script = h('textarea', { rows: 12, spellcheck: false, 'aria-label': msg('script') });
-    const designBody = () => ({ key: key.value, script: script.value });
-    const refresh = () => { mount(setup, h('p', null, msg('reload'))); };
-    function showDesign(data) {
-      key.value = data.custom ? data.key : 'ogas_' + data.key.toLowerCase();
-      script.value = data.script;
-      mount(editor, field(msg('key'), key), script, h('p', null, msg('changes')),
-        actionBar(...['create', 'edit', 'delete'].map(k => control(k, designBody, refresh, [key, script], () => {
-          if (!/^ogas_[a-z0-9_]{1,48}$/.test(key.value)) return msg('keyHint');
-          if (k !== 'create' && (!data.custom || data.key !== key.value)) return msg('copyOnly');
-          return k !== 'delete' && !script.value.trim() ? msg('scriptHint') : '';
-        }))));
-    }
-    empire.addEventListener('change', () => mount(editor));
-    function draw(preserve = false) {
-      const opened = new Set(Array.from(groups.querySelectorAll('details[open]'), el => el.dataset.group));
-      const sections = new Map();
-      for (const row of settings) {
-        const id = row.tab + '/' + row.category;
-        if (!sections.has(id)) {
-          const grid = h('div', { class: 'sp-grid' });
-          const section = h('details', { open: opened.has(id) || (!preserve && !sections.size), dataset: { group: id } },
-            h('summary', null, local(row.tab_label, '') + ' / ' + local(row.group_label, row.category)), grid);
-          sections.set(id, { section, grid });
-        }
-        const k = row.key;
-        const spec = row.by_size?.[values.galaxy_size] || row;
-        const enabled = available(row.dlc_any);
-        const selected = values[k] ?? spec.default;
-        if (enabled) values[k] = selected;
-        const label = (row.selection === 'exclude' ? msg('exclude') + ' ' : '') +
-          local(row.label, k) + (row.checked_label ? ' · ' + local(row.checked_label, '') : '');
-        let input;
-        if (row.type === 'boolean') {
-          input = h('input', { type: 'checkbox', checked: selected, disabled: !enabled,
-            on: { change: e => { values[k] = e.target.checked; } } });
-        } else {
-          const multi = row.type === 'set';
-          const choices = optionsFor(row, values.galaxy_size);
-          input = h('select', { multiple: multi, disabled: !enabled, on: { change: e => {
-            values[k] = multi ? Array.from(e.target.selectedOptions, el => el.value) : choices[e.target.selectedIndex];
-            if (k === 'galaxy_size') {
-              for (const other of settings) if (other.by_size) delete values[other.key];
-              draw(true);
-            }
-          } } }, choices.map(v => {
-            const needs = row.dlc_by_value?.[v];
-            const text = v === row.off ? msg('off') : local(row.option_labels?.[v], row.year_origin ? v + row.year_origin : String(v));
-            return option(v, text + (available(needs) ? '' : ' · ' + needs.join(' / ')),
-              multi ? selected.includes(v) : v === selected, !available(needs));
-          }));
-        }
-        const extra = row.storage.randomize_key && enabled ? field(msg('random'),
-          h('input', { type: 'checkbox', checked: !!randomize[k],
-            on: { change: e => { randomize[k] = e.target.checked; } } })) : null;
-        sections.get(id).grid.appendChild(h('div', null, field(label, input), extra,
-          enabled ? null : h('small', null, msg('requires') + ' ' + row.dlc_any.join(' / '))));
-      }
-      mount(groups, ...Array.from(sections.values(), item => item.section));
-    }
-    function validateSetup() {
-      if (!empire.value) return msg('chooseEmpire');
-      const labels = Object.fromEntries(settings.map(r => [r.key, local(r.label, r.key)]));
-      for (const row of settings) {
-        if (row.after && values[row.key] <= values[row.after])
-          return labels[row.key] + ' > ' + labels[row.after];
-        if (row.max_key && values[row.key] > values[row.max_key])
-          return labels[row.key] + ' ≤ ' + labels[row.max_key];
-      }
-      return '';
-    }
-    draw();
-    mount(setup, field(msg('empire'), empire), control('design', () => ({ key: empire.value }), showDesign,
-      [empire], () => empire.value ? '' : msg('chooseEmpire')), editor,
-      h('p', null, msg('sizeHint')), groups, h('p', null, msg('startHint')),
-      control('new', () => ({ empire: empire.value, values, randomize }), null, [empire, groups], validateSetup));
+    refresh();
+    return h('div', { class: 'sp-control', dataset: { action } }, button, hint);
   }
 
   function drawSaves({ saves, running, main_menu }) {
     const list = h('select', null, saves.map((path, i) => option(path, path.slice(11), i === 0, false)));
+    const inCampaign = running && !main_menu;
     mount(session, saves.length ? field(msg('latest'), list) : h('p', null, msg('empty')),
       h('p', { class: 'sp-warning' }, main_menu ? msg('menuHint') : running ? msg('loss') : msg('startHint')),
-      saves.length ? control('load', () => ({ path: list.value }), null, [list]) : null,
-      running && !main_menu ? control('menu') : null);
+      actionBar(saves.length ? control('load', () => ({ path: list.value }), null, [list], undefined, { confirm: inCampaign }) : null,
+        inCampaign ? control('menu', undefined, undefined, undefined, undefined, { confirm: true }) : null));
   }
   const name = h('input', { type: 'text', maxLength: 64 });
   const speed = h('select', null, [0,1,2,3,4].map(v => option(v, msg('rate' + v), v === 2, false)));
@@ -278,9 +191,10 @@ export function createSinglePlayer({ api, t, i18n, store, data: views }) {
       () => /^[\w. -]{1,120}$/.test(gameKey.value || '') && gameKey.value.trim() ? '' : msg('designHint'))),
     actionBar(field(msg('saveName'), name), control('save', () => ({ name: name.value }), null, [name],
       () => /^[\p{L}\p{N}_ -]{1,64}$/u.test(name.value || '') && name.value.trim() === name.value ? '' : msg('nameHint'))));
-  mount(controls, control('setup', undefined, drawSetup), setup,
-    h('details', null, h('summary', null, msg('files')), control('saves', undefined, drawSaves), session),
-    h('details', null, h('summary', null, msg('time')), clock));
-  return h('section', { class: 'sp-panel' }, h('h3', null, msg('title')),
-    h('p', null, msg('policy')), status, controls);
+  const filesBox = h('div', null, h('p', null, msg('listHint')), control('saves', undefined, drawSaves), session);
+  mount(controls, h('h4', null, msg('files')), filesBox, h('h4', null, msg('time')), clock);
+  return h('section', { class: 'sp-panel' }, h('h3', null, msg('sessionTitle')),
+    h('p', null, msg('sessionPolicy')),
+    returnToStart ? h('p', null, h('button', { type: 'button', class: 'sp-link', on: { click: returnToStart } }, msg('toStart'))) : null,
+    status, controls);
 }

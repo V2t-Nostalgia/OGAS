@@ -53,11 +53,19 @@ def desktop_backend(install, tmp_path, monkeypatch):
                               completion=completion, paths=paths)
 
 
-def signed_in(f):
+def revoke_all(f, session_id, country=0):
+    f.service.store.put("desktop_grants/" + session_id, str(country), [])
+    f.service.store.put("player_event_categories/" + session_id, str(country), [])
+
+
+def signed_in(f, *, revoked=True):
     path = save(f.root, "manual.sav")
     result = wait_job(f.call, f.call("identity/inspect", {"save_path": str(path), "follow_latest": True}))
     assert f.call("identity/confirm", {"country_id": 0})["identity"]["verified"]
     f.call("empire_selection", {"manage_player": True, "player_country_id": 0})
+    if revoked:
+        # These tests grant one action at a time, so they start from a page the player turned off.
+        revoke_all(f, result["session_id"])
     f.call("empires/0/config", {"roles": {
         role: {"model": {"model": f"fixture-{role}", "base_url": "http://127.0.0.1:1"}}
         for role in ("economy", "military")}})
@@ -397,3 +405,98 @@ def test_grant_is_scoped_to_the_adapter_and_confirmed_player(desktop_backend):
     assert grant(f, {**scope, "country_id": 1}, "start_research", status=403)["error"] == "campaign_identity_required"
     assert grant(f, scope, "start_research")["granted_actions"] == ["start_research"]
     assert not f.runtime.posts and not f.runtime.binds
+
+
+def test_own_empire_starts_with_every_offered_action_and_saves_the_page_at_once(desktop_backend):
+    f = desktop_backend
+    launch(f)
+    scope = signed_in(f, revoked=False)
+    f.call("tick", {"run_models": False})
+    execution = f.call("status")["session"]["desktop_execution"]
+    offered = sorted(row["action_type"] for row in execution["actions"] if row["supported"])
+    assert offered and execution["granted_actions"] == offered
+    assert all(row["granted"] for row in execution["player_event_categories"])
+    # Irreversible event choices are never part of a default or of "enable everything".
+    assert execution["player_event_irreversible"]["granted"] is False
+
+    probes = []
+    original = f.service._guard_probe
+    f.service._guard_probe = lambda pipe: probes.append(pipe) or original(pipe)
+    kept = offered[:1]
+    saved = f.call("bridge/execution-grants", {**scope, "grants": {"actions": kept, "event_categories": []}})
+    assert saved["granted_actions"] == kept
+    assert not any(row["granted"] for row in saved["player_event_categories"])
+    assert probes == []  # Turning things off needs no fresh game evidence.
+
+    restored = f.call("bridge/execution-grants", {**scope, "grants": {"actions": offered}})
+    assert restored["granted_actions"] == offered
+    assert len(probes) == 1  # One evidence read for the whole page, however many actions changed.
+    assert f.call("bridge/execution-grants", {**scope, "grants": {"actions": ["not_an_action"]}},
+                  status=400)["error"]
+    unsupported = next(action for action, entry in PRODUCT_ACTIONS.items()
+                       if entry.builds and entry.category_catalog is None and action not in offered
+                       and entry.route != "windows_player_events")
+    assert f.call("bridge/execution-grants", {**scope, "grants": {"actions": [unsupported]}},
+                  status=403)["error"] == "edition_action_unavailable"
+    assert f.call("status")["session"]["desktop_execution"]["granted_actions"] == offered
+    assert not f.runtime.posts
+
+
+def test_busy_runtime_pipe_does_not_revoke_fresh_session_evidence(desktop_backend):
+    from iag.stellaris.execution.native_runtime import NativeRuntimeBusy
+
+    f = desktop_backend
+    launch(f)
+    signed_in(f)
+    f.runtime.paused = True
+    f.call("tick", {"run_models": False})
+    service = f.service
+    assert service.gate._native_authority()
+    epoch, original = service.gate.epoch, service._guard_probe
+
+    def busy(pipe):
+        raise NativeRuntimeBusy("runtime pipe is serving another request")
+
+    service._guard_probe = busy
+    service._poll_session()
+    # Nothing was learned, so the evidence and every grant bound to this epoch stay as they were.
+    assert service.gate._native_authority() and service.gate.epoch == epoch
+    assert f.call("status")["session"]["reason"] != "Current native authority unavailable"
+
+    def gone(pipe):
+        raise RuntimeError("runtime pipe is not listening")
+
+    service._guard_probe = gone
+    service._poll_session()
+    assert not service.gate._native_authority() and service.gate.epoch != epoch
+    service._guard_probe = original
+
+
+def test_session_evidence_is_refreshed_while_a_scheduler_tick_is_slow(desktop_backend, monkeypatch):
+    from threading import Event
+
+    from iag.platform import service as service_module
+
+    f = desktop_backend
+    launch(f)
+    signed_in(f)
+    f.call("tick", {"run_models": False})
+    service = f.service
+    in_tick, leave_tick, polls = Event(), Event(), []
+    original = service._poll_session
+    monkeypatch.setattr(service_module, "SESSION_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(service, "warm_rules", lambda: None)
+    monkeypatch.setattr(service, "tick", lambda **_: (in_tick.set(), leave_tick.wait(10)))
+    monkeypatch.setattr(service, "_poll_session", lambda: polls.append(1) or original())
+    service.start()
+    try:
+        assert in_tick.wait(5)
+        deadline = time.monotonic() + 5
+        while len(polls) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        # The tick is still stuck reading a save; the session evidence kept its own clock.
+        assert len(polls) >= 3 and not leave_tick.is_set()
+        assert service.gate.native_guard_age() < 1
+    finally:
+        leave_tick.set()
+        service._stop.set()

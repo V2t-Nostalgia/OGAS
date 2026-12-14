@@ -53,6 +53,17 @@ def _documents_dir() -> Path | None:
         ctypes.windll.ole32.CoTaskMemFree(pointer)
 
 
+def pipe_busy(endpoint: str | None) -> bool:
+    """The pipe exists, but every instance is serving another client."""
+    if not endpoint or os.name != "nt":
+        return False
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WaitNamedPipeW.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32)
+    return not kernel32.WaitNamedPipeW(endpoint, 1) and ctypes.get_last_error() == 121
+
+
 def wait_for_pipe(endpoint: str | None, timeout: float = 5.0) -> bool:
     """Wait until a runtime pipe instance is listening (each client consumes one instance)."""
     if not endpoint or os.name != "nt":
