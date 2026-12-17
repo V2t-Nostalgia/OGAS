@@ -2,13 +2,30 @@
 import hashlib
 import json
 import sqlite3
+import sys
 import threading
-import time
 from contextlib import closing
 from datetime import datetime
 
 from iag.core.conversation_store import ConversationStore
 from .campaign_binding import read_save_galaxy_uuid
+
+
+# A checkpoint compares message times with the save file's UTC write time.
+# Windows Python before 3.13 reads the system time in 15.6 ms steps.
+if sys.platform == "win32" and sys.version_info < (3, 13):
+    import ctypes
+
+    _precise_time = ctypes.windll.kernel32.GetSystemTimePreciseAsFileTime
+    _precise_time.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+    _precise_time.restype = None
+
+    def recorded_ns():
+        ticks = ctypes.c_uint64()
+        _precise_time(ctypes.byref(ticks))
+        return (ticks.value - 116_444_736_000_000_000) * 100
+else:
+    from time import time_ns as recorded_ns
 
 
 def branch(session, timeline):
@@ -148,5 +165,5 @@ class Chat(ConversationStore):
             if floor and (not date or date_key(date) < date_key(floor)):
                 date = floor
             stamp = {"timeline": history.timeline, "checkpoint_id": head.get("checkpoint_id"),
-                     "game_date": date, "recorded_ns": time.time_ns()}
+                     "game_date": date, "recorded_ns": recorded_ns()}
             return super().append(*args, metadata={**(metadata or {}), **stamp}, **kwargs)

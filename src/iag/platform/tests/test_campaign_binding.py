@@ -141,6 +141,11 @@ def launched(install, tmp_path, monkeypatch):
         galaxy_uuid=UUID_A,
     )
     service = platform(tmp_path, install, FakeHost(world, loader=answer(0, **SUCCESS)))
+    # Keep the simulated single-player evidence within one guard sample while
+    # exercising campaign changes. Host I/O time is not simulated game time.
+    from iag.platform import session_policy
+    from types import SimpleNamespace
+    monkeypatch.setattr(session_policy, "time", SimpleNamespace(monotonic=lambda: 100.0))
     # FakeHost provides the campaign probe and guard, with no world snapshot pipe.
     monkeypatch.setattr(service, "_sync_live_reader", lambda: None)
     service._campaign_probe = Mock(side_effect=RuntimeError("pipe unavailable in save-fallback fixture"))
