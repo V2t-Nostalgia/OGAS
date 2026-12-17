@@ -15,6 +15,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.11"]
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,19 +26,22 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libnetfilter-queue-dev libegl1 libopengl0
       - name: Install project and validation tools
-        run: python -m pip install --disable-pip-version-check -e ".[overlay]" "ruff>=0.12,<1"
+        run: python -m pip install --disable-pip-version-check -e ".[harness]" "ruff>=0.12,<1" "pytest>=8,<10" "pytest-subtests>=0.14,<1"
       - name: Install SDK recovery test dependencies
+        if: hashFiles('services/stellaris_native_runtime/CMakeLists.txt') != ''
         run: >-
           python -m pip install --disable-pip-version-check
           -r services/stellaris_native_runtime/tools/sdk_recovery/requirements.txt
-          "pytest>=8,<10" "pytest-subtests>=0.14,<1"
       - name: Compile Python
+        run: python -m compileall -q src apps scripts modules/galaxy_meeting
+      - name: Compile native tooling
+        if: hashFiles('services/stellaris_native_runtime/CMakeLists.txt') != ''
         run: >-
-          python -m compileall -q src apps scripts
+          python -m compileall -q
           services/stellaris_native_runtime/research/observe_dashboard
           services/stellaris_native_runtime/tools/sdk_recovery
       - name: Build Stellaris native runtime
-        if: runner.os == 'Linux'
+        if: hashFiles('services/stellaris_native_runtime/CMakeLists.txt') != '' && runner.os == 'Linux'
         run: >-
           cmake -S services/stellaris_native_runtime
           -B build/stellaris_native_runtime
@@ -51,23 +56,46 @@ jobs:
           cmake --build build/stellaris_native_runtime/research --parallel 4 &&
           ctest --test-dir build/stellaris_native_runtime/research --output-on-failure
       - name: Build Stellaris native runtime
-        if: runner.os == 'Windows'
+        if: hashFiles('services/stellaris_native_runtime/CMakeLists.txt') != '' && runner.os == 'Windows'
         shell: pwsh
         run: >-
           ./scripts/build/Build-StellarisNativeRuntime.ps1
           -OutputRoot ./build/stellaris_native_runtime/ci-dist
+      - name: Check Python syntax, control flow and name resolution
+        run: python -m ruff check --select E9,F63,F7,F821,F823 src apps scripts modules/galaxy_meeting
+      - name: Test release inventory, sessions, governance and diplomacy
+        run: >-
+          python -m pytest -q --import-mode=importlib -o "pythonpath=src . modules/galaxy_meeting"
+          src/iag/platform/tests/test_release_version.py
+          src/iag/platform/tests/test_runtime_military_observation.py
+          src/iag/platform/tests/test_desktop_execution.py::test_test_instance_pack_cannot_extend_release_grants
+          src/iag/platform/tests/test_session_publication.py
+          src/iag/platform/tests/test_autonomy17.py
+          src/iag/platform/tests/test_autonomy18.py
+          src/iag/platform/tests/test_agent_history.py
+          src/iag/platform/tests/test_cabinet_orders.py
+          src/iag/platform/tests/test_ai_diplomacy.py
+          src/iag/diplomacy/tests
+          src/iag/platform/tests/test_release_actions.py
+          src/iag/platform/tests/test_diplomacy_receipts.py
+          src/iag/platform/tests/test_campaign_binding.py
       - name: Run repository tests
+        if: hashFiles('services/stellaris_native_runtime/CMakeLists.txt') != ''
         run: python scripts/validation/run_tests.py --quiet
       - name: Run native contract and candidate-service architecture tests
+        if: hashFiles('services/stellaris_native_runtime/CMakeLists.txt') != ''
         run: python scripts/validation/run_native_contract_tests.py --quiet
       - name: Check fatal Python diagnostics
+        if: hashFiles('services/stellaris_native_runtime/CMakeLists.txt') != ''
         run: >-
           ruff check --select E9,F src apps scripts
           services/stellaris_native_runtime/research/observe_dashboard
           services/stellaris_native_runtime/research/long_run_capture.py
           services/stellaris_native_runtime/research/test_observe_dashboard.py
-      - name: Check browser JavaScript
+      - name: Check desktop JavaScript
         run: >-
-          node --check apps/control_center/web/app.js &&
-          node --check apps/control_center/web/app_v2.js &&
-          node --check services/stellaris_native_runtime/research/observe_dashboard/web/app.js
+          node --check apps/desktop/src/main.js &&
+          node --check apps/desktop/bridge/js/views/command.js
+      - name: Check native dashboard JavaScript
+        if: hashFiles('services/stellaris_native_runtime/CMakeLists.txt') != ''
+        run: node --check services/stellaris_native_runtime/research/observe_dashboard/web/app.js

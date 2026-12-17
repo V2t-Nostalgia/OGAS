@@ -111,7 +111,10 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
   let chipsSig = null;
 
   function renderMessages() {
-    if (!CHAT_ROLES.includes(role)) { mount(list, errorState(t, { kind: 'validation', message: t('chat.err.role') }, '')); return; }
+    if (!CHAT_ROLES.includes(role)) {
+      patchList(list, [{ key: 'invalid-role', create: () => errorState(t, { kind: 'validation', message: t('chat.err.role') }) }], 'timeline');
+      return;
+    }
     const st = roleState();
     const nearBottom = stick;
     const changed = renderTimeline(list, {
@@ -130,6 +133,8 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
   }
 
   function renderComposerState() {
+    composer.hidden = !CHAT_ROLES.includes(role);
+    if (composer.hidden) return;
     const st = roleState();
     const len = draft.trim().length;
     const hasEmpire = ctx.identity && ctx.identity.country_id !== null && ctx.identity.country_id !== undefined;
@@ -192,16 +197,20 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     renderComposerState();
   }
 
+  function markViewed(viewed) {
+    if (CHAT_ROLES.includes(role)) convo.markViewed(role, viewed);
+  }
+
   function setRole(r) {
     if (r === role) return;
-    convo.markViewed(role, false);
+    markViewed(false);
     drafts.set(role, draft);
     role = r;
-    convo.markViewed(role, true);
+    markViewed(true);
     draft = drafts.get(role) || ''; area.value = draft;
     stick = true;
     ctx.sound.play('tap');
-    if (compact) ctx.prefs.set({ drawer: { role: r } }); else ctx.prefs.set({ command: { role: r } });
+    if (CHAT_ROLES.includes(r)) ctx.prefs.set({ [compact ? 'drawer' : 'command']: { role: r } });
     if (onRoleChange) onRoleChange(r);
     renderAll();
   }
@@ -264,7 +273,7 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     ? new ResizeObserver(() => { if (stick) followBottom(); })
     : null;
   if (resizeObserver) resizeObserver.observe(list);
-  convo.markViewed(role, true);
+  markViewed(true);
   renderAll();
 
   return {
@@ -272,12 +281,12 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     get role() { return role; },
     setRole,
     onShow() {
-      convo.markViewed(role, true);
+      markViewed(true);
       renderAll();
       if (!area.disabled) setTimeout(() => area.focus(), 60);
     },
     destroy() {
-      convo.markViewed(role, false);
+      markViewed(false);
       unsubs.forEach((u) => u());
       clearInterval(tick);
       if (resizeObserver) resizeObserver.disconnect();

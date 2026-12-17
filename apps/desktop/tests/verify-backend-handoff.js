@@ -44,11 +44,13 @@ async function verifyBackendHandoff(page, report) {
     const text = document.querySelector('#page-command .messages')?.textContent || '';
     return text.includes('cannot be addressed') || text.includes('无法直接与此部门交谈');
   });
+  assert.equal(await page.locator('#page-command .composer').isVisible(), false);
   await page.locator('.dept-btn').filter({ hasText: zh ? '经济与内政' : 'Economy' }).click();
   await page.waitForFunction(() => {
     const text = document.querySelector('#page-command .messages')?.textContent || '';
     return !text.includes('cannot be addressed') && !text.includes('无法直接与此部门交谈');
   });
+  await page.locator('#page-command .composer textarea').waitFor({ state: 'visible' });
   report.checks.push('obsolete role route shows the invalid-role error, never a migration gate; explicit Economy selection clears it');
   await page.evaluate(() => { location.hash = '#/command/diplomacy'; });
   await page.waitForFunction(() => document.querySelector('#page-command')?.textContent.includes('SYNTHETIC: scheduled diplomatic discussion'));
@@ -62,19 +64,17 @@ async function verifyBackendHandoff(page, report) {
   await page.screenshot({ path: path.join(report.output, 'scheduled-diplomacy-plan.png'), fullPage: true });
   await page.evaluate(() => { location.hash = '#/settings/empires'; });
   await page.waitForFunction(() => document.querySelectorAll('.role-card').length === 4);
-  assert.deepEqual(await page.locator('.role-card h4').allTextContents(), zh ? ['最高领袖', '经济与内政', '外交', '军事'] : ['Supreme Leader', 'Economy & Domestic', 'Diplomacy', 'Military']);
+  assert.deepEqual(await page.locator('.role-card h4').allTextContents(), zh ? ['首相', '经济与内政', '外交', '军事'] : ['Prime Minister', 'Economy & Domestic', 'Diplomacy', 'Military']);
   await settleView(page);
   await page.screenshot({ path: path.join(report.output, 'four-role-model-config.png'), fullPage: true });
   report.checks.push('real persistent synthetic PlanBook future task, planning hold notification and four-role model settings');
 
-  ok(await request('empire_selection', { manage_player: false, ai_country_ids: [1, 2] }));
-  await page.evaluate(() => window.__ogasBridge.data.refresh('overview'));
-  await page.waitForFunction(() => window.__ogasBridge.store.get('overview').data?.diplomacy.available);
-  // Since the process-wide multiplayer lock (handoff 2026-11-15) every OGAS diplomacy mutation,
-  // including configuring the Galaxy Meeting session on first access, needs a fresh native guard
-  // check. This smoke has no native endpoint by design (see the header), so the correct behaviour
-  // here is a refusal. The authorized political-record, document and meeting flows run through
-  // real HTTP with the synthetic guard provider in src/iag/platform/tests/test_bridge.py.
+  const legacySelection = await request('empire_selection', { manage_player: false, ai_country_ids: [1, 2] });
+  assert.equal(legacySelection.ok, false);
+  assert.match(legacySelection.error.message, /AI empire participation is disabled/);
+  const availability = ok(await request('bridge/overview')).diplomacy;
+  assert.equal(availability.available, false);
+  assert.equal(availability.counterparts, 0);
   const refused = await request('diplomacy/0');
   assert.equal(refused.ok, false, 'Galaxy Meeting must be refused without native authority');
   assert.match(refused.error.message, /Process guard denied diplomacy mutation/);
@@ -83,11 +83,12 @@ async function verifyBackendHandoff(page, report) {
   assert.equal((await request('diplomacy/0', { action: 'meeting_request', recipients: ['1'], content: 'denied', urgency: 2 })).ok, false);
   assert.equal((await request('diplomacy/1')).ok, false, 'desktop must not impersonate peer');
   await page.evaluate(() => { location.hash = '#/diplomacy/politics'; });
-  await page.waitForFunction(() => window.__ogasBridge.store.get('diplomacy').error);
-  assert.ok((await page.locator('#page-diplomacy').innerText()).includes('Process guard denied diplomacy mutation'), 'the refusal is shown verbatim');
+  await page.locator('#page-diplomacy .dip-off').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#page-diplomacy .dip-off .verbatim').innerText(),
+    await page.evaluate(() => window.__ogasBridge.store.get('overview').data.diplomacy.reason));
   await settleView(page);
   await page.screenshot({ path: path.join(report.output, 'diplomacy-refused-without-native.png'), fullPage: true });
-  report.checks.push('without native authority Galaxy Meeting access and political mutations are refused by the process guard; Bridge shows the refusal');
+  report.checks.push('without native authority Galaxy Meeting access and political mutations are refused by the process guard; Bridge shows no managed peers');
   assert.equal((await request('status')).data.session.write_allowed, false);
   const executions = ok(await request('bridge/executions')).executions;
   assert.equal(executions.length, 3);

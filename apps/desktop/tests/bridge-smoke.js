@@ -111,7 +111,7 @@ async function run({ executablePath, locale = "en", verifyLocaleSwitch = false }
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${route}: viewport must not overflow`);
         if (route === 'overview') {
           const labels = await page.locator('.dept .nm').allTextContents();
-          assert.deepEqual(labels, ['最高领袖', '经济与内政', '外交', '军事']);
+          assert.deepEqual(labels, ['首相', '经济与内政', '外交', '军事']);
         }
       }
       report.checks.push(`route:${route}`);
