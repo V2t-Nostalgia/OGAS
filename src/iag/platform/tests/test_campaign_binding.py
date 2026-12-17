@@ -141,6 +141,8 @@ def launched(install, tmp_path, monkeypatch):
         galaxy_uuid=UUID_A,
     )
     service = platform(tmp_path, install, FakeHost(world, loader=answer(0, **SUCCESS)))
+    # FakeHost provides the campaign probe and guard, with no world snapshot pipe.
+    monkeypatch.setattr(service, "_sync_live_reader", lambda: None)
     service._campaign_probe = Mock(side_effect=RuntimeError("pipe unavailable in save-fallback fixture"))
     monkeypatch.setattr(service, "connect_game", lambda: {"runtime": "ok"})
     service.save_settings({"save_directory": str(saves / BOUND), "save_path": ""})
