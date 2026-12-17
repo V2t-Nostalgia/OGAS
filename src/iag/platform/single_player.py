@@ -403,7 +403,7 @@ def _check_revocation(service, action):
 
 def _live(service, action):
     _check_revocation(service, action)
-    from .session_policy import native_seats_confirm_single_player
+    from .session_policy import native_player
     from iag.stellaris.execution.native_runtime import NativeRuntimeClient
     from iag.stellaris.execution.native_windows import bind_session
     import uuid
@@ -412,7 +412,7 @@ def _live(service, action):
         raise ValueError('An owned Windows single-player campaign is required')
     guard = service._require_own_runtime()
     service.gate.observe_native_guard(guard)
-    live = native_seats_confirm_single_player(guard) and service.gate._native_authority()
+    live = native_player(guard, service.bridge.player_country_id()) and service.gate._native_authority()
     if not live and not (action in ('saves', 'load') and guard.get('installed') is True
                          and guard.get('sticky_locked') is False and guard.get('write_allowed') is False
                          and guard.get('session_server_type', 'unknown') == 'unknown'):
@@ -637,6 +637,8 @@ def _record_result(service, user, body, result):
     service.store.put('single_player', body['id'], result)
     if body['action'] == 'load' and result.get('outcome') == 'confirmed':
         service.follow_loaded_save(user / body['path'])
+    elif body['action'] == 'save' and result.get('outcome') == 'confirmed':
+        service.confirm_save(user / result['result']['path'])
 
 
 def _launch_single(service, paths, selected, user, body):

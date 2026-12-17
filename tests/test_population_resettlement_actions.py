@@ -317,11 +317,11 @@ def test_vanished_counter_member_never_attributes():
     assert result["verified"] is None
 
 
-def test_action_is_pending_on_declared_builds_default_off_and_not_migrated():
+def test_action_is_pending_on_declared_builds_default_off_and_managed():
     row = PRODUCT_ACTIONS[resettle.ACTION]
     from iag.stellaris.execution.product_actions import WINDOWS_462
     assert row.builds == (WINDOWS_461, WINDOWS_462)
-    assert not row.default_enabled and not row.managed_migrated and not row.presets
+    assert not row.default_enabled and row.managed_migrated and not row.presets
     assert row.desktop_qualification_for(WINDOWS_461) == "qualification_pending"
     assert row.quote_totals_pending_for(WINDOWS_461)
     assert row.desktop_qualification_for(WINDOWS_462) == "qualification_pending"

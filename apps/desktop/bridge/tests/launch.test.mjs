@@ -83,7 +83,7 @@ test('test editions identify advance price gaps in both languages', () => {
   const regular = { status: 'edition' };
   const testing = { ...regular, testing_unpriced_actions: ['activate_tradition', 'enact_planet_decision'] };
   assert.equal(editionStatusLabel(t(zh), regular), '正式 Edition');
-  assert.equal(editionStatusLabel(t(en), { ...regular, testing_unpriced_actions: [] }), 'Test build');
+  assert.equal(editionStatusLabel(t(en), { ...regular, testing_unpriced_actions: [] }), 'Edition');
   assert.equal(editionUnpricedNotice(t(zh), testing), '采纳传统 · 执行行星决议：执行前无报价，以引擎校验与月档回执为准。');
   assert.match(editionUnpricedNotice(t(en), testing), /Adopt a tradition · Enact a planetary decision have no advance quote/);
   assert.equal(editionUnpricedNotice(t(zh), regular), '');

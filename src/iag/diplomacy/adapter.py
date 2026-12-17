@@ -180,6 +180,63 @@ class DiplomacyAdapter:
         service = self._ensure_service()
         return await service.execute_action(str(country_id), payload)
 
+    @staticmethod
+    def _parties(mail, side):
+        refs = mail[side + "PoliticalEntityRef"]
+        return {r["mxid"] for r in (refs if isinstance(refs, list) else [refs])}
+
+    def _received(self):
+        service = self._ensure_service()
+        for note in service.notes:
+            event = note.get("received_event_id")
+            mail = note["mail"]
+            sent = service.outbox.get(mail["id"])
+            if event and (sent is None or (sent["status"] == "sent" and sent["event_id"] == event
+                                            and sent["mail"] == mail)):
+                yield mail, event
+
+    async def delivery(self, mail_id):
+        return next((event for mail, event in self._received() if mail["id"] == mail_id), None)
+
+    async def reply_recipient(self, country_id, mail_id):
+        service = self._ensure_service()
+        me = service.identities[str(country_id)].mxid
+        for mail, _ in self._received():
+            if mail["id"] == mail_id and me in self._parties(mail, "to"):
+                senders = self._parties(mail, "from")
+                if len(senders) == 1 and me not in senders:
+                    return service._identity_by_mxid(next(iter(senders))).country_id
+        raise ValueError("Choose a received letter with one sender from work_stack.")
+
+    async def mail_work(self, country_id, *, planned=None):
+        """Only a received reply from this office to the original sender closes a letter."""
+        service = self._ensure_service()
+        country = str(country_id)
+        if country not in service.identities:
+            return []
+        me = service.identities[country].mxid
+        received = list(self._received())
+        replies = {(m["replyTo"], recipient): {"reply_id": m["id"], "received_event_id": event}
+                   for m, event in received if m.get("replyTo") and self._parties(m, "from") == {me}
+                   for recipient in self._parties(m, "to")}
+        rows = []
+        for mail, _ in received:
+            senders = self._parties(mail, "from")
+            if me not in self._parties(mail, "to") or me in senders:
+                continue
+            key = mail["id"]
+            trigger_id = f"mail:{key}:{country}"
+            trigger = service.triggers.get(trigger_id)
+            evidence = next((replies[key, sender] for sender in senders if (key, sender) in replies), None)
+            pending = trigger is not None and trigger["status"] == "pending"
+            if pending and evidence:
+                await service.finish_trigger(trigger_id, country, [])
+            elif pending and trigger_id == planned and not trigger.get("planned"):
+                trigger["planned"] = True
+                service.save()
+            rows.append((mail, evidence, pending and not trigger.get("planned")))
+        return rows
+
     async def pending_triggers(self, country_id: str | int) -> list[dict]:
         service = self._ensure_service()
         return service.pending_triggers(str(country_id))
@@ -205,6 +262,8 @@ class DiplomacyAdapter:
         triggers = await self.pending_triggers(country_id)
         output = []
         for trigger in triggers:
+            if trigger.get("planned"):
+                continue
             policy = trigger.get("policy")
             context = dict(trigger["context"])
             meeting_id = context.get("meeting_session_id") or context.get("meeting", {}).get("meeting_session_id")

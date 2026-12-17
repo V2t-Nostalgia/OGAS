@@ -6,7 +6,7 @@ import json
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 Country = Annotated[StrictInt, Field(ge=0, lt=0xFFFFFFFF)]
 Resource = Literal['energy', 'minerals', 'alloys', 'consumer_goods', 'food', 'rare_crystals']
@@ -67,7 +67,8 @@ class ConfirmedAgreementEffect(BaseModel):
     session_id: str = Field(min_length=1)
     request_id: str = Field(min_length=1, max_length=128)
     execution: ExecutionTerms
-    status: Literal['confirmed_by_save']
+    status: Literal['confirmed_by_save', 'confirmed_by_live_read']
     verified: Literal[True]
     effect_observed: Literal[True]
-    save_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    observation_sha256: str = Field(pattern=r'^[0-9a-f]{64}$',
+        validation_alias=AliasChoices('observation_sha256', 'save_sha256'))

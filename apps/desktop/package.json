@@ -1,6 +1,6 @@
 {
   "name": "ogas-desktop",
-  "version": "0.6.0-alpha.7",
+  "version": "0.6.0",
   "private": true,
   "description": "OGAS unified Electron client for the local platform backend",
   "main": "src/main.js",

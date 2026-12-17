@@ -1,23 +1,21 @@
 // AI Command: the imperial government at work.
 //   roster (departments as stations) · conversation · PlanBook, GameDate schedule & evidence
 // The comms drawer embeds createConversationPanel — the same conversation store
-// (ctx.conversation) and the same job, so both views always agree (contract §5.6).
+// (ctx.conversation), so both views always agree (contract §5.6).
 
 import { h, mount, patchList } from '../core/dom.js';
 import { fmtAgo, humanize, fmtDateTime, fmtNumber, fmtQuoteAmount } from '../core/format.js';
-import { isTerminalJob } from '../core/api.js';
-import { messageText } from '../core/messages.js';
-import { CHAT_ROLES, MAX_MESSAGE, chatReadiness, validateMessage, chatDelivery } from '../logic/conversation.js';
-import { archiveTargetText, classifyExecution, desktopActionLabel, executionHoldKey, jobExecutionHoldKey, mergeMismatchText, quoteCostRows, revocationText, revokedFailureText, saveEffectStageKey, summarizeTick } from '../logic/execution.js';
-import { groundingText, savedReply } from '../logic/grounding.js';
+import { CHAT_ROLES, MAX_MESSAGE, validateMessage } from '../logic/conversation.js';
+import { archiveTargetText, classifyExecution, desktopActionLabel, executionHoldKey, mergeMismatchText, quoteCostRows, revocationText, saveEffectStageKey } from '../logic/execution.js';
+import { groundingText } from '../logic/grounding.js';
 import { eventOptionReason } from '../logic/game-diplomacy.js';
-import { rulesIndexPresentation } from '../logic/rules-index.js';
 import { automaticPauseDetail, automaticPauseLabel, visiblePauseWindow } from '../logic/automatic-pause.js';
 import { orderDepartments } from '../logic/overview.js';
 import { planCards, scheduleTimeline, lastReplies, cadenceMonths, pendingCorrections, setupErrorsFor, dueInfo, isCurrentPlan, savedResearch } from '../logic/plans.js';
-import { consoleEl, gateNote, lamp, meter, tierChip, stateBox, errorState, staleNote, roleLabel, tabs, jsonBlock, detailToggle } from './ui.js';
+import { consoleEl, lamp, meter, tierChip, stateBox, errorState, staleNote, roleLabel, tabs, jsonBlock } from './ui.js';
 import { icon } from './icons.js';
 import { createMergeDraft, mergeResult } from './merge-draft.js';
+import { renderTimeline, refreshTimelineClocks } from './agent-timeline.js';
 import { departmentObservations, scopedObservations } from './department-observations.js';
 import { domainPanel } from './domain-queries.js';
 import { createIntentQuote } from './intent-quote.js';
@@ -29,111 +27,36 @@ const SUGGEST = {
   military: ['chat.suggest.military_1', 'chat.suggest.military_2'],
 };
 
-// Deferral reasons reported by a tick → explanatory catalog keys.
-const DEFER_KEYS = { session_write_denied: 'outcome.defer.session_write_denied', empire_disabled: 'outcome.defer.empire_disabled', model_not_configured: 'outcome.defer.model_not_configured' };
-
-// Cheap content fingerprint for reconciliation keys. Not cryptographic -- only
-// distinguishes versions of the same logical row so edited content re-renders.
-export function hashText(s) {
-  let hash = 0;
-  const str = String(s == null ? '' : s);
-  for (let i = 0; i < str.length; i++) hash = ((hash * 31) + str.charCodeAt(i)) >>> 0;
-  return hash.toString(36);
-}
-
-// Stable DOM keys for conversation rows. Server messages key by id; content is
-// hashed so a same-id edit re-renders instead of going stale. Optimistic local
-// echoes key by insertion order so the server copy can adopt the echo's node.
-const echoKeys = new WeakMap();
-let echoSeq = 0;
-
-export function echoKeyOf(m) {
-  if (m.client_message_id) return `local:${m.client_message_id}`;
-  let key = echoKeys.get(m);
-  if (!key) { key = `local:${++echoSeq}`; echoKeys.set(m, key); }
-  return key;
-}
-
-export function messageDomKey(m, index) {
-  if (m.id !== undefined && m.id !== null) return `m:${m.id}:${hashText(`${m.speaker}|${m.role || ''}|${m.text}`)}`;
-  return echoKeyOf(m);
-}
-
-export function userFingerprint(m) {
-  return m.client_message_id ? `client:${m.client_message_id}` : `${m.role}|${m.text}`;
-}
-
-// Optimistic-echo adoption. An echo's DOM node is adopted exactly once: by the
-// new server message that appears in the same render where the echo vanishes
-// (the post's response or the reload that follows it), matched in order. The
-// pairing is recorded; later renders reuse it instead of re-matching by text,
-// so an older identical user message never steals the echo's node.
-export function createEchoAdopter() {
-  const adopted = new Map();   // message id -> echo key (permanent pairing)
-  let prevEchoRows = new Map(); // echo object -> {key, fp} from the last render
-  let prevServerIds = new Set();
-  return function applyAdoption(rows) {
-    const echoRows = new Map();
-    const serverRows = rows.filter((r) => String(r.key).startsWith('m:'));
-    const serverIds = new Set(serverRows.map((r) => String(r.key).split(':')[1]));
-    for (const row of rows) if (row.msg && row.msg.local) echoRows.set(row.msg, { key: row.key, fp: row.fp });
-    // Echoes that vanished since the last render: pair each with the next
-    // unpaired server row carrying the same fingerprint that is genuinely new.
-    const vanished = [...prevEchoRows.values()].filter((prev) => ![...echoRows.values()].some((cur) => cur.key === prev.key));
-    if (vanished.length) {
-      for (const echo of vanished) {
-        const candidate = serverRows.find((r) => r.fp === echo.fp
-          && !adopted.has(String(r.key).split(':')[1])
-          && !prevServerIds.has(String(r.key).split(':')[1]));
-        if (candidate) {
-          const id = String(candidate.key).split(':')[1];
-          adopted.set(id, echo.key);
-          candidate.key = echo.key;
-        }
-      }
-    }
-    for (const row of serverRows) {
-      const id = String(row.key).split(':')[1];
-      const echoKey = adopted.get(id);
-      if (echoKey) row.key = echoKey;
-    }
-    prevEchoRows = echoRows;
-    prevServerIds = serverIds;
-    return rows;
-  };
-}
-
 function actionLabel(ctx, action, fallback = humanize(action)) {
   const execution = ctx.store.get('status').data?.session?.desktop_execution;
   return desktopActionLabel(ctx.t, execution, action, ctx.i18n.locale, fallback);
 }
 
 // ---------------------------------------------------------------------------
-// Conversation panel (full workspace and side drawer)
+// Conversation panel (full workspace and side drawer). One continuous timeline
+// per minister: messages, reasoning, replies and tool calls in the order they
+// happened, streaming as they happen.
 export function createConversationPanel(ctx, { compact = false, onClose = null, role: initialRole = null, onRoleChange = null } = {}) {
   const { t, store } = ctx;
   const convo = ctx.conversation;
-  const countryId = ctx.identity.country_id;
-  // Preserve an obsolete selection until the user explicitly chooses a role.
-  // Never send an old department's draft to a different model implicitly.
   let role = initialRole ?? (compact ? ctx.prefs.get().drawer.role : ctx.prefs.get().command.role);
   let draft = '';
   let stick = true;
+  let interrupting = false;
 
   const chips = compact ? h('div', { class: 'role-bar chips', role: 'radiogroup', 'aria-label': t('chat.address') }) : null;
-  const gate = h('div', { class: 'chat-gate' });
   const list = h('div', { class: 'messages', role: 'log', 'aria-live': 'polite', 'aria-label': t('chat.thread') });
-  const jobEl = h('div', { class: 'job-slot' });
   const counter = h('span', { class: 'tiny dim num' });
   const area = h('textarea', {
-    rows: compact ? 3 : 3, maxLength: MAX_MESSAGE, placeholder: '', 'aria-label': t('chat.compose'),
+    rows: 3, maxLength: MAX_MESSAGE, placeholder: '', 'aria-label': t('chat.compose'),
     on: {
       input: (e) => { draft = e.target.value; renderComposerState(); },
       keydown: (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } },
     },
   });
+  const interruptBtn = h('button', { type: 'button', class: 'btn small danger ghost', hidden: true, on: { click: () => interrupt() } }, t('chat.interrupt'));
   const sendBtn = h('button', { type: 'button', class: 'btn primary', on: { click: () => send() } }, icon('send'), t('chat.send'));
-  const sendNote = h('span', { class: 'grow tiny' });
+  const sendNote = h('span', { class: 'grow tiny dim' });
   const suggestions = h('div', { class: 'chips suggest' });
   const merge = createMergeDraft(ctx, message => {
     draft = draft ? draft + '\n' + message : message;
@@ -141,7 +64,11 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     area.focus();
     renderComposerState();
   });
-  const composer = h('div', { class: 'composer' }, suggestions, merge.el, area, h('div', { class: 'bar' }, sendNote, counter, sendBtn));
+  const composer = h('div', { class: 'composer' }, suggestions, merge.el, area, h('div', { class: 'bar' }, sendNote, interruptBtn, counter, sendBtn));
+  // Factual session state that affects writes (a revoked harness, a rules/save
+  // version split) stays visible next to the conversation. It never gates the
+  // input: talking to a minister is always allowed.
+  const notices = h('div', { class: 'chat-notices' });
   // The reader-following contract: programmatic follow scrolls and layout
   // clamping must never be mistaken for the reader scrolling away. We remember
   // the last position this panel itself scrolled to; a scroll event that lands
@@ -161,203 +88,72 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     h('h2', null, t('drawer.title')),
     h('a', { href: `#/command/${role}`, class: 'btn small ghost', on: { click: () => onClose && onClose() } }, t('drawer.open_full')),
     h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('common.close'), on: { click: () => onClose && onClose() } }, icon('close'))) : null;
-  const el = h('div', { class: `convo${compact ? ' compact' : ''}` }, head, chips, gate, list, jobEl, composer);
+  const el = h('div', { class: `convo${compact ? ' compact' : ''}` }, head, chips, notices, list, composer);
 
-  function readiness() {
-    const ov = store.get('overview').data;
-    return chatReadiness({
-      countryId, role,
-      selection: store.get('selection').data,
-      governance: ov && ov.governance,
-      health: store.get('health').data,
-      session: store.get('status').data?.session,
-      rulesIndex: store.get('status').data?.rules_index,
-      linkOk: ctx.can('platform').ok,
-    });
-  }
+  function roleState() { return convo.roleState(role); }
 
   function renderChips() {
     if (!chips) return;
     const depts = new Map(((store.get('overview').data || {}).departments || []).map((d) => [d.role, d]));
     // The chips carry continuously pulsing lamps; rebuilding them with identical
     // data restarts those animations. Skip when nothing visible changed.
-    const sig = `${ctx.i18n.locale}|${role}|${CHAT_ROLES.map((r) => (depts.get(r) || {}).state || 'off').join(',')}`;
+    const sig = `${ctx.i18n.locale}|${role}|${CHAT_ROLES.map((r) => `${(depts.get(r) || {}).state || 'off'}:${convo.roleState(r).unread ? 1 : 0}`).join(',')}`;
     if (sig === chipsSig) return;
     chipsSig = sig;
     mount(chips, CHAT_ROLES.map((r) => h('button', {
       type: 'button', class: 'chip', role: 'radio', 'aria-checked': String(r === role), 'aria-pressed': String(r === role),
       on: { click: () => setRole(r) },
-    }, lamp((depts.get(r) || {}).state || 'off'), roleLabel(t, r))));
+    }, lamp((depts.get(r) || {}).state || 'off'), roleLabel(t, r),
+      convo.roleState(r).unread ? h('span', { class: 'unread-dot', 'aria-label': t('chat.unread') }) : null)));
     const a = head && head.querySelector('a');
     if (a) a.setAttribute('href', `#/command/${role}`);
   }
   let chipsSig = null;
 
-  const revokedReason = () => store.get('status').data?.session?.autonomy_revocation_reason;
-  function renderGate() {
-    const r = readiness();
-    const lock = revocationText(t, revokedReason());
-    const progress = rulesIndexPresentation(t, store.get('status').data?.rules_index);
-    const mismatch = store.get('status').data?.session?.desktop_execution?.saved_rules_version_mismatch;
-    // Same data in, same DOM out: the gate is rebuilt only when its inputs change.
-    const sig = `${ctx.i18n.locale}|${role}|${r.code}|${r.route || ''}|${hashText(JSON.stringify(progress || null))}|${hashText(JSON.stringify(mismatch || null))}|${lock || ''}`;
-    if (sig === gateSig) return r;
-    gateSig = sig;
-    if (r.ok && !progress && !mismatch && !lock) { mount(gate); gate.hidden = true; return r; }
-    gate.hidden = false;
-    const text = r.ok || r.code === 'rules_pending' || (lock && r.code === 'multiplayer_locked') ? null
-      : t(r.messageKey || `chat.gate.${r.code}`, { role: roleLabel(t, role), default: r.code });
-    mount(gate,
-      lock ? h('div', { class: 'notice-line alert', role: 'status' }, lock) : null,
-      mismatch ? h('div', { class: 'notice-line save-rules-mismatch', role: 'status' },
-        t('execution.hold.saved_rules_version_mismatch', mismatch)) : null,
-      progress ? h('div', { class: 'notice-line rule-index-progress', role: 'status' },
-        h('div', { class: 'col grow' }, h('strong', null, progress.title),
-          progress.fraction == null ? null : meter(progress.fraction),
-          h('div', { class: 'small dim' }, [progress.counts, progress.eta].filter(Boolean).join(' · ')),
-          h('div', { class: 'small' }, progress.detail),
-          progress.recovery ? h('a', { class: 'small linkish', href: '#/settings/launch',
-            on: { click: () => compact && onClose?.() } }, progress.recovery) : null)) : null,
-      !text ? null : h('div', { class: 'notice-line' }, h('span', { class: 'grow' }, text),
-        r.route ? h('a', { href: `#/${r.route}`, class: 'btn small', on: { click: () => compact && onClose && onClose() } }, t('chat.gate.fix')) : null));
-    return r;
-  }
-  let gateSig = null;
-
   function renderMessages() {
-    if (!CHAT_ROLES.includes(role)) { mount(list); return; }
-    const msgs = convo.messagesFor(role);
-    const st = convo.state;
-    const jobs = new Map((st.jobs || []).map(job => [job.user_message_id, job]));
+    if (!CHAT_ROLES.includes(role)) { mount(list, errorState(t, { kind: 'validation', message: t('chat.err.role') }, '')); return; }
+    const st = roleState();
     const nearBottom = stick;
-    // Keyed reconciliation: existing rows keep their nodes (no animation replay,
-    // no flicker); only genuinely new messages mount fresh nodes with msg-in.
-    const rows = [];
-    if (st.error && !st.loaded) {
-      const key = JSON.stringify(['setup:error', role, st.error.kind, st.error.message]);
-      rows.push({ key, create: () => errorState(t, st.error, t('chat.history_unavailable')) });
-    } else if (!st.loaded && st.loading) {
-      rows.push({ key: `setup:loading:${role}`, create: () => stateBox('loading', t('state.loading'), t('chat.loading')) });
-    } else if (!msgs.length) {
-      rows.push({ key: `setup:empty:${role}`, create: () => h('div', { class: 'chat-empty' },
-        h('div', { class: 'label' }, roleLabel(t, role)),
-        h('p', null, t(`chat.intro.${role}`, { default: t('chat.intro.generic') }))) });
-    }
-    msgs.forEach((m, index) => {
-      rows.push({
-        key: messageDomKey(m, index),
-        fp: m.speaker === 'user' ? userFingerprint(m) : null,
-        msg: m,
-        create: () => messageNode(m),
-        refresh: (node) => {
-          if (m.id != null && node.getAttribute('data-message-id') !== String(m.id)) node.setAttribute('data-message-id', String(m.id));
-          if (m.job_id && node.getAttribute('data-job-id') !== m.job_id) node.setAttribute('data-job-id', m.job_id);
-          if (m.reply_to != null && node.getAttribute('data-reply-to') !== String(m.reply_to)) node.setAttribute('data-reply-to', String(m.reply_to));
-          const delivery = node.querySelector('.msg-delivery');
-          if (delivery) {
-            const text = chatDelivery(t, jobs.get(m.id), m.delivery_error, revokedReason());
-            if (delivery.textContent !== text) delivery.textContent = text;
-            delivery.hidden = !text;
-          }
-          const span = node.querySelector('.who .num');
-          if (span) {
-            span.__msg = m;
-            span.textContent = m.local ? t('chat.sending') : fmtAgo(m.created_at, Date.now(), t);
-          }
-          node.classList.toggle('local', !!m.local);
-        },
-      });
+    const changed = renderTimeline(list, {
+      t,
+      entries: st.entries,
+      echo: st.echo,
+      queued: st.queued,
+      onSendNow: (inputId) => convo.sendNow(role, inputId),
+      loaded: st.loaded,
+      loading: st.loading,
+      error: st.error,
+      introKey: `chat.intro.${role}`,
     });
-    if (st.error && st.loaded) {
-      rows.push({ key: `setup:stale:${hashText(st.error.message || '')}`,
-        create: () => h('div', { class: 'notice-line' }, `${t('state.stale')}: ${st.error.message}`) });
-    }
-    const changed = patchList(list, adopter(rows), 'chat');
-    // Loading and empty placeholders have no latest message to follow. Reading
-    // scrollHeight here would lay out the whole page during its first mount.
-    if (nearBottom && changed && msgs.length) followBottom();
-  }
-  const adopter = createEchoAdopter();
-
-  function messageNode(m) {
-    const who = m.speaker === 'user' ? t('chat.you') : m.speaker === 'assistant' ? roleLabel(t, m.role) : t('chat.system');
-    const reply = m.speaker === 'assistant' ? savedReply(m.text, m.role) : { text: m.text };
-    const el = h('article', { class: `msg ${m.speaker}${m.local ? ' local' : ''}` },
-      h('div', { class: 'who' }, h('span', null, who), h('span', { class: 'num' }, m.local ? t('chat.sending') : fmtAgo(m.created_at, Date.now(), t))),
-      h('div', { class: 'body' }, reply.hold !== undefined ? holdText(t, reply.hold) : reply.text),
-      m.speaker === 'user' ? h('div', { class: 'tiny dim msg-delivery', role: 'status', hidden: true }) : null,
-      reply.omitted ? gateNote(t('chat.leader_omissions', { count: reply.omitted })) : null,
-      reply.claims ? claimWarnings(t, reply.claims) : null,
-      reply.tasks?.map((task) => h('div', { class: 'grounding-note' }, tierChip(t, 'ungrounded'), ' ', task.title, groundReasons(t, task.errors))));
-    if (m.id != null) el.setAttribute('data-message-id', String(m.id));
-    if (m.job_id) el.setAttribute('data-job-id', m.job_id);
-    if (m.reply_to != null) el.setAttribute('data-reply-to', String(m.reply_to));
-    if (m.speaker === 'user' && m.local) el.__userFp = userFingerprint(m);
-    return el;
-  }
-
-  function renderJob() {
-    const st = convo.state;
-    const jobs = st.jobs || (st.job ? [st.job] : []);
-    const open = jobs.filter(job => !isTerminalJob(job.state));
-    const latest = jobs.findLast(job => job.role === role && isTerminalJob(job.state));
-    const rows = (latest ? [...open, latest] : open).map((job) => ({
-      key: `${ctx.i18n.locale}|${jobSignature(job)}` + (job.role === role ? ':own' : ':other'),
-      create: () => job.role === role ? jobCard(ctx, job) : h('div', { class: 'job-card quiet', role: 'status' },
-        h('div', { class: 'row' }, lamp('working'),
-          h('span', { class: 'small' }, t('chat.job.other', { role: roleLabel(t, job.role) })))),
-      refresh: (node) => updateJobClock(job, node),
-    }));
-    if (st.sending && st.sendRole === role) rows.push({ key: `sending:${ctx.i18n.locale}:${role}`,
-      create: () => h('div', { class: 'job-card quiet', role: 'status' }, t('chat.sending')) });
-    patchList(jobEl, rows, 'chat-jobs');
-  }
-
-  function jobSignature(job) {
-    if (!isTerminalJob(job.state)) return `run:${job.job_id}|${job.role || ''}|${job.state}|${job.pollError?.message || ''}`;
-    const projection = jobResultView(ctx, job);
-    return JSON.stringify(['end', job.job_id, job.role, job.state, job.finishedAt,
-      job.result, job.error, job._messages?.error, projection, revokedFailureText(t, job.error || job.result?.reason, revokedReason())]);
-  }
-
-  function updateJobClock(job, card) {
-    if (!card) return;
-    if (isTerminalJob(job.state)) {
-      const finished = card.querySelector('[data-job-finished]');
-      if (finished && job.finishedAt) finished.textContent = fmtAgo(job.finishedAt, Date.now(), t);
-      return;
-    }
-    const span = card.querySelector('.row .num');
-    if (!span) return;
-    const secs = job.startedAt ? Math.max(0, Math.round((Date.now() - job.startedAt) / 1000)) : null;
-    if (secs !== null) span.textContent = t('chat.job.elapsed', { n: secs });
+    if (nearBottom && changed) followBottom();
+    else if (nearBottom && st.entries.some((e) => e.streaming)) followBottom();
   }
 
   function renderComposerState() {
-    const r = readiness();
-    const busy = convo.busy();
+    const st = roleState();
     const len = draft.trim().length;
-    merge.update(role === 'military', r.ok && !convo.state.sending, draft, MAX_MESSAGE);
+    const hasEmpire = ctx.identity && ctx.identity.country_id !== null && ctx.identity.country_id !== undefined;
+    // Inserting a merge instruction is a write aid: it follows the game's write
+    // availability, not the chat input (which is always available).
+    const execution = store.get('status').data?.session?.desktop_execution;
+    const writeReady = !!execution && !execution.reason
+      && store.get('status').data?.session?.write_allowed !== false;
+    merge.update(role === 'military', writeReady, draft, MAX_MESSAGE);
     counter.textContent = len > MAX_MESSAGE * 0.8 ? `${len} / ${MAX_MESSAGE}` : '';
-    area.disabled = !r.ok;
-    area.placeholder = r.ok ? t('chat.placeholder', { role: roleLabel(t, role) }) : t('chat.placeholder_blocked');
-    sendBtn.disabled = !r.ok || convo.state.sending || !len || len > MAX_MESSAGE;
-    const se = convo.state.sendError?.role && convo.state.sendError.role !== role ? null : convo.state.sendError;
-    const hold = executionHoldKey(se?.payload?.error);
-    // The composer note is text; rewriting it in place instead of replacing a
-    // span element keeps identical poll ticks free of DOM churn.
-    const noteCls = se ? 'refused' : 'dim';
-    const noteText = revokedFailureText(t, se?.payload?.error, revokedReason()) || (se ? (hold ? t(hold) : `${t('state.refused')}: ${se.kind === 'local' ? t(se.message) : se.message}`)
-      : busy ? t('chat.busy') : t('chat.hint_send'));
-    if (noteText !== composerNoteText || noteCls !== composerNoteCls) {
-      composerNoteText = noteText; composerNoteCls = noteCls;
-      let span = sendNote.firstElementChild;
-      if (!span) { span = h('span'); sendNote.replaceChildren(span); }
-      span.className = noteCls;
-      span.textContent = noteText;
+    area.disabled = !hasEmpire;
+    area.placeholder = t('chat.placeholder', { role: roleLabel(t, role) });
+    sendBtn.disabled = !hasEmpire || !len || len > MAX_MESSAGE;
+    interruptBtn.hidden = !st.running;
+    interruptBtn.disabled = interrupting;
+    const echoError = st.echo && st.echo.error;
+    const noteText = echoError ? `${t('state.refused')}: ${echoError.message}` : t('chat.hint_send');
+    if (noteText !== composerNoteText) {
+      composerNoteText = noteText;
+      sendNote.textContent = noteText;
+      sendNote.classList.toggle('refused', !!echoError);
     }
-    const empty = !convo.messagesFor(role).length;
-    suggestions.hidden = !(r.ok && empty && !draft);
+    const empty = st.loaded && !st.entries.length;
+    suggestions.hidden = !(empty && !draft);
     const sugSig = `${ctx.i18n.locale}|${role}`;
     if (!suggestions.hidden && sugSig !== suggestionsSig) {
       suggestionsSig = sugSig;
@@ -365,12 +161,9 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     }
   }
   let composerNoteText = null;
-  let composerNoteCls = null;
   let suggestionsSig = null;
 
   async function send() {
-    const r = readiness();
-    if (!r.ok) return;
     const err = validateMessage(role, draft);
     if (err) { ctx.sound.play('deny'); return; }
     const text = draft;
@@ -390,10 +183,21 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     renderAll();
   }
 
+  async function interrupt() {
+    if (interrupting) return;
+    interrupting = true;
+    renderComposerState();
+    await convo.interrupt(role);
+    interrupting = false;
+    renderComposerState();
+  }
+
   function setRole(r) {
     if (r === role) return;
+    convo.markViewed(role, false);
     drafts.set(role, draft);
     role = r;
+    convo.markViewed(role, true);
     draft = drafts.get(role) || ''; area.value = draft;
     stick = true;
     ctx.sound.play('tap');
@@ -402,119 +206,83 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     renderAll();
   }
 
-  function renderAll() { renderChips(); renderGate(); renderMessages(); renderJob(); renderComposerState(); }
+  function renderNotices() {
+    const session = store.get('status').data?.session;
+    const lock = revocationText(t, session?.autonomy_revocation_reason);
+    const mismatch = session?.desktop_execution?.saved_rules_version_mismatch;
+    const sig = `${ctx.i18n.locale}|${lock || ''}|${JSON.stringify(mismatch || null)}`;
+    if (sig === noticesSig) return;
+    noticesSig = sig;
+    notices.hidden = !lock && !mismatch;
+    mount(notices,
+      lock ? h('div', { class: 'notice-line alert', role: 'status' }, lock) : null,
+      mismatch ? h('div', { class: 'notice-line save-rules-mismatch', role: 'status' },
+        t('execution.hold.saved_rules_version_mismatch', mismatch)) : null);
+  }
+  let noticesSig = null;
+
+  function renderAll() { renderChips(); renderMessages(); renderComposerState(); renderNotices(); }
   const drafts = new Map();
 
-  let lastJobSeen = null;
+  // A completed turn may have revised plans or produced work: refresh real state.
+  let completedTurns = new Set();
+  function noticeTurnEnds() {
+    for (const r of CHAT_ROLES) {
+      for (const entry of convo.roleState(r).entries) {
+        const mark = entry.endMark || (entry.event && entry.event.type === 'turn.completed' ? entry.event : null);
+        if (!mark || !mark.turn_id || completedTurns.has(`${r}:${mark.turn_id}`)) continue;
+        completedTurns.add(`${r}:${mark.turn_id}`);
+        if (completedTurns.size > 400) completedTurns = new Set([...completedTurns].slice(-200));
+        for (const k of ['plans', 'executions', 'overview', 'events']) ctx.data.refresh(k);
+        if (mark.type === 'turn.completed' || !mark.type) ctx.sound.play('toast');
+      }
+    }
+  }
+
   const unsubs = [
-    // Interface language change: message rows, chips, gate and job card hold
-    // localized text captured at creation, so rebuild them once.
+    // Interface language change: rows hold localized text captured at creation, rebuild once.
     ...(ctx.i18n && ctx.i18n.onChange ? [ctx.i18n.onChange(() => {
-      patchList(list, [], 'chat');
-      chipsSig = null; gateSig = null;
+      patchList(list, [], 'timeline');
+      chipsSig = null;
       renderAll();
     })] : []),
-    convo.subscribe((st) => {
-      renderMessages(); renderJob(); renderComposerState();
-      // A finished exchange may have revised plans or produced work: refresh real state.
-      if (st.lastJob && st.lastJob !== lastJobSeen) {
-        lastJobSeen = st.lastJob;
-        for (const k of ['plans', 'executions', 'overview', 'events']) ctx.data.refresh(k);
-        if (st.lastJob.state === 'completed') ctx.sound.play('toast');
-      }
+    convo.subscribe(() => {
+      renderMessages(); renderComposerState(); renderChips();
+      noticeTurnEnds();
     }),
-    store.on('overview', () => { renderChips(); renderGate(); renderComposerState(); }),
-    store.on('selection', () => { renderGate(); renderComposerState(); }),
-    store.on('health', () => { renderGate(); renderComposerState(); }),
-    store.on('link', () => { renderGate(); renderComposerState(); }),
-    store.on('status', () => {
-      convo.syncJobs?.(store.get('status').data?.jobs);
-      renderGate(); renderJob(); renderComposerState();
-    }),
-    store.on('executions', renderJob),
+    store.on('overview', () => { renderChips(); }),
+    // Merge-draft availability follows the write window; fleet choices follow the map.
+    store.on('status', () => { renderComposerState(); renderNotices(); }),
     store.on('galaxy', () => { if (role === 'military') renderComposerState(); }),
-    store.on('plans', renderJob),
   ];
-  // In-place clock refresh: updates relative-time text and elapsed seconds only,
-  // never rebuilds message or job-card nodes.
-  const tick = setInterval(() => {
-    for (const span of list.querySelectorAll('.msg .who .num')) {
-      const m = span.__msg;
-      if (m && !m.local) span.textContent = fmtAgo(m.created_at, Date.now(), t);
-    }
-    if (convo.busy()) renderJob();
-    for (const span of jobEl.querySelectorAll('[data-job-finished]')) {
-      span.textContent = fmtAgo(Number(span.getAttribute('data-job-finished')), Date.now(), t);
-    }
-  }, 1000);
+  // In-place clock refresh: relative times and tool durations only.
+  const tick = setInterval(() => refreshTimelineClocks(list, t), 1000);
   // Follow the bottom when the visible area or content height changes while the
-  // reader is at the bottom: the job card appearing or growing, the window
-  // resizing or the composer expanding must not hide the newest message.
-  // A reader who scrolled up is never pulled back.
+  // reader is at the bottom: the window resizing or the composer expanding must
+  // not hide the newest content. A reader who scrolled up is never pulled back.
   const resizeObserver = typeof ResizeObserver !== 'undefined'
     ? new ResizeObserver(() => { if (stick) followBottom(); })
     : null;
   if (resizeObserver) resizeObserver.observe(list);
-  convo.syncJobs?.(store.get('status').data?.jobs);
+  convo.markViewed(role, true);
   renderAll();
 
   return {
     el,
     get role() { return role; },
     setRole,
-    onShow() { if (!convo.state.loaded && !convo.state.loading) convo.load(); renderAll(); if (!area.disabled) setTimeout(() => area.focus(), 60); },
-    destroy() { unsubs.forEach((u) => u()); clearInterval(tick); if (resizeObserver) resizeObserver.disconnect(); },
+    onShow() {
+      convo.markViewed(role, true);
+      renderAll();
+      if (!area.disabled) setTimeout(() => area.focus(), 60);
+    },
+    destroy() {
+      convo.markViewed(role, false);
+      unsubs.forEach((u) => u());
+      clearInterval(tick);
+      if (resizeObserver) resizeObserver.disconnect();
+    },
   };
-}
-
-function jobResultView(ctx, job) {
-  const receipts = ctx.store.get('executions').data?.executions;
-  const intents = ctx.store.get('plans').data?.intents;
-  const rows = job.result ? summarizeTick(job.result, receipts, intents) : (job.outcome || []);
-  const advisory = !!(job.result && ctx.store.get('status').data?.session?.read_only_planning);
-  return { rows, advisory };
-}
-
-// Job card: what an exchange actually produced, split by truth tier.
-export function jobCard(ctx, job) {
-  const { t } = ctx;
-  const running = !['completed', 'failed', 'cancelled'].includes(job.state);
-  const who = roleLabel(t, job.role);
-  if (running) {
-    const secs = job.startedAt ? Math.max(0, Math.round((Date.now() - job.startedAt) / 1000)) : null;
-    return h('div', { class: 'job-card running', role: 'status' },
-      h('div', { class: 'row' }, lamp('working'), h('span', { class: 'grow small' }, t(`chat.job.${job.state === 'queued' ? 'queued' : 'running'}`, { role: who })),
-        secs !== null ? h('span', { class: 'num tiny dim' }, t('chat.job.elapsed', { n: secs })) : null),
-      h('div', { class: 'tiny dim' }, t('chat.job.note')),
-      job.pollError ? h('div', { class: 'small' }, t('chat.delivery.poll_lost')) : null);
-  }
-  const hold = jobExecutionHoldKey(job);
-  const lock = revokedFailureText(t, job.error || job.result?.reason, ctx.store?.get('status').data?.session?.autonomy_revocation_reason);
-  if (lock || hold || job.state === 'cancelled') {
-    const detail = lock || (hold ? t(hold) : job._messages?.error ? job.error : t('tier.cancelled'));
-    return h('div', { class: 'job-card quiet', role: 'status' },
-      h('div', { class: 'row' }, lamp('idle'), h('span', { class: 'small' }, detail)));
-  }
-  if (job.state === 'failed') {
-    return h('div', { class: 'job-card failed', role: 'status' },
-      h('div', { class: 'row' }, tierChip(t, job.state), h('span', { class: 'small' }, t('chat.job.failed', { role: who }))),
-      h('div', { class: 'small' }, messageText(t, job._messages?.error, t('chat.delivery.failed_detail'))),
-      job.error ? detailToggle(t, job.error) : null);
-  }
-  const { rows, advisory } = jobResultView(ctx, job);
-  const queries = job.result?.query_results || [];
-  return h('div', { class: 'job-card done' },
-    h('div', { class: 'row' }, h('span', { class: 'label grow' }, t('chat.job.outcome')), job.finishedAt ? h('span', { class: 'tiny dim num', 'data-job-finished': job.finishedAt }, fmtAgo(job.finishedAt, Date.now(), t)) : null),
-    advisory ? h('div', { class: 'tiny dim' }, t('advice.save_date', { date: job.result.game_date || t('common.unknown') })) : null,
-    job.result?.rules_context ? h('div', { class: 'small dim' }, t('chat.job.rules_context')) : null,
-    rows.length ? h('div', { class: 'rows' }, rows.map((r) => outcomeRow(ctx, r))) : h('div', { class: 'small dim' }, t('chat.job.nothing')),
-    queries.map((query) => queryResult(ctx, query)),
-    job.result && job.result.model_calls !== undefined ? h('div', { class: 'tiny dim' }, ctx.plural('chat.job.model_calls', Number(job.result.model_calls) || 0)) : null,
-    job.result ? h('details', { class: 'more' }, h('summary', null, t('chat.job.raw')), jsonBlock(job.result)) : null);
-}
-
-function holdText(t, reason) {
-  return revokedFailureText(t, reason) || t(executionHoldKey(reason) || 'platform.error.decision_window');
 }
 
 function groundReasons(t, errors = []) {
@@ -566,30 +334,6 @@ function queryResult(ctx, query) {
     })) : h('div', { class: 'verbatim small' }, query.reason || query.status));
 }
 
-function outcomeRow(ctx, r) {
-  const { t } = ctx;
-  let text;
-  if (r.tier === 'response') text = t('outcome.response', { role: roleLabel(t, r.role) });
-  else if (r.tier === 'proposal') text = t('outcome.proposal', { roles: (r.roles || []).map((x) => roleLabel(t, x)).join(', ') });
-  else if (r.kind === 'pre_submission_grant') text = t('execution.receipt.rejected_before_post');
-  else if (r.kind === 'corrections') text = ctx.plural('outcome.corrections', r.count);
-  else if (!r.labelKey) text = ctx.plural(`outcome.${r.tier}`, r.count || 0);
-  const items = (r.items || []).map((it) => {
-    const known = r.tier === 'deferred' && DEFER_KEYS[it.label];
-    const action = it.actionType || (it.detailKey && it.label);
-    const label = action ? actionLabel(ctx, action)
-      : it.label ? humanize(it.label) : it.detailKey ? '' : t('chat.job.action');
-    return h('li', null, known ? t(known) : label, it.detailKey ? h('span', { class: 'dim' }, label ? ' — ' : '', t(it.detailKey))
-        : it.detail ? h('span', { class: 'dim' }, ` — ${it.detail}`) : null,
-      it.technicalDetail ? h('details', null, h('summary', null, t('common.details')),
-        h('div', { class: 'verbatim' }, it.technicalDetail)) : null);
-  });
-  return h('div', { class: 'orow' }, tierChip(t, r.tier, r.kind === 'pre_submission_grant' ? 'execution.receipt.rejected_before_post' : r.labelKey),
-    h('div', null, text ? h('div', { class: 'small' }, text) : null,
-      r.tier === 'accepted' ? h('div', { class: 'tiny dim' }, t(r.progressNote || 'tier.accepted_note')) : null,
-      items.length ? h('ul', { class: 'tiny' }, items) : null));
-}
-
 // ---------------------------------------------------------------------------
 // Full AI Command workspace
 export function createCommandPage(ctx) {
@@ -617,7 +361,7 @@ export function createCommandPage(ctx) {
     const ov = store.get('overview').data;
     const insp = store.get('plans').data;
     const cards = planCards(insp, store.get('executions').data?.executions);
-    const replies = lastReplies(ctx.conversation.state.messages);
+    const replies = ctx.conversation.lastReplies();
     const depts = orderDepartments((ov && ov.departments) || []);
     // The department lamps pulse continuously; a same-data poll must not rebuild
     // the roster (that is the largest flicker source outside the chat itself).
@@ -677,7 +421,7 @@ export function createCommandPage(ctx) {
 
   // "Replied N min ago" ages in place inside the roster subtitles.
   function refreshRosterClocks() {
-    const replies = lastReplies(ctx.conversation.state.messages);
+    const replies = ctx.conversation.lastReplies();
     const ov = store.get('overview').data;
     const depts = orderDepartments((ov && ov.departments) || []);
     const insp = store.get('plans').data;

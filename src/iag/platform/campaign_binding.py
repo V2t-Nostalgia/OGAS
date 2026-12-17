@@ -78,6 +78,11 @@ def inside(path: Path, directory: Path) -> bool:
     return _key(path).startswith(_key(directory).rstrip("/" + os.sep) + os.sep)
 
 
+def snapshot_galaxy_uuid(snapshot):
+    from iag.stellaris.execution.live_world_reader import LiveWorldSnapshot
+    return snapshot.galaxy_uuid if isinstance(snapshot, LiveWorldSnapshot) else read_save_galaxy_uuid(snapshot.path)
+
+
 def read_save_galaxy_uuid(path: Path | None) -> str | None:
     """Read ``galaxy.name`` (the campaign's galaxy UUID) from a ``.sav`` zip's ``gamestate``."""
     if path is None:

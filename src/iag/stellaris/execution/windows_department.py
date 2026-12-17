@@ -1,10 +1,11 @@
 """Windows department offers over the reviewed generated command transport."""
 from __future__ import annotations
+from iag.core.tool_timing import cancelled, phase, timed
 
 import hashlib
 import uuid
 
-from .action_registry import builtin_action_registry
+from functools import lru_cache
 from .department_actions import (DEPARTMENT_ACTIONS, department_parameters, windows_breadth_bindings,
                                  windows_upgrade_bindings, windows_ship_bindings)
 from .native_capabilities import NativeCapability, canonical
@@ -61,20 +62,27 @@ def supported(provider):
     return is_windows_session(provider.context) and provider.store.context.build_id in {b for d in department_actions().values() for b in d.builds}
 
 
+@lru_cache(maxsize=512)
+def _department_tool(entry, validated):
+    action = entry.action_type
+    return NativeRuntimeTool(
+        action_type=action, action_version=1, application_id=entry.application,
+        description=entry.description_en, risk_class=entry.risk_class,
+        verification_state="native_valid" if validated else "build_validation_pending",
+        parameters=hook(entry.parameters)(action),
+        candidate_validation_required=True, verification_scope=scope_for(action),
+    )
+
+
 def tools(provider):
     if not supported(provider):
         return ()
-    registry = builtin_action_registry()
     validated = {candidate.tool.action_type for _, candidate in provider.store.contracts()
                  if candidate.tool.action_type in COMMANDS
                  and candidate.scope == scope_for(candidate.tool.action_type)}
-    return tuple(NativeRuntimeTool(
-        action_type=action, action_version=1, application_id=entry.application,
-        description=entry.description_en, risk_class=entry.risk_class,
-        verification_state="native_valid" if action in validated else "build_validation_pending",
-        parameters=hook(entry.parameters)(action),
-        candidate_validation_required=True, verification_scope=scope_for(action),
-    ) for action, entry in department_actions().items() if provider.store.context.build_id in entry.builds)
+    # Only the schema is immutable. Re-read this provider's validated contracts on every call.
+    return tuple(_department_tool(entry, action in validated)
+                 for action, entry in department_actions().items() if provider.store.context.build_id in entry.builds)
 
 
 def bindings_for(action, target, country, index, catalog=None, *, native_game_date=None):
@@ -90,17 +98,34 @@ def _scope_actor_matches(service, live):
         service.authority.actor_country_id, live)
 
 
-def _saved(service, frame):
+def _saved(service, frame, *, station_order=False):
     source = getattr(service, "department_snapshot_source", None)
     saved = source(service.authority.actor_country_id) if source else None
     live = service.client.inspect_campaign_identity()
-    if (saved is None or not saved.same_version or live.get("date") != saved.visible["game_date"]
-            or not _scope_actor_matches(service, live)
-            or frame.get("paused") is not True):
-        raise ValueError("A same-date, same-country supported 4.6 department save is required")
+    if saved is None or not saved.same_version or not _scope_actor_matches(service, live):
+        raise ValueError("Department observation or actor changed")
+    from .live_world_reader import LiveWorldSnapshot
+    if station_order and isinstance(saved.snapshot, LiveWorldSnapshot) and saved.visible["game_date"] != live["date"]:
+        # The game may have advanced while this order waited for the submission lock.
+        saved = source(service.authority.actor_country_id, station_order=True)
+        if saved is None or not saved.same_version or not isinstance(saved.snapshot, LiveWorldSnapshot):
+            raise ValueError("Station observation changed before dispatch")
+    if not isinstance(saved.snapshot, LiveWorldSnapshot) and saved.visible["game_date"] != live["date"]:
+        raise ValueError("Department quotation requires a same-date save")
     return saved
 
 
+def _catalog(service, action):
+    from .execution_scope import is_managed_session
+
+    request_id = "department-catalog-" + uuid.uuid4().hex
+    if action in {"activate_accord", "unlock_exhibit", "toggle_exhibit"} and is_managed_session(service.provider.context):
+        return service.client.describe_recovered_commands(
+            request_id=request_id, managed_country=service.authority.actor_country_id)
+    return service.client.describe_recovered_commands(request_id=request_id)
+
+
+@timed("validate")
 def _validate(provider, candidate, catalog, frame):
     return provider.client.validate_constraint_candidate(
         request_id="department-validate-" + uuid.uuid4().hex,
@@ -119,9 +144,10 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
     semantic = PRODUCT_ACTIONS[action].semantic_candidate_filters
     where = {**{key: condition["eq"] for key, condition in filters.items() if "eq" in condition},
              **caller_values}
-    catalog = service.client.describe_recovered_commands(request_id="department-catalog-" + uuid.uuid4().hex)
+    catalog = _catalog(service, action)
     terraform = {"native_links": catalog.terraform_links} if action in {"start_terraforming", "cancel_terraforming"} else {}
-    rows = hook(PRODUCT_ACTIONS[action].candidate_source)(action, saved,
+    with phase("enumerate"):
+        rows = hook(PRODUCT_ACTIONS[action].candidate_source)(action, saved,
                        limit=VALIDATION_BUDGET if semantic else 16, target=target,
                        lots=(target or {}).get("lots", 1), **terraform, **({"where": where} if semantic else {}))
     matched = [row for row in rows["candidates"] if _matches(row["parameters"], filters)
@@ -129,7 +155,11 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
     if COMMANDS[action] not in catalog.commands:
         raise ValueError("Reviewed department command missing from this runtime")
     ordered = matched if semantic and not result["ranking"]["order_by"] else _rank(matched, result["ranking"]["order_by"])
+    candidate_tool = next(t for t in tools(provider) if t.action_type == action).model_copy(
+            update={"verification_state": "native_valid"})
     for row in ordered:
+        if cancelled.get()():
+            raise InterruptedError("Cancelled during candidate validation")
         if result["coverage"]["validation_attempts"] >= VALIDATION_BUDGET:
             break
         parameters = row["parameters"]
@@ -137,8 +167,6 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
         if command_name not in catalog.commands:
             raise ValueError("Reviewed department command missing from this runtime")
         bindings = bindings_for(action, parameters, service.authority.actor_country_id, saved.snapshot.index, catalog, native_game_date=frame["game_date"])
-        candidate_tool = next(t for t in tools(provider) if t.action_type == action).model_copy(
-            update={"verification_state": "native_valid"})
         from .player_parameter_branches_t378 import identity_tool as _planet_identity_tool
         identity = hashlib.sha256(canonical([
             service.store.context.model_dump(mode="json"), frame["game_date"], action,
@@ -153,7 +181,6 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
             tool=candidate_tool, target=parameters, scope=scope_for(action),
             construction_evidence={"save_sha256": saved.visible["snapshot_id"]})
         validation = _validate(provider, candidate, catalog, frame)
-        _same_frame(service, frame)
         result["coverage"]["validation_attempts"] += 1
         diplomatic = {}
         if action in {"propose_diplomatic_action", "assign_diplomatic_leader"}:
@@ -178,10 +205,11 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
                 "native_validation": validation.model_dump(mode="json")})
             continue
         candidate = candidate.model_copy(update={"class_name": validation.class_name})
+        _same_frame(service, frame)
         service.store.validated(candidate, validation)
         candidate = service.store.get(identity)
-        source = {"source": "scoped_department_save_and_current_native_validation",
-                  "save_sha256": saved.visible["snapshot_id"], "game_date": saved.visible["game_date"],
+        source = {"source": "scoped_department_observation_and_current_native_validation",
+                  "snapshot_id": saved.visible["snapshot_id"], "game_date": saved.visible["game_date"],
                   "candidate_evidence": row.get("evidence", {}), "price": None,
                   "quote_unavailable_reason": validation.quote_unavailable_reason,
                   "price_status": "unknown" if (action.startswith("market_") or
@@ -218,12 +246,14 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
         if len(result["instances"]) >= limit:
             break
     result["coverage"].update(enumerated=len(rows["candidates"]), matched=len(matched),
-        domain_complete=not rows.get("truncated", False), scope="scoped_save_exact_native_validation")
+        domain_complete=not rows.get("truncated", False), scope="scoped_observation_exact_native_validation")
     if semantic:
         result["coverage"].update(semantic_where=where,
             checked_colonies=sorted({row["parameters"]["colony_id"] for row in rows["candidates"]
                                      if "colony_id" in row["parameters"]}),
             unexamined_reason="bounded_scan_or_output_limit" if rows.get("truncated") else None)
+    if not matched and rows.get("reason"):
+        result["reason"] = rows["reason"]
     result["status"] = "native_valid" if result["instances"] else "rule_not_satisfied"
     return result
 
@@ -391,7 +421,7 @@ def _matched(reply, candidate, frame, posted):
         and body.get("build_id") == candidate.context.build_id
         and body.get("country_id") == candidate.actor_country_id
         and body.get("world_identity") == frame["world_identity"]
-        and body.get("game_date_before") == body.get("game_date_after") == frame["game_date"])
+        and body.get("game_date_before") is not None and body["game_date_before"] == body.get("game_date_after"))
 
 
 def execute(service, action):
@@ -407,17 +437,19 @@ def execute(service, action):
     if prior is not None:
         return prior
     frame = service._frame()
-    if frame.get("paused") is not True or str(frame["game_date"]) != action.source_snapshot.game_date:
-        return store.reject_before_post(action.request_id, candidate, "Department quote decision window changed")
     try:
-        saved = _saved(service, frame)
-        catalog = service.client.describe_recovered_commands(request_id="department-catalog-" + uuid.uuid4().hex)
+        system_station = (action.action_type in {"build_mining_station", "build_research_station"}
+                          and candidate.target.get("planet_id") is None)
+        saved = _saved(service, frame, station_order=system_station)
+        catalog = _catalog(service, action.action_type)
         if candidate.bindings != bindings_for(action.action_type, candidate.target, candidate.actor_country_id,
                                                saved.snapshot.index, catalog, native_game_date=frame["game_date"]):
             return store.reject_before_post(action.request_id, candidate, "Department target binding changed")
-        basis = service.windows_save_basis(candidate)
+        basis = service.windows_save_basis(candidate, saved)
         if "department_effect_basis" not in basis:
             return store.reject_before_post(action.request_id, candidate, "Department pre-Post save basis unavailable")
+        if system_station and basis["department_effect_basis"]["station_scope"]["game_date"] != basis["posted_save_game_date"]:
+            return store.reject_before_post(action.request_id, candidate, "station_observation_date_changed")
         validation = _validate(provider, candidate, catalog, frame)
     except (ValueError, OSError) as error:
         return store.reject_before_post(action.request_id, candidate, str(error))
@@ -465,15 +497,21 @@ def execute(service, action):
     if reply["response"]["outcome"] in {"rejected", "conflict"} and not (reply.get("payload") or {}).get("post_invoked"):
         return store.reject_before_post(action.request_id, candidate, reply["response"]["detail"],
                                         {"native_reply": reply, "native_validation": reply.get("payload") or {}})
+    # The Post reply carries the price sampled by the engine for this command.
+    payload = reply.get("payload") or {}
+    validation = type(validation).model_validate({**validation.model_dump(), **{
+        key: value for key, value in payload.items() if key.startswith("native_cost") or key == "native_market_quote"}})
     price = None
     if action.action_type in {"build_mining_station", "build_research_station"}:
         scope = basis["department_effect_basis"].get("station_scope") or {}
         price = _station_price(validation, {"target_deposit_count": len(scope.get("eligible_planets", ()))})
+    elif action.action_type.startswith("market_"):
+        price = _market_price(validation)
     elif _has_validated_price(action.action_type, validation):
         price = _action_price(action.action_type, validation)
+    submitted = _matched(reply, candidate, frame, True)
     return store.finish(action.request_id, candidate, {
-        "submitted": _matched(reply, candidate, frame, True),
-        "correlated_post": _matched(reply, candidate, frame, True),
+        "submitted": submitted, "correlated_post": submitted,
         **({"validated_price": price} if price is not None else {}),
         "native_reply": reply, **basis,
     })

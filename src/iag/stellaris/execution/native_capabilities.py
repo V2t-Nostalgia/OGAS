@@ -5,7 +5,9 @@ NativeRuntimeBackend -> the existing runtime client and game-thread Builder.
 """
 
 from __future__ import annotations
+from iag.core.tool_timing import timed
 
+from contextvars import ContextVar
 import hashlib
 import json
 import re
@@ -93,6 +95,10 @@ def actor_transport_supports(candidate, transport) -> bool:
         name = candidate.actor_field.removeprefix("object_country.")
         return any(b.field == name and b.reference_type in transport.object_country_types for b in candidate.bindings)
     return True
+
+
+# One submission may read the same ticket through both Store and Broker.
+RECEIPT_READS = ContextVar("receipt_reads", default=None)
 
 
 class CapabilityPhase(StrEnum):
@@ -874,6 +880,7 @@ class NativeCapabilityStore:
             raise ValueError('Broker request ID belongs to a different semantic action')
         return True, json.loads(row[1]) if row[1] else None
 
+    @timed("receipt")
     def native_request_receipt(self, request_id):
         """Read durable truth, optionally reconciling through read-only Native facts."""
         self.reconcile_live_request(request_id)
@@ -921,6 +928,12 @@ class NativeCapabilityStore:
         baseline = json.loads(row[3])
         previous = NativeRuntimeResponse.model_validate_json(row[2])
         receipt = previous.evidence.get("execution_receipt") or {}
+        reads = RECEIPT_READS.get()
+        if reads is not None:
+            key = (id(self), request_id)
+            if key in reads:
+                return None
+            reads.add(key)
         evidence = self.live_receipts.reconcile(candidate, request_id, baseline["before"], receipt)
         if evidence is None:
             return None
@@ -928,6 +941,9 @@ class NativeCapabilityStore:
                 or evidence.get("raw_state") != "confirmed_by_live_read"
                 or evidence.get("verification_tier") != "live_read"):
             raise ValueError("Live reconciliation returned a different request or receipt tier")
+        effect = evidence.get("live_effect") or {}
+        if is_pending_save_stage(candidate.tool.action_type, effect.get("effect_stage")):
+            return self.finish_from_save(request_id, candidate, {**effect, "source": "live_read", "verified": True})
         response = previous.model_copy(update={
             "outcome": NativeRuntimeOutcome.CONFIRMED, "detail": "confirmed_by_live_read",
             "evidence": {**previous.evidence, **evidence, "capability_phase": "verified"}})
@@ -1694,6 +1710,7 @@ class NativeCapabilityStore:
         return NativeRuntimeResponse.model_validate_json(prior[1]) if prior[1] else self._pending(
             request_id, candidate, "indeterminate", "Existing durable reservation; inspect before retry")
 
+    @timed("reserve")
     def reserve(
         self,
         request_id: str,
@@ -1792,6 +1809,7 @@ class NativeCapabilityStore:
             },
         )
 
+    @timed("receipt_write")
     def finish(
         self, request_id: str, candidate: NativeCapability, receipt: dict
     ) -> NativeRuntimeResponse:

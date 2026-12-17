@@ -89,8 +89,6 @@ def qualify_managed_capabilities(capabilities, *, build_id, sdk_fingerprint):
             or any(capabilities.get(key) is not True for key in required_true)
             or type(capabilities.get("test_instance_only")) is not bool
             or capabilities.get("event_auto_answer_covered") is not False
-            or not {key for key, row in PRODUCT_ACTIONS.items() if row.managed_migrated
-                    and row.managed_capability_group is None} <= set(capabilities.get("supported_actions", ()))
             or type(capabilities.get("world_generation")) is not int
             or capabilities["world_generation"] < 1):
         raise ValueError("managed_empire_control capability handshake is incomplete")

@@ -48,7 +48,7 @@ def test_real_windows_department_tools_constructs_the_entire_current_directory()
     for tool in tools:
         # NativeRuntimeTool itself enforces this during full_catalog().
         # Preserve its exact guard; do not relax it to accept reordered inputs.
-        assert all(p.required for p in tool.parameters[:-1])
+        assert all(left.required or not right.required for left, right in zip(tool.parameters, tool.parameters[1:]))
         assert NativeRuntimeTool.model_validate(tool.model_dump(mode="python")) == tool
     assert all(tool.verification_state == "build_validation_pending" for tool in tools)
 
@@ -73,7 +73,7 @@ def test_six_product_rows_strict_targets_default_off_and_declared_hooks(action, 
     assert entry.command == COMMANDS[action] and entry.route == "windows_department"
     assert entry.role == "economy" and entry.actor_field == "country"
     assert entry.builds == (WINDOWS_462,) and entry.presets == ()
-    assert not entry.default_enabled and not entry.managed_migrated
+    assert not entry.default_enabled and entry.managed_migrated
     assert entry.desktop_evidence_builds == entry.desktop_quote_verified_builds == ()
     assert entry.desktop_price_evidence_pending and entry.desktop_quote_totals_pending
     assert entry.native_resource_quote

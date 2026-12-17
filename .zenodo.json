@@ -1,7 +1,7 @@
 {
   "title": "OGAS",
-  "version": "0.6.0-alpha.1",
-  "description": "Specialist AI agents for persistent Stellaris empire governance, structured planning, brokered execution, and version-bound native Command recovery research. Source alpha; discovery and legality evidence are not execution verification.",
+  "version": "0.6.0",
+  "description": "Specialist AI agents for persistent Stellaris empire governance, structured planning, brokered execution, and version-specific native commands verified against game saves.",
   "upload_type": "software",
   "license": "GPL-3.0-only",
   "creators": [

@@ -29,6 +29,8 @@ export function createDataService(ctx) {
   ctx.toasts = toasts;
   ctx.conversation = conversation;
   ctx.link = link;
+  // Minister timelines stream continuously, whatever page the player is on.
+  conversation.start();
 
   for (const k of ['status', 'identity', 'overview', 'executions', 'plans', 'military', 'diplomacy', 'selection', 'managedEmpires', 'health', 'startup', 'modules', 'config', 'backend', 'launch', 'playsets']) {
     if (store.get(k) === undefined) store.set(k, { data: null, error: null, at: null, loading: false });
@@ -152,10 +154,6 @@ function deepEqual(a, b) {
   P.plans = polls.add('plans', () => fetchSlice('plans', `empires/${countryId}/plans`), 10000, { enabled: false });
   P.military = polls.add('military', () => fetchSlice('military', `military/${countryId}`), 6000, { enabled: false });
   P.diplomacy = polls.add('diplomacy', () => fetchSlice('diplomacy', `diplomacy/${countryId}`), 4000, { enabled: false });
-  P.chat = polls.add('chat', async () => {
-    // The panel starts the first history read synchronously, before this poll fires.
-    if (!conversation.state.loading && !conversation.busy()) await conversation.load();
-  }, 10000, { enabled: false });
   P.modules = polls.add('modules', () => fetchSlice('modules', 'modules'), 15000, { enabled: false });
   P.config = polls.add('config', () => fetchSlice('config', `empires/${countryId}/config`), 30000, { enabled: false });
   P.launch = polls.add('launch', () => fetchSlice('launch', 'launch'), 5000, { enabled: false });
@@ -190,6 +188,8 @@ function deepEqual(a, b) {
     const prev = store.get('eventsState');
     if (!res.ok) { store.set('eventsState', { ...prev, error: res.error }, { silent: deepEqual(prev.error, res.error) }); return; }
     const fresh = events.ingest(res.data);
+    if (currentPage === 'diplomacy' && diplomacyAvailable() &&
+        fresh.some(ev => ev.kind === 'diplomacy_inbound')) P.diplomacy.now();
     if (eventsPrimed && ctx.prefs.get().notifications.toasts) {
       for (const ev of fresh) toasts.offer(ev);
     } else if (!eventsPrimed) {
@@ -238,7 +238,6 @@ function deepEqual(a, b) {
     on('plans', page === 'command');
     on('military', page === 'military');
     on('diplomacy', page === 'diplomacy' && diplomacyAvailable());
-    on('chat', page === 'command' || drawerOpen);
     on('modules', page === 'modules' || page === 'settings');
     on('config', page === 'command' || page === 'settings');
     on('launch', page === 'settings');

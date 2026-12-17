@@ -16,6 +16,7 @@ not infer diplomatic access, path safety, or whether issuing a move is wise.
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import json
 import math
 import re
@@ -275,9 +276,14 @@ def starbase_map(
 
 
 def owned_fleet_ids(country_block: str) -> list[int]:
+    return list(_owned_fleet_ids(country_block))
+
+
+@lru_cache(maxsize=8)
+def _owned_fleet_ids(country_block: str) -> tuple[int, ...]:
     manager = optional_section(country_block, "fleets_manager")
     owned = optional_section(manager, "owned_fleets")
-    return [int(value) for value in re.findall(r"\bfleet=(\d+)", owned)]
+    return tuple(int(value) for value in re.findall(r"\bfleet=(\d+)", owned))
 
 
 def owned_fleet_template_ids(country_block: str) -> list[int]:
@@ -1570,6 +1576,8 @@ def extract_fleet_profiles(
         else parse_numeric_map(find_braced_section(text, "country").strip())
     )
     country = countries.get(owner)
+    from .expansion_order_facts import country_surveyed_planet_ids, surveyed_by
+    surveyed = country_surveyed_planet_ids(country or "")
     if country is None:
         raise ValueError(f"Country {owner} does not exist in this save.")
 
@@ -1605,7 +1613,7 @@ def extract_fleet_profiles(
     )
     planets = planet_map(text, state_index=state_index)
     colonies = None
-    if re.search(r"(?m)^colony\s*=", text):
+    if (state_index is not None and state_index.optional_numeric_map("colony")) or re.search(r"(?m)^colony\s*=", text):
         colonies = (state_index.numeric_map("colony") if state_index is not None
                     else parse_numeric_map(find_braced_section(text, "colony").strip()))
     starbases = starbase_map(text, state_index=state_index)
@@ -1941,10 +1949,7 @@ def extract_fleet_profiles(
         surveyed_planet_ids = [
             planet_id
             for planet_id in planet_ids
-            if bitset_contains(
-                integer_scalar(planets.get(planet_id) or "", "surveyed_by"),
-                owner,
-            )
+            if planet_id in surveyed or surveyed_by(planets.get(planet_id) or "", owner)
         ]
         ownership_evidence = []
         if owned_colonies:

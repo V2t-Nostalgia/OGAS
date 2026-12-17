@@ -469,11 +469,19 @@ export function createGalaxyMap(ctx, opts = {}) {
   }
 
   // --- interaction ------------------------------------------------------------
+  const selection = h('div',{hidden:true});
+  if(opts.selectBox){
+    Object.assign(selection.style,{position:'absolute',pointerEvents:'none',border:'1px solid currentColor',background:'#5bf2'});
+    wrap.appendChild(selection);
+  }
   let drag = null;
   wrap.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || e.target.closest('.map-tools')) return;
     wrap.setPointerCapture(e.pointerId);
-    drag = { x: e.clientX, y: e.clientY, moved: false };
+    const r = wrap.getBoundingClientRect();
+    const hit = opts.draggable && nearestAt(e.clientX - r.left, e.clientY - r.top);
+    drag = { x: e.clientX, y: e.clientY, moved: false, box: e.shiftKey && opts.selectBox,
+      waypoint: hit && opts.draggable(hit.id) ? hit.id : null };
     if (!pickMode) wrap.classList.add('grabbing');
   });
   wrap.addEventListener('pointermove', (e) => {
@@ -482,6 +490,18 @@ export function createGalaxyMap(ctx, opts = {}) {
     if (drag) {
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+      if (drag.moved && drag.box) {
+        selection.hidden=false;
+        Object.assign(selection.style,{left:Math.min(sx,drag.x-r.left)+'px',top:Math.min(sy,drag.y-r.top)+'px',
+          width:Math.abs(dx)+'px',height:Math.abs(dy)+'px'});
+        return;
+      }
+      if (drag.moved && drag.waypoint != null) {
+        hover = nearestAt(sx, sy)?.id ?? null;
+        tip.hidden = true;
+        draw();
+        return;
+      }
       if (drag.moved && view) { view = panBy(view, dx, dy); drag.x = e.clientX; drag.y = e.clientY; userMoved = true; staticDirty = true; hover = null; tip.hidden = true; draw(); return; }
     }
     const s = nearestAt(sx, sy);
@@ -491,13 +511,27 @@ export function createGalaxyMap(ctx, opts = {}) {
     if (s) hoverAt = [sx, sy];
   });
   wrap.addEventListener('pointerleave', () => { hover = null; tip.hidden = true; draw(); });
-  wrap.addEventListener('pointercancel', () => { drag = null; wrap.classList.remove('grabbing'); });
+  wrap.addEventListener('pointercancel', () => { drag = null; selection.hidden=true; wrap.classList.remove('grabbing'); });
   wrap.addEventListener('pointerup', (e) => {
     wrap.classList.remove('grabbing');
     const d = drag; drag = null;
-    if (!d || d.moved) return;
+    if (!d) return;
     const r = wrap.getBoundingClientRect();
     const s = nearestAt(e.clientX - r.left, e.clientY - r.top);
+    if (d.moved) {
+      if(d.box){
+        selection.hidden=true;
+        d.box(id=>{
+          const p=screenOf(id);
+          if(!p)return false;
+          const x=p.x+r.left,y=p.y+r.top;
+          return (x-d.x)*(x-e.clientX)<=0 && (y-d.y)*(y-e.clientY)<=0;
+        });
+        return;
+      }
+      if (d.waypoint != null && s && s.id !== d.waypoint) opts.moveWaypoint(d.waypoint, s.id);
+      return;
+    }
     if (pickMode && opts.onPick) { if (s) opts.onPick(s.id, e); return; }
     if (!s && opts.keepSelection) return;
     selected = s ? s.id : null;

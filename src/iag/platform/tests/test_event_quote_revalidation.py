@@ -21,7 +21,13 @@ def test_category_and_effect_rules_rechecked_before_native_and_no_writer_is_expo
         with pytest.raises(SessionWriteDenied):
             revalidate_prepared_event_choice(client, {}, state, **(ctx|change), quote=quote)
     assert client.validate_player_event_option.call_count == 2
-    for change in (dict(native_is_valid=False, native_reason="Game refusal"), dict(game_date="2200.01.03"), dict(human=2), dict(sdk_fingerprint="b"*64)):
+    # In running play the game date may advance. The fresh validation must
+    # replace the date on the proof without changing the selected option.
+    client.validate_player_event_option.return_value = native | dict(game_date="2200.01.03")
+    fresh = revalidate_prepared_event_choice(client, {}, state, **ctx, quote=quote)
+    assert fresh["proof"]["game_date"] == fresh["native_validation"]["game_date"] == "2200.01.03"
+    assert fresh["target"] == quote["target"]
+    for change in (dict(native_is_valid=False, native_reason="Game refusal"), dict(human=2), dict(sdk_fingerprint="b"*64)):
         client.validate_player_event_option.return_value = native|change
         with pytest.raises(SessionWriteDenied):
             revalidate_prepared_event_choice(client, {}, state, **ctx, quote=quote)

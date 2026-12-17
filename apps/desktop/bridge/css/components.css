@@ -128,3 +128,25 @@ a.btn, a.btn:hover { text-decoration: none; }
   .convo-console .messages, .convo-console .chat-gate, .convo-console .job-slot { padding-left: var(--pad); padding-right: var(--pad); }
   .convo-console .composer { margin: 0; }
 }
+
+.cmd-grid, .cmd-grid > *, .convo-console .console-body, .convo, .messages, .composer, .composer > *, .composer textarea,
+.messages > *, .msg .body, .messages details, .messages summary { min-width: 0; box-sizing: border-box; overflow-wrap: anywhere; }
+.messages > * { flex: none; max-inline-size: 100%; }
+.messages .msg { max-inline-size: 88%; }
+.messages pre, .messages .json-block { min-width: 0; max-width: 100%; overflow: auto; white-space: pre; box-sizing: border-box; }
+.messages .body :is(h1,h2,h3,h4,h5,h6) { margin: .45em 0; font-size: 1.08em; line-height: 1.45; color: var(--ink); }
+.messages .body :is(ul,ol) { padding-inline-start: 1.5em; margin: .3em 0; }
+.messages .body code, .messages .body pre { background: var(--hull-strong); padding: .15em .3em; }
+.convo .composer, .convo .composer .row, .messages .row { flex-wrap: wrap; }
+.convo .composer textarea { flex: 1 1 14rem; max-width: 100%; }
+.note { min-width: 0; grid-template-columns: minmax(0, 1fr) auto; overflow-wrap: anywhere; }
+
+.fronts .front-pad { display:flex; flex-direction:column; align-items:stretch; gap:.6rem; padding:.75rem; min-width:0; overflow-wrap:anywhere; }
+.fronts .front-pad > * { flex:none; }
+.fronts .front-pad .btn { white-space:normal; min-height:2rem; line-height:1.4; height:auto; }
+.fronts .front-pad [aria-pressed=true] { color:var(--signal); background:color-mix(in srgb,var(--signal) 12%,var(--hull-strong)); border-color:var(--signal); }
+.fronts .front-buttons { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.35rem; }
+.fronts .front-pad details > * { margin:.35rem 0; max-width:100%; }
+.fronts .front-hint { text-align:center; color:var(--signal); padding:.7rem; flex:none; font-size:.85rem; }
+.fronts .mil-stage { min-width:0; }
+.convo-console.console::after { inset: 0; transform: none; animation: none; }

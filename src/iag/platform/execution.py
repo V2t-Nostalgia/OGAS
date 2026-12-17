@@ -129,7 +129,8 @@ class PlatformExecutor:
 
     def _validate_source(self, source: SourceSnapshot) -> None:
         snapshot = self.observations.snapshot
-        if snapshot is None or source.save_sha256 != snapshot.identity.sha256:
+        digest = source.native_state_sha256 if source.source_kind == "native_state" else source.save_sha256
+        if snapshot is None or digest != snapshot.identity.sha256:
             raise ValueError("Action was prepared from a stale world observation.")
         if source.campaign_id != snapshot.identity.campaign_id:
             raise ValueError("Action belongs to another game session.")

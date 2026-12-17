@@ -6,6 +6,7 @@ runtime manifest with its authority and semantic contracts first.
 """
 
 from __future__ import annotations
+from iag.core.tool_timing import phase, timed
 
 import hashlib
 import math
@@ -307,9 +308,6 @@ class NativeRuntimeTool(FrozenContract):
 
     @model_validator(mode="after")
     def validate_unique_parameters(self) -> NativeRuntimeTool:
-        from iag.core.research_ownership import require_current_application
-
-        require_current_application(self.application_id)
         names = tuple(item.name for item in self.parameters)
         if len(names) != len(set(names)):
             raise ValueError("Runtime tool parameter names must be unique.")
@@ -451,7 +449,7 @@ class NativeRuntimeResponse(FrozenContract):
     outcome: NativeRuntimeOutcome
     build_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     country_id: int = Field(ge=0)
-    target_echo: str = Field(min_length=1, max_length=2*1024*1024)
+    target_echo: str = Field(min_length=1, max_length=8*1024*1024)
     detail: str = Field(max_length=240)
     evidence: dict[str, Any] = Field(default_factory=dict)
     current_fleet: NativeCurrentFleetFacts | None = None
@@ -463,7 +461,7 @@ class NativeRuntimeResponse(FrozenContract):
         # Keep each decoded member's ordinary limit; only the envelope has the
         # larger bound already enforced by the transport.
         if self.action in {'inspect_native_object', 'inspect_native_objects'}:
-            maximum = 2*1024*1024
+            maximum = 8*1024*1024
         elif self.action in {'validate_constraint_candidates', 'inspect_request_result'}:
             maximum = _MAX_BATCH_RESPONSE_BYTES - 1024
         else:
@@ -619,10 +617,10 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     native_parameter_selectors: tuple[NativeParameterSelectorProfile, ...] = ()
     native_reference_query_types: tuple[str, ...] = ()
     native_scoped_parameter_queries: bool = False
-    native_object_query_max_bytes: int = Field(default=0, ge=0, le=524288)
+    native_object_query_max_bytes: int = Field(default=0, ge=0, le=4*1024*1024)
     native_object_query_batch_max_objects: int = Field(default=0, ge=0, le=8)
-    native_object_output_modes: tuple[Literal['hash', 'full', 'paths'], ...] = ()
-    native_object_response_budget: int = Field(default=0, ge=0, le=2*1024*1024)
+    native_object_output_modes: tuple[Literal['hash', 'full', 'paths', 'text'], ...] = ()
+    native_object_response_budget: int = Field(default=0, ge=0, le=8*1024*1024)
     native_object_time_budget_us: int = Field(default=0, ge=0, le=8000)
     native_object_frozen_time_budget_us: int = Field(default=0, ge=0, le=2_000_000)
     native_object_read_only_grants: bool = False
@@ -879,7 +877,7 @@ class NativeShipDesignImplementation(FrozenContract):
 
 
 class NativeConstructionBaseline(FrozenContract):
-    source: Literal["paused_native_construction"]
+    source: Literal["native_construction", "paused_native_construction"]
     queue_id: int = Field(ge=0, lt=2**32)
     colony_id: int = Field(ge=0, lt=2**32)
     zone_id: int = Field(ge=0, lt=2**32)
@@ -1190,74 +1188,70 @@ class NativeRuntimeClient:
             ) from error
 
     def _open_pipe(self):
-        """Open the pipe, waiting for a free instance on ERROR_PIPE_BUSY only.
+        """Only an unopened request may wait for another pipe instance."""
+        import _winapi as win
+        from multiprocessing.connection import PipeConnection
 
-        Nothing is written before the open succeeds, so waiting cannot repeat a
-        request. Python's open() reports a busy pipe as a bare EINVAL, hence
-        CreateFileW, which keeps the exact Windows error.
-        """
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateFileW.restype = wintypes.HANDLE
-        kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                                         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
-        kernel32.WaitNamedPipeW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
         endpoint = str(self.endpoint)
         deadline = time.monotonic() + self.timeout_seconds
         while True:
-            handle = kernel32.CreateFileW(endpoint, 0x80000000 | 0x40000000, 0, None, 3, 0, None)
-            if handle not in (None, wintypes.HANDLE(-1).value):
-                return open(msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY), "r+b", buffering=0)
-            code = ctypes.get_last_error()
-            remaining = int((deadline - time.monotonic()) * 1000)
-            if code != 231 or remaining <= 0:
-                raise OSError(None, ctypes.FormatError(code), endpoint, code)
-            kernel32.WaitNamedPipeW(endpoint, min(remaining, 5000))
+            try:
+                return PipeConnection(win.CreateFile(
+                    endpoint, win.GENERIC_READ | win.GENERIC_WRITE, 0, 0,
+                    win.OPEN_EXISTING, win.FILE_FLAG_OVERLAPPED, 0))
+            except OSError as busy:
+                remaining = int((deadline - time.monotonic()) * 1000)
+                if busy.winerror != win.ERROR_PIPE_BUSY or remaining <= 0:
+                    raise
+                try:
+                    win.WaitNamedPipe(endpoint, remaining)
+                except OSError as error:
+                    if error.winerror == 121:  # ERROR_SEM_TIMEOUT
+                        raise busy from error
+                    raise
 
-    def _read_pipe(self, pipe, maximum: int) -> bytes:
-        """Read one reply line. A synchronous ReadFile has no timeout, so wait for
-        bytes with PeekNamedPipe and stop at the response deadline."""
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
+    def _pipe_request(self, pipe, request, maximum):
+        """Wait on completion events. Each command is written once, including on timeout."""
+        import _winapi as win
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.PeekNamedPipe.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID,
-                                           ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID)
-        handle = msvcrt.get_osfhandle(pipe.fileno())
-        available = wintypes.DWORD()
         deadline = time.monotonic() + self.response_seconds
-        payload, pause = bytearray(), 0.0005
-        while len(payload) <= maximum:
-            if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
-                code = ctypes.get_last_error()
-                if code in (109, 233):  # The runtime closed its end; everything it wrote was read.
+
+        def finish(op, status):
+            if status == win.ERROR_IO_PENDING:
+                remaining = max(0, int(1000 * (deadline - time.monotonic())))
+                if win.WaitForSingleObject(op.event, remaining) == win.WAIT_TIMEOUT:
+                    op.cancel()
+                    op.GetOverlappedResult(True)
+                    raise NativeRuntimeBusy(f"Native runtime did not answer within {self.response_seconds:g} s.")
+            count, status = op.GetOverlappedResult(True)
+            if status:
+                raise OSError(None, "Native pipe transfer failed", self.endpoint, status)
+            return count
+
+        handle = pipe.fileno()
+        with phase("pipe_write"):
+            if finish(*win.WriteFile(handle, request, overlapped=True)) != len(request):
+                raise NativeRuntimeError("Incomplete native request.")
+        payload = bytearray()
+        with phase("pipe_read"):
+            while len(payload) <= maximum:
+                op, status = win.ReadFile(handle, min(65536, maximum + 1 - len(payload)), overlapped=True)
+                if not finish(op, status):
                     break
-                raise OSError(None, ctypes.FormatError(code), self.endpoint, code)
-            if available.value:
-                chunk = pipe.read(min(available.value, 65536))
+                chunk = op.getbuffer()
                 payload.extend(chunk)
                 if b"\n" in chunk:
                     break
-                pause = 0.0005
-            elif time.monotonic() >= deadline:
-                raise NativeRuntimeBusy(
-                    f"Native runtime did not answer within {self.response_seconds:g} s.")
-            else:
-                time.sleep(pause)
-                pause = min(pause * 2, 0.02)
         return bytes(payload)
 
+    @timed("ipc")
     def _exchange(self, request: bytes) -> str:
         parts = request.split(b'\t', 3)
         maximum = (_MAX_BATCH_RESPONSE_BYTES if len(parts) == 4 and parts[2] in {
                        b'validate_constraint_candidates', b'inspect_request_result'}
                    else _MAX_RESPONSE_BYTES)
         if len(parts) == 4 and parts[2] in {b'inspect_native_object', b'inspect_native_objects'}:
-            maximum = 2*1024*1024 + 1024
+            maximum = 8*1024*1024 + 4096
         if os.name == "posix":
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -1271,9 +1265,10 @@ class NativeRuntimeClient:
                 ) from error
         if os.name == "nt":
             try:
-                with self._open_pipe() as pipe:
-                    pipe.write(request)
-                    payload = self._read_pipe(pipe, maximum)
+                with phase("pipe_open"):
+                    connection = self._open_pipe()
+                with connection:
+                    payload = self._pipe_request(connection, request, maximum)
                 return self._decode_line(payload, maximum)
             except OSError as error:
                 # 231: every pipe instance stayed busy for the whole wait.
@@ -1409,26 +1404,30 @@ class NativeRuntimeClient:
         return value.model_dump(by_alias=True)
 
     def inspect_player_topbar(self, *, country_id, session, game_date):
-        from .diplomatic_menu import Topbar
+        from .diplomatic_menu import ManagedTopbar, Topbar
         from .execution_scope import is_managed_session
         from .product_actions import WINDOWS_462
 
-        if (session["build_id"] != WINDOWS_462 or country_id != session["country_id"]
-                or is_managed_session(session)):
+        managed = is_managed_session(session)
+        if session["build_id"] != WINDOWS_462 or country_id != session["country_id"]:
             raise NativeRuntimeError("Invalid player top bar scope")
         token = _require_token(session["token"], maximum=64, label="session")
         response = self._request(request_id="topbar-"+uuid.uuid4().hex, action="inspect_player_topbar",
             country_id=country_id, target_fields=(str(int(session["world_identity"])),
-                str(int(session["instance_id"])), token, str(int(game_date))))
+                str(int(session["instance_id"])), token, "live" if game_date is None else str(int(game_date))))
         if response.outcome != NativeRuntimeOutcome.CONFIRMED or response.build_id != WINDOWS_462:
             raise NativeRuntimeError("Player top bar unavailable: "+response.detail)
         try:
-            bar = Topbar.model_validate_json(response.target_echo)
+            payload = json.loads(response.target_echo)
+            bar = (ManagedTopbar if managed else Topbar).model_validate(payload["bar"] if game_date is None else payload)
         except ValueError as error:
             raise NativeRuntimeError("Invalid player top bar response") from error
-        if bar.country_id != country_id or any(not key.startswith("alert_") for key in bar.alerts):
+        if bar.country_id != country_id or any(not key.startswith("alert_") for key in (bar.alerts or ())):
             raise NativeRuntimeError("Invalid player top bar data")
-        return bar.model_dump(by_alias=True)
+        result = bar.model_dump(by_alias=True)
+        if game_date is None:
+            result["observed_date"] = payload["date"]
+        return result
 
     def inspect_diplomatic_menu(self, *, country_id, target_country_id, session, game_date):
         from .diplomatic_menu import Menu
@@ -1522,11 +1521,15 @@ class NativeRuntimeClient:
         return result
 
     def describe_tools(self, *, refresh: bool = False) -> NativeRuntimeManifest:
+        compiled = self.compiled_manifest(refresh=refresh)
+        return self._capabilities.manifest(compiled) if self._capabilities else compiled
+
+    def compiled_manifest(self, *, refresh: bool = False) -> NativeRuntimeManifest:
         """Return the runtime-owned catalog, cached for one backend lifetime."""
 
         with self._manifest_lock:
             if self._manifest is not None and not refresh:
-                return self._capabilities.manifest(self._manifest) if self._capabilities else self._manifest
+                return self._manifest
             request_id = "runtime-tool-manifest"
             request = (
                 f"{_PROTOCOL_VERSION}\t{request_id}\t{_DESCRIBE_ACTION}\t0\n"
@@ -1552,7 +1555,7 @@ class NativeRuntimeClient:
             if manifest.build_id != response.build_id:
                 raise NativeRuntimeError("Runtime manifest build identity changed.")
             self._manifest = manifest
-            return self._capabilities.manifest(manifest) if self._capabilities else manifest
+            return manifest
 
     def session_identity(self, *, request_id: str) -> dict:
         """Windows: current world identity, raw session date, local country and process."""
@@ -1566,7 +1569,7 @@ class NativeRuntimeClient:
             if state.get("schema") != "ogas.windows_session_identity.v1":
                 raise ValueError("schema")
             return {key: int(state[key]) for key in ("world_identity", "game_date", "country_id", "process_id")} | {
-                "paused": state.get("paused"),
+                "paused": state.get("paused"), "runtime_revision": state.get("runtime_revision"),
                 **({"world_generation": int(state["world_generation"])} if "world_generation" in state else {}),
             }
         except (ValueError, TypeError, KeyError) as error:
@@ -1604,8 +1607,8 @@ class NativeRuntimeClient:
                              target_echo=":".join(target))
         facts = response.current_fleet
         if facts is not None and (facts.world_identity != world_identity or facts.instance_id != instance_id
-                or facts.native_date is not None and facts.native_date != game_date):
-            raise NativeRuntimeError("Current fleet facts belong to another world, instance or date.")
+                                  or facts.native_date is not None and facts.native_date < game_date):
+            raise NativeRuntimeError("Current fleet facts belong to a different or earlier validation.")
         if move_conditions is not None:
             original = move_conditions
             evidence = response.move_condition_check
@@ -1658,8 +1661,23 @@ class NativeRuntimeClient:
         if (state.get("schema") != "ogas.construction_positions.v1" or state.get("country_id") != country_id
                 or len(keys) * len(colonies) > 65536):
             raise NativeRuntimeError("Native construction positions belong to another query or exceed budget.")
+        self.construction_slot_batch = state.get("slot_batch", 0)
         return [{"index": t * len(colonies) + c, "building": key, "colony": colony}
                 for t, key in enumerate(keys) if key for c, colony in enumerate(colonies)]
+
+    def unavailable_construction_slots(self, country, indices):
+        """A negative selector result rules out a position. A hit grants no authority."""
+        if not 0 < len(indices) <= self.construction_slot_batch:
+            raise ValueError("Construction slot batch exceeds the runtime limit")
+        response = self._request(request_id="slots-" + uuid.uuid4().hex, action=_CONSTRUCTION_POSITIONS_ACTION,
+                                 country_id=country, target_fields=tuple(map(str, indices)))
+        if response.outcome != NativeRuntimeOutcome.CONFIRMED:
+            raise NativeRuntimeError(f"Construction slot lookup failed: {response.detail}")
+        data = json.loads(response.target_echo)
+        if (data["schema"] != "ogas.construction_slots.v1" or data["country_id"] != country
+                or not set(data["unavailable"]).issubset(indices)):
+            raise NativeRuntimeError("Construction slots belong to another query")
+        return set(data["unavailable"])
 
     def inspect_open_events(
         self,
@@ -1695,13 +1713,13 @@ class NativeRuntimeClient:
         return state
 
     def describe_recovered_commands(
-        self, *, request_id: str
+        self, *, request_id: str, managed_country: int | None = None
     ) -> NativeRecoveredCommandCatalog:
         request_id = _require_token(request_id, maximum=96, label="request id")
         response = self._request(
             request_id=request_id,
-            action="describe_recovered_commands",
-            country_id=0,
+            action="describe_recovered_commands" if managed_country is None else "describe_managed_recovered_commands",
+            country_id=0 if managed_country is None else managed_country,
             target_fields=(),
         )
         if response.outcome != NativeRuntimeOutcome.CONFIRMED:
@@ -2347,8 +2365,8 @@ class NativeRuntimeClient:
                 or result.parameter_map_sha256 != constructor.parameter_map_sha256):
             raise NativeRuntimeError('Native constructor identity changed.')
         if result.native_is_valid is not None and (
-                result.world_identity != expected_world or result.game_date_before != expected_date
-                or result.game_date_after != expected_date or result.fixture_paused is not True
+                result.world_identity != expected_world or result.game_date_before is None
+                or result.game_date_after != result.game_date_before
                 or result.bindings != bindings):
             raise NativeRuntimeError("Constraint-plan state or populated bindings changed.")
         return result.model_copy(update={"sdk_fingerprint": catalog.sdk_fingerprint,
@@ -2396,8 +2414,7 @@ class NativeRuntimeClient:
             raise NativeRuntimeError('Native-domain decision identity changed.')
         if result.native_is_valid is not None and (
                 result.country_id != row['country_id'] or result.world_identity != row['expected_world']
-                or result.game_date_before != row['expected_date'] or result.game_date_after != row['expected_date']
-                or result.fixture_paused is not True):
+                or result.game_date_before != row['expected_date'] or result.game_date_after != row['expected_date']):
             raise NativeRuntimeError('Native-domain decision state changed.')
         return result.model_copy(update={'sdk_fingerprint':catalog.sdk_fingerprint, 'instance_id':catalog.instance_id})
 
@@ -2758,7 +2775,7 @@ class NativeRuntimeClient:
         expected_world: int, expected_date: int, token: str, native_type: str,
         reference: int | None, operation: Literal["resolve", "accessor", "serialize", "serialize_root"] = "serialize",
         accessor: str = "-", max_bytes: int = 8192,
-        output_mode: Literal['hash','full','paths'] = 'hash', paths: tuple[tuple[int,...],...] = (),
+        output_mode: Literal['hash','full','paths','text'] = 'hash', paths: tuple[tuple[int,...],...] = (),
         frozen: bool = True, authorization: Literal['research','read_only'] = 'research',
         response_budget: int | None = None, time_budget_us: int | None = None,
     ) -> NativeObjectState:
@@ -2832,7 +2849,7 @@ class NativeRuntimeClient:
         self, *, request_id: str, country_id: int, catalog: NativeRecoveredCommandCatalog,
         expected_world: int, expected_date: int, token: str,
         objects: tuple[tuple[str, int | None], ...], max_bytes_per_object: int = 4096,
-        output_mode: Literal['hash','full','paths'] = 'hash',
+        output_mode: Literal['hash','full','paths','text'] = 'hash',
         paths_by_type: dict[str,tuple[tuple[int,...],...]] | None = None,
         paths_by_object: dict[tuple[str,int | None],tuple[tuple[int,...],...]] | None = None,
         selectors_by_object: dict[tuple[str,int],tuple[str,...]] | None = None,

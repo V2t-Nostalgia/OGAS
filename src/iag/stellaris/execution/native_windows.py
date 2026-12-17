@@ -64,7 +64,7 @@ def windows_sdk(build_id: str) -> dict:
             "commands": [{**c, "token_name": c["name"]} for c in commands.values()]}
 
 
-def bind_session(client, *, country_id: int, start_ticks: str, game_root: str | Path, path: str | Path,
+def bind_session(client, *, country_id: int, start_ticks: str, game_root: str | Path, path: str | Path | None,
                  expected_pid: int | None = None, expected_build_id: str | None = None) -> dict:
     """Bind the runtime research session for the local country and write the session file.
 
@@ -89,7 +89,8 @@ def bind_session(client, *, country_id: int, start_ticks: str, game_root: str | 
                "sdk_fingerprint": catalog.sdk_fingerprint, "game_date": identity["game_date"],
                "world_generation": identity.get("world_generation", 0),
                "game_root": str(game_root)}
-    Path(path).write_text(json.dumps(context, indent=1), encoding="utf-8")
+    if path is not None:
+        Path(path).write_text(json.dumps(context, indent=1), encoding="utf-8")
     return context
 
 
@@ -145,7 +146,7 @@ def current_session_status(client, context: dict, *, identity: dict | None = Non
     if response.outcome.value != "confirmed":
         raise ResearchStatusRejected(response.outcome.value, response.detail)
     status = json.loads(response.target_echo)
-    if status["country_id"] != context["country_id"] or any(status[key] != identity[key] for key in ("world_identity", "game_date")) or (
+    if status["country_id"] != context["country_id"] or status["world_identity"] != identity["world_identity"] or (
             status["instance_id"] != context["instance_id"]):
         raise RuntimeError("Runtime status belongs to another decision window")
     from .execution_scope import is_managed_session, qualify_managed_capabilities
@@ -215,12 +216,7 @@ class _NoCapture:
 
 
 class WindowsPlayOperator:
-    """Session window over the runtime research session.
-
-    There is no Windows pause command binding: a window is usable only while the
-    game is already paused (the user's pause or the test-instance controller),
-    and that pause is never claimed or released.
-    """
+    """Bound Windows session. Pause ownership stays with the caller."""
 
     platform = WINDOWS_PLATFORM
 

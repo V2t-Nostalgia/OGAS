@@ -2,8 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import en from '../js/locales/en.js';
 import zh from '../js/locales/zh-CN.js';
-import { chatReadiness } from '../js/logic/conversation.js';
-import { jobExecutionHoldKey } from '../js/logic/execution.js';
 import { rulesIndexBlocksPlans, rulesIndexPresentation } from '../js/logic/rules-index.js';
 
 const stages = ['queued', 'scanning', 'checking_cache', 'loading_prebuilt', 'building', 'indexing', 'writing', 'failed', 'degraded'];
@@ -22,17 +20,6 @@ test('rules progress localizes every phase and shows measured file work and ETA'
   assert.equal(rulesIndexPresentation(t, { stage: 'checking_cache' }).fraction, null);
   assert.equal(rulesIndexPresentation(t, { stage: 'ready' }), null);
   assert.equal(rulesIndexBlocksPlans({ stage: 'degraded' }), false);
-});
-
-test('the department composer resumes on ready and preserves the pause gate', () => {
-  const base = { countryId: 0, role: 'economy', selection: { manage_player: true } };
-  const rulesIndex = { stage: 'building' };
-  assert.equal(chatReadiness({ ...base, rulesIndex }).code, 'rules_pending');
-  assert.equal(chatReadiness({ ...base, rulesIndex: { stage: 'ready' } }).ok, true);
-  const session = { desktop_execution: { paused: false } };
-  assert.equal(chatReadiness({ ...base, rulesIndex, session }).code, 'pause_game');
-  assert.equal(jobExecutionHoldKey({ result: { state: 'rules_pending', reason: 'failed' } }), t('chat.job.rules_deferred_failed'));
-  assert.equal(jobExecutionHoldKey({ result: { state: 'rules_pending', reason: 'scanning' } }), t('chat.job.rules_deferred'));
 });
 
 test('parser startup failure distinguishes each form of recovery from linked content', () => {

@@ -692,8 +692,9 @@ def test_settings_are_bound_to_campaign_and_release_has_no_control(desktop_backe
     f.call("bridge/automatic-pause", {**scope, "minimum_game_days": 12, "timeout_seconds": 45, "planning_timeout_seconds": 240})
     f.call("bridge/automatic-pause", {**scope, "timeout_seconds": 0}, status=400)
     f.call("bridge/automatic-pause", {**scope, "campaign_id": "other", "enabled": True}, status=403)
+    f.call("bridge/automatic-pause", {**scope, "campaign_id": "other", "pause_on_submit": True}, status=403)
     assert f.service.automatic_turn.settings(scope["campaign_id"]) == {
-        "enabled": False, "minimum_game_days": 12, "timeout_seconds": 45, "planning_timeout_seconds": 240,
+        "enabled": False, "pause_on_submit": False, "minimum_game_days": 12, "timeout_seconds": 45, "planning_timeout_seconds": 240,
         "research_lookahead_game_days": 90, "opportunity_backoff_months": 6, "opportunity_refreshes_per_year": 8}
     assert f.service.automatic_turn.settings("other")["minimum_game_days"] == 30
 
@@ -726,6 +727,55 @@ def test_t101_adapter_dispatches_through_public_client(monkeypatch):
     assert requests == [("status", {}), *((operation, session) for operation in ("status", "grant", "pause", "resume", "revoke"))]
 
 
+def test_submit_preference_before_first_pause_and_after_binding(desktop_backend):
+    f = desktop_backend
+    turn = f.service.automatic_turn
+    turn.available = True
+    native = turn.transport = PauseRuntime(f.runtime)
+    launch(f)
+    scope = signed_in(f)
+    advance(f, 0, name="submit-bind.sav")
+    f.runtime.paused = False
+    f.call("tick", {"run_models": False})
+    scope["campaign_id"] = turn.scope(0)
+    current = f.call("status")["session"]["desktop_execution"]["automatic_pause"]
+    assert current["capability"]["reason"] == "pause_control_status_unconfirmed"
+    result = f.call("bridge/automatic-pause", {**scope, "pause_on_submit": True})
+    assert result["pause_on_submit"] and not result["enabled"]
+    assert result["permission_issue"] == "session_control_requires_bound_session"
+    assert not native.calls
+    assert f.call("status")["session"]["desktop_execution"]["automatic_pause"]["pause_on_submit"]
+    f.runtime.paused = True
+    f.service._poll_session()
+    assert native.permitted
+    assert turn.status(0)["permission_issue"] is None
+    with turn.submission_pause(0):
+        assert f.runtime.paused
+    assert f.runtime.paused and "resume" not in native.calls
+    f.runtime.paused = False
+    with turn.submission_pause(0):
+        assert f.runtime.paused and native.owned
+    assert not f.runtime.paused and "resume" in native.calls
+    result = f.call("bridge/automatic-pause", {**scope, "pause_on_submit": False})
+    assert not result["pause_on_submit"] and not native.permitted
+
+
+def test_event_draft_saved_only_for_matching_campaign(desktop_backend):
+    f = desktop_backend
+    launch(f)
+    scope = signed_in(f)
+    body = {**scope, "grants": {"actions": [], "event_categories": ["colony"], "event_irreversible": True}}
+    campaign = f.runtime.campaign
+    f.runtime.campaign = "_1474567734"
+    f.call("bridge/execution-grants", body, status=403)
+    assert not f.call("status")["session"]["desktop_execution"]["player_event_irreversible"]["granted"]
+    f.runtime.campaign = campaign
+    saved = f.call("bridge/execution-grants", body)
+    assert saved["player_event_irreversible"]["granted"]
+    assert f.call("status")["session"]["desktop_execution"]["player_event_irreversible"]["granted"]
+    assert not f.runtime.posts
+
+
 def test_first_manual_binding_grants_permission_and_running_session_retains_it(desktop_backend):
     f = desktop_backend
     turn = f.service.automatic_turn
@@ -737,7 +787,7 @@ def test_first_manual_binding_grants_permission_and_running_session_retains_it(d
     f.runtime.paused = False
     f.call("tick", {"run_models": False})
     scope["campaign_id"] = turn.scope(0)
-    f.call("bridge/automatic-pause", {**scope, "enabled": True})
+    f.call("bridge/automatic-pause", {**scope, "pause_on_submit": True})
     assert not f.runtime.binds and not native.calls
     f.runtime.paused = True
     f.service._poll_session()
@@ -745,7 +795,7 @@ def test_first_manual_binding_grants_permission_and_running_session_retains_it(d
     f.runtime.paused = False
     f.service._poll_session()
     assert native.permitted and native.calls == ["status", "grant", "status"]
-    f.call("bridge/automatic-pause", {**scope, "enabled": False})
+    f.call("bridge/automatic-pause", {**scope, "pause_on_submit": False})
     assert not native.permitted and native.calls[-1] == "revoke"
 
 

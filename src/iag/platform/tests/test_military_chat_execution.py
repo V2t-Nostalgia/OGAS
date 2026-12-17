@@ -4,47 +4,40 @@ The imported installation/runtime are explicitly synthetic automation fixtures.
 Chinese entity resolution from the user's real save has a separate regression.
 """
 from iag.platform.tests.test_desktop_execution import (
-    desktop_backend, install, launch, signed_in, grant, states, MOVE, save,
+    desktop_backend, install, launch, signed_in, grant, states, MOVE, bind_runtime, chat,
 )
-from iag.platform.tests.test_read_only_planning import wait_job
+from iag.platform.tests.test_automatic_turn import advance
 
 
 def test_chinese_order_crosses_the_desktop_chat_entry_and_persists_receipt(desktop_backend):
     f = desktop_backend
     launch(f)
     scope = signed_in(f)
+    bind_runtime(f)
     f.call('tick', {'run_models': False})
     assert grant(f, scope, 'move_fleet')['granted_actions'] == ['move_fleet']
     f.runtime.paused = True
     f.call('tick', {'run_models': False})
     seen = []
-    completion = f.service.completion_fn
-
-    def record(endpoint, messages, **kwargs):
-        seen.append('\n'.join(str(row.get('content', '')) for row in messages))
-        return completion(endpoint, messages, **kwargs)
-
-    f.service.completion_fn = record
     message = '现有舰队前进到盖尔多'
-    result = wait_job(f.call, f.call('empires/0/chat', {'role': 'military', 'message': message}))
-    assert not result['errors']
+    result = chat(f,"military",message,seen=seen)
     assert seen and all(message in text for text in seen)
-    assert result['query_results'][0]['instances'][0]['parameters'] == MOVE
-    plans = f.call('empires/0/plans')
-    assert plans['plans'][0]['plan_id']
+    import json
+    assert json.loads(result[0]["result"])["instances"][0]["parameters"] == MOVE
+    assert json.loads(result[1]["result"])["accepted"]
     assert f.runtime.posts == ['move_fleet']
     assert states(f)['move_fleet']['raw_state'] == 'provisional_pending_save'
-    assert any(row['text'] == message for row in f.call('empires/0/chat')['messages'])
+    assert any(row.get('text') == message for row in f.service.chat_history(0,'military')['items'])
     # The unchanged fixture month does not establish arrival: retain its negative
     # evidence rather than promoting acceptance to success.
     f.runtime.paused, f.runtime.date = False, '2231.05.01'
-    save(f.root, 'autosave.sav', f.runtime.date)
+    advance(f,0,name='autosave.sav')
     f.call('tick', {'run_models': False})
     assert states(f)['move_fleet']['raw_state'] == 'effect_refuted_by_save'
     assert f.runtime.posts == ['move_fleet']
     f.runtime.paused = True
     f.call('tick', {'run_models': False})
     grant(f, scope, None, False)
-    result = wait_job(f.call, f.call('empires/0/chat', {'role': 'military', 'message': message}))
-    assert result['deferred']
+    denied = chat(f,"military",message)
+    assert not denied[-1]["ok"] or "not_granted" in denied[-1]["result"]
     assert f.runtime.posts == ['move_fleet']

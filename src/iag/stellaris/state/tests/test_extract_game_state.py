@@ -2,7 +2,21 @@ from __future__ import annotations
 
 import unittest
 
-from iag.stellaris.state.extract_game_state import construction_item_profile
+from iag.stellaris.state.extract_game_state import colony_is_establishing, construction_item_profile
+
+
+class ColonyGrowthTests(unittest.TestCase):
+    def test_previous_month_growth_does_not_keep_a_completed_colony_pending(self) -> None:
+        history = """
+        last_month_growth_data=
+        {
+            current_month_growth_details={ key="GROWTH_CAT_COLONIZATION" value=3 }
+        }
+        """
+        self.assertTrue(colony_is_establishing("colonizing_species=1996488705\nnum_pops=99\n" + history))
+        self.assertFalse(colony_is_establishing("num_pops=102\n" + history))
+        self.assertTrue(colony_is_establishing(history + '\ncurrent_month_growth_data={ key="GROWTH_CAT_COLONIZATION" }'))
+        self.assertFalse(colony_is_establishing("num_pops=102"))
 
 
 class ConstructionItemProfileTests(unittest.TestCase):

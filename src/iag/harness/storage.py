@@ -33,6 +33,10 @@ def compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+# A concurrent desktop reader can see the new SQLite file before its intents table exists.
+_SCHEMA_LOCK = threading.Lock()
+
+
 class HarnessStoreError(RuntimeError):
     """Durable state could not be read or transitioned safely."""
 
@@ -47,11 +51,8 @@ class HarnessStore:
         if read_only:
             return  # Only read_snapshot() may open this file. No creation or migration.
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize()
-        from iag.core.research_ownership import require_current_database
-
-        with self.connect() as connection:
-            require_current_database(connection)
+        with _SCHEMA_LOCK:
+            self._initialize()
 
     @contextmanager
     def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
@@ -1448,9 +1449,11 @@ class HarnessStore:
     @staticmethod
     def pending_multiplayer_revocation(path: Path, session_id: str) -> str | None:
         """Read the outstanding revocation marked by revoke_session_autonomy, without opening a harness."""
-        if not path.is_file():
-            return None
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with _SCHEMA_LOCK:
+            if not path.is_file():
+                return None
+            reader = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        with closing(reader) as db:
             row = db.execute(
                 "SELECT error FROM intents WHERE session_id = ? AND state = 'uncertain' "
                 "AND error GLOB 'multiplayer_*' ORDER BY updated_at DESC LIMIT 1", (session_id,)

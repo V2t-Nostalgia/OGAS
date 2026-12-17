@@ -1,4 +1,4 @@
-"""Project observed Windows pause windows without changing execution admission."""
+"""Project decision windows for the bound Windows session."""
 
 from threading import RLock
 
@@ -13,7 +13,7 @@ class WindowFeed:
         self.store.window_event(scope, "window_closed", window["game_date"], window["window_seq"])
 
     def observe(self, scope, binding, game_date, *, source):
-        """The caller supplies an existing, confirmed pause; keep one ID across a held player pause."""
+        """Reuse the decision ID throughout a game day."""
         with self._lock:
             if scope in self._current:
                 active_binding, window = self._current[scope]

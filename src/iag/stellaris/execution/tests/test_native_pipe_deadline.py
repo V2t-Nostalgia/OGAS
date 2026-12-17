@@ -78,6 +78,12 @@ def test_reply_is_read_to_the_newline(server):
     assert NativeRuntimeClient(pipe.name, timeout_seconds=2)._exchange(b"ask\n") == "one\ttwo"
 
 
+def test_multichunk_reply_keeps_the_entire_object(server):
+    message = "x" * (2 * 65536 + 1)
+    pipe = server((message + "\n").encode())
+    assert NativeRuntimeClient(pipe.name)._exchange(b"IAG1\ttest\tinspect_native_objects\t0\n") == message
+
+
 def test_silent_runtime_ends_at_the_response_deadline(server):
     pipe = server(None)
     client = NativeRuntimeClient(pipe.name, timeout_seconds=1, response_seconds=1)

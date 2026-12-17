@@ -106,6 +106,7 @@ def test_launch_via_api(install, tmp_path, monkeypatch):
 def test_multiplayer_unavailable_before_campaign_io():
     guard = dict(session_server_type='multiplayer', write_allowed=False)
     service = SimpleNamespace(_desktop_native=True, read_only_planning=False,
+                              bridge=SimpleNamespace(player_country_id=lambda: 0),
                               _require_own_runtime=lambda: guard,
                               gate=SimpleNamespace(observe_native_guard=lambda s: None))
     with pytest.raises(ValueError, match='Single-player control unavailable'):
@@ -142,6 +143,7 @@ def test_main_menu_load_is_scoped_to_owned_frontend(tmp_path, monkeypatch):
     client = SimpleNamespace(inspect_campaign_identity=lambda: identity, _request=request)
     monkeypatch.setattr(native_runtime, 'NativeRuntimeClient', lambda *a, **k: client)
     service = SimpleNamespace(
+        bridge=SimpleNamespace(player_country_id=lambda: 0),
         _desktop_native=True, read_only_planning=False, _require_own_runtime=lambda: guard,
         _autonomy_revocation_reason=lambda: None, follow_loaded_save=lambda p: None,
         gate=SimpleNamespace(observe_native_guard=lambda s: None),
@@ -248,6 +250,7 @@ def test_cold_load_waits_for_own_menu_and_submits_exact_file_once(tmp_path, monk
     monkeypatch.setattr(native_runtime, 'NativeRuntimeClient', lambda *a, **kw: client)
     monkeypatch.setattr(time, 'sleep', lambda s: None)
     service = SimpleNamespace(
+        bridge=SimpleNamespace(player_country_id=lambda: 0),
         _desktop_native=True, read_only_planning=False, _require_own_runtime=lambda: guard,
         _autonomy_revocation_reason=lambda: None, follow_loaded_save=lambda p: None,
         gate=SimpleNamespace(observe_native_guard=lambda s: None), _session_launch=launch,

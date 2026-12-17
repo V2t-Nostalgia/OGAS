@@ -152,7 +152,6 @@ export function editionSelectionView(preflight) {
 }
 
 export function editionStatusLabel(t, edition) {
-  if (Array.isArray(edition.testing_unpriced_actions)) return t('launch.edition.user_test');
   const manual = ['windows_460_single_player_manual', 'windows_460_r13_single_player_manual',
     'windows_460_r25_single_player_manual', 'windows_460_stage_a_single_player_manual'];
   return t(manual.includes(edition.desktop_acceptance)

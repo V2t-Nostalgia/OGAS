@@ -123,7 +123,7 @@ def descriptor_rows():
             effect_basis=prefix+'construction_actions_t378:basis',
             effect_reader=prefix+'construction_actions_t378:read_effect',
             actor_dependencies=(dependencies[action], 'managed scope not migrated'),
-            managed_migrated=False,
+            managed_migrated=True,
             semantic_candidate_filters=True,native_resource_quote=True,
             builds=('sha256:acacab222b23eac42b350ce6f0eb951b036cde3c6f282625dee33b2b3e710f38',),
             desktop_evidence_builds=(),desktop_quote_verified_builds=(),presets=())

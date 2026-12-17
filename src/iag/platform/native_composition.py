@@ -72,7 +72,7 @@ class ConfiguredNativeServices(Mapping):
 
     def __init__(self, config, *, windows_desktop=False, service_factory=None, rules_service_factory=None, queue_source=None, fleet_source=None,
                  edition_actions=None, department_snapshot_source=None, event_window_source=None, event_categories_source=None,
-                 event_irreversible_source=None, observation_capture=None):
+                 event_irreversible_source=None):
         self.config = NativeCompositionConfig.model_validate(config)
         self.factory = service_factory or build_native_play_service
         self.rules_service_factory = rules_service_factory
@@ -85,7 +85,6 @@ class ConfiguredNativeServices(Mapping):
         self.event_window_source = event_window_source
         self.event_categories_source = event_categories_source
         self.event_irreversible_source = event_irreversible_source
-        self.observation_capture = observation_capture
         self.bindings, self.cache = {}, {}
         self.session_endpoints = {}
         self.lock = threading.RLock()
@@ -155,7 +154,9 @@ class ConfiguredNativeServices(Mapping):
                 play = self.cache[key]
                 play.edition_actions = ((lambda: MANAGED_ACTIONS) if self.windows_desktop and is_managed_session(play.provider.context)
                                         else self.edition_actions)
-                self.cache[key].department_snapshot_source = self.department_snapshot_source
+                play.department_snapshot_source = self.department_snapshot_source
+                play.store.live_receipts.world_source = (
+                    lambda actor, application: self.department_snapshot_source(actor, fresh=application))
                 self.cache[key].event_window_source = self.event_window_source
                 self.cache[key].event_categories_source = self.event_categories_source
                 self.cache[key].event_irreversible_source = self.event_irreversible_source

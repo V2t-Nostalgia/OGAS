@@ -46,7 +46,6 @@ class BackendId(StrEnum):
     """Internal backend identities; Applications select capabilities instead."""
 
     SESSION_PROXY = "session_proxy"
-    CARRIER_CLICK = "carrier_click"
     NATIVE_RUNTIME = "native_runtime"
 
 
@@ -599,7 +598,6 @@ class ActionRegistry:
 
 
 _ALL_PROXY_BACKENDS = (BackendId.SESSION_PROXY,)
-_ECONOMY_BACKENDS = (BackendId.SESSION_PROXY, BackendId.CARRIER_CLICK)
 _MIGRATION_NOTE = (
     "Semantic contract is registered, but the existing Application still uses "
     "its verified legacy execution path until a save-backed resolver is migrated."
@@ -1197,35 +1195,35 @@ BUILTIN_ACTION_SPECS: tuple[ActionSpec, ...] = (
         BuildBuildingTarget,
         ActionRisk.STATE_CHANGE,
         VerificationState.LIVE_VERIFIED,
-        supported_backends=_ECONOMY_BACKENDS,
+        supported_backends=_ALL_PROXY_BACKENDS,
     ),
     _spec(
         "upgrade_building",
         UpgradeBuildingTarget,
         ActionRisk.STATE_CHANGE,
         VerificationState.LIVE_VERIFIED,
-        supported_backends=_ECONOMY_BACKENDS,
+        supported_backends=_ALL_PROXY_BACKENDS,
     ),
     _spec(
         "replace_building",
         ReplaceBuildingTarget,
         ActionRisk.DESTRUCTIVE_STATE_CHANGE,
         VerificationState.LIVE_VERIFIED,
-        supported_backends=_ECONOMY_BACKENDS,
+        supported_backends=_ALL_PROXY_BACKENDS,
     ),
     _spec(
         "build_district",
         BuildDistrictTarget,
         ActionRisk.STATE_CHANGE,
         VerificationState.LIVE_VERIFIED,
-        supported_backends=_ECONOMY_BACKENDS,
+        supported_backends=_ALL_PROXY_BACKENDS,
     ),
     _spec(
         "build_zone",
         BuildZoneTarget,
         ActionRisk.STATE_CHANGE,
         VerificationState.LIVE_VERIFIED,
-        supported_backends=_ECONOMY_BACKENDS,
+        supported_backends=_ALL_PROXY_BACKENDS,
     ),
     _spec(
         "move_fleet",

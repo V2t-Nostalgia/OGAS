@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -15,13 +17,32 @@ from typing import Any
 
 import psutil
 
-from iag.stellaris.execution.host_executor_protocol import local_ipv4_for_remote
-
 _SESSION_PROXY_ACTION_LOCK = threading.RLock()
 
 
 class SessionProxyError(RuntimeError):
     """Raised when the experimental proxy cannot be used safely."""
+
+
+def local_ipv4_for_remote(remote_ip: str) -> str:
+    address = ipaddress.ip_address(remote_ip)
+    if address.version != 4:
+        raise SessionProxyError("The session proxy supports IPv4 only.")
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect((str(address), 9))
+        local_ip = probe.getsockname()[0]
+    except OSError as error:
+        raise SessionProxyError(
+            f"Unable to determine the co-op client address for {remote_ip}."
+        ) from error
+    finally:
+        probe.close()
+    if local_ip in {"0.0.0.0", "127.0.0.1"}:
+        raise SessionProxyError(
+            "The discovered co-op client address is not routable to the host."
+        )
+    return local_ip
 
 
 def windows_process_is_elevated() -> bool:

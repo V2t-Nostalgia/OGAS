@@ -141,7 +141,8 @@ for (const [view, create, target] of [
       const error = normalizeError({ message, status });
       if (view === 'chat') {
         ctx.api.get = async () => ({ ok: false, error });
-        await ctx.conversation.load();
+        ctx.conversation.start();
+        await flush();
       } else {
         ctx.store.set(view, { ...slice(null), error });
       }
@@ -160,7 +161,7 @@ for (const [view, create, target] of [
   });
 }
 
-test('opening Command schedules one history read and one configuration read', async t => {
+test('opening Command schedules the four transcript reads and one configuration read', async t => {
   const ctx = fixture(t);
   const reads = [];
   ctx.api.get = path => { reads.push(path); return new Promise(() => {}); };
@@ -174,7 +175,7 @@ test('opening Command schedules one history read and one configuration read', as
   page.onShow([]);
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(scrollReads, 0);
-  assert.equal(reads.filter(path => path === 'empires/3/chat').length, 1);
+  assert.equal(reads.filter(path => path.startsWith('empires/3/chat?role=')).length, 4);
   assert.equal(reads.filter(path => path === 'empires/3/config').length, 1);
 });
 
@@ -630,8 +631,8 @@ for (const locale of ['zh-CN', 'en']) test(`military merge drafts use a live pai
   assert.doesNotMatch(two.textContent, /Far|Foreign|Sol/);
   two.value = '1362'; two.dispatch('change');
   assert.equal(insert.disabled, false);
-  pause(false);
-  assert.ok(insert.disabled);
+  pause(false); // a running game does not take the draft aid away
+  assert.equal(insert.disabled, false);
   pause(true);
   assert.equal(insert.disabled, false);
   unchanged(() => update('Vega'));
@@ -835,6 +836,104 @@ test('event permissions are part of the same save and the irreversible one stays
   show();
   assert.equal(eventInput('irreversible').disabled, true);
   assert.equal(eventInput('colony').disabled, false);
+});
+
+test('event permissions can be drafted during verification and checked again at save', async t => {
+  const ctx = fixture(t);
+  ctx.packs = { current: { themes: [], cinematics: [] } };
+  ctx.themeEngine = { current: null };
+  ctx.store.set('selection', slice({ manage_player: true, player_country_id: 3 }));
+  const execution = {
+    session_id: 'fixture', country_id: 3, reason: 'campaign_identity_required',
+    actions: [{ action_type: 'merge_fleets', role: 'military', supported: false, granted: false }],
+    granted_actions: [], player_event_selection_supported: true,
+    player_event_categories: [{ category: 'colony', label: 'Colony', granted: true }],
+    player_event_irreversible: { granted: false },
+  };
+  const show = () => ctx.store.set('status', slice({ session: { desktop_execution: structuredClone(execution) } }));
+  const sent = [];
+  ctx.api.post = async (route, body) => {
+    sent.push([route, body]);
+    if (execution.reason) return { ok: false, error: { message: execution.reason } };
+    execution.player_event_irreversible.granted = body.grants.event_irreversible;
+    return { ok: true, data: structuredClone(execution) };
+  };
+  show();
+  const page = createSettingsPage(ctx);
+  t.after(() => page.destroy());
+  page.onShow(['empires']);
+  const checkbox = () => page.el.querySelectorAll('input').find(n => n.getAttribute('name') === 'execution-event-irreversible');
+  const save = () => click(page.el.querySelectorAll('button').find(n => n.getAttribute('name') === 'grants-save'));
+  assert.doesNotMatch(page.el.textContent, /grants.unsupported/);
+  assert.match(page.el.textContent, /grants.verify_events/);
+  assert.equal(checkbox().disabled, false);
+  checkbox().checked = true;
+  await checkbox().listeners.get('change')[0]({ target: checkbox() });
+  assert.equal(sent.length, 0);
+  await save();
+  assert.equal(sent[0][1].grants.event_irreversible, true);
+  assert.notEqual(checkbox().getAttribute('checked'), null);
+  assert.ok(page.el.querySelector('.grants-error'));
+  execution.reason = null;
+  show();
+  assert.notEqual(checkbox().getAttribute('checked'), null);
+  await save();
+  assert.equal(execution.player_event_irreversible.granted, true);
+  assert.match(page.el.textContent, /grants.saved/);
+});
+
+test('pause on submit saves before the first probe and follows the current campaign', async t => {
+  const ctx = fixture(t);
+  ctx.packs = { current: { themes: [], cinematics: [] } };
+  ctx.themeEngine = { current: null };
+  ctx.store.set('selection', slice({ manage_player: true, player_country_id: 3 }));
+  const pause = { supported: true, enabled: false, pause_on_submit: false, campaign_id: 'alpha',
+    capability: { supported: false, reason: 'pause_control_status_unconfirmed' } };
+  const execution = { session_id: 'fixture', country_id: 3, actions: [], automatic_pause: pause };
+  const show = () => ctx.store.set('status', slice({ session: { desktop_execution: structuredClone(execution) } }));
+  show();
+  const page = createSettingsPage(ctx);
+  t.after(() => page.destroy());
+  page.onShow(['empires']);
+  const toggle = () => page.el.querySelectorAll('input').find(n => n.getAttribute('name') === 'pause-on-submit');
+  const set = value => {
+    assert.equal(toggle().disabled, false);
+    toggle().checked = value;
+    return toggle().listeners.get('change')[0]({ target: toggle() });
+  };
+  const calls = [];
+  ctx.api.post = async (route, body) => {
+    calls.push([route, body]);
+    return { ok: true, data: { ...pause, pause_on_submit: body.pause_on_submit,
+      permission_issue: 'session_control_requires_bound_session' } };
+  };
+  await set(true);
+  assert.deepEqual(calls, [['bridge/automatic-pause', { session_id: 'fixture', country_id: 3,
+    campaign_id: 'alpha', pause_on_submit: true }]]);
+  assert.notEqual(toggle().getAttribute('checked'), null);
+  assert.match(page.el.textContent, /pause.reason.bind/);
+  show();
+  assert.equal(toggle().getAttribute('checked'), null);
+  pause.pause_on_submit = true;
+  show();
+  assert.notEqual(toggle().getAttribute('checked'), null);
+  ctx.api.post = async () => ({ ok: false, error: { message: 'denied' } });
+  await set(false);
+  assert.match(page.el.textContent, /pause.settings.error/);
+  assert.notEqual(toggle().getAttribute('checked'), null);
+  let finish;
+  ctx.api.post = () => new Promise(resolve => { finish = resolve; });
+  const pending = set(false);
+  assert.ok(toggle().disabled);
+  pause.campaign_id = 'beta';
+  show();
+  finish({ ok: true, data: { ...pause, campaign_id: 'alpha', pause_on_submit: false } });
+  await pending;
+  assert.notEqual(toggle().getAttribute('checked'), null);
+  pause.capability.reason = 'adapter_without_pause_control';
+  show();
+  assert.ok(toggle().disabled);
+  assert.match(page.el.textContent, /pause.settings.adapter_unavailable/);
 });
 
 test('galaxy poll sends name-only, route-only, relationship and date changes but coalesces repeats', async t => {
@@ -1220,92 +1319,4 @@ test('import drawer updates the same button when its last playset selection chan
   assert.equal(named(dialog, 'button', 'playset.import_go'), action);
   assert.equal(action.disabled, false);
   dialog.remove();
-});
-
-
-test('an evidence-backed query with no plan is a reply, including in read-only planning', async t => {
-  const ctx = fixture(t);
-  const page = createCommandPage(ctx);
-  t.after(() => page.destroy());
-  ctx.store.set('status', slice({ session: { read_only_planning: true } }));
-  await ctx.conversation.trackJob({
-    job_id: 'query-1', role: 'economy', state: 'completed',
-    result: { game_date: '2200.01.01', planned_roles: [], errors: [],
-      role_responses: [{ role: 'economy', reply_kind: 'query', message: 'The date is 2200.01.01.' }] },
-  });
-  const card = page.el.querySelector('.job-card');
-  assert.ok(card);
-  assert.match(card.textContent, /The date is 2200.01.01/);
-  assert.match(card.textContent, /tier.response/);
-  assert.doesNotMatch(card.textContent, /chat.job.failed|chat.job.nothing|tier.verified_save/);
-  unchanged(() => ctx.store.set('status', slice({ session: { read_only_planning: true } })));
-});
-
-test('a terminal job shows its finish time on the first completed poll and ages in place', async t => {
-  const end = Date.parse('2026-12-11T10:00:00Z');
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: end });
-  const ctx = fixture(t);
-  const terminal = { job_id: 'timed', role: 'economy', state: 'completed', result: {} };
-  ctx.api.get = async path => ({ ok: true, data: path.startsWith('jobs/') ? { job: terminal } : { messages: [] } });
-  const page = createCommandPage(ctx);
-  t.after(() => page.destroy());
-  await ctx.conversation.trackJob({ ...terminal, state: 'running', result: undefined });
-  const card = page.el.querySelector('.job-card');
-  const clock = card.querySelector('.row .num');
-  assert.equal(clock?.textContent, 'time.now');
-  t.mock.timers.tick(10000);
-  assert.equal(clock.textContent, ctx.t('time.seconds', { n: 10 }));
-  t.mock.timers.tick(180000);
-  assert.equal(clock.textContent, ctx.t('time.minutes', { n: 3 }));
-  assert.equal(page.el.querySelector('.job-card'), card);
-  assert.equal(card.querySelector('.row .num'), clock);
-});
-
-test('a result card follows the verification source within the verified tier', async t => {
-  const ctx = fixture(t);
-  const record = tier => ({ request_id: 'r1', phase: 'verified', verification_tier: tier });
-  ctx.store.set('executions', slice({ executions: [record('packet')] }));
-  const page = createCommandPage(ctx);
-  t.after(() => page.destroy());
-  await ctx.conversation.trackJob({
-    job_id: 'decision-1', role: 'economy', state: 'completed', result: { game_date: '2200.01.01',
-      submitted: [{ intent_id: 'r1', accepted: true, action_type: 'start_research' }] },
-  });
-  const result = () => page.el.querySelector('.job-card').textContent;
-  assert.match(result(), /tier.verified_packet/);
-  assert.doesNotMatch(result(), /tier.verified_save/);
-  ctx.store.set('executions', slice({ executions: [record('save')] }));
-  assert.match(result(), /tier.verified_save/);
-  assert.doesNotMatch(result(), /tier.verified_packet/);
-  unchanged(() => ctx.store.set('executions', slice({ executions: [record('save')] })));
-});
-
-test('a result card follows read-only planning without a new receipt or job', async t => {
-  const ctx = fixture(t);
-  const page = createCommandPage(ctx);
-  t.after(() => page.destroy());
-  await ctx.conversation.trackJob({
-    job_id: 'advice', role: 'economy', state: 'completed', result: { game_date: '2200.01.01' },
-  });
-  const result = () => page.el.querySelector('.job-card').textContent;
-  assert.doesNotMatch(result(), /advice\.save_date/);
-  ctx.store.set('status', slice({ session: { read_only_planning: true } }));
-  assert.match(result(), /advice\.save_date.*2200\.01\.01/);
-  ctx.store.set('status', slice({ session: { read_only_planning: false } }));
-  assert.doesNotMatch(result(), /advice\.save_date/);
-});
-
-test('a completed review explains missing rule data alongside its department reply', async t => {
-  const ctx = fixture(t);
-  const page = createCommandPage(ctx);
-  t.after(() => page.destroy());
-  await ctx.conversation.trackJob({
-    job_id: 'cold-review', role: 'economy', state: 'completed',
-    result: { rules_context: { stage: 'scanning' },
-      role_responses: [{ role: 'economy', message: 'The completed review submitted no changes.' }] },
-  });
-  const card = page.el.querySelector('.job-card');
-  assert.match(card.textContent, /chat.job.rules_context/);
-  assert.match(card.textContent, /tier.response/);
-  assert.doesNotMatch(card.textContent, /chat.job.failed/);
 });

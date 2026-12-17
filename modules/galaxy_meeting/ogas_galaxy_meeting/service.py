@@ -979,9 +979,9 @@ class GalaxyMeetingService:
 
     @staticmethod
     def _mail_visible(mail, identity: CountryIdentity) -> bool:
-        related = identity.political_ref() in (
-            entity_refs(mail.fromPoliticalEntityRef) + entity_refs(mail.toPoliticalEntityRef)
-        )
+        actor = identity.political_ref()
+        related = any(ref.uuid == actor.uuid and ref.mxid == actor.mxid for ref in
+                      entity_refs(mail.fromPoliticalEntityRef) + entity_refs(mail.toPoliticalEntityRef))
         return related or getattr(mail, "visibility", None) == VisibilityRange.PUBLIC
 
     async def _deliver_mail(self, key: str) -> dict:
@@ -1658,7 +1658,8 @@ class GalaxyMeetingService:
         commitment = self._commitment(str(effect.execution.actor_country_id), str(effect.commitment_id))
         if commitment.execution != effect.execution:
             raise DiplomacyPermissionError('execution receipt does not match the immutable commitment terms')
-        evidence = SourceRef(kind='game_save', reference=effect.save_sha256, detail=effect.request_id)
+        evidence = SourceRef(kind='native_state' if effect.status == 'confirmed_by_live_read' else 'game_save',
+                             reference=effect.observation_sha256, detail=effect.request_id)
         if commitment.state == CommitmentState.FULFILLED:
             if any(r.kind == evidence.kind and r.reference == evidence.reference and r.detail == evidence.detail
                    for r in commitment.fulfillment):
@@ -1752,11 +1753,11 @@ class GalaxyMeetingService:
                 entry["status"] == "sent" or identity.political_ref() in entity_refs(note.fromPoliticalEntityRef)
             ):
                 visible_notes.append({"mail": entry["mail"], "status": entry["status"], "event_id": entry.get("event_id")})
-        visible_notes.extend(
-            item
-            for item in self.notes
-            if self._mail_visible(mail_adaptor.validate_python(item["mail"]), identity)
-        )
+        delivered = {item["mail"]["id"]: item for item in visible_notes}
+        for item in self.notes:
+            if self._mail_visible(mail_adaptor.validate_python(item["mail"]), identity):
+                delivered.setdefault(item["mail"]["id"], item)
+        visible_notes = list(delivered.values())
         return {
             "mode": self.mode,
             "status": self.status,

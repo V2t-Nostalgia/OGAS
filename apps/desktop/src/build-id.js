@@ -8,7 +8,7 @@ const archivedHead = "$Format:%H$";
 function desktopBuildId() {
   const candidate = process.env.OGAS_DESKTOP_BUILD_ID;
   if (candidate) {
-    if (!/^rc[1-9][0-9]*(?:-stellaris-[0-9]+\.[0-9]+\.[0-9]+)?$/.test(candidate)) {
+    if (!/^(?:git-[0-9a-f]{12}|rc[1-9][0-9]*(?:-stellaris-[0-9]+\.[0-9]+\.[0-9]+)?)$/.test(candidate)) {
       throw new Error("Invalid OGAS desktop build identifier");
     }
     return candidate;

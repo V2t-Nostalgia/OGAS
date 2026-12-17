@@ -284,8 +284,10 @@ def test_shared_product_broker_revalidates_and_keeps_post_pending(tmp_path, monk
     service = NativePlayService(actual, authority, campaign_id="test-product")
     actual._operator = S(status=lambda: frame)
     service.department_snapshot_source = lambda country: saved
-    service.windows_save_basis = lambda candidate: {
-        "posted_save_game_date": "2260.01.01", "department_effect_basis": {"fixture": True}}
+    def save_basis(candidate, bound):
+        assert bound is saved
+        return {"posted_save_game_date": "2260.01.01", "department_effect_basis": {"fixture": True}}
+    service.windows_save_basis = save_basis
     native_cost = {"alloys": 20000000, "consumer_goods": 20000000, "food": 20000000}
     cost_fields = {"native_cost": native_cost, "native_cost_source": "current_engine"} if (
         selected_action == "build_colony_ship") else {}
@@ -309,7 +311,7 @@ def test_shared_product_broker_revalidates_and_keeps_post_pending(tmp_path, monk
         candidate = p.store.get(kw["candidate_identity"])
         payload = validation(candidate).model_dump(mode="json")
         payload.update(status="post_invoked" if post else "candidate_approved",
-                       post_invoked=post, ownership_transferred=post)
+                       post_invoked=post, ownership_transferred=post, **cost_fields)
         return {"response": {"outcome": "pending" if post else "confirmed", "detail": "ok"},
                 "payload": payload}
     monkeypatch.setattr(d, "constraint_request", transport)
@@ -499,3 +501,19 @@ def test_windows_identity_catalog_includes_reorder_command_variants(tmp_path):
     for command in PRIORITY_COMMANDS.values():
         ledger.observe(command, {"status":"native_valid","action_type":"reorder_construction"},
                        provenance={"source":"current_native_query","sha256":"a"*64})
+
+
+def test_station_order_rebinds_to_the_game_day_after_waiting_for_submission(monkeypatch):
+    from iag.stellaris.execution.live_world_reader import LiveWorldSnapshot
+    def saved(date):
+        return S(snapshot=Mock(spec=LiveWorldSnapshot), visible={"game_date":date}, same_version=True)
+    previous = saved("2212.01.18")
+    current = saved("2212.02.01")
+    service = S(authority=S(actor_country_id=0), client=Mock(), department_snapshot_source=Mock(
+        side_effect=[previous, current, current]))
+    service.client.inspect_campaign_identity.return_value = {"date":"2212.02.01"}
+    monkeypatch.setattr(d, "_scope_actor_matches", lambda *_: True)
+    assert d._saved(service, {}, station_order=True) is current
+    service.department_snapshot_source.assert_called_with(0, station_order=True)
+    assert d._saved(service, {}, station_order=True) is current
+    assert service.department_snapshot_source.call_count == 3

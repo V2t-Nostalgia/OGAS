@@ -381,7 +381,7 @@ export default {
   'execution.grant.player_required': 'The player has not granted this action.',
   'execution.hold.campaign_mismatch': 'The open campaign differs from the confirmed save.',
   'tier.ungrounded': 'Ungrounded',
-  'command.leader_strategy': 'Supreme Leader’s strategic review',
+  'command.leader_strategy': 'Prime Minister’s strategic review',
   'grounding.strategy_claims': 'Claims without supporting evidence',
   'grounding.claim_number': 'Claim {n}',
   'grounding.kind.technology': 'technology', 'grounding.kind.building': 'building',

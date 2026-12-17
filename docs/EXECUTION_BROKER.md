@@ -17,34 +17,9 @@ limitations. This is not yet a claim of Windows GUI or all-Application readiness
 ## 目的
 
 Execution Broker 是 Application 与 Stellaris 副作用实现之间唯一稳定边界。
-Application 只提交经过候选校验的语义动作；session proxy、carrier click 和未来
-native runtime 分别实现同一个 backend contract。`packet/`、可靠流坐标、actor
+Application 只提交经过候选校验的语义动作；session proxy 和 native runtime
+分别实现同一个 backend contract。`packet/`、可靠流坐标、actor
 serial、wire tag 和 hook 地址都不是公共 API。
-
-## v0.5.10 基线依赖图
-
-```text
-economy_governance
-  -> iag_supervisor.execute_run()
-       -> SessionProxyController              [session_proxy]
-       -> host bridge + carrier click          [carrier_click]
-  -> SessionProxyController.status()           [状态面板]
-
-fleet_operations
-  -> SessionProxyController.arm_and_wait()
-  -> SessionProxyController.arm_sequence_and_wait()
-
-economy_governance (including research)
-  -> build_execution_broker()                  [通用平台组合入口]
-       -> ExecutionBroker                      [本轮已迁移]
-       -> NativeRuntimeBackend                 [runtime-owned tool catalog]
-       -> SessionProxyBackend
-            -> SessionProxyController
-                 -> existing proxy worker / packet builders
-```
-
-控制台的全局执行锁、经济资源预留、存档续接和 Application 自己的候选生成仍保留。
-Broker 又提供进程级副作用锁，从而保证不同 Broker 实例也不能同时触碰游戏。
 
 ## 已确认的重复与耦合
 
@@ -54,8 +29,6 @@ Broker 又提供进程级副作用锁，从而保证不同 Broker 实例也不�
 - Application 曾直接构造上述 transport target，并检查 `outcome == "confirmed"`。
 - Application manifest 曾要求 `session_proxy_v1` 或
   `host_inbound_rewrite_v1`，把业务能力绑定到传输方式。
-- `iag_supervisor.execute_run()`、各工具自己的审计结果和
-  `iag.core.contracts.ExecutionResult` 形成了多种结果形状。
 
 本轮新增的 `action_registry.py` 是 semantic action 的登记来源。
 `protocol_compatibility.py` 暂时仍是 session-proxy 验收目录；测试强制它的动作风险与
@@ -158,7 +131,6 @@ Application
   -> semantic target / PreparedAction
   -> ExecutionBroker
        -> SessionProxyBackend
-       -> CarrierClickBackend       [经济迁移阶段]
        -> NativeRuntimeBackend      [self-described exact-build actions]
 ```
 
@@ -183,26 +155,11 @@ construction 和 automation 动作作为锚点。让 vanilla AI / `human_ai` 产
 hook 公共 submit/queue 路径。直接调用业务 `Execute()` 或本地改内存不能成为正式多人
 backend。
 
-## 迁移顺序
-
-1. **已完成**：semantic registry、Broker facade、mock/backend contract tests。
-2. **已完成**：`economy_governance` 的科研工具通过 Broker 调用现有 session proxy。
-3. **下一步**：逐项给舰队动作补 save-backed semantic resolver，再移除 fleet import
-   allowlist。
-4. 迁移 economy 的 manifest/run adapter，同时保持 resource reservation、stale-save
-   refresh 和 carrier click confirmation 完全不变。
-5. 实现真正的 `CarrierClickBackend`；在此之前 `execute_run()` 仍是兼容路径。
-6. 当所有 Application 只依赖 Broker 后，把 controller/supervisor 标记为 internal。
-7. **已完成原生目录与三条 Linux 链路**：同一 backend 从 runtime manifest 自动发现
-   `stop_research.v1`、`move_fleet.v1`、`attack_fleet.v1`；Windows 已接入独立验证的
-   `move_fleet.v1`。其它动作逐条验证后由各自 `.cpp` 自注册，不修改 Application 代码。
-
 ## 必须保持的行为
 
 - 现有 packet builders、record 长度与字段顺序；
 - reliable-stream framing、ACK/response correlation 和 actor serial 维护；
 - session proxy 的进房前启动、流锁定与离房后停止规则；
-- carrier click 的合法候选、Host Bridge 和存档确认语义；
 - prepare 后的 stale-save / candidate revalidation；
 - 玩家权限、高风险开关与资源预留；
 - 全局副作用串行化；

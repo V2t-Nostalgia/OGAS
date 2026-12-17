@@ -66,15 +66,7 @@ export function executionHoldKey(reason) {
   return HOLD_KEYS.get(typeof reason === 'string' ? reason.split(':', 1)[0] : null) || null;
 }
 
-export function jobExecutionHoldKey(job) {
-  if (job.result?.state === 'rules_pending') {
-    return job.result.reason === 'failed' ? 'chat.job.rules_deferred_failed' : 'chat.job.rules_deferred';
-  }
-  if (job.result?.state === 'autonomy_blocked') {
-    return executionHoldKey(job.result.reason) || 'platform.error.decision_window';
-  }
-  return executionHoldKey(job.error);
-}
+
 
 const RAW_TO_PHASE = {
   dispatching: 'submitted', submitted: 'submitted', pending: 'submitted',
@@ -304,78 +296,6 @@ export function classifyCommand(state) {
     case 'CANCELLED': case 'ORPHANED': return 'cancelled';
     default: return 'unknown';
   }
-}
-
-// Turn a chat job's tick result into tiered outcome rows. Each row:
-// {tier, role?, text?, count?, items?}
-export function summarizeTick(result, receipts = [], intents = []) {
-  const rows = [];
-  if (!result || typeof result !== 'object') return rows;
-  for (const r of arr(result.role_responses)) {
-    if (r && (r.message || r.text)) rows.push({ tier: TIER.RESPONSE, role: r.role || null, text: String(r.message || r.text) });
-  }
-  const planned = arr(result.planned_roles);
-  if (planned.length) rows.push({ tier: TIER.PROPOSAL, roles: planned, count: planned.length });
-  const byId = new Map(receipts.map(receipt => [receipt.request_id, receipt]));
-  const actionByIntent = new Map(intents.map(intent => [intent.intent_id, intent.request?.action_type]));
-  const groups = new Map();
-  const isPolitical = v => v?.evidence?.effect_scope === 'galaxy_meeting' || v?.effect_scope === 'galaxy_meeting';
-  const work = new Map();
-  for (const row of arr(result.submitted)) work.set(row?.intent_id || row?.request_id || Symbol(), {
-    row, tier: row?.accepted === true ? TIER.ACCEPTED : TIER.SUBMITTED,
-  });
-  for (const row of arr(result.verified)) work.set(row?.intent_id || row?.request_id || Symbol(), {
-    row, tier: row?.verified === true ? (isPolitical(row) ? TIER.RECORDED : TIER.VERIFIED) : TIER.UNCERTAIN,
-  });
-  for (const [id, { row, tier: original }] of work) {
-    const receipt = byId.get(id);
-    const view = classifyExecution(receipt);
-    const useReceipt = view.tier !== TIER.UNKNOWN && !isPolitical(row);
-    const tier = useReceipt ? view.tier : original;
-    const labelKey = useReceipt ? view.labelKey : null;
-    const key = labelKey || tier;
-    if (!groups.has(key)) groups.set(key, { tier, ...(labelKey && { labelKey }),
-      ...(useReceipt && view.progressNote && { progressNote: view.progressNote }), count: 0, items: [] });
-    const group = groups.get(key);
-    const source = describeItem(row);
-    const actionType = receipt?.action_type || actionByIntent.get(id) || row?.action_type;
-    group.items.push({ ...source, ...(actionType && { actionType }), ...(useReceipt && { detail: null }) });
-    group.count++;
-  }
-  const order = [TIER.SUBMITTED, TIER.ACCEPTED, TIER.RECORDED, TIER.VERIFIED, TIER.UNCERTAIN, TIER.REJECTED, TIER.FAILED, TIER.CANCELLED];
-  rows.push(...[...groups.values()].sort((a, b) => order.indexOf(a.tier) - order.indexOf(b.tier)));
-  const deferred = arr(result.deferred);
-  const noGrant = 'Autonomous domain action requires an explicit execution grant.';
-  const denied = deferred.filter((d) => d?.reason === noGrant);
-  if (denied.length) rows.push({ tier: TIER.REJECTED, kind: 'pre_submission_grant',
-    count: denied.length, items: denied.map((d) => ({ label: d.action_type, detailKey: 'execution.grant.player_required' })) });
-  const waiting = deferred.filter((d) => d?.reason !== noGrant);
-  if (waiting.length) rows.push({ tier: TIER.DEFERRED, count: waiting.length,
-    items: waiting.map((d) => {
-      const reason = d?.reason || d?.code;
-      const detailKey = executionHoldKey(reason);
-      return detailKey ? { label: d.action_type, detailKey } : { label: reason || 'deferred', detail: d?.detail ? String(d.detail) : null };
-    }) });
-  const corrections = arr(result.corrections);
-  if (corrections.length) rows.push({ tier: TIER.DEFERRED, kind: 'corrections', count: corrections.length, items: corrections.map(describeItem) });
-  const errors = arr(result.errors);
-  if (errors.length) rows.push({ tier: TIER.FAILED, count: errors.length, items: errors.map((e) => {
-    const raw = typeof e === 'string' ? e : JSON.stringify(e);
-    return /\b(?:rate limited|rate_limit(?:ed|_exceeded))\b/i.test(raw)
-      ? { detailKey: 'outcome.model_rate_limited', technicalDetail: raw } : { label: raw };
-  }) });
-  for (const trigger of arr(result.diplomacy_triggers)) {
-    const tier = trigger.status === 'held' ? TIER.FAILED : trigger.planning ? TIER.PROPOSAL : TIER.DEFERRED;
-    rows.push({ tier, count: 1, items: [{ label: trigger.trigger_id, detail: trigger.error || trigger.status || null }] });
-  }
-  return rows;
-}
-
-function describeItem(x) {
-  if (!x || typeof x !== 'object') return { label: String(x) };
-  const label = x.action_type || x.action || x.kind || x.node_id;
-  const detail = x.error || x.reason || x.detail || x.summary || null;
-  return { label: label ? String(label) : null, detail: detail ? String(detail) : null, request_id: x.request_id || null, accepted: x.accepted };
 }
 
 function arr(v) { return Array.isArray(v) ? v : []; }

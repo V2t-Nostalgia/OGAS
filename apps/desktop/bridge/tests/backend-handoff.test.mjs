@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CHAT_ROLES, chatReadiness, createConversation } from '../js/logic/conversation.js';
+import { CHAT_ROLES, createConversation, validateMessage } from '../js/logic/conversation.js';
 import { normalizePrefs } from '../js/logic/prefs.js';
 import { researchDisplay } from '../js/logic/research.js';
 import { buildPoliticalRecord, buildMailSubmit, roomMessages, commitmentsWith, wirePayload, draftActions, respondableNotes, issuedUltimata } from '../js/logic/diplomacy.js';
-import { classifyExecution, summarizeTick } from '../js/logic/execution.js';
+import { classifyExecution } from '../js/logic/execution.js';
 import en from '../js/locales/en.js';
 import zh from '../js/locales/zh-CN.js';
 
@@ -15,7 +15,7 @@ test('four roles; obsolete preferences remain blocked until explicit selection, 
   for (const role of ['coordinator', 'research']) {
     const p = normalizePrefs({ drawer: { role }, command: { role } });
     assert.equal(p.drawer.role, role);
-    assert.equal(chatReadiness({ countryId: 0, role }).code, 'role_retired');
+    assert.equal(validateMessage(role, 'hello'), 'chat.err.role');
     assert.equal((await c.send(role, 'preserve this text')).ok, false);
     assert.equal(en[`role.${role}`], undefined);
     assert.equal(zh[`role.${role}`], undefined);
@@ -60,8 +60,6 @@ test('political verification never becomes a Stellaris effect; held triggers rem
   assert.equal(classifyExecution({ phase: 'verified' }).effect, false);
   assert.equal(classifyExecution({ phase: 'verified', verification_tier: 'packet', native_effect_verified: false }).effect, false);
   assert.equal(classifyExecution({ phase: 'verified', verification_tier: 'save' }).effect, true);
-  const rows = summarizeTick({ verified: [{ verified: true, evidence: { effect_scope: 'galaxy_meeting', native_effect_verified: false } }], diplomacy_triggers: [{ trigger_id: 't', status: 'held', error: 'invalid plan' }] });
-  assert.deepEqual(rows.map(r => r.tier), ['recorded', 'failed']);
 });
 
 test('publication requires independent exact revision approvals, never signs for others', () => {

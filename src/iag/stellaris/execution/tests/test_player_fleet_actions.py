@@ -1001,3 +1001,10 @@ class TestRealReturnReference:
         result_measure = actions.measure("return_fleet_to_base", {"fleet_id": 1}, 0, result_index)
         assert result_measure["movement"]["orbit_starbase_index"] == 0
         assert result_measure["movement"]["current_system_id"] == 0
+
+
+def test_repair_and_return_orders_do_not_share_validation_contracts():
+    from iag.stellaris.execution.windows_department import COMMANDS, scope_for
+
+    assert COMMANDS["repair_fleet"] == COMMANDS["return_fleet_to_base"]
+    assert scope_for("repair_fleet") != scope_for("return_fleet_to_base")

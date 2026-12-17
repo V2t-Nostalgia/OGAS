@@ -29,6 +29,38 @@ def _tool(
 
 RULE_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     _tool(
+        "rules_catalog",
+        "Browse active families or one family's keys by literal prefix. Pass next as after.",
+        {"family": {"type": "string"}, "prefix": {"type": "string"}, "after": {"type": "string"},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, [],
+    ),
+    _tool(
+        "rules_field",
+        "Read one field of an active definition. Omit path to list its fields. "
+        "Use path ['resources','upkeep','energy'] or a child's index for repeated keys. Pass next as offset.",
+        {
+            "key": {"type": "string", "minLength": 1},
+            "family": {"type": "string"},
+            "path": {"type": "array", "items": {"type": ["string", "integer"]}},
+            "offset": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 32},
+        },
+        ["key"],
+    ),
+    _tool(
+        "rules_references",
+        "Find active rules by exact field (e.g. job_physicist_add), value (e.g. a tech key) or both. "
+        "Pass next as after.",
+        {
+            "family": {"type": "string"},
+            "field": {"type": "string", "minLength": 1},
+            "value": {"type": "string", "minLength": 1},
+            "after": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 32},
+        },
+        [],
+    ),
+    _tool(
         "rules_search",
         "Rank configured rule definitions by exact text and key evidence.",
         {
@@ -50,7 +82,7 @@ RULE_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     ),
     _tool(
         "rules_conditions",
-        "Return the exact indexed condition AST sections for a definition.",
+        "Read all condition trees. Use rules_field for one condition.",
         {
             "key": {"type": "string", "minLength": 1, "maxLength": 256},
             "family": {"type": ["string", "null"]},
@@ -59,7 +91,7 @@ RULE_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     ),
     _tool(
         "rules_source",
-        "Return a hash-checked source excerpt for one effective definition.",
+        "Read full source and AST with hash verification. Use rules_field for one value.",
         {
             "key": {"type": "string", "minLength": 1, "maxLength": 256},
             "family": {"type": ["string", "null"]},
@@ -123,11 +155,17 @@ class RuleToolbox:
 
     def call(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         try:
+            if name == "rules_catalog":
+                return {"ok": True, "result": self.service.catalog(**arguments)}
+            if name == "rules_field":
+                return {"ok": True, "result": self.service.field(**arguments)}
+            if name == "rules_references":
+                return {"ok": True, "result": self.service.references(**arguments)}
             if name == "rules_search":
                 hits = self.service.search(
                     str(arguments["text"]),
                     family=arguments.get("family"),
-                    limit=int(arguments.get("limit", 20)),
+                    limit=int(arguments.get("limit", 5)),
                 )
                 return {"ok": True, "result": [item.as_dict() for item in hits]}
             if name == "rules_lookup":

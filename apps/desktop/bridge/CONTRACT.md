@@ -475,34 +475,51 @@ runtime in the dev environment; expect a failure message].
 
 ### 5.6 Conversations with departments [live]
 
-- `GET empires/{id}/chat?role=<role>` → `{messages, jobs}`; without `role`, all roles interleaved.
-  Message rows have `id, role, speaker, text, created_at`. Correlated rows add
-  `job_id`; the user row can include `client_message_id` and the reply has `reply_to`.
-  History before this contract has no inferred job link.
-- `POST empires/{id}/chat {role, message}` (1–12000 chars; `role ∈
-  supreme_leader, economy, diplomacy, military`) →
-  `{job, messages, user_message}`. An optional `client_message_id` associates the immediate
-  desktop echo with the saved user row. Each accepted request gets its own job
-  and joins the empire FIFO. Jobs expose the user message ID, state and any reply
-  ID and timestamps. The job runs one governance tick for that empire with the
-  player's message as an event; on completion the department's reply is
-  appended as an `assistant` message (or a `system` message describing why no
-  reply was possible — e.g. empire not delegated, model not configured).
-- The job `result` is a tick result:
-  `{session_id, country_id, game_date, submitted:[...], verified:[...],
-   corrections:[...], deferred:[{reason, detail, ...}], planned_roles:[role],
-   role_responses:[{role, message}], model_calls, errors:[string]}`.
-  Use it to show what the exchange actually produced: a plan revised
-  (`planned_roles`), work submitted (with each item's `accepted` flag),
-  verification results, deferrals (e.g. `session_write_denied` when no live
-  game authority exists).
-- Conversations require that the player's empire is governed by OGAS
-  (`manage_player=true` in empire selection) and that the role has a model.
-  Otherwise show the real reason and a path to Settings.
-- The full AI Command workspace and the summonable side drawer are two views
-  of **the same** message store and queue. Keep individual message nodes stable
-  and update their states during polls. The overlay reads the same API. A job
-  interrupted before its result is known is not replayed automatically.
+Each role of the player's empire (`supreme_leader`, `economy`, `diplomacy`,
+`military`) is one persistent agent session. Talking to a minister never
+depends on the game being paused, linked or in any governance phase; the input
+is accepted whenever an empire is selected, and inputs posted while the
+minister is busy queue in order. The player can interrupt the running turn at
+any time.
+
+- `POST empires/{id}/chat {role, message}` (1–12000 chars) → immediately
+  `{input_id, session_id, text, kind, at}`. The message enters the role's
+  session; it runs when earlier inputs finish. The desktop never re-posts a
+  player message.
+- `GET empires/{id}/chat?role=<role>` → that session's transcript:
+  ```
+  { role, session_id,
+    items: [ … ],      // persisted entries, in order
+    turns: [ {type:"turn.completed"|"turn.failed"|"turn.interrupted", turn_id, at, rounds, tool_calls, usage, error?} … ],
+    live: { epoch, cursor, turn_id|null, items:[ {item_id, item_type, text, name?, arguments?} … ] },
+    running: input_id|null, queued: [ {input_id, text, kind, at} … ] }
+  ```
+  Item types: `user_message` (`kind:"user"|"wake"`; wake entries are background
+  wake-ups, not player speech), `reasoning` (`text`), `agent_message`
+  (`text`, `partial` when the stream broke off), `tool_call` (`name`,
+  `arguments` JSON string; no `ok` key while executing, then `ok, seconds,
+  result, result_chars`).
+- `GET empires/{id}/agent/events?after={cursor}&epoch={epoch}&wait={≤25}` →
+  long-poll `{epoch, cursor, reset, events:[…]}` covering all four roles of the
+  empire (each event carries `role`, `session_id`, `turn_id`, `seq`, `at`).
+  The request `timeoutMs` must exceed `wait`. Events:
+  `turn.started {kind}`, `turn.retrying {error, delay_seconds}`,
+  `turn.completed|turn.failed|turn.interrupted {rounds, tool_calls, usage, error?}`,
+  `item.started {item_id, item_type, name?, arguments?}`,
+  `item.delta {item_id, item_type, delta}` (agent_message and reasoning text),
+  `item.completed {item}`, `input.queued {input_id, text, kind}`,
+  `context.compacted`. `reset: true` invalidates the cursor (backend restart
+  or falling too far behind): reload the transcripts — their `live` carries the
+  already-streamed text and the fresh `epoch`/`cursor` — and continue.
+- `POST empires/{id}/agent/interrupt {role}` → `{interrupted: bool}`; ends the
+  role's running turn. Queued inputs are unaffected.
+
+The full AI Command workspace, the summonable side drawer and the overlay's
+comms tab are three views of **the same** session store: one long-poll loop per
+empire feeds all roles; rows keyed by `item_id` are never rendered twice.
+Player messages, streamed reasoning, replies and tool calls interleave in one
+timeline in the order they happened; turn endings (`failed` with its error
+text, `interrupted`, `retrying` with its cause) appear in place.
 
 ### 5.7 Plans and scheduling [live]
 

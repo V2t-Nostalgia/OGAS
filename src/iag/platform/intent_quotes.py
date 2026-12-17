@@ -49,10 +49,8 @@ _HEADER = (
     "world_identity",
     "instance_id",
     "country_id",
-    "game_date",
     "single_player",
     "authorized",
-    "paused",
     "post_invocations",
 )
 
@@ -133,7 +131,7 @@ class _BorrowedMarketPort(ProductionClosedPort):
 class NativeMarketPreviewSource:
     """Concrete existing NativePorts/NativePlay composition, with writes closed.
 
-    An existing trusted paused permit is required. A missing Windows operator
+    An existing trusted permit is required. A missing Windows operator
     is composed using the provider's existing readonly factory/using_operator;
     this is a local wrapper, not a new time-control window. A host with a
     different existing window lifecycle may supply all three server callbacks:
@@ -185,8 +183,6 @@ class NativeMarketPreviewSource:
             raise IntentError(
                 "scope_denied", "existing_permit_actor_or_timeline_changed"
             )
-        if permit.pause_state().get("paused") is not True or not permit.open():
-            raise IntentError("window_unavailable", "existing_permit_pause_unavailable")
         return permit, batches[0].id
 
     @contextmanager
@@ -234,8 +230,6 @@ class NativeMarketPreviewSource:
         frame = play._frame()
         if not player_session(frame):
             raise IntentError("multiplayer_locked", "current_session_not_single_player")
-        if frame.get("paused") is not True:
-            raise IntentError("window_unavailable", "game_not_paused")
         context = play.store.context
         if (
             frame.get("authorized") is not True
@@ -256,7 +250,6 @@ class NativeMarketPreviewSource:
         if (
             type(frame.get("game_date")) is not int
             or type(live.get("raw_date")) is not int
-            or frame["game_date"] != live["raw_date"]
             or not _text(live.get("date"))
         ):
             raise IntentError(
@@ -406,20 +399,10 @@ class NativeMarketPreviewSource:
                 _, permit_id = current(value, window)
                 if window["permit_id"] != permit_id:
                     raise IntentError("scope_denied", "existing_permit_changed")
-                # Preserve windows_department's same-date snapshot dependency.
-                from iag.stellaris.execution.windows_department import _saved
-
-                _saved(play, play._frame())
             except IntentError as error:
                 return {
                     "status": error.reason,
                     "reason": error.detail or error.reason,
-                    "post_invoked": False,
-                }
-            except ValueError:
-                return {
-                    "status": "quote_unavailable",
-                    "reason": "same_date_same_country_supported_department_snapshot_required",
                     "post_invoked": False,
                 }
             return None

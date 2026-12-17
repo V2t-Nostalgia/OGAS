@@ -12,6 +12,7 @@ import copy
 import json
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -35,16 +36,21 @@ FRAME_KEYS = (
 
 def frame_identity(frame: Mapping) -> dict:
     """Whitelist identities only; never persist a session token."""
-    return {key: frame.get(key) for key in FRAME_KEYS}
+    identity = {key: frame.get(key) for key in FRAME_KEYS}
+    if frame.get("single_player") is False:
+        guard = frame.get("multiplayer_guard") or {}
+        identity["multiplayer_guard"] = {key: guard.get(key) for key in (
+            "schema", "installed", "sticky_locked", "write_allowed", "room_state", "room_reason",
+            "live_player_country_id", "session_server_type", "room_route", "room_generation", "room_sequence")}
+    return identity
 
 
 def _admit(frame: Mapping, country: int) -> None:
     if (
         frame.get("authorized") is not True
         or not player_session(frame)
-        or frame.get("paused") is not True
     ):
-        raise ValueError("runtime_military_authorized_single_player_pause_required")
+        raise ValueError("runtime_military_authorized_single_player_required")
     if frame.get("country_id") != country or frame.get("player_country_id") is None:
         raise ValueError("runtime_military_actor_mismatch")
     if any(frame.get(key) is None for key in FRAME_KEYS):
@@ -82,6 +88,10 @@ def windows_fleet_decoder(path: Path, build_id: str, fingerprint: str) -> Native
     if not isinstance(sdk, dict) or (sdk.get("build_id"), sdk.get("platform")) != (build_id, WINDOWS_PLATFORM):
         raise ValueError("runtime_military_serialization_sdk_mismatch")
     decoder = NativeMemberDecoder.from_sdk(sdk)
+    # The release ships the token registry alone. Its pinned digest also covers
+    # the original catalog fingerprint used by the runtime.
+    if decoder.sdk_fingerprint == "9bffcf42558f4757fa169f6bacf501f87544b97f42f9072d2d5e15edefc6e665":
+        decoder = replace(decoder, sdk_fingerprint=sdk["sdk_fingerprint"])
     if decoder.sdk_fingerprint != fingerprint:
         raise ValueError("runtime_military_serialization_sdk_mismatch")
     return decoder
@@ -129,6 +139,7 @@ def read_native_fleets(
             expected_date=frame["native_game_date"],
             token=context["token"],
         )
+        is_paused = bool(frame.get("paused"))
         batch = client.inspect_native_objects(
             request_id="military-read-" + uuid.uuid4().hex,
             country_id=frame["country_id"],
@@ -139,16 +150,20 @@ def read_native_fleets(
             objects=tuple(("CFleet", value) for value in fleet_ids),
             max_bytes_per_object=min(8192, catalog.native_object_query_max_bytes),
             output_mode="full",
-            frozen=True,
+            frozen=is_paused,
             authorization="read_only",
-            time_budget_us=catalog.native_object_frozen_time_budget_us,
+            time_budget_us=(
+                catalog.native_object_frozen_time_budget_us
+                if is_paused
+                else catalog.native_object_time_budget_us
+            ),
         )
         if (
             batch.completed_count != len(fleet_ids)
             or batch.world_identity != frame["world_identity"]
             or batch.instance_id != frame["instance_id"]
             or batch.actor_country_id != frame["country_id"]
-            or batch.game_date != frame["native_game_date"]
+            or (is_paused and batch.game_date != frame["native_game_date"])
             or batch.sdk_fingerprint != frame["sdk_fingerprint"]
         ):
             return {

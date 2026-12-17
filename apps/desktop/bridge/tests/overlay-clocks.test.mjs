@@ -24,7 +24,15 @@ test('expanded overlay ages the last sync and notice in place while status is of
             ? { ok: false, error: { status: 0, message: 'offline' } }
             : { ok: true, data: { session: { session_id: 'test' } } };
           if (path.endsWith('/identity')) return { ok: true, data: { identity } };
+          if (path.includes('/agent/events')) return new Promise(() => {});
           if (path.includes('/events?')) return { ok: true, data: { events: [event] } };
+          if (path.includes('/chat?role=')) {
+            const role = new URLSearchParams(path.split('?')[1]).get('role');
+            return { ok: true, data: { role, session_id: `s-${role}`, items: [], turns: [],
+              live: { epoch: 1, cursor: 0, turn_id: null, items: [] }, running: null, queued: [] } };
+          }
+          if (path.includes('/plans')) return { ok: true, data: { plans: [], intents: [] } };
+          if (path.includes('/executions')) return { ok: true, data: { executions: [] } };
           throw Error('Unexpected request ' + path);
         },
       },

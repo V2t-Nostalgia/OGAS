@@ -1,7 +1,7 @@
 """Stellaris 副作用执行边界。
 
-固定点击、端口发现、Host Bridge 协议和一次性拦截器都位于此处。Agent 只能
-提交经过验证的动作意图，不能绕过这一层直接构造网络包。
+动作登记、Broker、原生运行库客户端和会话代理都位于此处。Agent 只提交
+经过验证的动作意图。
 """
 
 from .action_registry import (

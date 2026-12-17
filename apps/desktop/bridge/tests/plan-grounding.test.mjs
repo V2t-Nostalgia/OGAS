@@ -14,8 +14,7 @@ test('saved leader answers retain their full text and render the omission count 
   assert.deepEqual(savedReply('Previous answer.', 'supreme_leader'), { text: 'Previous answer.' });
 });
 import { planCards, savedResearch, scheduleTimeline } from '../js/logic/plans.js';
-import { chatReadiness } from '../js/logic/conversation.js';
-import { executionHoldKey, jobExecutionHoldKey, summarizeTick } from '../js/logic/execution.js';
+import { executionHoldKey } from '../js/logic/execution.js';
 
 const { t } = createI18n({ catalogs: { en, 'zh-CN': zh }, locale: 'zh-CN' });
 
@@ -97,16 +96,10 @@ test('command holds and per-action denials keep their distinct localized reasons
     ['multiplayer_locked', '多人保护已锁定全部游戏写入。'],
     ['Autonomous domain action requires an explicit execution grant.', '玩家尚未授权此动作。'],
   ];
-  const fields = { countryId: 0, role: 'economy', selection: { manage_player: true } };
   for (const [reason, message] of cases) {
     const key = executionHoldKey(reason);
     assert.equal(t(key), message);
-    assert.equal(jobExecutionHoldKey({ result: { state: 'autonomy_blocked', reason } }), key);
-    assert.equal(jobExecutionHoldKey({ state: 'cancelled', error: reason }), key);
-    assert.equal(chatReadiness({ ...fields, session: { desktop_execution: { reason } } }).messageKey, key);
   }
   assert.equal(executionHoldKey('multiplayer_autonomy_unavailable'), 'platform.error.decision_window');
   assert.equal(executionHoldKey('unrelated backend error'), null);
-  const [row] = summarizeTick({ deferred: [{ action_type: 'build_building', reason: cases[2][0] }] });
-  assert.deepEqual(row.items, [{ label: 'build_building', detailKey: 'execution.grant.edition_action_unavailable' }]);
 });

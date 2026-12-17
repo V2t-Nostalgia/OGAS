@@ -6,8 +6,8 @@ from .automatic_turn import CURRENT_TURN, binding_identity
 from .session_policy import SessionWriteDenied
 
 
-def paused_military_window(service, country):
-    """Bind runtime observation to the existing actor/process/pause admission."""
+def paused_military_window(service, country, *, require_pause: bool = True):
+    """Bind runtime observation to the existing actor/process admission."""
     service.require_live_game()
     service.require_scope(service.session_id, country)
     service._require_current_autonomy()
@@ -64,7 +64,8 @@ def paused_military_window(service, country):
         native = service._platform_native_status()
         if (
             native.get("authorized") is not True
-            or native.get("paused") is not True
+            or type(native.get("paused")) is not bool
+            or (require_pause and native.get("paused") is not True)
             or country not in native.get("authorized_country_ids", ())
             or not player_session(native)
             or native.get("country_id") != controller
@@ -97,9 +98,7 @@ def paused_military_window(service, country):
         )
         if any(value is None for value in frame.values()):
             raise SessionWriteDenied("runtime_military_frame_incomplete")
-        if any(
-            frame[key] is not True for key in ("paused", "authorized")
-        ):
+        if frame["authorized"] is not True or (require_pause and frame["paused"] is not True):
             raise SessionWriteDenied("military_runtime_actor_or_window_mismatch")
         if not frame["single_player"]:
             frame["multiplayer_guard"] = native["multiplayer_guard"]

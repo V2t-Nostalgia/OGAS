@@ -232,7 +232,7 @@ class GameDiplomacy:
                      "truncated": inbound.truncated or federation.truncated or community.truncated}
 
     def _resolution_cooldowns(self, snapshot, country, session, definitions, community):
-        """Check saved resolution timers on the same paused frame and keep the engine tooltip."""
+        """Check current resolution timers and keep the engine tooltip."""
         timers = dict(community.get("type_timers", ()))
         timed = [key for key in definitions if key in timers]
         if not timed:
@@ -242,11 +242,10 @@ class GameDiplomacy:
             service._require_own_runtime()
             client = service.executor.native_client()
             live = client.inspect_campaign_identity()
-            if (live.get("date") != service.observations.game_date
-                    or live.get("player_country_id") != country):
+            if live.get("player_country_id") != country:
                 return {}
             frame = current_session_status(client, session)
-            if frame.get("paused") is not True or frame.get("authorized") is not True:
+            if frame.get("authorized") is not True:
                 return {}
             catalog = client.describe_recovered_commands(request_id="resolution-list-" + uuid4().hex)
             command = PRODUCT_ACTIONS[RESOLUTION].command
@@ -894,8 +893,8 @@ class GameDiplomacy:
                             option["label"] = display_name(option["value"])
         return {"schema": "ogas.desktop.game_diplomacy.v1", "session_id": self.service.session_id,
                 "country_id": country, "available": True,
-                "write_allowed": execution["reason"] is None and execution["paused"] is True,
-                "reason": execution["reason"] or (None if execution["paused"] is True else "game_not_paused"),
+                "write_allowed": execution["reason"] is None,
+                "reason": execution["reason"],
                 "actions": actions,
                 "player_events": events, "pending": pending,
                 "receipts": self._receipts(country, commitments={commitment_id} if commitment else None),

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import TimeoutError
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
@@ -25,7 +26,7 @@ from .player_opportunities import ACTIONS as PLAYER_ACTIONS, PlayerOpportunities
 from .session_policy import SessionWriteDenied
 
 
-DEFAULTS = {"enabled": False, "minimum_game_days": 30, "timeout_seconds": 60, "planning_timeout_seconds": 240,
+DEFAULTS = {"enabled": False, "pause_on_submit": False, "minimum_game_days": 30, "timeout_seconds": 60, "planning_timeout_seconds": 240,
             "research_lookahead_game_days": 90, "opportunity_backoff_months": 6, "opportunity_refreshes_per_year": 8}
 RESEARCH_POLL_SECONDS = 2
 OPEN_PHASES = {"requesting", "deciding", "submitting", "resuming"}
@@ -48,7 +49,7 @@ class DecisionWindow:
 
     def note_post(self, state):
         self.submitted += 1
-        if not _owns_pause(state):
+        if state.get("paused_by") == "other":
             self.player_pause = True
             self.submitted_during_player_pause += 1
 
@@ -107,6 +108,7 @@ class AutomaticTurn:
         self.idle.set()
         self.grant = None
         self.permission_issue = None
+        self.submission_release = None
         self.active = None
         self.external_permit = None
         self.worker = None
@@ -169,7 +171,7 @@ class AutomaticTurn:
             return None
         prefs = self.settings(key)
         issue = self.permission_issue[1] if self.permission_issue and self.permission_issue[0] == key else None
-        if self.available and prefs["enabled"]:
+        if self.available and (prefs["enabled"] or prefs["pause_on_submit"]):
             if self.service.gate.status().sticky_locked:
                 issue = "multiplayer_locked"
             elif self.service._windows_native_session is None:
@@ -207,7 +209,7 @@ class AutomaticTurn:
                 or type(payload["country_id"]) is not int or payload["country_id"] != country):
             raise SessionWriteDenied("campaign_identity_required")
         update = {k: v for k, v in payload.items() if k in DEFAULTS}
-        if ("enabled" in update and type(update["enabled"]) is not bool
+        if (any(type(update[k]) is not bool for k in ("enabled", "pause_on_submit") if k in update)
                 or any(type(update[k]) is not int or not bounds[0] <= update[k] <= bounds[1]
                        for k, bounds in {"minimum_game_days": (1, 360), "timeout_seconds": (15, 3600),
                                          "planning_timeout_seconds": (30, 7200),
@@ -216,18 +218,19 @@ class AutomaticTurn:
                                          "opportunity_refreshes_per_year": (0, 12)}.items()
                        if k in update)):
             raise ValueError("Invalid automatic pause setting.")
-        if update.get("enabled") and self.service.gate.status().sticky_locked:
+        enabling = update.get("enabled") or update.get("pause_on_submit")
+        if enabling and self.service.gate.status().sticky_locked:
             raise SessionWriteDenied("multiplayer_locked")
-        if update.get("enabled") and self.capability()["reason"] == "adapter_without_pause_control":
+        if enabling and self.capability()["reason"] == "adapter_without_pause_control":
             raise SessionWriteDenied("adapter_without_pause_control")
         with self.lock:
             self.service.store.put("automatic_turn_settings", key, {**self.settings(key), **update})
-        if "enabled" in update:
+        if "enabled" in update or "pause_on_submit" in update:
             self.sync_permission()
         return self.status(country)
 
     def context(self, country, *, operator=False, read_only=False):
-        """Keep pause control separate from paused-only write admission."""
+        """Bind control to the current campaign and actor."""
         service = self.service
         session = service._windows_native_session
         launch = service._session_launch or {}
@@ -367,8 +370,45 @@ class AutomaticTurn:
                     field = "resolution_id" if action == "cast_galactic_vote" else "pending_action_id"
                     ids.add(f"{action}/{candidate[field]}")
                     roles.add(entry.role)
-        seen = set(self.measure(key).get("player_pending_seen", ()))
+        history = self.measure(key)
+        seen = set(history.get("player_pending_attempted", ())) if (
+            time.time() - history.get("player_pending_at", 0) < 60) else set()
         return False, ids - seen, ids, roles
+
+    @contextmanager
+    def submission_pause(self, country):
+        from iag.core.tool_timing import phase
+        key = self.scope(country)
+        context = self.context(country) if CURRENT_TURN.get() is None and self.settings(key)["pause_on_submit"] else None
+        owned = False
+        if context:
+            state = self._sync_permission(key, *context, True)
+            if state and not state["paused"]:
+                with phase("pause"):
+                    _, _, state = self.transport(*context, "pause")
+                owned = _owns_pause(state)
+        try:
+            yield
+        finally:
+            if owned:
+                with phase("resume"):
+                    self.submission_release = (key, *context, country)
+                    self.release_submission()
+
+    def release_submission(self):
+        """The owner keeps its release request across an overlapping game save."""
+        pending = self.submission_release
+        if pending is None:
+            return
+        with self.service.native_ports.lock:
+            if self.submission_release is not pending:
+                return
+            status, reason, external = self._resume(*pending)
+            if status == "resumed" or external or reason in ("game_already_running", "pause_session_changed"):
+                self.submission_release = None
+            else:
+                self.service.store.event(self.service.session_id, pending[-1], "submission_resume_pending",
+                                         {"reason":reason})
 
     def sync_permission(self):
         """Apply the campaign preference after binding or a player setting change."""
@@ -377,7 +417,7 @@ class AutomaticTurn:
         country = self.service.bridge.player_country_id()
         key = self.scope(country)
         with self.lock:
-            enabled = self.settings(key)["enabled"] or bool(self.enabled_managed_countries())
+            enabled = self.settings(key)["pause_on_submit"]
             # Keep the permit until the active window has released any pause it owns.
             if key and self.active is None:
                 context = self.context(country)
@@ -630,7 +670,7 @@ class AutomaticTurn:
             self._reset_research()
             return None
         endpoint, session = context
-        pause = self._sync_permission(key, endpoint, session, True)
+        pause = self._sync_permission(key, endpoint, session, prefs["pause_on_submit"])
         if pause is None:
             self.save_sample = None
             self.note_research_skip(self.permission_issue[1])
@@ -716,7 +756,7 @@ class AutomaticTurn:
             if pause.get("paused") is True and pause.get("paused_by") == "other":
                 return self._window(active, endpoint, session, prefs, date, ready, player_pause=True,
                                     refills=refills, governors=admitted_governors)
-            if pause.get("paused") is False and date.day != 1:
+            if pause.get("paused") is False and (not prefs["pause_on_submit"] or date.day != 1):
                 previous_pause = measured.get("pause_date")
                 elapsed = GameDate.parse(previous_pause).days_until(date) if previous_pause else None
                 if elapsed is None or elapsed >= prefs["minimum_game_days"]:
@@ -950,14 +990,14 @@ class AutomaticTurn:
         key = batch.key
         self._record(key, row)
         owned = False
-        admitted = player_pause
+        admitted = player_pause or not prefs["pause_on_submit"]
         permit = None
         external_windows = []
         decision = "completed"
         started = time.monotonic()
         result = {}
         try:
-            if not player_pause:
+            if not admitted:
                 outcome, reason, state = self.transport(endpoint, session, "pause")
                 if outcome == "pending":
                     try:
@@ -997,12 +1037,12 @@ class AutomaticTurn:
                    "observation_date": batch.observation.get("game_date"),
                    "decision_date": row["game_date"]}
             started = time.monotonic()
-            service._desktop_window = (started, True)
+            service._desktop_window = (started, owned or player_pause)
             self._record(key, row, publish=True)
             if batch.review:
                 measured = self.measure(key)
                 if batch.review["kind"] == "player_pending":
-                    measured = {**measured, "player_pending_seen": batch.review["pending_ids"]}
+                    measured = {**measured, "player_pending_attempted": batch.review["pending_ids"], "player_pending_at": time.time()}
                 else:
                     measured = {**measured,
                         "managed_review_month": batch.review["month"] if batch.review["monthly"] else measured.get("managed_review_month"),
@@ -1065,7 +1105,7 @@ class AutomaticTurn:
                         continue
                     result = self.worker.result()
                 if service.byoa.participants.waiting():
-                    if time.monotonic() >= next_pause_check:
+                    if owned and time.monotonic() >= next_pause_check:
                         if pause_state().get("paused") is not True:
                             decision = "pause_lost"
                             break
@@ -1120,7 +1160,7 @@ class AutomaticTurn:
                     phase, reason, external_now = self._resume(key, endpoint, session, row["country_id"])
                     external |= external_now
                 else:
-                    phase, reason = self._finish_player_pause(endpoint, session)
+                    phase, reason = self._finish_player_pause(endpoint, session) if external else ("completed", "")
                     if phase != "player_paused":
                         for scope, sequence in external_windows:
                             service.byoa.windows.close(scope=scope, sequence=sequence)
@@ -1134,7 +1174,7 @@ class AutomaticTurn:
                            (permit.submitted_during_player_pause if permit else 0),
                        "duration_seconds": round((row["duration_seconds"] or 0) + time.monotonic() - started, 3)}
                 self._record(key, row, publish=True)
-                if not self.settings(key)["enabled"] and self.context(row["country_id"]) == (endpoint, session):
+                if not self.settings(key)["pause_on_submit"] and self.context(row["country_id"]) == (endpoint, session):
                     self._sync_permission(key, endpoint, session, False)
         return {"state": "automatic_turn", "window": row, "dispatch": result, "jobs": []}
 

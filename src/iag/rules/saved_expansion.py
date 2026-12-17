@@ -48,20 +48,12 @@ class SavedExpansionCandidates:
         self.deposits = deposits
         fleet_domain = domains.get("military", {})
         self.fleets = fleet_domain.get("fleets", ())
-        # The player may click any system on the strategic map, not only systems
-        # recorded in galactic_object.discovery.  Terra-incognita frontier systems
-        # are stored under country.terra_incognita.systems and keep planet ids in
-        # the save, so a snapshot row missing them is still a legal click target.
-        # Only ids authorized by the country's own visibility lists are used;
-        # no hidden galactic_object rows leak into candidates.
+        # Geometry is public. A list of bodies to survey needs actual frontier intelligence.
         galactic = index.optional_numeric_map("galactic_object")
-        known = known_system_ids(index.numeric_map("country").get(owner) or "",
-                                 owner=owner, systems=galactic)
-        self.systems = {r["system_id"]: r for r in fleet_domain.get("systems", ())
-                        if r.get("owned_by_owner") is True or r.get("discovered_by_owner") is True}
-        for system_id in known - set(self.systems):
-            raw = galactic.get(system_id)
-            if raw is None:
+        self.known = known_system_ids(index.numeric_map("country")[owner], owner=owner, systems=galactic)
+        self.systems = {r["system_id"]: r for r in fleet_domain.get("systems", ())}
+        for system_id, raw in galactic.items():
+            if system_id in self.systems or raw is None:
                 continue
             self.systems[system_id] = {
                 "system_id": system_id,
@@ -70,15 +62,9 @@ class SavedExpansionCandidates:
                 "ownership_status": "unknown",
                 "hyperlane_neighbors": hyperlane_neighbors(raw),
             }
-        # Frontier edges are dropped from snapshot rows by visibility pruning,
-        # so the route graph always uses the raw hyperlane edges of known systems.
-        self.graph = {}
-        for system_id, row in self.systems.items():
-            raw = galactic.get(system_id)
-            neighbors = {n for n in row.get("hyperlane_neighbors", ()) if n in self.systems}
-            if raw is not None:
-                neighbors.update(n for n in hyperlane_neighbors(raw) if n in self.systems)
-            self.graph[system_id] = sorted(neighbors)
+        self.graph = {system_id: sorted(n for n in hyperlane_neighbors(galactic.get(system_id) or "")
+                                        if n in self.systems)
+                      for system_id in self.systems}
 
     @cached_property
     def idle(self):
@@ -118,8 +104,14 @@ class SavedExpansionCandidates:
         if not bodies or any(not planets.get(planet) for planet in bodies):
             return None
         if action == "survey_system":
+            if system_id not in self.known and not (system.get("discovered_by_owner") or system.get("owned_by_owner")):
+                return None
+            if system.get("discovered_by_owner") and not system.get("owned_by_owner"):
+                raw = self.index.numeric_map("galactic_object")[system_id]
+                if any(ref != 0xFFFFFFFF for ref in integer_values(raw, "starbases")):
+                    return None
             required = sorted(planet for planet in bodies
-                              if not self.has_surveyed(planet, planets[planet]))
+                              if not self.has_surveyed(planet, planets.get(planet) or ""))
             return {"survey_progress": "incomplete", "required_planet_ids": required} if required else None
         if action == "build_outpost":
             adjacent = sorted(key for key in system.get("hyperlane_neighbors", ())
@@ -160,13 +152,46 @@ class SavedExpansionCandidates:
             "total_cost": None, "total_cost_status": "unknown",
             "total_cost_basis": "native_current_station_cost_unavailable"}
 
+    def missing_target(self, action, target):
+        """Explain an exact request excluded before Native validation."""
+        fleet, system = target["fleet_id"], target["system_id"]
+        station = EXPANSION_ACTIONS[action].station_class
+        kind = SCIENCE_SHIP_CLASS if station is None else CONSTRUCTION_SHIP_CLASS
+        if not any(f["fleet_id"] == fleet and f["ship_class"] == kind for f in self.idle):
+            return "fleet_not_ready_for_order"
+        if fleet in self.unstaffed:
+            return "science_ship_needs_scientist"
+        row = self.systems.get(system)
+        if not row:
+            return "system_outside_observation"
+        if action == "survey_system":
+            if system not in self.known and not (row.get("discovered_by_owner") or row.get("owned_by_owner")):
+                return "survey_target_outside_current_intelligence"
+            if row.get("discovered_by_owner") and not row.get("owned_by_owner"):
+                raw = self.index.numeric_map("galactic_object")[system]
+                if any(ref != 0xFFFFFFFF for ref in integer_values(raw, "starbases")):
+                    return "survey_target_has_foreign_starbase"
+        elif action != "build_outpost" and row.get("owned_by_owner") is not True:
+            return "station_requires_owned_system"
+        bodies = system_bodies(self.index, system)
+        if not bodies or any(not self.index.planets().get(b) for b in bodies):
+            return "system_body_observation_incomplete"
+        if not self.targets(action, station, row):
+            if action == "survey_system":
+                return "survey_already_complete"
+            if action == "build_outpost":
+                return "no_adjacent_unclaimed_fully_surveyed_target"
+            return "no_free_surveyed_deposit_for_station"
+        return "target_outside_current_route_or_candidate_list"
+
     def candidates(self, action):
         station = EXPANSION_ACTIONS[action].station_class
         ship_class = SCIENCE_SHIP_CLASS if station is None else CONSTRUCTION_SHIP_CLASS
-        # Only visible neutral or owned space is used as the route witness.
-        passable = {key for key, r in self.systems.items()
-                    if r.get("owned_by_owner") is True
-                    or self.saved_unclaimed(r)}
+        # A science ship may cross unexplored space; a construction ship keeps to space that is
+        # owned or unclaimed. The nearest targets come first and the list stays short.
+        passable = (set(self.systems) if station is None else
+                    {key for key, r in self.systems.items()
+                     if r.get("owned_by_owner") is True or self.saved_unclaimed(r)})
         systems = [(key, result) for key in passable
                    if (result := self.targets(action, station, self.systems[key]))]
         rows = []
@@ -182,8 +207,9 @@ class SavedExpansionCandidates:
                     rows.append(({"fleet_id": fleet["fleet_id"], "system_id": system_id},
                                  {**fact, "hyperlane_jumps": routes[system_id], "cost_status": "unknown",
                                   "estimated_days": None, "route_scope": "known_hyperlanes_requires_native_validation"}))
-        return sorted(rows, key=lambda row: (-row[1].get("base_yield_total", 0), row[1]["hyperlane_jumps"],
-                                             row[0]["system_id"], row[0]["fleet_id"]))
+        rows.sort(key=lambda row: (-row[1].get("base_yield_total", 0), row[1]["hyperlane_jumps"],
+                                   row[0]["system_id"], row[0]["fleet_id"]))
+        return rows[:64] if station is None else rows
 
 
 def expansion_idle_transitions(previous, current):

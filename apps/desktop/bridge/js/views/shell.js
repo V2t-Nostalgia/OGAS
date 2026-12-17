@@ -79,6 +79,7 @@ export function createShell(ctx) {
   // ---------- crown rendering ----------
   let supersededResume;
   let crownSig = null;
+  let dateCaption = null;
   function renderCrown() {
     const id = (store.get('identity').data && store.get('identity').data.identity) || ctx.identity;
     const ov = store.get('overview').data;
@@ -86,7 +87,11 @@ export function createShell(ctx) {
     // The crown carries continuously animating chips and lamps; rebuilding it
     // on every poll tick restarts them. Skip when nothing visible changed.
     const execution = st?.session?.desktop_execution;
-    const gd = (ov && ov.observation && ov.observation.game_date) || (st && st.session && st.session.game_date) || null;
+    // The clock is the running game's own date. A save's date appears only when no game
+    // is linked, and then it is labelled as the save's.
+    const live = ov?.observation?.live || null;
+    const gd = live?.game_date || ov?.observation?.game_date || st?.session?.game_date || null;
+    const clock = live ? (live.paused === true ? 'live_paused' : live.paused === false ? 'live_running' : 'live') : 'save';
     const saveLabel = observedSaveLabel(ov, st, ctx.saveLabel);
     const posture = ov ? ov.posture || 'unknown' : null;
     const showDip = !managedLocked(st?.session) && (diplomacyVisible(ov) || current === 'diplomacy');
@@ -112,7 +117,7 @@ export function createShell(ctx) {
     });
     const chipHref = primaryChip ? '#/settings/launch' : pauseChip ? '#/settings/empires' : '#/command';
     const showExternal = Boolean(chip && chip === pauseChip && external);
-    const sig = JSON.stringify([ctx.i18n.locale, id?.country_id, id?.name, gd, posture, saveLabel,
+    const sig = JSON.stringify([ctx.i18n.locale, id?.country_id, id?.name, gd, clock, posture, saveLabel,
       showDip, chip, chipHref, showExternal, !!readOnlyChip]);
     if (sig === crownSig) return;
     crownSig = sig;
@@ -121,8 +126,10 @@ export function createShell(ctx) {
     // The date label is static text with a value that changes only when the
     // game clock does; build the caption once and rewrite the value in place
     // so crown refreshes never churn the element.
-    if (!dateEl.firstElementChild) mount(dateEl, h('span', { class: 'gd-value' }), h('small', null, t('crown.game_date')));
+    if (!dateEl.firstElementChild) mount(dateEl, h('span', { class: 'gd-value' }), dateCaption = h('small'));
     dateEl.firstElementChild.textContent = gd || '—';
+    dateCaption.textContent = t(`crown.clock.${clock}`);
+    dateEl.setAttribute('data-clock', clock);
     postureEl.className = `posture ${posture || ''}`;
     postureEl.textContent = posture ? t(`posture.${posture}`) : '—';
     postureEl.hidden = !posture;

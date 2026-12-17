@@ -343,8 +343,9 @@ def test_saved_department_queries_keep_scope_and_are_read_only(tmp_path, deny_tr
             economy.handle(ECONOMY_QUERY, {
                 "snapshot_id": "another-save", "queries": [{"dataset": "colonies"}],
             })
-        assert any(t["name"] == "rules_lookup" for t in economy.handle(
-            "search_tools", {"query": "rules_lookup"})["tools"])
+        for name in ("rules_lookup", "rules_catalog", "rules_field", "rules_references"):
+            assert any(t["name"] == name for t in economy.handle(
+                "search_tools", {"query": name})["tools"])
 
         binding = MilitaryBinding(observation)
         military = planner._tool_session(observation, AgentRole.MILITARY, military_binding=binding)
@@ -354,8 +355,9 @@ def test_saved_department_queries_keep_scope_and_are_read_only(tmp_path, deny_tr
         )
         assert result["success"]
         assert not military.capability_directory()["actions"]
-        with pytest.raises(ToolRegistryError):
-            military.handle("load_tools", {"names": [ECONOMY_QUERY, "rules_lookup"]})
+        for name in (ECONOMY_QUERY, "rules_lookup", "rules_catalog", "rules_field", "rules_references"):
+            with pytest.raises(ToolRegistryError):
+                military.handle("load_tools", {"names": [name]})
         with pytest.raises(ToolRegistryError):
             economy.handle("load_tools", {"names": [MILITARY_DESCRIBE]})
 

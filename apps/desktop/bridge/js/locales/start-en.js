@@ -196,6 +196,7 @@ export default {
   'grants.discard': 'Discard changes',
   'grants.saving': 'Saving…',
   'grants.saved': 'Saved.',
+  'grants.verify_events': '{reason} You can select event permissions now. Saving checks the current game again.',
   'grants.unsupported': 'Not supported by this version',
   'grants.blocked': 'Right now things can only be turned off, not on: {reason}',
   'grants.waiting_governance': 'These permissions take effect once you hand the empire to OGAS. You can choose them now.',

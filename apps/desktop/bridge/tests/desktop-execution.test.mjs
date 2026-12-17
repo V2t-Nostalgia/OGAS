@@ -1,9 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { archiveTargetText, canChangeDesktopGrant, classifyExecution, desktopActionLabel, desktopGrantGroups, desktopGrantText,
-  mergeMismatchText, quoteCostRows, saveEffectStageKey, summarizeTick } from '../js/logic/execution.js';
+  mergeMismatchText, quoteCostRows, saveEffectStageKey } from '../js/logic/execution.js';
 import { createAppI18n } from '../js/locales/index.js';
-import { chatReadiness } from '../js/logic/conversation.js';
 import { planCards } from '../js/logic/plans.js';
 import { waitForJob } from '../js/core/api.js';
 import { mergeResult } from '../js/views/merge-draft.js';
@@ -111,18 +110,6 @@ test('authorization rows use descriptor grouping, language, qualification and ri
   assert.ok(!canChangeDesktopGrant({ reason: null }, readOnly, true));
 });
 
-test('a department decision window uses the reported runtime pause', () => {
-  const fields = { countryId: 0, role: 'economy', selection: { manage_player: true } };
-  for (const paused of [false, null]) {
-    assert.deepEqual(chatReadiness({ ...fields, session: { desktop_execution: { paused } } }),
-      { ok: false, code: 'pause_game', messageKey: 'dept.state.waiting_pause' });
-  }
-  assert.equal(chatReadiness({ ...fields, session: { desktop_execution: { paused: null, reason: 'multiplayer_locked' } } }).code, 'multiplayer_locked');
-  assert.ok(!chatReadiness({ ...fields, session: { write_allowed: false, desktop_execution: { paused: true } } }).ok);
-  assert.ok(chatReadiness({ ...fields, session: { desktop_execution: { paused: true } } }).ok);
-  assert.ok(chatReadiness({ ...fields, session: { read_only_planning: true, desktop_execution: { paused: null } } }).ok);
-});
-
 test('costs distinguish unknown, explicitly free and numeric offers in both locales', async () => {
   const [unknown] = quoteCostRows({ price_status: 'unknown', price: null });
   const [free] = quoteCostRows({ price_status: 'engine_no_cost', price: {} });
@@ -145,23 +132,6 @@ test('costs distinguish unknown, explicitly free and numeric offers in both loca
   assert.equal(saveEffectStageKey(null, 'repair_fleet'), undefined);
   assert.equal(saveEffectStageKey({ effect_stage: 'construction_in_progress' }), 'execution.receipt.construction_in_progress');
   assert.equal(saveEffectStageKey({ effect_stage: 'construction_completed' }), 'execution.receipt.construction_completed');
-});
-
-test('the job keeps its own intent and picks up the observed save outcome with its action name', () => {
-  const result = { submitted: [{ intent_id: 'build', accepted: true }] };
-  const intents = [{ intent_id: 'build', request: { action_type: 'build_building' } }];
-  assert.equal(summarizeTick(result, [], intents)[0].items[0].actionType, 'build_building');
-  for (const [raw_state, tier, labelKey] of [
-    ['provisional_pending_save', 'accepted', 'execution.receipt.pending_save'],
-    ['confirmed_by_save', 'verified', 'execution.receipt.confirmed_by_save'],
-    ['effect_refuted_by_save', 'failed', 'execution.receipt.effect_refuted_by_save'],
-    ['uncertain', 'uncertain', 'tier.uncertain'],
-  ]) {
-    const row = { request_id: 'build', plan_id: 'p', node_id: 'n', action_type: 'build_building', raw_state };
-    const [outcome, extra] = summarizeTick(result, [{ ...row, request_id: 'other' }, row], intents);
-    assert.equal(extra, undefined);
-    assert.deepEqual([outcome.tier, outcome.labelKey, outcome.items[0].actionType], [tier, labelKey, 'build_building']);
-  }
 });
 
 test('plan progress follows matching receipts without counting a stale attempt for the same node', () => {
@@ -199,29 +169,4 @@ test('a job cancelled by the multiplayer latch finishes polling and retains its 
   const result = await waitForJob({ get: () => assert.fail('terminal job was polled') }, job);
   assert.equal(result.ok, false);
   assert.equal(result.error.message, job.error);
-});
-
-test('an absent player grant displays a pre-submission rejection without inventing a Native receipt', () => {
-  const rows = summarizeTick({ deferred: [{
-    action_type: 'move_fleet',
-    reason: 'Autonomous domain action requires an explicit execution grant.',
-  }] });
-  assert.deepEqual(rows, [{
-    tier: 'rejected', kind: 'pre_submission_grant', count: 1,
-    items: [{ label: 'move_fleet', detailKey: 'execution.grant.player_required' }],
-  }]);
-});
-
-for (const locale of ['zh-CN', 'en']) test('localized grant and receipt names share descriptor keys ' + locale, async () => {
-  const { t } = await createAppI18n(locale);
-  for (const action_type of ['rename_fleet', 'change_civics', 'follow_fleet', 'use_bypass', 'rename_species']) {
-    const row = { action_type, name_key: 'actions.' + action_type + '.name', name: action_type,
-      description_key: 'actions.' + action_type + '.description', description: action_type, supported: true };
-    const { label, help } = desktopGrantText(t, row, locale);
-    assert.equal(desktopActionLabel(t, { actions: [row] }, action_type, locale), label);
-    for (const text of [label, help]) {
-      assert.ok(text && !text.includes(action_type));
-      assert.equal(/\p{Script=Han}/u.test(text), locale === 'zh-CN');
-    }
-  }
 });

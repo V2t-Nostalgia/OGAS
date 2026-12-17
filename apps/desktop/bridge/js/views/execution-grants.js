@@ -3,9 +3,9 @@
 // The player changes any number of switches — one action, a whole department,
 // everything — and nothing is sent until Save. One save is one request, so the
 // backend reads the game's evidence once however many switches changed.
-// Turning something off is always possible; turning it on needs a live
-// single-player session, exactly as before. The irreversible-event switch is
-// never part of "turn all on" or of the defaults.
+// Event choices can be drafted while the game verifies the current single-player
+// session. Save checks the live session before adding a grant. Irreversible
+// choices always require an explicit edit.
 
 import { h, mount } from '../core/dom.js';
 import { desktopGrantGroups, desktopGrantText } from '../logic/execution.js';
@@ -43,7 +43,6 @@ export function createGrantsPanel(ctx, { defaultOn = true, onSaved } = {}) {
   let busy = false;
   let notice = null;
   let query = '';
-  let showUnsupported = false;
   let shown = null;
   const closed = new Set();
 
@@ -51,6 +50,7 @@ export function createGrantsPanel(ctx, { defaultOn = true, onSaved } = {}) {
   // Before the empire is handed over the page can still be prepared; nothing acts until then.
   const waiting = () => execution.reason === 'governance_required';
   const usable = () => online && (!execution.reason || waiting());
+  const verifying = () => ['single_player_required', 'campaign_identity_required'].includes(execution.reason);
   const canTurnOn = (action) => usable() && action.supported;
   const eventsOffered = () => execution.player_event_selection_supported === true && (execution.player_event_categories || []).length > 0;
 
@@ -100,20 +100,22 @@ export function createGrantsPanel(ctx, { defaultOn = true, onSaved } = {}) {
 
   function render(focusName) {
     if (!execution) return mount(el);
-    const all = rows();
-    const supported = all.filter((a) => a.supported || draft.actions.has(a.action_type));
+    const supported = rows().filter((a) => a.supported || draft.actions.has(a.action_type));
     const on = supported.filter((a) => draft.actions.has(a.action_type)).length;
     const changes = grantChanges(execution, draft);
     const match = (label) => !query || label.toLowerCase().includes(query);
     const groups = desktopGrantGroups(execution).map((group) => {
       const actions = group.actions.filter((a) => a.action_type !== 'select_event_option' && a.capability?.qualification !== 'read_only');
       const offered = actions.filter((a) => a.supported || draft.actions.has(a.action_type));
-      const shown = (showUnsupported ? actions : offered)
+      const shown = offered
         .map((a) => ({ a, text: desktopGrantText(t, a, ctx.i18n.locale) })).filter(({ text }) => match(text.label));
       const picked = offered.filter((a) => draft.actions.has(a.action_type)).length;
       return { group, offered, shown, picked };
-    }).filter(({ offered, shown }) => offered.length || shown.length);
-    const hiddenCount = all.length - supported.length;
+    }).filter(({ shown }) => shown.length);
+    const reason = execution.reason && t(`execution.grant.${execution.reason}`, { default: execution.reason });
+    const eventBlock = !online ? ctx.can('platform').reason || t('gate.link_down')
+      : !eventsOffered() ? t('execution.grant.event_unavailable')
+        : !usable() && !verifying() ? reason : null;
 
     mount(el,
       h('div', { class: 'grants-head' },
@@ -129,7 +131,7 @@ export function createGrantsPanel(ctx, { defaultOn = true, onSaved } = {}) {
           on: { click: () => { applyDefaults(); render(); } } }, t('grants.defaults'))),
       execution.reason ? h('div', { class: 'gate-note', role: 'note' }, h('span', { class: 'lamp off' }),
         h('span', null, waiting() ? t('grants.waiting_governance')
-          : t('grants.blocked', { reason: t(`execution.grant.${execution.reason}`, { default: execution.reason }) }))) : null,
+          : verifying() && eventsOffered() ? reason : t('grants.blocked', { reason }))) : null,
       groups.length ? groups.map(({ group, offered, shown, picked }) => {
         const key = group.department;
         const name = t(group.name_key, { default: group.name || key });
@@ -150,9 +152,7 @@ export function createGrantsPanel(ctx, { defaultOn = true, onSaved } = {}) {
             { disabled: busy || (!granted && !canTurnOn(a)), title: a.supported ? text.help : `${t('grants.unsupported')} · ${text.help}`,
               tag: a.risk_class === 'irreversible_state_change' ? t('grants.irreversible_tag') : null });
         })));
-      }) : h('p', { class: 'dim small' }, t('grants.no_match')),
-      hiddenCount ? h('button', { type: 'button', class: 'btn small ghost', on: { click: () => { showUnsupported = !showUnsupported; render(); } } },
-        `${t('grants.unsupported')} · ${hiddenCount} ${showUnsupported ? '▴' : '▾'}`) : null,
+      }) : query ? h('p', { class: 'dim small' }, t('grants.no_match')) : null,
       eventsOffered() || draft.categories.size || execution.player_event_irreversible ? h('div', { class: 'grants-group grants-events' },
         h('div', { class: 'grants-group-name' }, t('grants.events')),
         eventsOffered() ? h('p', { class: 'dim small' }, t('grants.events_hint')) : null,
@@ -160,11 +160,13 @@ export function createGrantsPanel(ctx, { defaultOn = true, onSaved } = {}) {
           const granted = draft.categories.has(row.category);
           return toggle(`execution-event-${row.category}`, row.label, granted,
             (value) => { if (value) draft.categories.add(row.category); else draft.categories.delete(row.category); },
-            { disabled: busy || (!granted && (!usable() || !eventsOffered())) });
+            { disabled: busy || (!granted && !!eventBlock) });
         })),
         execution.player_event_irreversible ? toggle('execution-event-irreversible', t('grants.irreversible'), draft.irreversible,
           (value) => { draft.irreversible = value; },
-          { disabled: busy || (!draft.irreversible && (!usable() || !eventsOffered())), title: t('grants.irreversible_hint'), tag: t('grants.irreversible_tag') }) : null,
+          { disabled: busy || (!draft.irreversible && !!eventBlock), title: t('grants.irreversible_hint'), tag: t('grants.irreversible_tag') }) : null,
+        eventBlock || verifying() ? h('div', { class: 'gate-note', role: 'status' },
+          eventBlock || t('grants.verify_events', { reason })) : null,
         execution.player_event_irreversible ? h('p', { class: 'dim small' }, t('grants.irreversible_hint')) : null) : null,
       h('div', { class: `grants-save${changes ? ' dirty' : ''}`, role: 'status' },
         h('span', null, busy ? t('grants.saving') : changes ? t('grants.dirty', { n: changes }) : notice?.tone === 'ok' ? notice.text : t('grants.clean')),
@@ -187,7 +189,7 @@ export function createGrantsPanel(ctx, { defaultOn = true, onSaved } = {}) {
     // session or empire starts the page from what that one has saved.
     update(next, { online: isOnline = false } = {}) {
       // The same state again changes nothing on screen (the page keeps its geography).
-      const signature = JSON.stringify([next, isOnline]);
+      const signature = JSON.stringify([next, isOnline, !isOnline && ctx.can('platform').reason]);
       if (signature === shown) return;
       shown = signature;
       const same = execution && next && execution.session_id === next.session_id && execution.country_id === next.country_id;

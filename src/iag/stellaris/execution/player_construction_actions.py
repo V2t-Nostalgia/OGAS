@@ -132,7 +132,7 @@ def candidates(action, saved, *, limit=16, target=None, lots=1, definition_key=N
                 PRODUCTION, district_investment_funded, established_districts, shortage_resources,
             )
 
-            economy = saved.visible.get("domains", {}).get("economy", {})
+            economy = saved.order_domain("economy") if hasattr(saved, "order_domain") else saved.visible.get("domains", {}).get("economy", {})
             preferred = ([PRODUCTION[r][1] for r in shortage_resources(economy)]
                          if district_investment_funded(economy) else [])
             if preferred:
@@ -263,7 +263,7 @@ def basis(action, target, owner, saved, **proof):
 def read_effect(action, target, owner, save, posted):
     from .save_reconciliation import _evidence
     before = (posted.get("department_effect_basis") or {}).get("before")
-    after = measure(action, target, owner, WorldStateIndex(save["gamestate"])) if before is not None else None
+    after = measure(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"])) if before is not None else None
     post_date, save_date = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     verdict, stage = None, None
     if before is not None and after is not None and post_date and save_date and save_date >= post_date:

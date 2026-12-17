@@ -277,6 +277,8 @@ def make_server(service: PlatformService, *, port: int = 0, token: str | None = 
                 bridge.guard_private(int(query["country_id"][0]))
             if route == "empires" and len(parts) > 2 and parts[2] == "health" and method == "GET":
                 return bridge.health(int(parts[1]))
+            if route == "plugins" and method == "GET":
+                return service.agents.plugins.status()
             if route in {"settings", "session"}:
                 if method == "POST":
                     return service.save_settings(body)
@@ -310,14 +312,27 @@ def make_server(service: PlatformService, *, port: int = 0, token: str | None = 
                         if method == "POST"
                         else service.chat_history(country, role_filter)
                     )
+                if sub == "agent" and len(parts) > 3:
+                    if parts[3] == "events" and method == "GET":
+                        return service.agents.tail(
+                            country, int(query.get("after", ["0"])[0]),
+                            epoch=query.get("epoch", [None])[0],
+                            wait=min(25.0, max(0.0, float(query.get("wait", ["0"])[0]))))
+                    if parts[3] == "interrupt" and method == "POST":
+                        return service.agents.interrupt(country, str(body.get("role", "")))
+                    if parts[3] == "send-now" and method == "POST":
+                        return service.agents.send_now(country, str(body.get("role", "")), str(body.get("input_id", "")))
                 if sub == "plans":
                     if method == "POST":
                         raise ValueError(
                             "Plans are submitted through the selected department's Harness."
                         )
-                    return service.harness(country).inspect_empire(
+                    inspection = service.harness(country).inspect_empire(
                         service.session_id, str(country)
                     )
+                    # The roster shows how often each minister reviews on its own.
+                    inspection["config"]["effective_review_months"] = service.agents.review_months()
+                    return inspection
                 if sub == "state":
                     return service.visible(country)
             if route == "empire_selection":

@@ -69,7 +69,7 @@ def test_nonselectable_event_has_no_quote_and_blocks_a_previous_offer_before_sen
 
     unavailable = query_native_actions(r.service, action_type="select_event_option", target=target)
     assert not unavailable["instances"]
-    assert unavailable["reason"] == (reason if negative == "disabled" else "no_authorized_open_event_option")
+    assert unavailable["reason"] == (reason if negative == "disabled" else "other_department")
     receipt = r.service.execute_instance(offer["instance_id"])
     assert receipt.outcome_tier == "rejected_before_post"
     if negative == "disabled":

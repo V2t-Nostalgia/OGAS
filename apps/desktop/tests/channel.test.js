@@ -16,6 +16,8 @@ test("an archived desktop uses its source commit without invoking Git on the des
   const context = { module: {}, process: { env }, require: () => ({ execFileSync: assert.fail }) };
   require("node:vm").runInNewContext(code, context);
   assert.equal(context.module.exports.desktopBuildId(), "git-0123456789ab");
+  env.OGAS_DESKTOP_BUILD_ID = "git-abcdef123456";
+  assert.equal(context.module.exports.desktopBuildId(), env.OGAS_DESKTOP_BUILD_ID);
   env.OGAS_DESKTOP_BUILD_ID = "rc11-stellaris-4.6.1";
   assert.equal(context.module.exports.desktopBuildId(), env.OGAS_DESKTOP_BUILD_ID);
 });
@@ -51,13 +53,15 @@ test("installer identity is derived from package.json version", () => {
   assert.equal(builder.nsis.deleteAppDataOnUninstall, false);
 });
 
-test("only acceptance candidates expose automatic turn controls", () => {
+test("stable releases and acceptance candidates expose automatic turn controls", () => {
   const config = require.resolve("../electron-builder.config.cjs");
   const original = process.env.OGAS_ACCEPTANCE_CANDIDATE;
   try {
     delete process.env.OGAS_ACCEPTANCE_CANDIDATE;
     delete require.cache[config];
-    assert.equal(require(config).extraMetadata.ogasAutomaticPause, false);
+    const release = require(config).extraMetadata;
+    assert.equal(release.ogasAutomaticPause, channelFor(manifest.version).id === "stable");
+    assert.equal(release.ogasAcceptanceCandidate, false);
     process.env.OGAS_ACCEPTANCE_CANDIDATE = "batch-03";
     delete require.cache[config];
     assert.equal(require(config).extraMetadata.ogasAutomaticPause, true);

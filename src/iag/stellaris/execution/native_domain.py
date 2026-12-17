@@ -649,7 +649,7 @@ class NativeDomainProvider:
                 or actor.get("country_id") != country_id
                 or actor.get("controller_country_id") != state["country_id"]
                 or any(actor.get(key) != state.get(key) for key in
-                    ("world_identity", "instance_id", "game_date", "paused", "post_invocations"))
+                    ("world_identity", "instance_id", "post_invocations"))
                 or not player_session(actor) or actor.get("authorized") is not True
                 or actor.get("submitted") is not False
                 or guard.get("schema") != "ogas.multiplayer_guard.v1"
@@ -922,8 +922,6 @@ class NativeDomainProvider:
         return result | {'evidence': evidence}
 
     def _require_live_fixture(self, state: dict, candidate: NativeCapability) -> None:
-        if state.get("paused") is not True:
-            raise ValueError("Research submission requires the paused native fixture")
         if (candidate.scope == 'research_state' and
                 self._research_rows(state, str(candidate.target['technology_id'])) is None):
             raise ValueError('Complete Native research state required before submission')
@@ -935,8 +933,7 @@ class NativeDomainProvider:
 
     @staticmethod
     def _same_semantic_state(before: dict, after: dict) -> bool:
-        keys = ("world_identity", "instance_id", "country_id", "controller_country_id", "game_date",
-                "paused", "research_state")
+        keys = ("world_identity", "instance_id", "country_id", "controller_country_id", "research_state")
         return all(before.get(key) == after.get(key) for key in keys)
 
     def execute(self, *, request_id, action_type, country_id, target, candidate_id):

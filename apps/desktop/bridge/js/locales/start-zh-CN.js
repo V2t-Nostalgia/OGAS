@@ -196,6 +196,7 @@ export default {
   'grants.discard': '放弃修改',
   'grants.saving': '正在保存…',
   'grants.saved': '已保存。',
+  'grants.verify_events': '{reason} 可以先勾选，保存时会重新核验对局。',
   'grants.unsupported': '当前版本不支持',
   'grants.blocked': '现在只能关闭、不能开启：{reason}',
   'grants.waiting_governance': '把帝国交给 OGAS 治理之后，这些权限才会生效。现在可以先选好。',

@@ -22,7 +22,9 @@ STATUSES = {"adaptation_baseline", "edition"}
 EVIDENCE_LEVELS = {"test_instance", "user_desktop"}
 WINDOWS_462_PROFILE = "stellaris-4.6.2-windows-steam-27144646"
 WINDOWS_462_BATCH02 = "windows_462_batch02"
-# BATCH-02-FORMAL, 2026-12-12. Fleet consolidation remains candidate-only.
+WINDOWS_462_RELEASE = "windows_462_v060"
+# Pin the 160 actions, game identity, runtime hashes and original evidence levels together.
+WINDOWS_462_RELEASE_SHA256 = "e498791540e3c2eaff064945383ede264636628f30d86f39a9bb81b173607df2"
 WINDOWS_462_BATCH02_ACTIONS = frozenset("""
     start_research build_building move_fleet build_district set_starbase_building enable_edict
     disable_edict set_empire_policy activate_ascension_perk build_zone set_starbase_module
@@ -116,13 +118,18 @@ def edition_identity(record: dict, manifest: dict) -> tuple[str, int, str]:
 
 
 def supported_actions(record: dict) -> tuple[str, ...]:
+    release = record.get("desktop_acceptance") == WINDOWS_462_RELEASE
+    if release:
+        payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        if hashlib.sha256(payload).hexdigest() != WINDOWS_462_RELEASE_SHA256:
+            raise ValueError("The Stellaris 4.6.2 release manifest differs from v0.6.0")
     actions = []
     evidence = {row["id"] for row in record["evidence"]}
     for feature in record["features"]:
         action, level, refs = feature["action"], feature["level"], feature["evidence"]
         if (not isinstance(action, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", action)
                 or level not in EVIDENCE_LEVELS or not isinstance(refs, list) or not refs
-                or not set(refs) <= evidence or (record["status"] == "edition" and level != "user_desktop")):
+                or not set(refs) <= evidence or (record["status"] == "edition" and not release and level != "user_desktop")):
             raise ValueError("invalid Edition feature or evidence")
         if action != "launch_and_observe":
             actions.append("build_building" if action == "build" else action)

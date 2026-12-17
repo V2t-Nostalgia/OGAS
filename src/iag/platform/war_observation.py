@@ -79,7 +79,6 @@ def war_state(snapshot, actor: int, target: int) -> dict:
                 and primary(value, "defenders") == [str(target)]
                 and scalar(goal, "type") == WG
                 and scalar(goal, "actor") == str(actor)
-                and scalar(goal, "target") == str(target)
                 and scalar(goal, "war") == str(war_id)):
             wars.append({"war_id": war_id, "actor": actor, "target": target,
                          "war_goal_id": WG, "start_date": scalar(value, "start_date")})

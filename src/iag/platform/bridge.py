@@ -106,6 +106,15 @@ def read_save_meta(path: Path) -> dict:
     return dict(_META_CACHE[key])
 
 
+def snapshot_meta(snapshot) -> dict:
+    """Header facts of an observation: from memory for a running game, from the file for a save."""
+    from iag.stellaris.execution.live_world_reader import LiveWorldSnapshot
+    if isinstance(snapshot, LiveWorldSnapshot):
+        return {"empire_name": None, "game_date": snapshot.game_date, "version": snapshot.game_version,
+                "ironman": snapshot.ironman, "multiplayer": False, "synthetic_fixture": False}
+    return read_save_meta(snapshot.path)
+
+
 def _save_location(path: Path) -> Path:
     # Path equality also normalizes case on Windows. Keep the original spelling for display.
     try:
@@ -210,6 +219,7 @@ class BridgeService:
         # Follow-latest binds to the newest save in the campaign; the chosen file
         # is still what the player inspected when it is the newest one.
         self.service.observations.update(self.service.settings(), session_id)
+        self.service.sync_agent_history()
         self.service.gate.invalidate("save_timeline_reloaded")
         self._mark_observed(changed=True)
         countries = self.service.observations.countries()
@@ -314,6 +324,7 @@ class BridgeService:
         obs = service.observations
         return {
             "game_date": obs.game_date,
+            "live": service.live_clock(),
             "revision": obs.revision,
             "timeline": obs.timeline,
             "snapshot_id": obs.snapshot.identity.sha256 if obs.snapshot else None,
@@ -553,7 +564,9 @@ class BridgeService:
         failure = latest.get("error") if latest.get("state") == "failed" else None
         if latest.get("kind") in {"governance", "chat"} and is_decision_window_hold(failure):
             failure = None
-        reason, paused = service.desktop_window_state(player) if service._desktop_native else (None, None)
+        from .agents import session_key
+        reason = service.desktop_window_state(player)[0] if service._desktop_native else None
+        session = service.agent_history.scope
         departments = []
         for role, label in ROLE_LABELS.items():
             model = ((roles.get(role) or {}).get("model") or {})
@@ -565,9 +578,7 @@ class BridgeService:
                 state = "unconfigured"
             elif reason == "multiplayer_locked":
                 state = "write_locked"
-            elif paused is False:
-                state = "waiting_pause"
-            elif working:
+            elif working or service.agents.runtime.busy(session_key(session, player, role)):
                 state = "working"
             elif failure or any(e.endswith(":" + harness_role) for e in setup_errors if not e.startswith("model_not_configured")):
                 state = "error"
@@ -793,7 +804,8 @@ class BridgeService:
             entry = PRODUCT_ACTIONS.get(payload.get("action_type"))
             if entry is None:
                 continue
-            if payload.get("origin") == ORIGIN and row["state"] == "accepted":
+            if ((payload.get("origin") == ORIGIN and row["state"] == "accepted") or
+                    (payload.get("origin") == "agent" and row["state"] == "provisional_pending_save")):
                 if payload.get("application_id") != entry.application:
                     continue
                 run = (row.get("result") or {}).get("run_id")
@@ -848,6 +860,9 @@ class BridgeService:
             receipt = row.get("result") or {}
             raw = row["state"]
             verified = (receipt.get("evidence") or {}).get("native_effect_verified")
+            agent = payload.get("origin") == "agent"
+            if agent and receipt.get("verified"):
+                verified = True
             provenance = {}
             if row["request_id"] in ledger_saves:
                 from .game_diplomacy import response_status
@@ -856,6 +871,8 @@ class BridgeService:
                 verified = {"confirmed_by_save": True, "effect_refuted_by_save": False}.get(raw)
                 provenance = {k: save[k] for k in ("save_date", "posted_game_date", "save_sha256", "effect_stage")
                               if k in save}
+                if agent and save.get("save_name"):
+                    provenance["save_name"] = save["save_name"]
                 provenance["verified"] = verified
                 if (action.get("action_type") == "merge_fleets" and verified
                         and save.get("surviving_fleet_id") is not None):
@@ -882,6 +899,8 @@ class BridgeService:
                     "raw_state": raw,
                     "error": receipt.get("error"),
                     "summary": raw if provenance else receipt.get("status") or raw,
+                    **({"native_request_id": receipt["run_id"], "role": payload["role"],
+                        "plan_id": payload["plan_id"], "node_id": payload["node_id"]} if agent else {}),
                     "receipt": receipt,
                     "effect_scope": (receipt.get("evidence") or {}).get("effect_scope"),
                     "native_effect_verified": verified,
@@ -898,14 +917,14 @@ class BridgeService:
         from .native_composition import DESKTOP_APPLICATIONS
 
         service = self.service
-        if not (service.data_dir / "harness.sqlite3").is_file():
+        if not (service._harness_path("harness.sqlite3")).is_file():
             return []
         from iag.harness.storage import HarnessStore
 
         actions = {action: app for app, _, names in DESKTOP_APPLICATIONS for action in names}
         harness = service._harness
         store = harness.store if harness is not None and not service.read_only_planning else HarnessStore(
-            service.data_dir / "harness.sqlite3")
+            service._harness_path("harness.sqlite3"))
         intents = [row for row in store.intents(service.session_id, str(player), plan_id=plan_id)
                    if actions.get(row["request"].get("action_type")) == row["request"].get("application_id")
                    and row["state"] in {"submitting", "accepted", "verified", "rejected", "failed", "uncertain"}]
@@ -999,7 +1018,12 @@ class BridgeService:
             steps.append({"id": "native", "label": "Native game runtime", "state": "unavailable", "detail": native_error or "not attached; game writes are disabled", "at": None})
         else:
             steps.append({"id": "native", "label": "Native game runtime", "state": "ok" if session.write_allowed else "warning", "detail": session.reason, "at": now_iso()})
-        steps.append({"id": "scheduler", "label": "GameDate scheduler", "state": "ok" if service._thread and service._thread.is_alive() else "warning", "detail": f"poll every {service.settings().get('poll_seconds', 3)} s" if service._thread else "manual ticks only", "at": now_iso()})
+        scheduler = service.scheduler_state()
+        detail = {"manual": "manual ticks only", "inactive": "scheduler stopped",
+                  "running": f"poll every {service.settings().get('poll_seconds', 3)} s"}
+        steps.append({"id": "scheduler", "label": "GameDate scheduler",
+                      "state": "ok" if scheduler == "running" else "warning",
+                      "detail": detail[scheduler], "at": now_iso()})
         required = {"backend", "store", "observation", "identity"}
         ready = all(s["state"] in {"ok", "warning"} for s in steps if s["id"] in required)
         localized_steps = [startup_messages(step) for step in steps]
@@ -1008,7 +1032,7 @@ class BridgeService:
                 step["_messages"]["detail"] = message("platform.observation_revision", date=service.observations.game_date, revision=service.observations.revision, error=observation_error or "")
             elif step["id"] == "identity" and identity:
                 step["_messages"]["detail"] = message("platform.identity_detail", name=identity["name"], reason=identity.get("_messages", {}).get("reason", identity["reason"]))
-            elif step["id"] == "scheduler" and service._thread:
+            elif step["id"] == "scheduler" and scheduler == "running":
                 step["_messages"]["detail"] = message("platform.poll_interval", seconds=service.settings().get("poll_seconds", 3))
             elif step["id"] == "diplomacy" and step["state"] == "ok":
                 step["_messages"]["detail"] = message("platform.diplomacy_local")

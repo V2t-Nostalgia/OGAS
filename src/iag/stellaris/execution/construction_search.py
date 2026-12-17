@@ -424,7 +424,7 @@ def annotate_queue_context(result, context):
     return result
 
 
-def validate_selected_positions(positions, available_instances):
+def validate_selected_positions(positions, available_instances, *, unavailable=None):
     """Validate the selected positions in Provider frames of up to 16 explicit indices.
 
     Selection spreads across definitions and colonies, so selected indices are rarely
@@ -432,8 +432,15 @@ def validate_selected_positions(positions, available_instances):
     frames, ~3.7 s each, mostly per-frame state observation). Explicit index sets keep the
     same per-position validation and evidence with at most ceil(n/16) frames.
     """
-    pending = sorted(positions, key=lambda p: p['index'])
+    from iag.core.tool_timing import phase
     pages = {}
+    if unavailable and positions:
+        with phase("building_slots"):
+            rejected = unavailable(tuple(p["index"] for p in positions))
+        for i in rejected:
+            pages[i] = {"instances": [], "rejected": [{"candidate_index": i, "native_rule_false": True,
+                        "reason": "native_building_slot_unavailable"}], "batch_evidence": {"selector": "native"}}
+    pending = sorted((p for p in positions if p["index"] not in pages), key=lambda p: p['index'])
     while pending:
         group, pending = pending[:16], pending[16:]
         page = available_instances('build_building', offset=group[0]['index'], budget=len(group), limit=16,
@@ -466,6 +473,7 @@ def present_search(result, query_reference):
         candidate = {k: deepcopy(v) for k, v in row.items()
             if k not in {'instance_id', 'evidence', 'effects'}} | {
             'candidate_ref': alias, 'instance_id': alias, 'action_type': 'build_building',
+            'execution_arguments': {'instance_id': alias},
             'effects': [{k: deepcopy(v) for k, v in e.items() if k not in {'fact', 'facts'}} for e in row['effects']]}
         candidate['effects'], candidate['job_inputs'] = group_job_effects(candidate['effects'], candidate.get('job_inputs', []))
         basis = candidate.get('job_unit_basis', {})

@@ -131,11 +131,13 @@ def test_quotes_require_current_available_exact_option_and_category_grant():
     data, offers = match_runtime_choices(rows, **args, categories=("first_contact",))
     assert data["events"][0]["options"][0]["label"] == "Accept"
     assert data["events"][0]["options"][0]["option_index"] == 1
-    assert data["events"][1]["disposition"] == "player_only"
+    assert data["events"][1]["disposition"] == "blocked"
     assert [runtime_choice_payload(target) for target, _ in offers] == [(41, 1)]
     assert offers[0][1]["option_key"] == "first_contact.5.option.peace"
     assert match_runtime_choices(rows, **args)[1] == []
-    for override in ({"role": "supreme_leader"}, {"role": "economy"}, {"paused": False}, {"truncated": True}):
+    moving = match_runtime_choices(rows, **{**args, "paused": False}, categories=("first_contact",))[1]
+    assert moving == offers
+    for override in ({"role": "supreme_leader"}, {"role": "economy"}, {"truncated": True}):
         assert match_runtime_choices(rows, **{**args, **override}, categories=("first_contact",))[1] == []
     assert match_runtime_choices([live(41, "first_contact.5", opt(0, "peace"))], **args,
                                  categories=("first_contact",))[1] == []
@@ -273,7 +275,9 @@ def test_r36_major_category_identity_and_completeness_still_refuse():
     assert match_runtime_choices(rows, **{**args, "truncated": True}, categories=("first_contact",))[1] == []
     assert match_runtime_choices([{**rows[0], "options_truncated": True}], **args,
                                  categories=("first_contact",))[1] == []
-    assert match_runtime_choices(rows, **{**args, "paused": False}, categories=("first_contact",))[1] == []
+    moving = match_runtime_choices(rows, **{**args, "paused": False}, categories=("first_contact",))[1]
+    assert [runtime_choice_payload(target) for target, _ in moving] == [(41, 0)]
+    assert not match_runtime_choices(rows, **{**args, "paused": False})[1]
     assert match_runtime_choices(rows, **{**args, "role": "economy"}, categories=("first_contact",))[1] == []
     mismatched = [live(41, "first_contact.5", opt(0, "foreign_key"))]
     data, offers = match_runtime_choices(mismatched, **args, categories=("first_contact",))

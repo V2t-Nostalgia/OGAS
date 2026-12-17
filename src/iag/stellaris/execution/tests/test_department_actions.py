@@ -662,7 +662,17 @@ def test_policy_quote_uses_current_save_rules_and_preserves_legacy_target():
     assert NativePlayService.current_policy_target(service, target) == target
     with pytest.raises(ValueError, match="index differs"):
         NativePlayService.current_policy_target(service, {**target, "policy_option_index": 2})
-    saved.visible["game_date"] = "2255.01.01"
+    # The live clock can advance between sampling the actor and resolving its current rules.
+    service.client.inspect_campaign_identity = lambda: {"date": "2260.01.02"}
+    assert NativePlayService.current_policy_target(service, legacy) == target
+    saved.policy_target = lambda *_: {**target, "policy_option_index": 2}
+    with pytest.raises(ValueError, match="index differs"):
+        NativePlayService.current_policy_target(service, target)
+    service.authority.actor_country_id = 1
+    with pytest.raises(ValueError, match="current scoped save"):
+        NativePlayService.current_policy_target(service, legacy)
+    service.authority.actor_country_id = 0
+    service.client.inspect_campaign_identity = lambda: {}
     with pytest.raises(ValueError, match="current scoped save"):
         NativePlayService.current_policy_target(service, legacy)
 

@@ -3,8 +3,6 @@ import os
 from pathlib import Path
 import re
 
-from iag.infrastructure.llm.model_templates import load_model_templates
-
 
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE_DIRS = ("src", "apps", "services", "modules", "scripts", "content_packs")
@@ -46,14 +44,6 @@ PROTOCOL_FILES = {
     "apps/desktop/bridge/js/locales/en.js": "Provider protocol labels presented to users.",
     "apps/desktop/bridge/js/locales/zh-CN.js": "Provider protocol labels presented to users.",
     "apps/desktop/src/settings-store.js": "Existing serialized provider protocol aliases.",
-    "apps/control_center/agent_config.linux.example.json": "Provider connection example.",
-    "apps/control_center/agent_config.windows.example.json": "Provider connection example.",
-    "apps/control_center/web/app_v2.js": "Model endpoint controls and compatible protocol labels.",
-    "apps/control_center/web/index.html": "Model endpoint controls and compatible protocol labels.",
-    "apps/control_center/web_console.py": "Existing provider protocol and transport selectors.",
-    "scripts/migration/generate_code_map.py": "Describes provider protocols in the generated file map.",
-    "scripts/migration/migrate_runtime_config_v2.py": "Serialized provider-template ID from older settings.",
-    "scripts/release/build_release.py": "Bundles provider SDK dependencies.",
     "scripts/release/iag_platform_backend.spec": "Bundles provider SDK dependencies.",
 }
 FROZEN_MODEL_FILES = {
@@ -96,5 +86,3 @@ def test_installed_package_carries_no_recorded_experiment_deployment():
     offenders = [file.relative_to(ROOT).as_posix() for file in shipped
                  if recorded.search(file.read_text(encoding="utf-8", errors="replace"))]
     assert not offenders, offenders
-    assert not any(recorded.search(str(template)) for template in load_model_templates())
-    assert all(template["config"]["model"] == "" for template in load_model_templates())

@@ -26,10 +26,10 @@ from .native_world_layout import live_state_layout
 
 def native_provider_page(client, catalog, state, command, indices, output):
     """Shared Watch/Gameplay Provider decision; records every admitted member."""
-    if (state.get('paused') is not True or not player_session(state)
+    if (not player_session(state)
             or state.get('authorized') is not True or state.get('instance_id') != catalog.instance_id
             or type(indices) is not tuple or not indices or len(set(indices)) != len(indices)):
-        raise ValueError('Provider page requires one authorized frozen invocation')
+        raise ValueError('Provider page requires one authorized invocation')
     rows = tuple(dict(request_id='phase2-provider-'+uuid.uuid4().hex, command_name=command,
         country_id=state['country_id'], expected_world=state['world_identity'], expected_date=state['game_date'],
         candidate_index=index, candidate_source='native_domain') for index in indices)

@@ -99,7 +99,7 @@ def test_current_position_merges_without_relabelling_saved_facts_or_unknown():
     "fault,reason",
     [
         ("absent", "runtime_military_reader_unavailable"),
-        ("denied", "runtime_military_authorized_single_player_pause_required"),
+        ("denied", "runtime_military_authorized_single_player_required"),
         ("actor", "runtime_military_actor_mismatch"),
         ("frame", "runtime_military_reader_frame_mismatch"),
         ("owner", "runtime_military_fleet_actor_mismatch"),

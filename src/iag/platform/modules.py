@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
 import json
 import re
 import shutil
@@ -33,13 +34,20 @@ class ModuleManager:
             "modules": [
                 {
                     "module_id": key,
-                    **self.store.get("modules", key, {}),
+                    **(self.store.get("modules", key, {}) or self._built_in(entrypoint)),
                     "loaded": key in self.loaded,
                     "error": self.errors.get(key),
                 }
-                for key in MODULE_ENTRYPOINTS
+                for key, entrypoint in MODULE_ENTRYPOINTS.items()
             ]
         }
+
+    @staticmethod
+    def _built_in(entrypoint: str) -> dict:
+        """A module that ships inside this release is installed and on, at the release's version."""
+        if importlib.util.find_spec(entrypoint) is None:
+            return {}
+        return {"version": importlib.import_module(entrypoint).__version__, "enabled": True}
 
     def install(self, module_id: str, url: str, sha256: str) -> dict:
         if module_id not in MODULE_ENTRYPOINTS:
@@ -147,7 +155,7 @@ class ModuleManager:
     def enable(self, module_id: str, enabled: bool) -> dict:
         if module_id not in MODULE_ENTRYPOINTS:
             raise ValueError("Unknown OGAS module.")
-        record = self.store.get("modules", module_id)
+        record = self.store.get("modules", module_id) or self._built_in(MODULE_ENTRYPOINTS[module_id])
         if not record:
             raise ValueError("Download this module before enabling it.")
         record.update(enabled=enabled, restart_required=True)
@@ -157,7 +165,7 @@ class ModuleManager:
     def activate(self) -> None:
         for module_id, entrypoint in MODULE_ENTRYPOINTS.items():
             record = self.store.get("modules", module_id, {})
-            if not record.get("enabled"):
+            if not record.get("enabled") or "path" not in record:  # a built-in module is already importable
                 continue
             try:
                 path = Path(record["path"]).resolve()

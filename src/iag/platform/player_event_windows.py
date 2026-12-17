@@ -23,14 +23,12 @@ class EventOptionUnavailable(SessionWriteDenied):
 
 
 def granted_categories(service, country):
-    """The saved choice, or every category for the player's own empire.
+    """The saved choice, or every category.
 
     The irreversible grant stays separate and off.
     """
     stored = service.store.get("player_event_categories/" + service.session_id, str(country), None)
-    if stored is None:
-        return tuple(CATEGORIES) if service._desktop_player_matches(country) else ()
-    return tuple(stored)
+    return tuple(CATEGORIES) if stored is None else tuple(stored)
 
 
 def _require_event_grant_scope(service, country, *, before_governance=False):
@@ -83,8 +81,6 @@ def paired_event_state(before, options, after):
 
     keys = ("country_id", "process_start_ticks", "epoch")
     if (any(first.get(key) != last.get(key) for key in keys)
-            or before.get("game_date") != after.get("game_date")
-            or before.get("paused") != after.get("paused")
             or ids(first["events"]) != ids(last["events"])
             or (not any(state["truncated"] for state in (first, last, options))
                 and ids(last["events"]) != ids(options["events"]))):
@@ -116,7 +112,7 @@ def exact_event_choice(state, *, rules, locale, country, categories, role, quote
                                            categories=categories, role=role, irreversible_granted=irreversible_granted)
     target, evidence = quoted
     match = next(((current, proof) for current, proof in eligible
-                  if current == target and proof == evidence), None)
+                  if current == target and proof == {**evidence, "game_date": proof["game_date"]}), None)
     if match is None:
         if blocked := disabled_event_option(report, target):
             raise EventOptionUnavailable(blocked["reason_code"] or "player_event_option_not_allowed_by_game",
@@ -137,8 +133,9 @@ def validate_prepared_event_choice(client, session, state, *, rules, locale, cou
         raise SessionWriteDenied("The selected event belongs to another department.")
     native = client.validate_player_event_option(
         request_id="event-quote-" + uuid4().hex, **session, **target)
-    if native["game_date"] != proof["game_date"]:
-        raise SessionWriteDenied("The event date changed during quotation.")
+    if state["paused"] and native["game_date"] != state["game_date"]:
+        raise SessionWriteDenied("Paused event window changed. Refresh the current options.")
+    proof = {**proof, "game_date": native["game_date"]}
     if native["native_is_valid"] is not True:
         raise EventOptionUnavailable(native.get("reason_code") or "native_event_is_valid_false",
                                      native["native_reason"] or None)
@@ -160,7 +157,7 @@ def _event_context(service, country):
     host = service._windows_native_session
     if host and host["country_id"] == country:
         return host
-    if not host or not (service._session_launch or {}).get("test_instance"):
+    if not host:
         return None
     try:
         context, _ = service._managed_controller().bind(country, read_only=True)
@@ -183,9 +180,7 @@ def _capture_event_state(service, client, context):
     # Pause ownership belongs to the host. The inbox belongs to the scoped empire.
     checked = client.player_events(request_id="managed-event-check-" + uuid4().hex, **session)
     after = client.pause_control_status(request_id="event-frame-check-" + uuid4().hex, **pause_session)
-    if (options != checked or options.get("country_id") != context["country_id"]
-            or before.get("game_date") != after.get("game_date")
-            or before.get("paused") != after.get("paused")):
+    if options != checked or options.get("country_id") != context["country_id"]:
         raise ValueError("The managed event window changed during observation.")
     digest = hashlib.sha256(json.dumps(options, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {**after, "open_events": options, "event_epoch": None, "managed_event_digest": digest}

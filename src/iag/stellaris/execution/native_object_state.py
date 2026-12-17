@@ -128,16 +128,16 @@ class NativeObjectState(FrozenContract):
     value: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
     value_type: Literal["CCountry_ref", "CConstructionQueue_ref", "bool"] | None = None
     function_rva: int | None = Field(default=None, gt=0)
-    encoding: Literal["cbinwriter_members"] | None = None
+    encoding: Literal["cbinwriter_members", "cwriter_text_members"] | None = None
     total_bytes: int | None = Field(default=None, ge=0, le=16 * 1024 * 1024)
-    returned_bytes: int | None = Field(default=None, ge=0, le=524288)
-    max_bytes: int | None = Field(default=None, gt=0, le=524288)
-    effective_max_bytes: int | None = Field(default=None, gt=0, le=524288)
+    returned_bytes: int | None = Field(default=None, ge=0, le=4 * 1024 * 1024)
+    max_bytes: int | None = Field(default=None, gt=0, le=4 * 1024 * 1024)
+    effective_max_bytes: int | None = Field(default=None, gt=0, le=4 * 1024 * 1024)
     truncated: bool | None = None
     sha256: str | None = None
     prefix_sha256: str | None = None
-    data_hex: str | None = Field(default=None, max_length=1048576)
-    output_mode: Literal['hash', 'full', 'paths'] = 'hash'
+    data_hex: str | None = Field(default=None, max_length=8 * 1024 * 1024)
+    output_mode: Literal['hash', 'full', 'paths', 'text'] = 'hash'
     expected_size_ceiling: int | None = Field(default=None, gt=0, le=16*1024*1024)
     previous_observed_bytes: int | None = Field(default=None, ge=0)
     profile_size_exceeded: bool | None = None
@@ -244,9 +244,9 @@ class NativeReferenceDomain(FrozenContract):
     output_mode: Literal['hash']
     sdk_fingerprint: str = Field(pattern=r'^[0-9a-f]{64}$')
     database_rva: int = Field(gt=0)
-    slot_count: int = Field(ge=0, le=65536)
-    scanned_slots: int = Field(ge=0, le=65536)
-    references: tuple[int, ...] = Field(max_length=65536)
+    slot_count: int = Field(ge=0, le=262144)
+    scanned_slots: int = Field(ge=0, le=262144)
+    references: tuple[int, ...] = Field(max_length=262144)
     complete: bool
     stop_reason: Literal['complete', 'time_budget', 'response_budget']
     submitted: Literal[False]
@@ -339,8 +339,8 @@ class NativeObjectUnresolved(FrozenContract):
     actor_country_id: int = Field(ge=0, lt=0xffffffff)
     frozen_date_required: bool
     authorization: Literal['research', 'read_only']
-    output_mode: Literal['hash', 'full', 'paths']
-    max_bytes: int = Field(gt=0, le=524288)
+    output_mode: Literal['hash', 'full', 'paths', 'text']
+    max_bytes: int = Field(gt=0, le=4 * 1024 * 1024)
 
     @model_validator(mode='after')
     def same_date(self):
@@ -360,7 +360,7 @@ class NativeObjectBatch(FrozenContract):
     completed_count: int | None = Field(default=None, ge=0)
     next_index: int | None = Field(default=None, ge=0)
     stop_reason: Literal['complete', 'time_budget', 'response_budget'] | None = None
-    response_budget: int | None = Field(default=None, ge=4096, le=2*1024*1024)
+    response_budget: int | None = Field(default=None, ge=4096, le=8*1024*1024)
     time_budget_us: int | None = Field(default=None, gt=0, le=2_000_000)
     elapsed_ns: int | None = Field(default=None, ge=0)
     world_identity: int | None = Field(default=None, gt=0)

@@ -36,9 +36,6 @@ class ApplicationRegistry:
             self.register(manifest)
 
     def register(self, manifest: ApplicationManifest) -> None:
-        from iag.core.research_ownership import require_current_application
-
-        require_current_application(manifest.application_id)
         if manifest.application_id in self._manifests:
             raise ValueError(
                 f"Application 已注册：{manifest.application_id}"

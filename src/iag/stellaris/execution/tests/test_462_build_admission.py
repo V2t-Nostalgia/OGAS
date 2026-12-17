@@ -134,7 +134,7 @@ def test_ported_player_routes_admit_462_structure_without_inheriting_evidence(ac
     assert entry.builds == (actions.WINDOWS_461, BUILD)
     assert entry.desktop_qualification_for(BUILD) == "qualification_pending"
     assert BUILD not in entry.desktop_evidence_builds and BUILD not in entry.desktop_quote_verified_builds
-    assert not entry.managed_migrated and not entry.default_enabled
+    assert entry.managed_migrated and not entry.default_enabled
 
 
 @pytest.mark.parametrize("action", (

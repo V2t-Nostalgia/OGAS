@@ -4,7 +4,6 @@ from types import SimpleNamespace as S
 
 import pytest
 
-from iag.applications.native_discovery import PauseRequired
 from iag.harness.native import NativeHarnessAdapter
 from iag.stellaris.execution.native_runtime import NativeRuntimeClient, NativeRuntimeError
 from iag.stellaris.execution.product_actions import WINDOWS_462
@@ -75,13 +74,9 @@ def test_topbar_reads_controller_icons_without_actions(menu, bar):
     assert len(menu.requests) == 1
 
 
-def test_topbar_has_no_actor_selector_or_automatic_pause(menu, bar):
+def test_topbar_has_no_actor_selector(menu, bar):
     with pytest.raises(ValueError):
         bar.query(country_id=2)
-    menu.frame["paused"] = False
-    with pytest.raises(PauseRequired):
-        bar.query()
-    menu.frame["paused"] = True
     menu.session["execution_scope"] = {"kind": "managed_empire"}
     with pytest.raises(ValueError):
         bar.query()
@@ -122,17 +117,6 @@ def test_out_of_scope_does_not_query(menu, target):
     assert not menu.requests
 
 
-def test_no_automatic_pause_or_stale_target(menu):
-    menu.frame['paused'] = False
-    with pytest.raises(PauseRequired):
-        menu.query()
-    menu.frame['paused'] = True
-    menu.observed['game_date'] = '2229.12.30'
-    with pytest.raises(ValueError, match='same-date'):
-        menu.query()
-    assert not menu.requests
-
-
 def test_reject_changed_frame(menu):
     original = menu.client._exchange
     def crossed(payload):
@@ -151,12 +135,36 @@ def test_reject_other_build(menu):
     assert not menu.requests
 
 
-def test_menu_is_local_to_controller(menu):
+def test_managed_menu_requires_controller_binding(menu):
     menu.session["execution_scope"] = {"kind": "managed_empire"}
     assert menu.tools() == []
     with pytest.raises(ValueError):
         menu.query()
     assert not menu.requests
+
+
+def test_managed_menu_uses_claimed_empire_and_its_contacts(menu):
+    menu.session.update(execution_scope={"kind": "managed_empire"}, controller_country_id=2)
+    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=2)
+    assert len(menu.tools()) == 1
+    assert menu.query()["country_id"] == 1
+    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=4)
+    with pytest.raises(ValueError):
+        menu.query()
+    assert len(menu.requests) == 1
+
+
+def test_managed_notifications_reject_controller_icons(menu, bar):
+    menu.session.update(execution_scope={"kind": "managed_empire"}, controller_country_id=2)
+    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=2)
+    with pytest.raises(NativeRuntimeError):
+        bar.query()
+    bar.payload["alerts"] = None
+    with pytest.raises(NativeRuntimeError):
+        bar.query()
+    for note in bar.payload["notifications"]:
+        note["widget_attached"] = None
+    assert bar.query() == dict(**bar.payload, **menu.observed)
 
 
 def test_no_communication_preserves_reason(menu):

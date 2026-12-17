@@ -180,6 +180,25 @@ class CompositionTests(unittest.TestCase):
             server.server_close()
             thread.join(2)
 
+    def test_delayed_receipt_does_not_rewind_a_running_galaxy(self):
+        from iag.platform.tests.test_shared_live_reading import Reader
+        source, reader = ObservationSource(self.root / "snapshots"), Reader()
+        path = self.root / "autosave.sav"
+        settings = {"save_path": str(path)}
+        source.attach_live_reader(reader)
+        reader.day = 12
+        source.renew_live()
+        for day in ("03", "10"):
+            save_fixture(path, "2200.01." + day)
+            self.assertTrue(source.update(settings, "campaign"))
+            self.assertEqual(source.game_date, "2200.01.12")
+            self.assertEqual(source.timeline, 0)
+        reader.day = 4
+        source.renew_live()
+        self.assertEqual(source.timeline, 1)
+        source.update(dict(settings, observation_epoch=1), "campaign")
+        self.assertEqual(source.timeline, 2)
+
     def test_snapshot_hash_and_reload_timeline_survive_restart(self):
         path = self.root / "test.sav"
         save_fixture(path, "2204.01.01")

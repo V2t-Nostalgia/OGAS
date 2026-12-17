@@ -344,7 +344,7 @@ planets=
   {
    planet_class="pc_m_star"
    name={ key="NAME_Barnards_Star" }
-   surveyed_by=1
+   surveyed_by=0
    coordinate={ x=0 y=0 origin=600 }
   }
  }

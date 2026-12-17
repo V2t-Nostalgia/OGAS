@@ -32,7 +32,7 @@ def _flags(row):
         if flags is not None else []
 
 
-def additional_records(index, owner, *, game_date, snapshot_id):
+def additional_records(index, owner, *, game_date, snapshot_id, source="save"):
     """Only facts missing from the current ordinary governance dataset."""
     if not snapshot_id or not game_date:
         raise ValueError("pinned_snapshot_date_required")
@@ -44,9 +44,10 @@ def additional_records(index, owner, *, game_date, snapshot_id):
             "details": details,
             "current_engine": {"cost": None, "time": None, "eligibility": None,
                 "menu": None, "status": "current_native_evidence_not_in_save"},
-            "provenance": {"source": "save", "snapshot_id": snapshot_id,
+            "provenance": {"source": source, "snapshot_id": snapshot_id,
                 "game_date": game_date, "country_id": str(owner), "path": path,
-                "status": "observed_saved_state", "action_targets": list(actions)}})
+                "status": "observed_live_state" if source == "running_game" else "observed_saved_state",
+                "action_targets": list(actions)}})
 
     path = f"country/{owner}"
     positions = council._owned_positions(index, owner)
@@ -205,7 +206,7 @@ def additional_records(index, owner, *, game_date, snapshot_id):
     return records
 
 
-def complete_governance(base, index, owner, *, game_date, snapshot_id):
+def complete_governance(base, index, owner, *, game_date, snapshot_id, source="save"):
     """Compose into the same dataset; reject rebinding across actor/date/hash."""
     if (base.get("schema") != "ogas.governance_observations.v1"
             or base.get("country_id") != str(owner) or base.get("snapshot_id") != snapshot_id
@@ -234,7 +235,7 @@ def complete_governance(base, index, owner, *, game_date, snapshot_id):
         elif row["kind"] == "agenda":
             row["details"].update({"normal_launch_ready": None, "early_launch_allowed": None,
                 "launch_status_source": "current_finish_agenda_IsValid_not_recorded"})
-    result["records"].extend(additional_records(index, owner, game_date=game_date, snapshot_id=snapshot_id))
+    result["records"].extend(additional_records(index, owner, game_date=game_date, snapshot_id=snapshot_id, source=source))
     return result
 
 

@@ -60,8 +60,27 @@ def keys(value):
         if isinstance(value, list) else None
 
 
+def sector_rows(index, owner, sectors):
+    colonies = {}
+    for identity in index.optional_numeric_map("colony"):
+        row = colony(index, owner, identity)
+        if row is not None:
+            colonies[identity] = row
+    for identity, row in sorted(sectors.items()):
+        members = [{"colony_id": cid, "planet_id": c["planet_id"]}
+            for cid, c in sorted(colonies.items()) if c["sector_id"] == identity
+            and c["system_id"] in row["systems"]]
+        # System lists can include foreign systems in a stale saved membership.
+        # Only member systems established by owned reciprocal colony joins leave here.
+        yield identity, {
+            "sector_id": identity, "auto_expand": row["auto_expand"],
+            "member_colonies": members,
+            "capital_colony_id": row["capital"] if row["capital"] in colonies else None,
+        }
+
+
 def governance_observations(index, owner, *, game_date, snapshot_id,
-                            localization=None, catalog=None):
+                            localization=None, catalog=None, source="save"):
     """No live queries, inferred availability, raw saves, or foreign entity rows."""
     if type(owner) is not int or not 0 <= owner < 0xFFFFFFFF or not snapshot_id:
         raise ValueError("selected_country_and_snapshot_required")
@@ -79,7 +98,7 @@ def governance_observations(index, owner, *, game_date, snapshot_id,
             "country_id": str(owner), "details": details,
             "current_engine": {"cost": None, "time": None, "eligibility": None,
                                "status": "current_engine_observation_required"},
-            "provenance": {"source": "save", "snapshot_id": snapshot_id,
+            "provenance": {"source": source, "snapshot_id": snapshot_id,
                 "game_date": game_date, "country_id": str(owner), "path": path,
                 "status": status, "parity_gaps": PARITY[family]}})
 
@@ -113,22 +132,9 @@ def governance_observations(index, owner, *, game_date, snapshot_id,
     }, country_path + "/edicts", status="observed_when_present")
 
     sectors = owned_sectors(index, owner)
-    colonies = {}
-    for identity in index.optional_numeric_map("colony"):
-        row = colony(index, owner, identity)
-        if row is not None:
-            colonies[identity] = row
-    for identity, row in sorted(sectors.items()):
-        members = [{"colony_id": cid, "planet_id": c["planet_id"]}
-            for cid, c in sorted(colonies.items()) if c["sector_id"] == identity
-            and c["system_id"] in row["systems"]]
-        # System lists can include foreign systems in a stale saved membership.
-        # Only member systems established by owned reciprocal colony joins leave here.
-        add("sectors", "sector", identity, {
-            "sector_id": identity, "auto_expand": row["auto_expand"],
-            "member_colonies": members,
-            "capital_colony_id": row["capital"] if row["capital"] in colonies else None,
-        }, f"sectors/{identity} + owned reciprocal colony/planet/system joins")
+    for identity, details in sector_rows(index, owner, sectors):
+        add("sectors", "sector", identity, details,
+            f"sectors/{identity} + owned reciprocal colony/planet/system joins")
     add("sectors", "sector_catalog_status", owner, {
         "observed_count": len(sectors),
         "owned_collection_recorded": one(country, "sectors") is not None,

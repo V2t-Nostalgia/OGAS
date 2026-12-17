@@ -146,8 +146,11 @@ export function emblem(name, hueSeed) {
   return h('span', { class: 'emblem', style: { background: `hsl(${hsh % 360} 55% 62%)` }, 'aria-hidden': 'true' }, initials);
 }
 
-export function roleLabel(t, role) {
+// The head of government is the Prime Minister in the player's own empire and the
+// Supreme Leader of an empire a model runs by itself (`managed`).
+export function roleLabel(t, role, managed = false) {
   const label = role === 'supreme' ? 'supreme_leader' : role;
+  if (label === 'supreme_leader' && managed) return t('role.supreme_leader_managed');
   return ['supreme_leader', 'economy', 'military', 'diplomacy'].includes(label) ? t(`role.${label}`) : String(label || '');
 }
 

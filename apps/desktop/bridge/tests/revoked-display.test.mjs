@@ -4,7 +4,6 @@ import { createI18n } from '../js/core/i18n.js';
 import en from '../js/locales/en.js';
 import zh from '../js/locales/zh-CN.js';
 import { revocationText, revokedFailureText } from '../js/logic/execution.js';
-import { chatDelivery } from '../js/logic/conversation.js';
 import { guardView } from '../js/logic/launch.js';
 
 for (const [locale, expected] of [
@@ -22,8 +21,8 @@ for (const [locale, expected] of [
     assert.equal(revocationText(t, view.reason), expected);
   }
   assert.equal(live.multiplayer_guard.write_allowed, true);
-  assert.equal(chatDelivery(t, { error: 'multiplayer_autonomy_revoked: multiplayer_host_attempt' }), expected);
-  assert.equal(chatDelivery(t, null, { payload: { error: 'multiplayer_locked' } }, reason), expected);
+  assert.equal(revokedFailureText(t, 'multiplayer_autonomy_revoked: multiplayer_host_attempt', null), expected);
+  assert.equal(revokedFailureText(t, 'multiplayer_locked', reason), expected);
   assert.equal(revokedFailureText(t, 'multiplayer_locked', reason), expected);
   assert.equal(revokedFailureText(t, 'game_not_paused', reason), null);
   assert.match(revocationText(t, 'multiplayer_join_attempt'), locale === 'en' ? /join/ : /加入/);

@@ -29,7 +29,7 @@ def test_461_does_not_inherit_460_execution_or_cost_qualification(action):
     assert current["default_enabled"] is False and current["granted"] is False
     if action in PLAYER_ACTIONS[8:]:
         # Earlier adapters already migrated upstream; this tranche adds no managed path.
-        assert PRODUCT_ACTIONS[action].managed_migrated is False
+        assert PRODUCT_ACTIONS[action].managed_migrated is True
     else:
         # alpha8 already retained this unverified-price marker for previews.
         assert before['capability'].get('price_evidence_pending', False) is PRODUCT_ACTIONS[action].desktop_price_evidence_pending

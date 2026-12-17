@@ -304,8 +304,6 @@ class PendingRoute:
     ) -> ManagedCommandQuote:
         """Construct the command and run native IsValid; never a Post."""
         target_id, choice = self._selectors(action, target)
-        if choice == "withdraw_proposed" and not self._local_player:
-            raise ValueError("Only the bound local player can withdraw a proposal.")
         if (
             action == RESPOND_DIPLOMATIC_ACTION
             and target_id & 0xFFFFFFFF != self._country_id
@@ -392,11 +390,11 @@ class PendingRoute:
                 raise NativeRuntimeError(
                     "Proposed resolution is unknown or no longer pending."
                 )
-            if choice == "withdraw_proposed" and (not self._local_player or not any(
+            if choice == "withdraw_proposed" and not any(
                 row.resolution_id == target_id and row.proposer_country_id == self._country_id
                 for row in state.proposed_resolutions
-            )):
-                raise NativeRuntimeError("The resolution was not proposed by the bound local player.")
+            ):
+                raise NativeRuntimeError("The resolution was not proposed by the bound empire.")
 
     def require_pending(self, action: str, target: Mapping[str, Any]) -> None:
         target_id, choice = self._selectors(action, target)

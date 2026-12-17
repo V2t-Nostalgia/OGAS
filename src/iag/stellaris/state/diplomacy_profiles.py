@@ -18,6 +18,7 @@ def diplomacy_profile(snapshot, owner: int, *, localization=None) -> dict:
         return name_projection(saved_object_name(countries.get(other) or ""), localization or {})
 
     opponents, wars = active_war_opponents(snapshot.index.text, owner, state_index=snapshot.index)
+    from .strategic_view import war_report
     relations = []
     for block in named_sections(optional_section(country, "relations_manager"), "relation"):
         other = integer_scalar(block, "country")
@@ -43,6 +44,7 @@ def diplomacy_profile(snapshot, owner: int, *, localization=None) -> dict:
     return {
         "schema": "game_diplomacy.v1", "owner_country_id": owner,
         "contacts": relations, "active_war_ids": wars,
+        "wars": [war_report(snapshot.index.numeric_map("war")[wid], wid, owner) for wid in wars],
         "treaty_state": {"status": "unknown", "terms": None,
                          "source": "Treaty terms are not extracted by this snapshot projection"},
         "evidence_class": "stellaris_saved_state",

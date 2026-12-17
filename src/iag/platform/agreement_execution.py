@@ -1,7 +1,7 @@
 """Optional laboratory composition of accepted agreements and the shared Broker.
 
 Nothing imports or enables this from a release composition root. Political
-acceptance, bilateral execution grants, a current quotation and saved effects
+acceptance, local execution grants, a current quotation and saved effects
 are distinct records. Native transport is supplied by FixedAgreementNative.
 """
 from __future__ import annotations
@@ -65,20 +65,19 @@ class FixedAgreementBackend:
     def authorize(self, terms, expected=None):
         if not self.enabled:
             raise PermissionError('agreement_experiment_disabled')
-        revisions = {}
         action = ACTION_TYPES[terms.kind]
-        for country in (terms.actor_country_id, terms.target_country_id):
-            if not self.service._diplomacy_participant(country):
-                raise PermissionError('agreement_party_not_managed_or_player')
-            allowed, reason = self.service.autonomous_domain_allowed(country, action)
-            if not allowed:
-                raise PermissionError(reason)
-            self.service.gate.check('game_write', actor_country_id=country)
-            authority = self.service.executor.authority(country, 'etc')
-            if (not authority.execution_authorized or action not in authority.granted_action_types
-                    or ActionRisk.IRREVERSIBLE_STATE_CHANGE not in authority.allowed_risk_classes):
-                raise PermissionError('agreement_party_action_not_authorized')
-            revisions[str(country)] = authority.permission_revision
+        country = terms.actor_country_id
+        if not self.service._diplomacy_participant(country):
+            raise PermissionError('agreement_party_not_managed_or_player')
+        allowed, reason = self.service.autonomous_domain_allowed(country, action)
+        if not allowed:
+            raise PermissionError(reason)
+        self.service.gate.check('game_write', actor_country_id=country)
+        authority = self.service.executor.authority(country, 'etc')
+        if (not authority.execution_authorized or action not in authority.granted_action_types
+                or ActionRisk.IRREVERSIBLE_STATE_CHANGE not in authority.allowed_risk_classes):
+            raise PermissionError('agreement_party_action_not_authorized')
+        revisions = {str(country): authority.permission_revision}
         if expected is not None and revisions != expected:
             raise PermissionError('agreement_permission_revision_changed')
         return revisions
@@ -182,7 +181,7 @@ class AgreementExecution:
                             continue
                         pending = self.service.store.execution(other['request_id'])
                         if pending and pending['state'] not in {
-                                'confirmed_by_save', 'rejected', 'failed', 'cancelled'}:
+                                'confirmed_by_save', 'confirmed_by_live_read', 'rejected', 'failed', 'cancelled'}:
                             raise RuntimeError('agreement_actor_has_unresolved_effect:'+other['request_id'])
                     offer = self.backend.quote(row)
                     target = AgreementTarget(commitment_id=row['commitment_id'],
@@ -204,11 +203,12 @@ class AgreementExecution:
                 if result.get('status') in {'provisional_pending_save', 'uncertain'}:
                     result = self.backend.native.verify(terms, saved['offer'], request_id)
                     self.service.store.finish_execution(request_id, result, result['status'])
-                if result.get('status') == 'confirmed_by_save':
+                if result.get('status') in {'confirmed_by_save', 'confirmed_by_live_read'}:
                     ack = ConfirmedAgreementEffect(commitment_id=row['commitment_id'],
                         session_id=self.service.session_id, request_id=request_id, execution=terms,
-                        status='confirmed_by_save', verified=result.get('verified'),
-                        effect_observed=result.get('effect_observed'), save_sha256=result['save_sha256'])
+                        status=result['status'], verified=result.get('verified'),
+                        effect_observed=result.get('effect_observed'),
+                        observation_sha256=result.get('native_state_sha256') or result['save_sha256'])
                     self.diplomacy._confirm_commitment_effect(ack)
             except (KeyError, ValueError, PermissionError, RuntimeError) as error:
                 result = {'status': 'blocked', 'verified': False, 'reason': str(error)}

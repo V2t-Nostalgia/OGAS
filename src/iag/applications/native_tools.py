@@ -95,8 +95,8 @@ def native_instance_schema(capabilities):
             ' For select_event_option, inspect the returned player_event_choices and copy only one current '
             'instance_id per open event. Read option conditions and effects from the choice evidence. '
             'Separate Runtime availability from delegation and from the scripted, unevaluated effects. '
-            'Name each player-only event and one relevant choice in the player-facing summary, using the supplied '
-            'labels when present, and leave it open. Put that notice in the final objective the player sees. '
+            'Submit do_action(action="select_event_option", arguments={"instance_id": ...}). '
+            'Refresh a stale offer here. Choose among eligible options and verify the receipt. '
             'Keep instance handles in structured arguments. Saved or scheduled entries have no offer.')
     if 'move_fleet' in action_types:
         schema['function']['description'] += (

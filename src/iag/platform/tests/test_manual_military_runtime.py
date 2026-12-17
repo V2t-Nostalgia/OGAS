@@ -315,7 +315,9 @@ def test_each_actual_department_chat_gets_current_header_and_dated_save_facts(
 ):
     f = desktop_backend
     launch(f)
+    from iag.platform.tests.test_desktop_execution import bind_runtime, chat
     scope = signed_in(f)
+    bind_runtime(f)
     f.call(
         "empires/0/config",
         {
@@ -340,57 +342,17 @@ def test_each_actual_department_chat_gets_current_header_and_dated_save_facts(
         "No department-chat save capture"
     )
     seen = []
-    harness = f.service.harness(0)
-    tick = harness.tick
-
-    def record(*args, **kw):
-        seen.append(args[2])
-        return tick(*args, **kw)
-
-    monkeypatch.setattr(harness, "tick", record)
-    original = f.service.completion_fn
+    f.service._live_campaign_identity(refresh=True)
+    world = f.service._synchronize_military_observation(0)
 
     def complete(endpoint, messages, **kw):
-        if any(
-            "Form a concise department brief" in str(row.get("content"))
-            for row in messages
-        ):
-            return original(endpoint, messages, **kw)
-        return {
-            "tool_calls": [
-                {
-                    "id": "query",
-                    "function": {
-                        "name": "finalize_plan",
-                        "arguments": json.dumps(
-                            {
-                                "reply_kind": "query",
-                                "tasks": [],
-                                **(
-                                    {"evidence_basis": []}
-                                    if role == "diplomacy"
-                                    else {}
-                                ),
-                                "answer_sentences": [
-                                    {
-                                        "text": "收到查询。",
-                                        "kind": "acknowledgment",
-                                        "evidence_refs": [],
-                                    }
-                                ],
-                            }
-                        ),
-                    },
-                }
-            ]
-        }
+        seen.append(str(messages))
+        return {"content":"收到查询。"}
 
     f.service.completion_fn = complete
-    result = wait_job(
-        f.call, f.call("empires/0/chat", {"role": role, "message": "现在的观测日期？"})
-    )
-    assert not result["errors"] and seen
-    world = seen[0]
+    assert f.call("empires/0/chat", {"role": role, "message": "现在的观测日期？"})["input_id"]
+    assert f.service.agents.runtime.idle(10)
+    assert seen and f.runtime.date in seen[0] and saved_date in seen[0]
     assert world["game_date"] == f.runtime.date != saved_date
     assert world["fact_sources"]["game_date"]["source"] == "native_runtime"
     assert world["saved_source"]["game_date"] == saved_date
@@ -400,7 +362,7 @@ def test_each_actual_department_chat_gets_current_header_and_dated_save_facts(
             fact["source"] == "save" and fact["game_date"] == saved_date
             for fact in facts.values()
         )
-    assert result["role_responses"][0].get("plan_id") is None
+    assert f.service.chat_history(0,role)["items"][-1]["text"] == "收到查询。"
     assert f.call("empires/0/plans")["plans"] == []
     assert not f.runtime.posts
 
@@ -410,7 +372,9 @@ def test_stale_actual_chat_receives_runtime_world_and_exact_quote_without_save(
 ):
     f = desktop_backend
     launch(f)
+    from iag.platform.tests.test_desktop_execution import bind_runtime, chat
     scope = signed_in(f)
+    bind_runtime(f)
     f.call("tick", {"run_models": False})
     grant(f, scope, "move_fleet")
     f.runtime.paused = True
@@ -447,22 +411,12 @@ def test_stale_actual_chat_receives_runtime_world_and_exact_quote_without_save(
     monkeypatch.setattr(
         "iag.platform.runtime_military_observation.read_native_fleets", read
     )
-    seen = []
-    harness = f.service.harness(0)
-    tick = harness.tick
-
-    def record(*args, **kw):
-        seen.append(args[2])
-        return tick(*args, **kw)
-
-    monkeypatch.setattr(harness, "tick", record)
-    result = wait_job(
-        f.call,
-        f.call(
-            "empires/0/chat", {"role": "military", "message": "现有舰队前进到盖尔多"}
-        ),
-    )
-    assert not result["errors"] and seen[0]["game_date"] == f.runtime.date != saved_date
+    f.service._live_campaign_identity(refresh=True)
+    seen = [f.service._synchronize_military_observation(0)]
+    messages = []
+    result = chat(f,"military","现有舰队前进到盖尔多",seen=messages)
+    assert f.runtime.date in messages[0]
+    assert seen[0]["game_date"] == f.runtime.date != saved_date
     assert (
         seen[0]["domains"]["military"]["runtime_observation"]["status"]
         == "native_observation"
@@ -470,9 +424,9 @@ def test_stale_actual_chat_receives_runtime_world_and_exact_quote_without_save(
     quote_source = f.service._windows_fleet_observation(0)
     assert quote_source["runtime_observation"]["frame"]["game_date"] == f.runtime.date
     assert quote_source["save_sha256"] == seen[0]["snapshot_id"]
-    assert result["query_results"][0]["instances"][0]["parameters"] == MOVE
+    assert json.loads(result[0]["result"])["instances"][0]["parameters"] == MOVE
     assert f.runtime.posts == ["move_fleet"]
-    assert f.call("empires/0/plans")["plans"][0]["plan_id"]
+    assert json.loads(result[1]["result"])["accepted"]
     assert (
         f.call("bridge/executions")["executions"][0]["raw_state"]
         == "provisional_pending_save"

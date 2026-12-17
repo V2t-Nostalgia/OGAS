@@ -30,7 +30,7 @@ class SettleNativeReceiptsTests(unittest.TestCase):
         root = Path(temp.name)
         service = SimpleNamespace(store=SimpleNamespace(path=root / "native.sqlite3"),
                                   provider=SimpleNamespace(output=root))
-        return SimpleNamespace(observations=SimpleNamespace(original=save), session_id="s1", store=Events(),
+        return SimpleNamespace(observations=SimpleNamespace(original=save, receipt_save=Mock()), session_id="s1", store=Events(),
                                byoa=SimpleNamespace(native_settled=Mock()),
                                native_composition=SimpleNamespace(cache={("s1", "0", "economy"): service})), service
 
@@ -39,7 +39,7 @@ class SettleNativeReceiptsTests(unittest.TestCase):
         with patch("iag.stellaris.execution.save_reconciliation.reconcile_observed_save",
                    return_value=[response("confirmed"), response("pending")]) as settle:
             PlatformService._settle_native_receipts(platform)
-        settle.assert_called_once_with(service.store, Path("x.sav"), service.provider.output / "save-reconciliation.json")
+        settle.assert_called_once_with(service.store, Path("x.sav"), service.provider.output / "save-reconciliation.json", observed=unittest.mock.ANY)
         platform.byoa.native_settled.assert_called_once_with("play-1", service.store.path)
         self.assertEqual([kind for kind, _ in platform.store.rows], ["native_receipt_settled_by_save"])
         self.assertEqual(platform.store.rows[0][1]["outcome"], "confirmed")

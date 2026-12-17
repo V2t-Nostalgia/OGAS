@@ -133,6 +133,39 @@ def _cache_prefix(body, messages, count):
             body["system"].append({"type": "text", "text": suffix.removeprefix("\n\n")})
 
 
+def _mark_cache_control(blocks: list[dict[str, Any]]) -> bool:
+    """Mark the last cacheable block, skipping thinking blocks and existing marks."""
+    marker = {"type": "ephemeral"}
+    for block in reversed(blocks):
+        if not isinstance(block, dict):
+            continue
+        if block.get("cache_control"):
+            return True
+        if block.get("type") in {"text", "tool_use", "tool_result"}:
+            block["cache_control"] = marker
+            return True
+    return False
+
+
+def _rolling_cache_markers(body: dict[str, Any]) -> None:
+    """Cache the tool table, the system prefix and the leading edge of the history."""
+    tools = body.get("tools")
+    if isinstance(tools, list) and tools and isinstance(tools[-1], dict):
+        tools[-1].setdefault("cache_control", {"type": "ephemeral"})
+    system = body.get("system")
+    if isinstance(system, str) and system:
+        body["system"] = [
+            {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
+        ]
+    elif isinstance(system, list) and system:
+        _mark_cache_control(system)
+    messages = body.get("messages")
+    if isinstance(messages, list) and messages:
+        content = messages[-1].get("content")
+        if isinstance(content, list):
+            _mark_cache_control(content)
+
+
 def anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
     for tool in tools:
@@ -192,6 +225,7 @@ def anthropic_message_body(
         body["tools"] = anthropic_tools(tools)
         body["tool_choice"] = {"type": "auto"}
     _cache_prefix(body, messages, options.get("stable_prefix_messages", 0))
+    _rolling_cache_markers(body)
     return body
 
 

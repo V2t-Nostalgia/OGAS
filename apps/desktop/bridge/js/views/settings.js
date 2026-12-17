@@ -18,11 +18,12 @@ import { setupErrorText } from './command.js';
 import { celestialIcon, icon } from './icons.js';
 import { createLaunchSettings } from './launch.js';
 import { createByoaSettings } from './byoa.js';
+import { createMinisterSettings } from './minister-settings.js';
 import { createManagedEmpires } from './managed-empires.js';
 
 const SECTIONS = [
   ['bridge', ['appearance', 'startup', 'sound', 'notifications', 'overlay', 'performance', 'language']],
-  ['empire', ['empires', 'byoa', 'session', 'launch', 'playsets', 'diplomacy']],
+  ['empire', ['empires', 'ministers', 'byoa', 'session', 'launch', 'playsets', 'diplomacy']],
   ['system', ['advanced', 'developer', 'about']],
 ];
 const PROVIDERS = ['chat_completions_compatible', 'anthropic_messages_compatible', 'responses_compatible'];
@@ -90,7 +91,7 @@ export function createSettingsPage(ctx) {
     if (section === 'launch') launchUi.renderLaunch(content.bodyEl);
     else if (section === 'empires') renderEmpires();
     else {
-      const fn = { appearance, startup, sound, notifications, overlay, performance, language, byoa: byoaUi.render, session, playsets: launchUi.playsets, diplomacy, advanced, developer, about }[section] || appearance;
+      const fn = { appearance, startup, sound, notifications, overlay, performance, language, byoa: byoaUi.render, ministers: ministersUi.render, session, playsets: launchUi.playsets, diplomacy, advanced, developer, about }[section] || appearance;
       mount(content.bodyEl, h('div', { class: 'set-section' }, fn()));
     }
     if (launchUi.watches[section]) shown[section] = launchUi.watches[section].signature();
@@ -101,6 +102,7 @@ export function createSettingsPage(ctx) {
   const block = (title, desc, ...body) => h('section', { class: 'set-block' }, title ? h('h3', null, title) : null, desc ? h('p', null, desc) : null, ...body);
   const launchUi = createLaunchSettings(ctx, { block, rerender: () => render(), visible: (s) => section === s && !el.hidden });
   const byoaUi = createByoaSettings(ctx, { block, rerender: render, visible: () => section === 'byoa' && !el.hidden });
+  const ministersUi = createMinisterSettings(ctx, { block, rerender: render, visible: () => section === 'ministers' && !el.hidden });
   const savePref = async (patch) => { const r = await prefs.set(patch); if (!r.ok) ctx.flash(r.error.message); render(); };
 
   // ------------------------------------------------------------ appearance
@@ -250,7 +252,7 @@ export function createSettingsPage(ctx) {
       needsRuntimeCheck(status.data?.session), execution && [execution.session_id, execution.country_id, execution.reason,
         execution.actions, execution.granted_actions, execution.player_event_selection_supported,
         execution.player_event_categories, execution.player_event_irreversible], pause && [pause.supported, pause.campaign_id,
-        pause.enabled, pause.minimum_game_days, pause.timeout_seconds, pause.planning_timeout_seconds,
+        pause.pause_on_submit, pause.minimum_game_days, pause.timeout_seconds, pause.planning_timeout_seconds,
         pause.research_lookahead_game_days, pause.permission_issue, pause.capability]]);
   }
 
@@ -299,8 +301,8 @@ export function createSettingsPage(ctx) {
     ];
   }
 
-  let grantBusy = false;
-  let grantError = null;
+  let savingPause = null;
+  let pauseNotice = null;
   const grantsPanel = createGrantsPanel(ctx, { onSaved: () => { for (const key of ['status', 'overview']) ctx.data.refresh(key); } });
 
   function executionGrants() {
@@ -310,67 +312,77 @@ export function createSettingsPage(ctx) {
     const canEnable = !slice.error && ctx.can('platform').ok;
     // The panel itself says why switches cannot be turned on; only a revocation is repeated above it.
     const reason = revocationText(t, slice.data?.session?.autonomy_revocation_reason);
-    const currentExecution = slice.data?.session?.desktop_execution;
-    const pause = currentExecution?.automatic_pause;
-    const adapterUnsupported = pause?.capability?.supported === false
-      && pause.capability.reason === 'adapter_without_pause_control';
-    const pauseBlocked = ['multiplayer_locked', 'adapter_required', 'read_only'].includes(currentExecution?.reason)
-      || pause?.permission_issue?.startsWith('multiplayer_');
+    const pause = execution.automatic_pause;
+    const campaign = pause?.campaign_id;
+    const sameCampaign = desktop => desktop?.session_id === execution.session_id
+      && desktop.country_id === countryId && desktop.automatic_pause?.campaign_id === campaign;
+    const busy = savingPause && sameCampaign(savingPause.execution);
+    const notice = pauseNotice && sameCampaign(pauseNotice.execution) ? pauseNotice : null;
+    const adapterUnsupported = pause?.capability?.reason === 'adapter_without_pause_control';
+    const locked = pause?.permission_issue?.startsWith('multiplayer_') ? 'multiplayer_locked' : execution.reason;
+    const pauseBlock = adapterUnsupported ? t('pause.settings.adapter_unavailable')
+      : !canEnable ? ctx.can('platform').reason || t('gate.link_down')
+        : !campaign ? t('execution.grant.campaign_identity_required')
+          : ['multiplayer_locked', 'adapter_required', 'read_only'].includes(locked)
+            ? t(`execution.grant.${locked}`) : null;
     async function changePause(patch) {
       const status = store.get('status');
-      const current = status.data?.session?.desktop_execution;
-      const automatic = current?.automatic_pause;
-      if (grantBusy || status.error || !ctx.can('platform').ok || current?.session_id !== execution.session_id ||
-          current?.country_id !== countryId || !automatic?.campaign_id || automatic.campaign_id !== pause?.campaign_id ||
-          automatic.capability?.supported === false) { render(); return; }
-      grantBusy = true; grantError = null; render();
-      const { session_id, country_id } = current;
-      const r = await ctx.api.post('bridge/automatic-pause', { session_id, country_id, campaign_id: automatic.campaign_id, ...patch });
-      if (r.ok) {
-        const latest = store.get('status');
-        const session = latest.data?.session;
-        const desktop = session?.desktop_execution;
-        if (desktop?.automatic_pause?.campaign_id === r.data.campaign_id) {
+      if (busy || !sameCampaign(status.data?.session?.desktop_execution)) return;
+      const request = savingPause = { execution, patch };
+      pauseNotice = null;
+      render();
+      const r = await ctx.api.post('bridge/automatic-pause', {
+        session_id: execution.session_id, country_id: countryId, campaign_id: campaign, ...patch,
+      });
+      if (savingPause !== request) return;
+      savingPause = null;
+      const latest = store.get('status');
+      const session = latest.data?.session;
+      const desktop = session?.desktop_execution;
+      if (sameCampaign(desktop)) {
+        const saved = r.ok && r.data.campaign_id === campaign
+          && Object.entries(patch).every(([key, value]) => r.data[key] === value);
+        pauseNotice = { execution, saved };
+        if (saved) {
           store.set('status', { ...latest, data: { ...latest.data, session: { ...session,
             desktop_execution: { ...desktop, automatic_pause: r.data },
           } } });
         }
-      } else grantError = t('pause.settings.error');
-      grantBusy = false; render();
-      ctx.data.refresh('status');
+        render();
+        ctx.data.refresh('status');
+      }
     }
     grantsPanel.update(execution, { online: canEnable });
     return block(t('grants.title'), t('grants.lead'),
       reason ? gateNote(reason) : null,
-      grantError ? h('div', { class: 'notice-line', role: 'alert' }, grantError,
-        h('button', { type: 'button', class: 'btn small', disabled: grantBusy,
-          on: { click: () => ctx.data.refresh('status') } }, t('set.grant_refresh'))) : null,
       needsRuntimeCheck(slice.data?.session) ? h('div', { class: 'notice-line', role: 'status' },
         t('set.native_recovery'), h('a', { class: 'btn small', href: '#/settings/session' }, t('set.connection_check'))) : null,
       slice.error ? errorState(t, slice.error) : null,
       grantsPanel.el,
       pause?.supported ? h('div', { class: 'col' },
-        !adapterUnsupported && pause.enabled && pause.permission_issue ? gateNote(pause.permission_issue === 'session_control_requires_bound_session'
+        check(t('pause.settings.allow'), busy ? savingPause.patch.pause_on_submit ?? pause.pause_on_submit : pause.pause_on_submit,
+          pause_on_submit => changePause({ pause_on_submit }), {
+            name: 'pause-on-submit', disabled: !!busy || !!pauseBlock,
+            help: pauseBlock || t('pause.settings.help'),
+          }),
+        busy || notice ? h('div', { class: 'small', role: busy || notice.saved ? 'status' : 'alert' },
+          busy ? t('grants.saving') : notice.saved ? t('grants.saved') : t('pause.settings.error')) : null,
+        !pauseBlock && pause.pause_on_submit && pause.permission_issue ? gateNote(pause.permission_issue === 'session_control_requires_bound_session'
           ? t('pause.reason.bind') : automaticPauseLabel(t, { phase: 'pause_rejected', reason: pause.permission_issue })) : null,
-        check(t('pause.settings.allow'), pause.enabled, enabled => changePause({ enabled }), {
-          disabled: adapterUnsupported || grantBusy || !canEnable || !pause.campaign_id || (!pause.enabled && pauseBlocked),
-          help: adapterUnsupported ? null : t('pause.settings.help'),
-        }),
-        adapterUnsupported ? gateNote(t('pause.settings.adapter_unavailable')) : null,
-        pause.enabled && !adapterUnsupported ? gateNote(t('pause.settings.cadence')) : null,
-        pause.enabled && !adapterUnsupported ? h('div', { class: 'form-grid' },
+        pause.pause_on_submit && !adapterUnsupported ? gateNote(t('pause.settings.cadence')) : null,
+        pause.pause_on_submit && !adapterUnsupported ? h('div', { class: 'form-grid' },
           field(t('pause.settings.interval'), h('input', { type: 'number', min: 1, max: 360, step: 1,
-            value: pause.minimum_game_days, disabled: grantBusy || !canEnable,
+            value: pause.minimum_game_days, disabled: !!busy || !!pauseBlock,
             on: { change: e => { if (e.target.checkValidity() && e.target.value) changePause({ minimum_game_days: Number(e.target.value) }); } } })),
           field(t('pause.settings.timeout'), h('input', { type: 'number', min: 15, max: 180, step: 1,
-            value: pause.timeout_seconds, disabled: grantBusy || !canEnable,
+            value: pause.timeout_seconds, disabled: !!busy || !!pauseBlock,
             on: { change: e => { if (e.target.checkValidity() && e.target.value) changePause({ timeout_seconds: Number(e.target.value) }); } } })),
           field(t('pause.settings.planning_timeout'), h('input', { type: 'number', min: 30, max: 600, step: 1,
-            value: pause.planning_timeout_seconds, disabled: grantBusy || !canEnable,
+            value: pause.planning_timeout_seconds, disabled: !!busy || !!pauseBlock,
             on: { change: e => { if (e.target.checkValidity() && e.target.value) changePause({ planning_timeout_seconds: Number(e.target.value) }); } } })),
           Number.isInteger(pause.research_lookahead_game_days) ? field(t('pause.settings.research_lookahead'),
             h('input', { type: 'number', min: 1, max: 360, step: 1, name: 'research_lookahead_game_days',
-              value: pause.research_lookahead_game_days, disabled: grantBusy || !canEnable,
+              value: pause.research_lookahead_game_days, disabled: !!busy || !!pauseBlock,
               on: { change: e => { if (e.target.checkValidity() && e.target.value)
                 changePause({ research_lookahead_game_days: Number(e.target.value) }); } } })) : null) : null) : null,
     );
@@ -398,7 +410,7 @@ export function createSettingsPage(ctx) {
 
   function modelBudgetError(model) {
     if (MODEL_BUDGET_FIELDS.some(([key]) => !validBudget(model[key]))) return 'set.model_budget_invalid';
-    const window = model.model_context_window_tokens ?? 32768;
+    const window = model.model_context_window_tokens ?? 200000;
     if (window < 2 || (model.max_output_tokens ?? 0) >= window) {
       return 'set.model_budget_no_input';
     }

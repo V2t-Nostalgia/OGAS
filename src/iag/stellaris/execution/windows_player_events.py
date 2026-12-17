@@ -57,7 +57,7 @@ def _context(window, department):
         "role": department, "irreversible_granted": window.get("irreversible_granted")}
 
 
-def _prepared(window, target):
+def _prepared(window, target, diagnostics=None):
     from iag.platform.player_event_windows import prepare_event_window
     from iag.harness.native import EVENT_QUERY_DEPARTMENT
     from .player_event_choices import disabled_event_option
@@ -69,6 +69,14 @@ def _prepared(window, target):
             continue
         report, offers = prepare_event_window(window["state"], **_context(window, department))
         result.extend(offers)
+        if diagnostics is not None:
+            for row in report["events"]:
+                options = row["options"]
+                diagnostics.append({"open_event_id": row["open_event_id"], "department": row["department"],
+                    "category": row["category"], "options_truncated": row["options_truncated"], "option_count": len(options), "holds": row["hold_reasons"],
+                    "options": [{"option_index": o["option_index"], "label": o["label"],
+                                 "available": o["available"], "eligible": o["eligible_for_quote"],
+                                 "blocked": o["blocking_hold_reasons"]} for o in options]})
         if target and (blocked := disabled_event_option(report, target)):
             disabled = blocked
     return result, disabled
@@ -105,10 +113,17 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
 
     window = _window(service)
     live = service.client.inspect_campaign_identity()
-    if (window["state"]["paused"] is not True or window["state"]["game_date"] != live["date"]
-            or not campaign_actor_matches(service.provider.context, service.authority.actor_country_id, live)):
-        raise ValueError("Event quotation requires the current paused frame")
-    prepared, disabled = _prepared(window, target)
+    if not campaign_actor_matches(service.provider.context, service.authority.actor_country_id, live):
+        raise ValueError("Event quotation requires the current actor")
+    rows = []
+    prepared, disabled = _prepared(window, target, rows)
+    opened = window["state"]["open_events"]
+    total = len(opened["events"])
+    result["event_window"] = {"open": total, "in_department": len(rows),
+        "filtered_by_department": total - len(rows), "events": rows,
+        "eligible_options": len(prepared), "truncated": opened.get("truncated", False),
+        "valid_while": "Same campaign, event, option and eligibility. Rechecked before Post.",
+        "refresh": {"action_type": ACTION, "limit": 16}}
     if disabled:
         code = disabled["reason_code"] or "player_event_option_not_allowed_by_game"
         result["rejected"].append({"target": target, "native_rule_false": True, "reason_code": code,
@@ -123,8 +138,9 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
         native = service.client.validate_player_event_option(
             request_id="event-quote-" + uuid.uuid4().hex, **window["session"], **selected)
         result["coverage"]["validation_attempts"] += 1
-        if native["game_date"] != proof["game_date"]:
-            raise ValueError("The event date changed during quotation")
+        if window["state"]["paused"] and native["game_date"] != window["state"]["game_date"]:
+            raise ValueError("Paused event window changed. Refresh the current options.")
+        proof = {**proof, "game_date": native["game_date"]}
         if native["native_is_valid"] is not True:
             result["rejected"].append({"target": selected, "native_rule_false": True,
                 "reason": native["native_reason"], "native_validation": native,
@@ -151,13 +167,19 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
             ACTION, candidate, frame, tool,
             {"source": "bound_runtime_event_and_effective_rules", "department": department,
              **proof, "human": native["human"], "price": None, "price_status": "not_quoted"}))
+        offer = result["instances"][-1]
+        offer["execution_arguments"] = {"instance_id": offer["instance_id"]}
         result["coverage"]["validated"] += 1
         if len(result["instances"]) == limit:
             break
-    result["coverage"].update(scope=SCOPE, domain_complete=True, ranking_complete=True)
+    result["coverage"].update(scope=SCOPE, domain_complete=not opened.get("truncated"), ranking_complete=True)
+    holds = sorted({reason for row in rows for reason in row["holds"]})
+    reason = ("no_open_events" if not total else "other_department" if not rows else
+              "no_matching_event_or_option" if prepared and not matched else
+              ",".join(holds) or ("no_options" if not any(r["options"] for r in rows) else "no_available_option"))
     return {**result, "status": "native_valid" if result["instances"] else "rule_not_satisfied",
             "reason": "" if result["instances"] else (
-                result["rejected"][0]["reason"] if result["rejected"] else "no_authorized_open_event_option")}
+                result["rejected"][0]["reason"] if result["rejected"] else reason)}
 
 
 def execute(service, action):
@@ -171,8 +193,6 @@ def execute(service, action):
     if prior is not None:
         return prior
     frame = service._frame()
-    if frame.get("paused") is not True or str(frame["game_date"]) != action.source_snapshot.game_date:
-        return service.store.reject_before_post(action.request_id, candidate, "Event quote decision window changed")
     try:
         window = _window(service)
         proof = candidate.construction_evidence["event_choice"]

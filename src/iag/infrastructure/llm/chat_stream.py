@@ -39,18 +39,19 @@ def _text_fragment(value: Any) -> str:
 
 
 class ChatCompletionAccumulator:
-    """Aggregate content, private reasoning, and fragmented function calls.
+    """Aggregate content, reasoning, and fragmented function calls.
 
-    Only ordinary assistant content is forwarded to ``visible_delta_callback``.
-    Provider reasoning remains available in the final protocol message but is
-    deliberately kept out of the game overlay event stream.
+    Assistant content goes to ``visible_delta_callback`` and readable provider
+    reasoning to ``reasoning_delta_callback``, each as it arrives.
     """
 
     def __init__(
         self,
         visible_delta_callback: VisibleDeltaCallback | None = None,
+        reasoning_delta_callback: VisibleDeltaCallback | None = None,
     ) -> None:
         self._visible_delta_callback = visible_delta_callback
+        self._reasoning_delta_callback = reasoning_delta_callback
         self._content: list[str] = []
         self._reasoning: list[str] = []
         self._tool_calls: dict[int, dict[str, Any]] = {}
@@ -87,6 +88,8 @@ class ChatCompletionAccumulator:
         )
         if reasoning:
             self._reasoning.append(reasoning)
+            if self._reasoning_delta_callback is not None:
+                self._reasoning_delta_callback(reasoning)
 
         raw_calls = delta.get("tool_calls")
         if not isinstance(raw_calls, list):

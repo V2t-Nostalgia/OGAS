@@ -99,10 +99,11 @@ def test_galcom_offer_broker_post_and_idempotency(tmp_path):
     assert again.run_id==result.run_id and len(r.posts)==1
 
 
-def test_queued_stance_uses_player_queue_command_and_replay(tmp_path):
+@pytest.mark.parametrize("local_player", [True, False])
+def test_queued_stance_uses_bound_empire_queue_command_and_replay(tmp_path, local_player):
     from iag.stellaris.execution.product_actions import QUEUED_GALACTIC_STANCE
 
-    r = rig(tmp_path, local_player=True, queued=True)
+    r = rig(tmp_path, local_player=local_player, queued=True)
     target = {"resolution_id": 12, "stance": "oppose"}
     result = query_native_actions(r.service, action_type=QUEUED_GALACTIC_STANCE, target=target, limit=1)
     offer, = result["instances"]
@@ -396,3 +397,19 @@ def test_player_inbox_quote_exposes_native_proposal_context(tmp_path, local_play
         assert model_offer.get("pending_proposal") == expected
         assert "parameter_sources" not in model_offer
     assert not r.posts
+
+
+def test_archive_catalog_is_for_the_bound_empire_only():
+    from types import SimpleNamespace
+    from iag.stellaris.execution.windows_department import _catalog
+
+    context = {"execution_scope": {"kind": "managed_empire"}, "country_id": 7, "controller_country_id": 0}
+    service = SimpleNamespace(provider=SimpleNamespace(context=context),
+                              authority=SimpleNamespace(actor_country_id=7),
+                              client=SimpleNamespace(describe_recovered_commands=lambda **kw: kw))
+    for action in ("activate_accord", "unlock_exhibit", "toggle_exhibit"):
+        assert _catalog(service, action)["managed_country"] == 7
+    assert "managed_country" not in _catalog(service, "start_research")
+    context.clear()
+    service.authority.actor_country_id = 0
+    assert "managed_country" not in _catalog(service, "unlock_exhibit")

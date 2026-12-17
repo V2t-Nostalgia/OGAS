@@ -125,3 +125,17 @@ def test_saturated_first_colony_probes_other_colonies():
     assert res["coverage"]["validation_attempts"] == 128
     fast_colonies = [r["colony"] for r in res["instances"] if r["building"] == "building_fast"]
     assert fast_colonies == [64] or 64 in fast_colonies
+
+
+def test_slot_batch_excludes_only_native_denials_then_validates_every_survivor():
+    from iag.stellaris.execution.construction_search import validate_selected_positions
+    checked = []
+    def available(action, indices, **kwargs):
+        checked.extend(indices)
+        assert action == "build_building" and len(indices)<=16
+        return {"instances":[],"rejected":[{"candidate_index":i,"reason":"price"} for i in indices]}
+    pages = validate_selected_positions([{"index":i} for i in range(100)],available,
+                                        unavailable=lambda ids:{i for i in ids if i%3})
+    assert len(pages)==100 and checked == list(range(0,100,3))
+    assert pages[1]["rejected"][0]["reason"] == "native_building_slot_unavailable"
+    assert pages[3]["rejected"][0]["reason"] == "price"

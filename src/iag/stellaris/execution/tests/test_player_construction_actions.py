@@ -85,11 +85,11 @@ def test_preexisting_queued_order_does_not_confirm_a_second_order(monkeypatch):
     assert actions.read_effect("build_zone", zone_target(), 0, save, posted)["verified"] is None
 
 
-def test_product_rows_are_default_off_and_only_reviewed_economic_rows_migrate():
+def test_product_rows_are_default_off_and_managed():
     for action in actions.ACTIONS:
         row = PRODUCT_ACTIONS[action]
         assert row.default_enabled is False
-        assert row.managed_migrated is (action in {"build_district", "build_zone"})
+        assert row.managed_migrated is True
         assert row.presets == ()
         assert row.scope_suffix
         assert row.effect_reader.endswith("player_construction_actions:read_effect")

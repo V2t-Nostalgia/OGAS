@@ -49,7 +49,7 @@ def lab(tmp_path):
             return FixedAgreementNative.terms_digest(value)
         def quote(self,terms,commitment):
             self.quotes+=1
-            if self.revoke_after_quote: config[1]['permission_revision']+=1
+            if self.revoke_after_quote: config[0]['permission_revision']+=1
             return {'quote_id':'b'*64,'source':{'campaign_id':'s','revision':1,'save_sha256':'a'*64,
                 'game_date':'2200.01.01','source_kind':'save','native_state_sha256':None,
                 'world_identity':None,'runtime_instance_id':None}, 'sequence':1}
@@ -93,8 +93,8 @@ def test_accepted_agreement_uses_shared_broker_ledger_and_saved_fulfillment(lab)
     assert lab.runner.tick(0)==[] and lab.native.dispatches==1
 
 
-def test_denied_counterparty_causes_zero_native_calls_and_records_reason(lab):
-    lab.agree();lab.config[1]['execution_authorized']=False
+def test_denied_actor_causes_zero_native_calls_and_records_reason(lab):
+    lab.agree();lab.config[0]['execution_authorized']=False
     result=lab.runner.tick(0)[0]
     assert result['status']=='blocked' and result['reason']=='not_authorized'
     assert lab.native.quotes==lab.native.dispatches==0
@@ -140,11 +140,11 @@ def test_rejected_proposal_and_disabled_runner_do_nothing(lab):
     assert lab.runner.tick(0)==[] and lab.native.quotes==0
 
 
-def test_backend_rechecks_peer_revision_inside_shared_broker(lab):
+def test_backend_rechecks_actor_revision_inside_shared_broker(lab):
     lab.agree()
     original=lab.executor.submit_prepared
     def revoke(action):
-        lab.config[1]['permission_revision']+=1
+        lab.config[0]['permission_revision']+=1
         return original(action)
     lab.executor.submit_prepared=revoke
     result=lab.runner.tick(0)[0]

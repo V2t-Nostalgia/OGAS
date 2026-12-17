@@ -91,6 +91,9 @@ def _selected_metadata(record: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "canonical_slug",
         "context_length",
+        "context_window",
+        "max_input_tokens",
+        "max_output_tokens",
         "created",
         "default_parameters",
         "expiration_date",

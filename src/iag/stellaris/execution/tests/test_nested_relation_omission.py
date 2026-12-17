@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from .test_native_relation_graph import batch, graph, schema, seal_schema
+from test_native_relation_graph import batch, graph, schema, seal_schema
 
 
 def nested_schema():

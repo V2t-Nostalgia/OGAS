@@ -199,7 +199,6 @@ export default {
   'launch.mode.adapter_missing': 'In-game execution unavailable',
   'launch.edition.selected': 'Stellaris {version} · {profile} · {status}',
   'launch.edition.certified': 'Edition',
-  'launch.edition.user_test': 'Test build',
   'launch.edition.user_test_unpriced': '{actions} have no advance quote. Check the game engine’s validation and the receipt from the next monthly save.',
   'execution.action.activate_tradition': 'Adopt a tradition',
   'execution.action.enact_planet_decision': 'Enact a planetary decision',

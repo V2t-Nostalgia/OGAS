@@ -9,7 +9,13 @@ from . import campaign_binding
 
 
 def ensure_department_snapshot(service, batch, endpoint, session, transport):
-    """Capture only a stale save-backed scope; never relax its same-date gate."""
+    """Capture only when save-backed observation is still used; disabled under live memory observation."""
+    if service.observations.live_active():
+        return {
+            "state": "not_required",
+            "reason": "live_memory_observation_active",
+            "game_date": service.observations.game_date,
+        }
     from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
     actions = set(service.execution_config(batch.country)["allowed_actions"])
     actor = session.get("decision_actor_identity")

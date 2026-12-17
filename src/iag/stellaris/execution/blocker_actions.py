@@ -13,6 +13,7 @@ Saved candidates are probes, never current eligibility or an engine quote.
 """
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ class _Scope:
         return values[0] if values else None
 
 
+@functools.lru_cache(maxsize=1 << 16)  # an object read again unchanged is the same text: parse it once
 def _parse(text):
     """Strict T-329 lexical semantics, retaining raw text for indexed records."""
     tokens = []

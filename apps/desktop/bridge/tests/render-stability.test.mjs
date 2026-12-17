@@ -59,29 +59,50 @@ function makeCtx(convo) {
 
 const flush = async (n = 8) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
 
-test('replaying unchanged poll events causes zero structural mutations', async () => {
-  const server = [
-    { id: 1, role: 'economy', speaker: 'user', text: 'raise alloys', created_at: '2026-01-01T00:00:01Z' },
-    { id: 2, role: 'economy', speaker: 'assistant', text: 'done', created_at: '2026-01-01T00:00:02Z' },
-  ];
+test('replaying identical transcripts causes zero structural mutations', async () => {
+  const transcript = {
+    role: 'economy', session_id: 's-economy',
+    items: [
+      { item_id: 'm1', item_type: 'user_message', kind: 'user', turn_id: 't1', at: '2026-01-01T00:00:01Z', text: 'raise alloys' },
+      { item_id: 'r1', item_type: 'reasoning', turn_id: 't1', at: '2026-01-01T00:00:01Z', text: 'checking stockpiles' },
+      { item_id: 'c1', item_type: 'tool_call', turn_id: 't1', at: '2026-01-01T00:00:01Z', name: 'observe_empire', arguments: '{}', ok: true, seconds: 1.2, result: '{}' },
+      { item_id: 'a1', item_type: 'agent_message', turn_id: 't1', at: '2026-01-01T00:00:02Z', text: 'done', partial: false },
+    ],
+    turns: [{ type: 'turn.completed', turn_id: 't1', at: '2026-01-01T00:00:02Z' }],
+    live: { epoch: 1, cursor: 9, turn_id: null, items: [] },
+    running: null, queued: [],
+  };
+  const transcripts = {
+    supreme_leader: { role: 'supreme_leader', session_id: 's', items: [], turns: [], live: { epoch: 1, cursor: 9, turn_id: null, items: [] }, running: null, queued: [] },
+    economy: transcript,
+    diplomacy: { role: 'diplomacy', session_id: 's', items: [], turns: [], live: { epoch: 1, cursor: 9, turn_id: null, items: [] }, running: null, queued: [] },
+    military: { role: 'military', session_id: 's', items: [], turns: [], live: { epoch: 1, cursor: 9, turn_id: null, items: [] }, running: null, queued: [] },
+  };
+  const pending = [];
   const api = {
     async get(path) {
-      if (path === 'empires/3/chat') return { ok: true, data: { messages: [...server] } };
-      return { ok: true, data: { job: { job_id: 'j1', state: 'running', role: 'economy', startedAt: Date.now() - 4200 } } };
+      if (path.includes('/chat?')) {
+        const role = new URLSearchParams(path.split('?')[1]).get('role');
+        return { ok: true, data: structuredClone(transcripts[role]) };
+      }
+      if (path.includes('/agent/events')) return new Promise((resolve) => pending.push(resolve));
+      return { ok: true, data: {} };
     },
     async post() { return { ok: false, error: { message: 'x' } }; },
   };
-  const convo = createConversation({ api, countryId: 3, sleep: () => new Promise(() => {}) });
+  const convo = createConversation({ api, countryId: 3 });
   const ctx = makeCtx(convo);
   const panel = createConversationPanel(ctx, {});
-  await convo.load();
-  await flush();
+  convo.start();
+  await flush(20);
 
   domStats.reset();
-  // Simulate several poll cycles landing with byte-identical data: every slice
-  // the panel subscribes to re-emits with unchanged content, plus the 1 s job
-  // ticker fires its renderJob path through an executions re-emit.
-  for (let round = 0; round < 6; round++) {
+  // A reset forces a transcript reload with byte-identical content: keyed
+  // reconciliation must reuse every row in place. Only clock text may rewrite.
+  for (let round = 0; round < 4; round++) {
+    const resolve = pending.shift();
+    if (resolve) resolve({ ok: true, data: { epoch: 1, cursor: 9, reset: true, events: [] } });
+    await flush(20);
     for (const key of ['overview', 'selection', 'health', 'link', 'status', 'executions', 'plans']) {
       ctx.store.emit(key);
     }
@@ -89,10 +110,10 @@ test('replaying unchanged poll events causes zero structural mutations', async (
   }
   assert.equal(domStats.structural(), 0,
     `no element may be inserted or removed when data is unchanged (adds=${domStats.addEl}, removes=${domStats.removeEl})`);
-  // Clock-type text (relative times, elapsed seconds) is allowed to rewrite.
   panel.destroy();
   convo.dispose();
 });
+
 
 test('data service does not notify subscribers for identical poll payloads', async () => {
   const store = createStore();

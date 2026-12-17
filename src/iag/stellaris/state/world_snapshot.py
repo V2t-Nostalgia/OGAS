@@ -67,8 +67,9 @@ def _sha256_file(path: Path) -> str:
 class WorldSnapshot:
     """Immutable save identity with lazily shared text, indexes, and profiles."""
 
-    def __init__(self, identity: SnapshotIdentity) -> None:
+    def __init__(self, identity: SnapshotIdentity, *, game_date: str | None = None) -> None:
         self.identity = identity
+        self.game_date = game_date
         self._lock = threading.RLock()
         self._values: dict[tuple[Any, ...], Future[Any]] = {}
 

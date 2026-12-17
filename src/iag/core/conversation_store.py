@@ -33,9 +33,6 @@ class ConversationStore:
         self.conversation_id = conversation_id
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
-        from iag.core.research_ownership import require_current_database
-        with self._connect() as connection:
-            require_current_database(connection)
         self._repair_incomplete_tool_calls()
 
     @contextmanager
@@ -281,6 +278,20 @@ class ConversationStore:
             row
             for row in rows
             if self._row_matches_application(row, application_id)
+        ]
+
+    def rows(self, *, after_id: int = 0) -> list[dict[str, Any]]:
+        """Stored messages in order, complete: content, reasoning, tool calls and metadata."""
+        return [
+            {
+                **{key: row[key] for key in (
+                    "id", "created_at", "role", "content", "reasoning_content",
+                    "tool_call_id", "tool_name", "kind",
+                )},
+                "tool_calls": self._json_value(row["tool_calls_json"], []),
+                "metadata": self._json_value(row["metadata_json"], {}),
+            }
+            for row in self._rows(after_id=after_id)
         ]
 
     @staticmethod

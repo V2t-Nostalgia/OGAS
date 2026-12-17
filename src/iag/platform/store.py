@@ -45,13 +45,6 @@ class PlatformStore:
               UNIQUE(session_id, country_id, galaxy_uuid, request_id, state));
         """)
         self.db.commit()
-        from iag.core.research_ownership import require_current_database
-
-        try:
-            require_current_database(self.db)
-        except ValueError:
-            self.db.close()
-            raise
 
     def get(self, namespace: str, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -115,6 +108,37 @@ class PlatformStore:
         args.append(min(max(limit, 1), 1000))
         with self._lock:
             return [dict(r) for r in reversed(self.db.execute(query, args).fetchall())]
+
+    def record_agent_receipt(self, session, country, role, request, result):
+        """Index a Native receipt once, including orders issued inside a Python routine."""
+        run = result["run_id"]
+        key = f"agent-{session}-{country}-{run}"
+        payload = dict(origin="agent", role=role, action_type=request.action_type,
+                       arguments=request.arguments, application_id=request.application_id,
+                       plan_id=request.plan_id, node_id=request.node_id)
+        state = ("confirmed_by_packet" if result["verified"] else
+                 "provisional_pending_save" if result["accepted"] else
+                 result["evidence"]["outcome_tier"])
+        with self._lock, self.db:
+            inserted = self.db.execute(
+                "INSERT INTO executions VALUES(?,?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING",
+                (key, session, country, json.dumps(payload, allow_nan=False),
+                 json.dumps(result, ensure_ascii=False, allow_nan=False), state, datetime.now(UTC).isoformat()),
+            ).rowcount
+        if inserted:
+            self.event(session, country, "execution_finished",
+                       dict(request_id=key, state=state, action_type=request.action_type, error=result.get("error")))
+
+    def settle_agent_event(self, session, country, run, tier):
+        key = f"agent-{session}-{country}-{run}"
+        row = self.execution(key)
+        if not row or row["state"] in ("confirmed_by_packet", "rejected_before_post"):
+            return
+        result = row["result"]
+        confirmed = tier == "effect_verified"
+        result.update(accepted=confirmed, verified=confirmed)
+        result["evidence"]["outcome_tier"] = tier
+        self.finish_execution(key, result, "confirmed_by_packet" if confirmed else tier)
 
     def claim_execution(
         self, request_id: str, session_id: str, country_id: int, payload: dict
@@ -225,6 +249,12 @@ class PlatformStore:
         self, session_id: str, country_id: int | None, kind: str, payload: dict
     ) -> None:
         with self._lock, self.db:
+            if kind == "diplomacy_inbound" and self.db.execute(
+                """SELECT 1 FROM events WHERE session_id=? AND country_id=? AND kind=?
+                   AND json_extract(payload,'$.mail_id')=? LIMIT 1""",
+                (session_id, country_id, kind, payload["mail_id"]),
+            ).fetchone():
+                return
             self.db.execute(
                 "INSERT INTO events(session_id,country_id,kind,payload,created_at) VALUES(?,?,?,?,?)",
                 (

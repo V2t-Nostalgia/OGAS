@@ -17,10 +17,8 @@ from iag.stellaris.state.planet_profiles import scalar
 from iag.stellaris.state.state_index import WorldStateIndex
 
 
-def construction_queue_context(gamestate: str, country_id: int) -> dict[int, dict]:
-    """Return ordinary building counts from the shared construction item projection."""
-    index = WorldStateIndex(gamestate)
-    index.section("construction")
+def construction_queue_context_from_index(index: WorldStateIndex, country_id: int) -> dict[int, dict]:
+    """Return ordinary building counts from any WorldStateIndex (live or save)."""
     colonies: dict[int, Counter] = {}
     for item_id, block in index.construction_items().items():
         if not block or scalar(block, "paying_country") != country_id:
@@ -34,6 +32,24 @@ def construction_queue_context(gamestate: str, country_id: int) -> dict[int, dic
         colonies.setdefault(colony, Counter())[building] += 1
     return {colony: {"queued_items": sum(counts.values()), "queued_by_building": dict(counts)}
             for colony, counts in colonies.items()}
+
+
+def construction_queue_context(gamestate: str, country_id: int) -> dict[int, dict]:
+    """Return ordinary building counts from the shared construction item projection."""
+    index = WorldStateIndex(gamestate)
+    index.section("construction")
+    return construction_queue_context_from_index(index, country_id)
+
+
+def live_construction_queue_context(
+    index: WorldStateIndex, country_id: int, *, game_date: str | None = None
+) -> dict:
+    return {
+        "source": "running_game_construction_item_mgr",
+        "save_path": None,
+        "observed_game_date": game_date,
+        "colonies": construction_queue_context_from_index(index, country_id),
+    }
 
 
 def save_construction_queue_context(save: str | Path, country_id: int) -> dict:

@@ -1,5 +1,6 @@
 """Compose caller-owned mainline NativeHarnessAdapter instances at the app boundary."""
 from __future__ import annotations
+from iag.core.tool_timing import acquire
 
 import threading
 from functools import wraps
@@ -8,7 +9,7 @@ from functools import wraps
 def serialized(method):
     @wraps(method)
     def call(self, *args, **kwargs):
-        with self.lock:
+        with acquire(self.lock, "ports_wait"):
             return method(self, *args, **kwargs)
     return call
 
@@ -18,7 +19,7 @@ class NativePorts:
         self._edition_actions = edition_actions
         adapters = tuple(adapters)
         self.adapters = {adapter.application_id: adapter for adapter in adapters}
-        # Model planning can overlap, but one Runtime's query/Post windows cannot.
+        # Mutations and lifecycle transitions share this lock. Reads own the actor service lock.
         self.lock = threading.RLock()
         self.controlled = {}
         self.control_states = {}
@@ -83,8 +84,8 @@ class NativePorts:
         for key in keys:
             self._retire(key, observations)
 
-    @serialized
     def catalog(self, session_id, country_id):
+        """Each actor reads capabilities under its own lock. Submission rechecks the grant."""
         actions = self._edition_actions(int(country_id)) if self._edition_actions is not None else None
         result = []
         for app, adapter in self.adapters.items():
@@ -104,13 +105,29 @@ class NativePorts:
         return result
 
     def owner(self, session_id, country_id, action_type):
+        from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
+
+        entry = PRODUCT_ACTIONS.get(action_type)
+        if entry is not None:
+            adapter = self.adapters.get(entry.application)
+            if adapter is None:
+                return None
+            actions = self._edition_actions(int(country_id)) if self._edition_actions is not None else None
+            if actions is not None and action_type not in actions:
+                return None
+            try:
+                service = adapter.service(session_id, country_id)
+            except KeyError:
+                return None
+            if any(tool["action_type"] == action_type for tool in service.capabilities()):
+                return entry.application
+            return None
         owners = {row["application_id"] for row in self.catalog(session_id, country_id)
                   if not row.get("read_only", True) and row["name"] == action_type}
         if len(owners) > 1:
             raise ValueError("ambiguous native Application ownership")
         return next(iter(owners), None)
 
-    @serialized
     def invoke(self, session_id, country_id, name, arguments):
         app, separator, query = name.partition("__")
         if not separator or app not in self.adapters:
@@ -118,21 +135,16 @@ class NativePorts:
         return self.adapters[app].invoke(session_id=session_id, country_id=country_id,
                                          name=query, arguments=arguments)
 
-    @serialized
     def prepare_action(self, session_id, country_id, action, **options):
         return self.adapters[action.application_id].prepare_action(session_id, country_id, action, **options)
 
     @serialized
     def external_quote(self, session_id, country_id, application_id, action_type, target):
-        """Resolve an exact target from the already-paused, bound Native session."""
-        from iag.applications.native_discovery import PauseRequired, query_native_actions
+        """Resolve an exact target from the bound Native session."""
+        from iag.applications.native_discovery import query_native_actions
 
         play = self.adapters[application_id].service(session_id, country_id)
-        try:
-            result = query_native_actions(play, action_type=action_type, target=target, allow_pause=False)
-        except PauseRequired:
-            return {"status": "unavailable", "reason": "game_not_paused",
-                    "action_type": action_type, "instances": []}
+        result = query_native_actions(play, action_type=action_type, target=target, allow_pause=False)
         # Emit the public offer, never the underlying Native bind, logs or raw rejection.
         fields = ("instance_id", "parameters", "evidence_tier")
         return {"status": result["status"], "action_type": action_type,

@@ -40,11 +40,16 @@ async function verifyBackendHandoff(page, report) {
     report.checks.push(`retired ${role} config explicitly rejected by real backend`);
   }
   await page.evaluate(() => { location.hash = '#/command/coordinator'; });
-  await page.waitForFunction(() => document.querySelector('.chat-gate')?.textContent.includes('offline migration') || document.querySelector('.chat-gate')?.textContent.includes('离线迁移'));
-  assert.equal(await page.locator('#page-command textarea').isDisabled(), true);
+  await page.waitForFunction(() => {
+    const text = document.querySelector('#page-command .messages')?.textContent || '';
+    return text.includes('cannot be addressed') || text.includes('无法直接与此部门交谈');
+  });
   await page.locator('.dept-btn').filter({ hasText: zh ? '经济与内政' : 'Economy' }).click();
-  assert.equal(await page.locator('.chat-gate').innerText().then(s => /offline migration|离线迁移/.test(s)), false);
-  report.checks.push('obsolete role route blocks composer; explicit Economy selection clears migration gate');
+  await page.waitForFunction(() => {
+    const text = document.querySelector('#page-command .messages')?.textContent || '';
+    return !text.includes('cannot be addressed') && !text.includes('无法直接与此部门交谈');
+  });
+  report.checks.push('obsolete role route shows the invalid-role error, never a migration gate; explicit Economy selection clears it');
   await page.evaluate(() => { location.hash = '#/command/diplomacy'; });
   await page.waitForFunction(() => document.querySelector('#page-command')?.textContent.includes('SYNTHETIC: scheduled diplomatic discussion'));
   const plans = ok(await request('empires/0/plans'));

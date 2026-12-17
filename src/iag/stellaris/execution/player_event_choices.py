@@ -222,7 +222,7 @@ def match_runtime_choices(raw, *, country_id, rules, locale=None, categories=(),
             event_holds.append("category_not_granted")
         title = presentation["title"] if presentation else event.event_key
         row = {"event_key": event.event_key, "open_event_id": event.open_event_id, "category": category.key,
-               "category_label": category.label(locale), "department": category.department, "awaiting_player": True,
+               "category_label": category.label(locale), "department": category.department, "awaiting_player": False,
                "title": title if title != event.event_key else category.label(locale),
                "title_status": "localized" if title != event.event_key else "category_fallback",
                "body": presentation["body"] if presentation else None,
@@ -287,7 +287,7 @@ def match_runtime_choices(raw, *, country_id, rules, locale=None, categories=(),
                       "label": ((rules.event_text(text_key or option.option_key, locale) or text_key or option.option_key)
                                 if rules else option.option_key),
                       "availability_source": "current_runtime_game_predicate",
-                      "eligible_for_quote": option.available and not blocking and paused and role == category.department,
+                      "eligible_for_quote": option.available and not blocking and role == category.department,
                       "hold_reasons": reasons, "hold_messages": messages,
                       "blocking_hold_reasons": blocking,
                       "effect_disclosure": disclosure,
@@ -310,7 +310,7 @@ def match_runtime_choices(raw, *, country_id, rules, locale=None, categories=(),
             message for option in row["options"] for message in option["hold_messages"]]))
         row["disposition"] = ("department_review" if any(option["available"] and not option["blocking_hold_reasons"]
                                                          for option in row["options"])
-                              else "player_only")
+                              else "blocked")
         inbox.append(row)
     return {"schema": SCHEMA, "events": inbox, "truncated": truncated}, offers
 

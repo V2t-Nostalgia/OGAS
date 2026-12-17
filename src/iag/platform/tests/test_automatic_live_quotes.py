@@ -5,10 +5,9 @@ only, price data preserved verbatim (per-lot amounts, exact and rounded
 totals), department routing of the general catalog lane, no model-side
 pagination, negative quote metadata returned instead of exceptions, and the
 pinned ``observe_empire`` data under PLANNING. The window-level integration
-test drives the real DecisionWindow with fake read/quote callbacks.
+test exercises an owned submission pause with a simulated quote transport.
 """
 import json
-import threading
 import time
 import uuid
 from types import SimpleNamespace
@@ -18,7 +17,6 @@ import pytest
 from iag.applications import native_discovery
 from iag.harness.calendar import GameDate
 from iag.platform.automatic_planning import PLANNING, PlanningBatch, SavedTargets
-from iag.platform.automatic_turn import CURRENT_TURN
 from iag.platform.service import PlatformTools
 from iag.platform.tests.test_managed_automatic_turn import (
     MANAGED,
@@ -27,7 +25,6 @@ from iag.platform.tests.test_managed_automatic_turn import (
     managed_backend,
     desktop_backend,
     install,
-    tick_window,
 )
 
 TARGET = {"resource_key": "alloys", "lots": 3}
@@ -164,8 +161,10 @@ def test_observe_empire_under_planning_returns_pinned_batch_observation_only():
     def explode_visible(country):
         raise AssertionError("live observation must not be consulted under PLANNING")
 
+    reads = []
     service = SimpleNamespace(require_scope=lambda *args: None,
                               _in_diplomacy_dialogue=lambda country: False,
+                              read_now=lambda country, domains: reads.append((country, domains)),
                               visible=explode_visible)
     tools = PlatformTools(service)
     handle = PLANNING.set(view)
@@ -182,29 +181,31 @@ def test_observe_empire_under_planning_returns_pinned_batch_observation_only():
                             name="observe_empire", arguments={"domain": "diplomacy"}) == {}
     finally:
         PLANNING.reset(handle)
+    assert not reads
     # Outside PLANNING the same tool consults the live service as before.
     live = {"snapshot_id": "live-snapshot", "domains": {"economy": {}}}
     service.visible = lambda country: live
     assert tools.invoke(session_id="session", country_id=MANAGED,
                         name="observe_empire", arguments={}) is live
+    assert reads == [(MANAGED, {"economy", "military", "diplomacy"})]
 
 
 def test_quote_runs_under_real_decision_window_inside_managed_pause(managed_backend, monkeypatch):
-    """The full seam: window pause → review → inspect_saved_targets → current quote."""
+    """A real managed pause holds a decision permit through the current Agent tool call."""
     mr = managed_backend
     service = mr.service
-    enable_managed_automatic(mr, timeout_seconds=120)
+    enable_managed_automatic(mr, timeout_seconds=120, pause_on_submit=True)
     monkeypatch.setattr(service, "rules", lambda: None)
 
     quote_calls, model_messages = [], []
-    entered, release = threading.Event(), threading.Event()
+
 
     def capture_quote(service_obj, action_type, **kwargs):
         quote_calls.append({
             "action_type": action_type,
             "kwargs": kwargs,
             "planning": PLANNING.get(),
-            "turn": CURRENT_TURN.get(),
+            "owned": mr.transport.owned, "permitted": mr.transport.permitted,
             "paused": mr.f.runtime.paused,
         })
         target = kwargs.get("target") or {"area": "physics", "technology_id": "tech_fixture"}
@@ -217,64 +218,34 @@ def test_quote_runs_under_real_decision_window_inside_managed_pause(managed_back
     monkeypatch.setattr(native_discovery, "query_native_actions", capture_quote)
     # This desktop fixture has no real adapter package; only the quote transport is replaced.
     monkeypatch.setattr(service.native_ports.adapters["economy_governance"], "service",
-                        lambda session_id, country_id: SimpleNamespace(country_id=country_id))
-    monkeypatch.setattr(SavedTargets, "targets", lambda self, action: [
-        {"area": "physics", "technology_id": "tech_fixture"}])
-
-    tool_name = "economy_governance__inspect_saved_targets"
+                        lambda session_id, country_id: SimpleNamespace(country_id=country_id, capabilities=lambda: [
+                            {"action_type":"start_research","description":"Research"}]))
+    tool_name = "economy_governance__inspect_native_instances"
 
     def completion(endpoint, messages, **_):
         model_messages.append(messages)
-        text = "\n".join(str(row.get("content", "")) for row in messages)
-        if "Form a concise department brief" in text:
-            return {"content": json.dumps({"domain": "economy", "brief": "Review",
-                                           "priorities": [], "constraints": []})}
-        reply = next((row for row in reversed(messages)
-                      if row["role"] == "tool" and row.get("name") == tool_name), None)
-        if reply is None:
-            entered.set()
-            assert release.wait(15), "test did not release the model"
-            return {"tool_calls": [{"id": "saved", "type": "function", "function": {
-                "name": tool_name,
-                "arguments": json.dumps({"action_type": "start_research"})}}]}
-        return {"content": json.dumps({"title": "Empty", "objective": "No action", "tasks": []})}
+        if len(model_messages) == 1:
+            return {"tool_calls": [{"id": "quote", "type": "function", "function": {
+                "name": tool_name, "arguments": json.dumps({"action_type":"start_research","limit":8,
+                    "target":{"area":"physics","technology_id":"tech_fixture"}})}}]}
+        return {"content": "Quote reviewed."}
 
     monkeypatch.setattr(service, "completion_fn", completion)
-
     autosave(mr)
+    service.observe()
     mr.f.runtime.paused = False
-
-    results = {}
-
-    def run():
-        results["window"] = tick_window(service)
-
-    worker = threading.Thread(target=run, daemon=True)
-    worker.start()
-    try:
-        assert entered.wait(10), "the review never reached the model"
-        assert mr.f.runtime.paused is True, "quote flow must happen inside the pause window"
-    finally:
-        release.set()
-    worker.join(timeout=25)
-    assert not worker.is_alive()
-    window = results["window"]["window"]
-    assert window["phase"] == "resumed"
-
-    assert quote_calls, json.dumps({"window": window, "messages": model_messages}, default=str, indent=2)
-    for call in quote_calls:
-        assert call["action_type"] == "start_research"
-        # exact target, bounded discovery, never a model-driven pagination loop
-        assert call["kwargs"].get("limit") == 8
-        assert call["kwargs"].get("allow_pause") is False
-        # the quote must not see the pinned planning view (it reads live native state)
-        assert call["planning"] is None
-        # but it still runs inside the window's real decision permit
-        assert call["turn"] is not None
-        assert call["paused"] is True
-    # The quote evidence is persisted on the store for review.
-    events = [row for row in service.store.events_after(service.session_id, (MANAGED,))
-              if row["kind"] == "automatic_current_quote"]
-    assert events, "automatic_current_quote was never recorded"
-    assert all(event["payload"]["batch_id"] == window["batch_id"] for event in events)
-    assert all(event["payload"]["report"]["status"] == "native_valid" for event in events)
+    with service.automatic_turn.submission_pause(MANAGED):
+        assert mr.f.runtime.paused and mr.transport.owned
+        service.chat(MANAGED,{"role":"economy","message":"Quote this research."})
+        assert service.agents.runtime.idle(10)
+    assert not mr.f.runtime.paused and not mr.transport.owned
+    history = service.chat_history(MANAGED,"economy")["items"]
+    assert len(quote_calls) == 1, str((history,service.agents.tail(MANAGED,0)["events"][-3:]))
+    call = quote_calls[0]
+    assert call["action_type"] == "start_research"
+    assert call["kwargs"]["limit"] == 8
+    assert call["kwargs"]["target"]["technology_id"] == "tech_fixture"
+    assert call["planning"] is None
+    assert call["paused"] and call["owned"] and call["permitted"]
+    quote, = [item for item in history if item.get("name") == tool_name]
+    assert quote["ok"] and json.loads(quote["result"])["status"] == "native_valid"

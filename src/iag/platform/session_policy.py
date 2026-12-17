@@ -35,6 +35,11 @@ def native_seats_confirm_single_player(status):
             and _country_id(status.get("live_player_country_id")))
 
 
+def native_player(status, country):
+    return (status.get("live_player_country_id") == country
+            and (native_seats_confirm_single_player(status) or controlled_player(status)))
+
+
 def _native_seat_fields_valid(status):
     server = status.get("session_server_type", "unknown")
     country = status.get("live_player_country_id")

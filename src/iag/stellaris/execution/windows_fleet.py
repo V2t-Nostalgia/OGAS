@@ -52,6 +52,13 @@ def query_moves(service, frame, tool, exact, filters, caller_values, limit, resu
         service.windows_fleet_source(country) if service.windows_fleet_source else None
     )
     runtime = (observation or {}).get("runtime_observation", {})
+    world = (observation or {}).get("live_world")
+    if world is not None:
+        runtime = {"status": "native_observation", "frame": {
+            **frame, "world_identity": world.world_identity, "country_id": world.country_id,
+            "player_country_id": world.player_country_id, "native_game_date": world.native_game_date,
+            "game_date": world.game_date, "build_id": provider.context["build_id"],
+            "sdk_fingerprint": provider.context["sdk_fingerprint"]}}
     current = runtime.get("frame", {})
     from iag.platform.runtime_military_observation import _admit, frame_identity
 
@@ -60,10 +67,10 @@ def query_moves(service, frame, tool, exact, filters, caller_values, limit, resu
         if (
             not actor_matches
             or current.get("player_country_id") != live.get("player_country_id")
-            or current.get("game_date") != live.get("date")
             or current.get("world_identity") != frame.get("world_identity")
             or current.get("instance_id") != frame.get("instance_id")
-            or current.get("native_game_date") != frame.get("game_date")
+            or (frame.get("paused") and current.get("paused")
+                and current.get("native_game_date") != frame.get("game_date"))
             or current.get("build_id") != provider.context.get("build_id")
             or current.get("sdk_fingerprint") != provider.context.get("sdk_fingerprint")
         ):
@@ -111,7 +118,7 @@ def query_moves(service, frame, tool, exact, filters, caller_values, limit, resu
                 "reason": "runtime_military_fleet_actor_mismatch",
                 "requested_target": exact,
             }
-        current_facts = runtime.get("status") == "native_observation" and all(
+        current_facts = world is not None or runtime.get("status") == "native_observation" and all(
             sources.get(key, {}).get("source") == "native_runtime"
             for key in ("movement", "owner_country_id")
         )
@@ -186,7 +193,12 @@ def query_moves(service, frame, tool, exact, filters, caller_values, limit, resu
             result["ranking"]["order_by"],
         )
     ]
-    manifest_tool = provider.client.describe_tools().get("move_fleet", 1)
+    # Bind the immutable runtime declaration. The public catalogue also contains
+    # evidence from earlier quotes, including their IDs and current receipt grades.
+    from .native_runtime import NativeRuntimeClient
+    client = provider.client
+    manifest = client.compiled_manifest() if isinstance(client, NativeRuntimeClient) else client.describe_tools()
+    manifest_tool = manifest.get("move_fleet", 1)
     attempts = validated = 0
     for target in ranked[:VALIDATION_BUDGET]:
         attempts += 1
@@ -240,7 +252,7 @@ def query_moves(service, frame, tool, exact, filters, caller_values, limit, resu
             if origins[canonical(target)] is not None
             else runtime.get("reason") or "runtime_military_fleet_fields_unavailable",
         }
-        identity_parts += [runtime_proof]
+        identity_parts += [runtime_proof, "exact" if exact is not None else "hyperlane"]
         identity = hashlib.sha256(canonical(identity_parts).encode()).hexdigest()
         candidate = NativeCapability(
             candidate_id=identity,
@@ -262,6 +274,7 @@ def query_moves(service, frame, tool, exact, filters, caller_values, limit, resu
                 "submitted": False,
                 "world_identity": frame["world_identity"],
                 "country_id": country,
+                "paused": frame.get("paused"),
                 "game_date_before": frame["game_date"],
                 "game_date_after": frame["game_date"],
                 "native_reason": response.detail,
@@ -331,13 +344,9 @@ def execute_move(provider, action):
     if prior is not None:
         return prior
     frame = provider._operator.status()
-    if (
-        frame.get("paused") is not True
-        or str(frame["game_date"]) != action.source_snapshot.game_date
-    ):
-        return store.reject_before_post(
-            action.request_id, candidate, "Fleet decision window changed"
-        )
+    if (frame.get("paused") and candidate.validation.get("paused")
+            and frame["game_date"] != candidate.validation["game_date_before"]):
+        return store.reject_before_post(action.request_id, candidate, "Fleet decision window changed")
     native_id = "move-post-" + hashlib.sha256(action.request_id.encode()).hexdigest()
     proof = (
         candidate.validation.get("runtime_evidence")

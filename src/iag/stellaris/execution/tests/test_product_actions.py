@@ -116,7 +116,7 @@ def test_new_patch_descriptions_do_not_inherit_previous_build_save_evidence():
                for command in windows_sdk(p.WINDOWS_461)['commands'])
 
 
-@pytest.mark.parametrize("reason,paused,expected",[(None,True,"ready"),(None,False,"waiting_for_pause"),
+@pytest.mark.parametrize("reason,paused,expected",[(None,True,"ready"),(None,False,"ready"),
                                                    ("multiplayer_locked",True,"blocked")])
 def test_authorization_status_does_not_expand_grants(reason,paused,expected):
     view=p.authorization_catalog({"market_buy_resource"},{"market_buy_resource"},reason,paused)

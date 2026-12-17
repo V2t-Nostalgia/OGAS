@@ -11,7 +11,6 @@ from concurrent.futures import Future
 from contextvars import copy_context
 from typing import Any, TypeVar
 
-from iag.applications.economy_governance.planner import SYSTEM_PROMPT
 from iag.infrastructure.llm.anthropic_adapter import (
     anthropic_message_body,
     anthropic_message_to_assistant,
@@ -86,30 +85,6 @@ def request_body_overrides(
     if len(rendered) > 32_000:
         raise ValueError("request_body_overrides exceeds 32000 characters.")
     return json.loads(rendered)
-
-
-def parse_model_json(text: str) -> dict[str, Any]:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        first_newline = cleaned.find("\n")
-        cleaned = cleaned[first_newline + 1 :] if first_newline >= 0 else cleaned
-        if cleaned.endswith("```"):
-            cleaned = cleaned[:-3]
-    value = json.loads(cleaned.strip())
-    if not isinstance(value, dict):
-        raise ValueError("Model output must be a JSON object.")
-    return value
-
-
-def response_output_text(raw: dict[str, Any]) -> str:
-    if raw.get("output_text"):
-        return str(raw["output_text"])
-    chunks: list[str] = []
-    for item in raw.get("output", []):
-        for content in item.get("content", []):
-            if content.get("type") == "output_text":
-                chunks.append(str(content.get("text", "")))
-    return "".join(chunks)
 
 
 def request_input_tokens(body: dict[str, Any]) -> int:
@@ -224,6 +199,7 @@ async def async_chat_completion_message(
     tools: list[dict[str, Any]] | None = None,
     transport: LLMTransport | None = None,
     visible_delta_callback: Callable[[str], None] | None = None,
+    reasoning_delta_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Count stable leading messages with request_options['stable_prefix_messages']."""
     prefix = (request_options or {}).get("stable_prefix_messages", 0)
@@ -274,7 +250,9 @@ async def async_chat_completion_message(
             )
             if callable(stream_method):
                 try:
-                    raw = await stream_method(endpoint, body, forward_anthropic)
+                    extra = ({"reasoning_delta_callback": reasoning_delta_callback}
+                             if reasoning_delta_callback is not None else {})
+                    raw = await stream_method(endpoint, body, forward_anthropic, **extra)
                 except Exception as error:
                     if emitted:
                         raise LLMPartialResponseError(
@@ -317,7 +295,9 @@ async def async_chat_completion_message(
         stream_method = getattr(selected, "create_chat_completion_stream", None)
         if callable(stream_method):
             try:
-                message = await stream_method(endpoint, body, forward)
+                extra = ({"reasoning_delta_callback": reasoning_delta_callback}
+                         if reasoning_delta_callback is not None else {})
+                message = await stream_method(endpoint, body, forward, **extra)
             except Exception as error:
                 if emitted:
                     raise LLMPartialResponseError(
@@ -355,81 +335,6 @@ async def async_chat_completion_message(
     return _with_cache_usage(message)
 
 
-async def async_call_model(
-    endpoint: ModelEndpoint,
-    decision_request: dict[str, Any],
-    *,
-    request_options: dict[str, Any] | None = None,
-    transport: LLMTransport | None = None,
-) -> dict[str, Any]:
-    """Complete one planner request through the selected asynchronous transport."""
-    provider = endpoint.provider
-    selected = transport or transport_from_endpoint(endpoint)
-    user_text = json.dumps(
-        decision_request,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-
-    if provider == "responses_compatible":
-        body = {
-            "model": endpoint.model,
-            "instructions": SYSTEM_PROMPT,
-            "input": user_text,
-            "text": {"format": {"type": "json_object"}},
-        }
-        body["max_output_tokens"] = endpoint.max_output_tokens
-        body.update(request_body_overrides(request_options))
-        check_request_budget(endpoint, body, "max_output_tokens")
-        method = getattr(selected, "create_response", None)
-        if not callable(method):
-            raise NotImplementedError(
-                "The selected transport does not implement Responses."
-            )
-        raw = await method(endpoint, body)
-        output_text = response_output_text(raw)
-        if not output_text:
-            raise RuntimeError("Responses-compatible API returned no text.")
-        return parse_model_json(output_text)
-
-    if provider == "chat_completions_compatible":
-        body = chat_completion_body(
-            endpoint,
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_text},
-            ],
-            request_options=request_options,
-            response_format={"type": "json_object"},
-        )
-        method = getattr(selected, "create_chat_completion", None)
-        if not callable(method):
-            raise NotImplementedError(
-                "The selected transport does not implement Chat Completions."
-            )
-        raw = await method(endpoint, body)
-        if raw["choices"][0].get("finish_reason") == "length":
-            raise LLMPartialResponseError("Model output reached its token limit; no plan was accepted.")
-        return parse_model_json(str(raw["choices"][0]["message"]["content"]))
-
-    if provider == "anthropic_messages_compatible":
-        message = await async_chat_completion_message(
-            endpoint,
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_text},
-            ],
-            request_options=request_options,
-            transport=selected,
-        )
-        content = str(message.get("content") or "")
-        if not content:
-            raise RuntimeError("Anthropic Messages API returned no text.")
-        return parse_model_json(content)
-
-    raise ValueError(f"Unsupported provider: {provider}")
-
-
 _ResultT = TypeVar("_ResultT")
 
 
@@ -464,6 +369,7 @@ def chat_completion_message(
     request_options: dict[str, Any] | None = None,
     tools: list[dict[str, Any]] | None = None,
     visible_delta_callback: Callable[[str], None] | None = None,
+    reasoning_delta_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Synchronous compatibility facade for the persistent tool loop."""
     return _run_async_from_sync(
@@ -473,21 +379,6 @@ def chat_completion_message(
             request_options=request_options,
             tools=tools,
             visible_delta_callback=visible_delta_callback,
-        )
-    )
-
-
-def call_model(
-    endpoint: ModelEndpoint,
-    decision_request: dict[str, Any],
-    *,
-    request_options: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Synchronous compatibility facade for the one-shot planner."""
-    return _run_async_from_sync(
-        async_call_model(
-            endpoint,
-            decision_request,
-            request_options=request_options,
+            reasoning_delta_callback=reasoning_delta_callback,
         )
     )

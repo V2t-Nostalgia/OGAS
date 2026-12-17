@@ -12,6 +12,8 @@ def test_desktop_selected_ai_replies_through_the_scheduler_without_game_authorit
     f.service.ai_diplomacy_experiment = True
     launch(f)
     signed_in(f)
+    # Only the correspondence model is under test. No scheduled player ministries.
+    f.call("empires/0/config", {"roles": {"economy": {}, "military": {}}})
     f.runtime.paused = True
     select = lambda *ids: f.call("empire_selection", {
         "manage_player": True, "player_country_id": 0, "ai_country_ids": list(ids),
@@ -130,6 +132,8 @@ def test_desktop_default_hides_ai_diplomacy_and_rejects_stale_participation(desk
     f = desktop_backend
     launch(f)
     signed_in(f)
+    # Only the correspondence model is under test. No scheduled player ministries.
+    f.call("empires/0/config", {"roles": {"economy": {}, "military": {}}})
     f.runtime.paused = True
     selection = {"manage_player": True, "player_country_id": 0, "ai_country_ids": [1]}
     assert not f.call("empire_selection")["ai_diplomacy_experiment"]

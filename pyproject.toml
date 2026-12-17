@@ -29,7 +29,6 @@ Documentation = "https://github.com/V2t-Nostalgia/OGAS/blob/main/README.md"
 Issues = "https://github.com/V2t-Nostalgia/OGAS/issues"
 
 [project.optional-dependencies]
-overlay = ["PySide6>=6.8,<7"]
 harness = ["pydantic-monty>=1.2,<2"]
 
 [tool.setuptools]

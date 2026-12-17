@@ -30,8 +30,8 @@ def service():
     view = dict(country_id=0, snapshot_id="pinned", session_id="same", game_date="2220.10.01",
                 game_version="Corona Borealis v4.6.2")
     snapshot = SimpleNamespace(identity=SimpleNamespace(sha256="pinned"))
-    return SimpleNamespace(session_id="same", visible=lambda _: view, settings=lambda: {},
-                           observations=SimpleNamespace(snapshot=snapshot), _desktop_native=False,
+    return SimpleNamespace(session_id="same", visible_world=lambda _: (view, snapshot), visible=lambda _: view, settings=lambda: {},
+                           observations=SimpleNamespace(snapshot=snapshot, world=lambda _: snapshot), _desktop_native=False,
                            bridge=SimpleNamespace(identity=lambda: dict(country_id=0, verified=True)))
 
 

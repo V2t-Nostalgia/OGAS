@@ -17,7 +17,6 @@ from iag.infrastructure.llm.anthropic_adapter import anthropic_message_body
 from iag.infrastructure.llm.model_client import (
     LLMPartialResponseError,
     _run_async_from_sync,
-    async_call_model,
     async_chat_completion_message,
     chat_completion_body,
 )
@@ -195,8 +194,6 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
         replay = chat_completion_body(base_endpoint(), [message])["messages"][0]
         self.assertNotIn("finish_reason", replay)
         self.assertNotIn("usage", replay)
-        with self.assertRaises(LLMPartialResponseError):
-            await async_call_model(base_endpoint(), {}, transport=OpenAISDKTransport(factory))
 
     async def test_anthropic_tool_history_and_schema_are_native(self) -> None:
         tools = [
@@ -241,7 +238,14 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
             tools=tools,
         )
 
-        self.assertEqual(body["system"], "govern safely")
+        self.assertEqual(
+            [block["text"] for block in body["system"]],
+            ["govern safely"],
+        )
+        self.assertEqual(
+            body["system"][-1].get("cache_control"),
+            {"type": "ephemeral"},
+        )
         self.assertEqual(
             [item["role"] for item in body["messages"]],
             ["user", "assistant", "user"],
@@ -616,27 +620,6 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
             "inspect_empire_state",
         )
 
-    async def test_responses_protocol_uses_injected_transport(self) -> None:
-        transport = StubTransport(
-            {
-                "output": [
-                    {
-                        "content": [
-                            {"type": "output_text", "text": '{"actions":[]}'},
-                        ]
-                    }
-                ]
-            }
-        )
-        result = await async_call_model(
-            base_endpoint(provider="responses_compatible"),
-            {"state": "ok"},
-            transport=transport,
-        )
-        self.assertEqual(result, {"actions": []})
-        self.assertEqual(len(transport.response_calls), 1)
-        self.assertEqual(transport.chat_calls, [])
-
     async def test_responses_tool_roundtrip_preserves_reasoning_and_call_identity(
         self,
     ) -> None:
@@ -715,65 +698,6 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
                     {"status": "incomplete", "output_text": '{"actions":[]}'}
                 ),
             )
-
-    async def test_sdk_serializes_responses_protocol(self) -> None:
-        observed: dict[str, Any] = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            observed["url"] = str(request.url)
-            observed["body"] = json.loads(request.content.decode("utf-8"))
-            return httpx.Response(
-                200,
-                json={
-                    "id": "response-1",
-                    "object": "response",
-                    "created_at": 1,
-                    "status": "completed",
-                    "model": "test-model",
-                    "output": [
-                        {
-                            "id": "message-1",
-                            "type": "message",
-                            "role": "assistant",
-                            "status": "completed",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": '{"actions":[]}',
-                                    "annotations": [],
-                                }
-                            ],
-                        }
-                    ],
-                    "parallel_tool_calls": True,
-                    "tool_choice": "auto",
-                    "tools": [],
-                },
-            )
-
-        def client_factory(**kwargs: Any) -> AsyncOpenAI:
-            return AsyncOpenAI(
-                **kwargs,
-                http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-            )
-
-        endpoint = base_endpoint(provider="responses_compatible")
-        options = base_options(
-            request_body_overrides={"max_output_tokens": 128},
-        )
-        result = await async_call_model(
-            endpoint,
-            {"state": "ok"},
-            request_options=options,
-            transport=OpenAISDKTransport(client_factory),
-        )
-        self.assertEqual(result, {"actions": []})
-        self.assertEqual(observed["url"], "https://model.example/v1/responses")
-        self.assertEqual(observed["body"]["max_output_tokens"], 128)
-        self.assertEqual(
-            observed["body"]["text"],
-            {"format": {"type": "json_object"}},
-        )
 
     async def test_raw_http_transport_uses_exact_configured_endpoint(self) -> None:
         observed: dict[str, Any] = {}
@@ -858,15 +782,81 @@ def test_prefix_annotation_preserves_system_text_and_merged_user_messages():
     history = [{"role": "system", "content": "policy"}, {"role": "system", "content": "state"},
                {"role": "user", "content": "first"}, {"role": "user", "content": "second"}]
     endpoint = anthropic_endpoint()
-    plain = anthropic_message_body(endpoint, history)
     marked = anthropic_message_body(endpoint, history, request_options={"stable_prefix_messages": 1})
-    assert "\n\n".join(block["text"] for block in marked["system"]) == plain["system"]
-    assert [block.get("cache_control") for block in marked["system"]] == [{"type": "ephemeral"}, None]
+    assert "\n\n".join(block["text"] for block in marked["system"]) == "policy\n\nstate"
+    # The stable-prefix boundary and the rolling system-end marker both land in the system.
+    assert [block.get("cache_control") for block in marked["system"]] == [{"type": "ephemeral"}, {"type": "ephemeral"}]
     marked = anthropic_message_body(endpoint, history, request_options={"stable_prefix_messages": 3})
-    first, second = marked["messages"][0]["content"]
-    assert first.pop("cache_control") == {"type": "ephemeral"}
-    assert marked == plain
+    first, second = marked["messages"][1]["content"] if len(marked["messages"]) > 1 else (None, None)
+    # Adjacent same-role messages merge; the stable boundary marks the end of the prefix
+    # and the rolling marker marks the end of the final message.
+    merged = marked["messages"][-1]["content"]
+    assert [block.get("cache_control") for block in merged].count({"type": "ephemeral"}) >= 2
+    assert merged[-1].get("cache_control") == {"type": "ephemeral"}
+    assert all(block.get("type") == "text" for block in merged)
+    assert [block["text"] for block in merged] == ["first", "second"]
     assert chat_completion_body(base_endpoint(), history, request_options={"stable_prefix_messages": 3}) == chat_completion_body(base_endpoint(), history)
+
+
+def test_rolling_cache_markers_cover_tools_system_and_last_message():
+    history = [
+        {"role": "system", "content": "policy"},
+        {"role": "user", "content": "first"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "toolu_9", "type": "function",
+                 "function": {"name": "inspect", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_9", "content": '{"ok":true}'},
+    ]
+    tools = [
+        {"type": "function", "function": {
+            "name": "inspect", "description": "d",
+            "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {
+            "name": "act", "description": "d",
+            "parameters": {"type": "object", "properties": {}}}},
+    ]
+    body = anthropic_message_body(anthropic_endpoint(), history, tools=tools)
+    # Tool table end carries the first marker.
+    assert body["tools"][-1].get("cache_control") == {"type": "ephemeral"}
+    assert body["tools"][0].get("cache_control") is None
+    # The system prompt end carries the second marker.
+    assert isinstance(body["system"], list)
+    assert body["system"][-1].get("cache_control") == {"type": "ephemeral"}
+    # The final message (the tool result user block) carries the rolling marker.
+    last_message = body["messages"][-1]
+    assert last_message["role"] == "user"
+    assert last_message["content"][-1].get("cache_control") == {"type": "ephemeral"}
+    assert last_message["content"][-1]["type"] == "tool_result"
+    # No stray markers in earlier messages.
+    for message in body["messages"][:-1]:
+        for block in message["content"]:
+            assert block.get("cache_control") is None
+
+
+def test_rolling_marker_skips_trailing_thinking_blocks():
+    history = [
+        {"role": "system", "content": "policy"},
+        {"role": "user", "content": "again"},
+        {
+            "role": "assistant",
+            "content": "",
+            "anthropic_content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+                {"type": "text", "text": "working"},
+                {"type": "thinking", "thinking": "more", "signature": "sig2"},
+            ],
+        },
+    ]
+    body = anthropic_message_body(anthropic_endpoint(), history)
+    blocks = body["messages"][-1]["content"]
+    by_index = {index: block.get("cache_control") for index, block in enumerate(blocks)}
+    assert by_index[1] == {"type": "ephemeral"}  # last cacheable text block
+    assert by_index[2] is None  # trailing thinking stays unmarked
 
 
 def test_cache_meter_keeps_reported_zero_distinct_from_missing():

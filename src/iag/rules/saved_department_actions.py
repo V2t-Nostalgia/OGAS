@@ -160,9 +160,23 @@ class SavedDepartmentCandidates:
         self.actor = visible["country_id"]
         self.same_version = (normalized_version(visible.get("game_version")) == normalized_version(version)
                              and normalized_version(version) in SUPPORTED_46_SAVE_RULE_VERSIONS)
-        self.domains = visible["domains"]
-        self.stock = self.domains.get("economy", {}).get("country", {}).get("stockpile", {})
-        self.known = set(self.domains.get("research", {}).get("known_technologies", []))
+
+    def order_domain(self, name):
+        if hasattr(self.visible, "order_domain"):
+            return self.visible.order_domain(name)
+        return self.domains.get(name, {})
+
+    @cached_property
+    def domains(self):
+        return self.visible["domains"]
+
+    @cached_property
+    def stock(self):
+        return self.order_domain("economy").get("country", {}).get("stockpile", {})
+
+    @cached_property
+    def known(self):
+        return set(self.order_domain("research").get("known_technologies", []))
 
     @cached_property
     def government(self):
@@ -178,16 +192,16 @@ class SavedDepartmentCandidates:
 
     @cached_property
     def expansion_orders(self):
-        return SavedExpansionCandidates(self.snapshot.index, self.actor, self.domains,
+        return SavedExpansionCandidates(self.snapshot.index, self.actor, {"military": self.order_domain("military")},
                                         lambda: self.rules.orbital_deposits)
 
     @property
     def fleets(self):
-        return self.domains.get("military", {}).get("fleets", [])
+        return self.order_domain("military").get("fleets", [])
 
     @property
     def planets(self):
-        return self.domains.get("economy", {}).get("planets", [])
+        return self.order_domain("economy").get("planets", [])
 
     def affordable(self, cost):
         return cost is None or all(self.stock.get(resource, 0) >= amount for resource, amount in cost.items())
@@ -756,6 +770,21 @@ class SavedDepartmentCandidates:
         verification = (WINDOWS_BREADTH_ACTIONS.get(action) or WINDOWS_UPGRADE_ACTIONS.get(action)
                         or WINDOWS_SHIP_ACTIONS.get(action))
         exclusions = {}
+        if self.same_version and target is not None and not rows:
+            if action in EXPANSION_ACTIONS:
+                exclusions["reason"] = self.expansion_orders.missing_target(action, target)
+            if action == "colonize_with_existing_ship":
+                fleet = next((f for f in self.fleets if f["fleet_id"] == target["colony_ship_fleet_id"]
+                              and f["ship_class"] == COLONY_SHIP_CLASS and f["player_controllable"]), None)
+                if not fleet:
+                    exclusions["reason"] = "no_controllable_colony_ship"
+                elif fleet["movement"]["state"] != "move_idle" or optional_section(
+                        owned_department_fleet(self.snapshot.index, self.actor, fleet["fleet_id"]) or "", "current_order"):
+                    exclusions["reason"] = "colony_ship_already_under_orders"
+                elif target["target_planet_id"] in self.expansion["active_colonization_target_planet_ids"]:
+                    exclusions["reason"] = "colonization_already_in_progress"
+                else:
+                    exclusions["reason"] = "no_vacant_surveyed_target_for_colony_species"
         if action in EXPANSION_ACTIONS:
             verification = spec.verification_state
             if self.same_version and action == "survey_system":

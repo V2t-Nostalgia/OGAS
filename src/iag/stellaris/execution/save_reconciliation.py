@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from iag.core.campaign_strategy import game_date_parts
-from iag.stellaris.state.construction_queues import construction_queue_context
+from iag.stellaris.state.construction_queues import construction_queue_context_from_index
+from iag.stellaris.state.state_index import WorldStateIndex
 from iag.stellaris.state.fleet_profiles import extract_fleet_profiles
 from iag.stellaris.state.research_profiles import extract_research_profile
 from .department_actions import DEPARTMENT_ACTIONS
@@ -50,7 +51,7 @@ def research_effect(target: Mapping, country_id: int, save: Mapping, posted: Map
     """The area's saved queue holds the chosen technology."""
     area, technology = target["area"], target["technology_id"]
     expected = {"area": area, "technology_id": technology}
-    fields = extract_research_profile(save["gamestate"], country_id)["fields"]
+    fields = extract_research_profile(save["gamestate"], country_id, state_index=save.get("index"))["fields"]
     slot = fields[area]
     current = (slot.get("current") or {}).get("technology_id")
     queue = [item.get("technology_id") for item in slot.get("queue") or []]
@@ -68,7 +69,7 @@ def move_fleet_effect(target: Mapping, country_id: int, save: Mapping, posted: M
     """The fleet's saved movement targets the destination, or it is already there."""
     fleet_id, destination = int(target["fleet_id"]), int(target["destination_system_id"])
     expected = {"fleet_id": fleet_id, "destination_system_id": destination}
-    fleets = extract_fleet_profiles(save["gamestate"], country_id)["fleets"]
+    fleets = extract_fleet_profiles(save["gamestate"], country_id, state_index=save.get("index"))["fleets"]
     fleet = next((item for item in fleets if item.get("fleet_id") == fleet_id), None)
     if fleet is None:
         return _evidence(save, posted, expected, {"fleet_id": fleet_id, "owned_fleet_in_save": False}, False,
@@ -87,12 +88,11 @@ def move_fleet_effect(target: Mapping, country_id: int, save: Mapping, posted: M
 def _live_construction_effect(target, country_id, save, posted, basis):
     from iag.stellaris.state.department_action_facts import owned_queue_items
     from iag.stellaris.state.planet_profiles import extract_profiles
-    from iag.stellaris.state.state_index import WorldStateIndex
 
     colony, zone, building = (target[field] for field in ("colony_id", "zone_id", "building_id"))
     if (basis["colony_id"], basis["zone_id"]) != (colony, zone):
         return _evidence(save, posted, dict(target), {}, None, "construction_baseline_target_mismatch")
-    index = WorldStateIndex(save["gamestate"])
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
     items = owned_queue_items(index, country_id, basis["queue_id"]) or ()
     pre_queue = set(basis["queued_item_ids"])
     new_items = [item["item_id"] for item in items
@@ -121,7 +121,8 @@ def build_building_effect(target: Mapping, country_id: int, save: Mapping, poste
         return _live_construction_effect(target, country_id, save, posted, basis)
     colony, building = int(target["colony_id"]), str(target["building_id"])
     expected = {"colony_id": colony, "building_id": building}
-    queued = construction_queue_context(save["gamestate"], country_id).get(colony, {})
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
+    queued = construction_queue_context_from_index(index, country_id).get(colony, {})
     count = int((queued.get("queued_by_building") or {}).get(building, 0))
     baseline = posted.get("baseline_queued", 0)
     if baseline is None:
@@ -143,7 +144,7 @@ EFFECT_READERS: dict[str, Callable[[Mapping, int, Mapping, Mapping], dict[str, A
 }
 
 
-def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expected_sha256=None) -> list:
+def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expected_sha256=None, observed=None) -> list:
     """Settle the store's pending requests from a save the platform just observed.
 
     A request is considered only once its dispatch-time Broker result exists and
@@ -156,7 +157,7 @@ def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expect
     pending = store.pending()
     if not pending:
         return []
-    save = read_save(Path(save_path))
+    save = observed() if observed else read_save(Path(save_path))
     if not game_date_parts(save["date"]) or (expected_sha256 is not None and save["sha256"] != expected_sha256):
         return []
     mtime, date = save["mtime"], save["date"]

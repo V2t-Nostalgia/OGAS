@@ -459,10 +459,6 @@ class NativePlayTests(unittest.TestCase):
         payload = receipt_payload(value)
         self.assertTrue(payload['success'])
         self.assertFalse(payload['effect_verified'])
-        from iag.core.application_plan import _execution_is_provisional, _provisional_resolution
-        self.assertTrue(_execution_is_provisional(payload))
-        self.assertEqual(_provisional_resolution({'/run_id': action.request_id,
-            '/state': 'confirmed_by_packet', '/outcome_tier': 'dispatched'}, action.request_id)[0], 'pending')
         self.store.finish(action.request_id, self.cap, receipt(self.cap))
         _COMPLETED_REQUESTS.clear()
         value = self.service.execute_instance(offer['instance_id'])

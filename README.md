@@ -12,9 +12,7 @@ state, keeps persistent plans, issues real commands within the authority you
 grant, and shows from a later save that each command took effect. It is not a
 chat assistant that only suggests what to click.
 
-**Current version: `v0.6.0-alpha.7`** (pre-release). Supports Stellaris 4.6.2 on
-Windows (Steam build 27144646). The `v0.6.0` release and its installer follow
-after real-play acceptance.
+**Current version: `v0.6.0`**. Supports Stellaris 4.6.2 on Windows (Steam build 27144646).
 
 > [!WARNING]
 > OGAS is an unofficial project and is not affiliated with or endorsed by Paradox Interactive.
@@ -27,7 +25,7 @@ after real-play acceptance.
 | --- | --- | --- |
 | Desktop app | Launch the game, load a chosen save, pause and set speed, run to a date, return to the main menu; galaxy map, empire designs, new-game settings | Detects the Steam installation by default; you can point it at a specific installation in Settings |
 | Departments | Economy and research, fleet operations, diplomacy and other affairs each have their own conversation, plan and model binding; event pop-ups can be delegated | A department acts only within its own granted authority |
-| Command execution | 238 action types across construction, research, fleets, armies, leaders, species, diplomacy, federations, the Galactic Community, espionage and megastructures | Once you hand the empire to OGAS, every available action is on by default and can be turned off per department or one by one; irreversible event choices are a separate permission and stay off; quote first, then execute; receipts are settled against a later save |
+| Command execution | [160 player empire actions](docs/releases/v0.6.0.md) across construction, research, fleets, armies, leaders, species, diplomacy, federations, the Galactic Community, espionage and megastructures | Once you hand the empire to OGAS, every available action is on by default and can be turned off per department or one by one; irreversible event choices are a separate permission and stay off; quote first, then execute; receipts are settled against a later save |
 | Managed AI empires | Claim an AI empire and let OGAS govern it; the game's own AI stops deciding for it while claimed; pause, resume or hand it back | Single-player games |
 | Multiplayer | All writes are locked by default; a controlled multiplayer session is opened under single-player permissions | Public and unknown lobbies stay locked; after entering one, restart OGAS to recover |
 | Models | Vendor-neutral: OpenAI-compatible endpoints (Chat Completions / Responses) and the Anthropic Messages API | Model identity never decides authority or budgets |
@@ -47,20 +45,33 @@ flowchart LR
     V --> A
 ```
 
-Departments express intent, not opcodes or memory addresses. The Broker checks
-authority, candidate validity and snapshot freshness before handing a command to
-the runtime, which runs on the game thread through the game's own command
-pipeline. The runtime accepts only an exactly matching game executable; on any
-other build OGAS observes and does not execute. Whether a command succeeded is
-decided by its declared effect appearing in a later save, never by a call
-returning success.
+Department agents propose actions. The Execution Broker checks authority,
+candidate validity and snapshot freshness. OGAS executes commands only when the
+game executable matches a supported build exactly. Otherwise it stays read-only.
+
+**Issuing commands on the game's main thread.** The runtime hooks
+`CGameIdler::Idle` to handle pending requests before the game updates. It
+constructs a native `Command` object, sets the acting empire, target and other
+parameters, and calls the game's `IsValid` method. Only commands that pass
+validation go to the current session through `PostCommandToSession`. OGAS then
+checks a later save for the command's declared effect.
+
+**Taking over an AI empire and handing it back.** The runtime first checks that
+AI dispatch is idle and the empire's outgoing AI command queue is empty. The
+`CCountryAI::Update` hook checks the current world, empire and AI instance
+against the takeover record. On a match, it skips the native AI's decision logic
+and returns `true`, just as the game does when that AI is stopped. Other empires
+continue to use the original update routine. The runtime also blocks commands
+from the managed AI before they enter the queue. Handing the empire back removes
+the record. Native decisions resume on the next update and new commands enter
+the queue as usual.
 
 ## What Has Been Verified
 
 | Level | Status |
 | --- | --- |
 | Headless regression | Executed one by one in the real game and read back from a new save: 217 of 238 action types pass; the other 21 do not pass yet |
-| Real-play acceptance | Not finished. Independent acceptance of UI paths, protection locks, managed empires and controlled multiplayer happens before the release |
+| Real-play acceptance | Two-empire runs verified envoy assignments in subsequent saves and matched diplomatic replies to recipient records. Independent UI and controlled multiplayer checks remain open. |
 | Not included | The galactic finance system is still experimental and is not part of this version; other Stellaris versions and Linux need their own adaptation |
 
 For each action, cost is compared only against the resources in its quote, and
@@ -68,7 +79,7 @@ effect only against the one effect it declares.
 
 ## Install and Get Started
 
-The installer comes with the `v0.6.0` release.
+[Download OGAS v0.6.0 for Windows x64](https://github.com/V2t-Nostalgia/OGAS/releases/tag/v0.6.0).
 
 Running from source needs Python 3.11+ and your own legal Stellaris copy:
 

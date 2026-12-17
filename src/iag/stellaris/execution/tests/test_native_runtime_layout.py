@@ -107,13 +107,9 @@ class NativeRuntimeLayoutTests(unittest.TestCase):
         builder = (
             ROOT / "scripts" / "build" / "Build-StellarisNativeRuntime.ps1"
         ).read_text(encoding="utf-8")
-        agent_builder = (
-            ROOT / "scripts" / "build" / "Build-IAGWindowsAgent.ps1"
-        ).read_text(encoding="utf-8")
         self.assertIn('tools/version_profile/verify_binary.py', builder)
         self.assertIn('-DIAG_NATIVE_RUNTIME_BUILD_TESTS=ON', builder)
         self.assertIn("iag_native_runtime_action_contract_test", builder)
-        self.assertIn("_internal\\native_runtime", agent_builder)
 
     @unittest.skipUnless(os.name == "nt", "Windows PE packager uses Windows PowerShell")
     def test_windows_packager_refuses_unknown_pe_without_producing_artifacts(self) -> None:

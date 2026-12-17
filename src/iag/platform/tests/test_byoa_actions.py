@@ -33,7 +33,8 @@ def simulator_broker(f, monkeypatch):
         context = json.loads(Path(config["native_capability_session_path"]).read_text(encoding="utf8"))
         # The shared simulator predates distinct actor sessions. Give its constructor
         # an actor view, without replacing the live player's binds during pause polling.
-        if context["country_id"] != 0:
+        if context["country_id"] != 0 or len(runtime.binds) > 1:
+            assert context["token"] in runtime.binds
             class ActorView:
                 binds = [context["token"]]
 

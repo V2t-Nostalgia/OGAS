@@ -95,9 +95,8 @@ def observe(client, saved, action, where, limit):
     actor = saved.actor
     frame = client.session_identity(request_id="domain-" + uuid.uuid4().hex)
     live = client.inspect_campaign_identity()
-    if (frame["country_id"] != actor or frame["paused"] is not True
-            or live.get("date") != saved.visible["game_date"] or live.get("player_country_id") != actor):
-        raise ValueError("paused_player_same_date_required")
+    if frame["country_id"] != actor or live.get("player_country_id") != actor:
+        raise ValueError("current_player_required")
     if not isinstance(where, dict):
         raise ValueError("invalid_target_filter")
     for k, v in where.items():

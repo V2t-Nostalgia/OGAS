@@ -21,6 +21,7 @@ country=
   {
    owned_fleets={ { fleet=700 } { fleet=701 } }
   }
+  surveyed_deposit_holders={ { type=0 id=200 } }
   controlled_planets={ 3 }
   founder_species_ref=1
   ship_design_collection={ ship_design={ 100 } }
@@ -314,6 +315,15 @@ class ExpansionProfileTests(unittest.TestCase):
             allow_replacement=True,
         )
         self.assertEqual(selected["target"]["starbase_object"], 12)
+
+    def test_only_actor_surveys_or_planet_evidence_allow_colonization(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.game_root(Path(directory))
+            for holder, surveyor, expected in [(200, 1, [200]), (201, 1, []), (201, 0, [200])]:
+                save = SAVE_FIXTURE.replace("type=0 id=200", f"type=0 id={holder}").replace(
+                    "surveyed_by=1", f"surveyed_by={surveyor}")
+                profile = extract_expansion_profiles(save, game_root=root, minimum_habitability=0.30)
+                self.assertEqual([p["planet_id"] for p in profile["colonizable_planets"]], expected)
 
     def test_does_not_offer_planets_already_in_expansion_list(self) -> None:
         save = SAVE_FIXTURE.replace(

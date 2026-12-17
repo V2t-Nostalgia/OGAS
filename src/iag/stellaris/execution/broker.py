@@ -318,7 +318,7 @@ class BrokerCapabilities(FrozenContract):
 
 @runtime_checkable
 class ExecutionBackend(Protocol):
-    """Contract implemented by session proxy, carrier click and native runtime."""
+    """Contract implemented by session proxy and native runtime."""
 
     backend_id: BackendId
 
@@ -1429,7 +1429,7 @@ def build_execution_broker(
 ) -> ExecutionBroker:
     """Build the configured platform Broker without exposing backend choice.
 
-    Native runtime and carrier-click composition belongs here (or in a future
+    Native runtime composition belongs here (or in a future
     platform composition root), never in an Application.
     """
 

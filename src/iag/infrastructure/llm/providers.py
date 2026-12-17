@@ -76,6 +76,7 @@ class ChatCompletionTransport(Protocol):
         endpoint: ModelEndpoint,
         body: dict[str, Any],
         visible_delta_callback: VisibleDeltaCallback,
+        reasoning_delta_callback: VisibleDeltaCallback | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -204,6 +205,7 @@ def stream_chat_completion(
     body: dict[str, Any],
     timeout: int,
     visible_delta_callback: VisibleDeltaCallback,
+    reasoning_delta_callback: VisibleDeltaCallback | None = None,
 ) -> dict[str, Any]:
     """Read a Chat Completions SSE response with the standard library."""
     request_headers = dict(headers)
@@ -217,7 +219,7 @@ def stream_chat_completion(
         headers=request_headers,
         method="POST",
     )
-    accumulator = ChatCompletionAccumulator(visible_delta_callback)
+    accumulator = ChatCompletionAccumulator(visible_delta_callback, reasoning_delta_callback)
 
     def consume_event(data_lines: list[str]) -> bool:
         if not data_lines:
@@ -465,6 +467,7 @@ class OpenAISDKTransport:
         endpoint: ModelEndpoint,
         body: dict[str, Any],
         visible_delta_callback: VisibleDeltaCallback,
+        reasoning_delta_callback: VisibleDeltaCallback | None = None,
     ) -> dict[str, Any]:
         typed = {
             key: value
@@ -476,7 +479,7 @@ class OpenAISDKTransport:
             for key, value in body.items()
             if key not in self._CHAT_TYPED_KEYS
         }
-        accumulator = ChatCompletionAccumulator(visible_delta_callback)
+        accumulator = ChatCompletionAccumulator(visible_delta_callback, reasoning_delta_callback)
         async with self._client(
             endpoint,
             path=endpoint.chat_completions_path,
@@ -614,6 +617,7 @@ class AnthropicSDKTransport:
         endpoint: ModelEndpoint,
         body: dict[str, Any],
         visible_delta_callback: VisibleDeltaCallback,
+        reasoning_delta_callback: VisibleDeltaCallback | None = None,
     ) -> dict[str, Any]:
         client = self._new_client(endpoint)
         typed, extra = self._arguments(body)
@@ -623,9 +627,19 @@ class AnthropicSDKTransport:
                 extra_body=extra or None,
             )
             async with manager as stream:
-                async for delta in stream.text_stream:
-                    if delta:
-                        visible_delta_callback(str(delta))
+                if reasoning_delta_callback is None:
+                    async for delta in stream.text_stream:
+                        if delta:
+                            visible_delta_callback(str(delta))
+                else:
+                    async for event in stream:
+                        if getattr(event, "type", "") != "content_block_delta":
+                            continue
+                        kind = getattr(event.delta, "type", "")
+                        if kind == "text_delta" and event.delta.text:
+                            visible_delta_callback(str(event.delta.text))
+                        elif kind == "thinking_delta" and event.delta.thinking:
+                            reasoning_delta_callback(str(event.delta.thinking))
                 value = await stream.get_final_message()
             return _model_dump(value)
         finally:
@@ -674,6 +688,7 @@ class RawHTTPTransport:
         endpoint: ModelEndpoint,
         body: dict[str, Any],
         visible_delta_callback: VisibleDeltaCallback,
+        reasoning_delta_callback: VisibleDeltaCallback | None = None,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             stream_chat_completion,
@@ -682,6 +697,7 @@ class RawHTTPTransport:
             body,
             endpoint.timeout_seconds,
             visible_delta_callback,
+            reasoning_delta_callback,
         )
 
     async def create_response(

@@ -4,8 +4,8 @@ Covered semantics (T194): ordinary desktop builds reject AI participation and
 clear the projected ``ai_country_ids``; an owned test-instance context accepts
 and preserves the selection; selecting an AI empire alone creates no desired
 managed claim and no execution grant; revoking a managed country's grant keeps
-the local player's grants; an action that is not ``managed_migrated`` cannot be
-granted to a managed country; and ``_managed_actor_ready`` fails closed without
+the local player's grants; an active claim enables the product actions
+until the player saves a narrower grant; and ``_managed_actor_ready`` fails closed without
 an acknowledged claim or a complete capability handshake.
 """
 from types import SimpleNamespace
@@ -172,7 +172,7 @@ def test_revoking_managed_action_grant_keeps_local_player_grant(desktop):
     assert desktop._desktop_grants(PLAYER) == ["start_research"]
 
 
-def test_nonmigrated_action_cannot_be_granted_to_managed_country(desktop, tmp_path):
+def test_active_claim_defaults_to_product_actions_and_respects_explicit_grants(desktop, tmp_path):
     client = ManagedClient()
     desktop._session_launch = _test_instance_launch()
     desktop._desktop_qualification = True
@@ -190,16 +190,13 @@ def test_nonmigrated_action_cannot_be_granted_to_managed_country(desktop, tmp_pa
     controller.change(MANAGED, "claim", galaxy_uuid="galaxy")
     assert desktop._managed_actor_ready(MANAGED) is True
 
-    with pytest.raises(SessionWriteDenied, match="managed_action_not_migrated"):
-        desktop.save_desktop_execution({
-            "session_id": desktop.session_id,
-            "country_id": MANAGED,
-            "action_type": "upgrade_starbase",
-            "enabled": True,
-        })
+    from iag.platform.native_composition import DESKTOP_ROLES
+    assert set(desktop._desktop_grants(MANAGED)) == set(DESKTOP_ROLES)
+    desktop.save_desktop_execution({
+        "session_id": desktop.session_id, "country_id": MANAGED, "enabled": False,
+    })
     assert desktop._desktop_grants(MANAGED) == []
 
-    # A migrated action passes the managed-scope check on the same fixture.
     desktop.save_desktop_execution({
         "session_id": desktop.session_id,
         "country_id": MANAGED,

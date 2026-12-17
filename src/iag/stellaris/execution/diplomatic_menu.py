@@ -28,7 +28,7 @@ class Menu(BaseModel):
 
 class Notification(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    type_key: str = Field(min_length=1)
+    type_key: str | None = Field(min_length=1)
     widget_attached: bool
 
 
@@ -40,10 +40,27 @@ class Topbar(BaseModel):
     alerts: list[str]
 
 
+class ManagedNotification(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    type_key: str | None = Field(min_length=1)
+    widget_attached: None
+
+
+class ManagedTopbar(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    version: Literal["ogas.player_topbar.v1"] = Field(alias="schema")
+    country_id: int
+    notifications: list[ManagedNotification]
+    alerts: None
+
+
 def supported(service):
     session = getattr(getattr(service, "provider", None), "context", None)
     return (is_windows_session(session) and session.get("build_id") == WINDOWS_462
-            and not is_managed_session(session) and service.authority.application_id == "etc"
+            and (not is_managed_session(session) or (
+                type(session.get("controller_country_id")) is int
+                and session["controller_country_id"] != session.get("country_id")))
+            and service.authority.application_id == "etc"
             and service.authority.actor_country_id == session.get("country_id"))
 
 
@@ -53,12 +70,12 @@ def observe_topbar(service):
 
     with service._lock:
         if not supported(service):
-            raise ValueError("Local 4.6.2 player top bar required")
+            raise ValueError("Bound 4.6.2 empire required")
         with _window(service, allow_pause=False) as (_, frame):
             saved = _saved(service, frame)
             result = service.client.inspect_player_topbar(country_id=service.authority.actor_country_id,
                 session=service.provider.context, game_date=frame["game_date"])
-            _same_frame(service, frame)
+            _same_frame(service, frame, same_date=True)
             return {**result, "snapshot_id": saved.visible["snapshot_id"], "game_date": saved.visible["game_date"]}
 
 
@@ -70,7 +87,7 @@ def observe(service, *, target_country_id):
 
     with service._lock:
         if not supported(service) or type(target_country_id) is not int:
-            raise ValueError("Local 4.6.2 diplomacy with an exact contact is required")
+            raise ValueError("Bound 4.6.2 diplomacy with an exact contact is required")
         with _window(service, allow_pause=False) as (_, frame):
             country = service.authority.actor_country_id
             saved = _saved(service, frame)
@@ -80,6 +97,6 @@ def observe(service, *, target_country_id):
                 raise ValueError("Diplomatic target is outside the observed contacts")
             menu = service.client.inspect_diplomatic_menu(country_id=country, target_country_id=target_country_id,
                 session=service.provider.context, game_date=frame["game_date"])
-            _same_frame(service, frame)
+            _same_frame(service, frame, same_date=True)
             return {**menu, "snapshot_id": saved.visible["snapshot_id"], "game_date": saved.visible["game_date"],
                     "ignores_cost": True}

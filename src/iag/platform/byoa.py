@@ -21,12 +21,12 @@ from iag.harness.military_state import strategic_view
 from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
 from iag.stellaris.execution.execution_scope import ExecutionSource, MANAGED_ACTIONS
 
-from .bridge import read_save_meta
+from .bridge import snapshot_meta
 from .byoa_contract import (ACTION_TYPE, API, DELEGATE_API, MAX_BODY_BYTES, MAX_RESPONSE_BYTES,
                             PARTICIPANT_TOOLS, REQUEST_ID, SECTIONS, TOOLS)
 from .byoa_window import WindowFeed
-from .campaign_binding import BOUND, SOURCE_RUNTIME, read_save_galaxy_uuid
-from .session_policy import SessionMode, SessionWriteDenied, native_seats_confirm_single_player
+from .campaign_binding import BOUND, SOURCE_RUNTIME, snapshot_galaxy_uuid
+from .session_policy import SessionMode, SessionWriteDenied, native_player, controlled_player
 
 MANAGEMENT = "/api/platform/byoa/tokens"
 REGISTRATION_API = "/api/platform/byoa/registrations"
@@ -135,7 +135,7 @@ class BYOAService:
         if service.automatic_turn.active is not None:
             return
         live = self.live_window_key()
-        date = service._byoa_paused_date
+        date = service._byoa_game_date
         if live and status.write_allowed and date:
             self.windows.retain({(live[0][0], country, live[0][2]) for country in status.authorized_country_ids})
             for country in status.authorized_country_ids:
@@ -165,8 +165,8 @@ class BYOAService:
                 state = service._platform_native_status()
             except (OSError, RuntimeError, ValueError):
                 state = {}
-            if (state.get("paused") is True and scope[1] in state.get("authorized_country_ids", ())
-                    and identity and date == window["game_date"]
+            if (scope[1] in state.get("authorized_country_ids", ())
+                    and identity
                     and identity.get("galaxy_uuid") == scope[2]
                     and self.live_window_key(scope[1]) == (scope, binding) and self.windows.current(scope) == active):
                 return {"open": True, "window_seq": window["window_seq"], "game_date": window["game_date"],
@@ -186,26 +186,24 @@ class BYOAService:
         return self.service.store.window_events_after(scope, after, limit, token_id=token_id)
 
     def _context(self, *, omniscient=False):
-        """One confirmed local single-player save, plus current guard for any live binding."""
+        """Bind external access to the verified local player."""
         service = self.service
         observations = service.observations
         guard = service.gate.status()
-        if guard.sticky_locked or guard.mode == SessionMode.MULTIPLAYER:
+        if guard.sticky_locked:
             raise BYOADenied(403, "multiplayer_locked")
         snapshot = observations.snapshot
         if snapshot is None or snapshot.identity.campaign_id != service.session_id:
             raise BYOADenied(409, "observation_required")
         players = snapshot.index.player_slots()
-        meta = read_save_meta(snapshot.path)
+        meta = snapshot_meta(snapshot)
         countries = set(players)
-        # D-030: historical multiplayer saves remain outside external Agent admission.
-        if meta["multiplayer"] or len(countries) > 1:
-            raise BYOADenied(403, "multiplayer_locked")
-        duplicate_seats = len(players) > 1
+        multiplayer = guard.mode == SessionMode.MULTIPLAYER or meta["multiplayer"] or len(countries) > 1
+        duplicate_seats = len(players) > 1 or multiplayer
         if duplicate_seats and not service._session_launch:
             raise BYOADenied(403, "multiplayer_locked")
         identity = service.bridge.identity()
-        if not identity or not identity["verified"] or countries != {identity["country_id"]}:
+        if not identity or not identity["verified"] or identity["country_id"] not in countries:
             raise BYOADenied(403, "confirmed_player_required")
         if service._session_launch or service.settings().get("native_endpoint") or service.native_ports.adapters:
             if duplicate_seats:
@@ -218,17 +216,16 @@ class BYOAService:
                 raise BYOADenied(403, "multiplayer_locked")
             if not live or live.get("write_allowed") is not True:
                 raise BYOADenied(403, "multiplayer_locked" if duplicate_seats else "single_player_unconfirmed")
-            if duplicate_seats and (
-                    live.get("sticky_locked") is not False
-                    or live.get("reason") != "single_player_confirmed"
-                    or live.get("live_verified") is not True
-                    or service._edition_seat_verification() == "offline"
-                    or not native_seats_confirm_single_player(live)
-                    or live["live_player_country_id"] != identity["country_id"]):
+            if controlled_player(live):
+                if live["live_player_country_id"] != identity["country_id"]:
+                    raise BYOADenied(403, "multiplayer_locked")
+            elif multiplayer or duplicate_seats and (
+                    not native_player(live, identity["country_id"]) or live.get("live_verified") is not True
+                    or service._edition_seat_verification() == "offline"):
                 raise BYOADenied(403, "multiplayer_locked")
             runtime = (service._live_campaign_identity(refresh=True) if duplicate_seats
                        else service._live_campaign_identity())
-            saved_galaxy = read_save_galaxy_uuid(snapshot.path)
+            saved_galaxy = snapshot_galaxy_uuid(snapshot)
             if (not runtime or service._campaign_binding["state"] != BOUND
                     or service._campaign_binding["source"] != SOURCE_RUNTIME
                     or runtime.get("state") != "in_campaign"
@@ -276,7 +273,7 @@ class BYOAService:
                 "token_id": token_id,
                 "session_id": identity["session_id"],
                 "confirmed_snapshot_id": identity["confirmed_snapshot_id"],
-                "galaxy_uuid": read_save_galaxy_uuid(snapshot.path),
+                "galaxy_uuid": snapshot_galaxy_uuid(snapshot),
                 "created_at": now.isoformat(),
                 "expires_at": (now + timedelta(seconds=request.expires_in_seconds)).isoformat(),
                 "revoked_at": None, "digest": _digest(bearer),
@@ -381,7 +378,7 @@ class BYOAService:
         identity, snapshot = self._context(omniscient=record["profile"] == "omniscient_read")
         if (record.get("controller_country_id", record["country_id"]) != identity["country_id"]
                 or record["confirmed_snapshot_id"] != identity["confirmed_snapshot_id"]
-                or record["galaxy_uuid"] != read_save_galaxy_uuid(snapshot.path)):
+                or record["galaxy_uuid"] != snapshot_galaxy_uuid(snapshot)):
             raise BYOADenied(403, "campaign_outside_binding")
         if record["country_id"] != identity["country_id"]:
             if not self._write_profile(record) or record["mode"] != "empire_governor":
@@ -653,31 +650,18 @@ class BYOAService:
         if service.read_only_planning or not service._desktop_native:
             raise BYOADenied(403, "execution_unavailable")
         if not service._windows_native_session:
-            identity = service._live_campaign_identity(refresh=True)
-            if identity and identity.get("paused") is False:
-                self.windows.close()
-                raise BYOADenied(409, "game_not_paused")
             raise BYOADenied(403, "execution_unavailable")
         try:
             state = service._platform_native_status()
         except (OSError, RuntimeError, ValueError, KeyError):
-            identity = service._live_campaign_identity(refresh=True)
-            if identity and identity.get("paused") is False:
-                self.windows.close()
-                self.participants.end_player_windows()
-                raise BYOADenied(409, "game_not_paused") from None
             raise BYOADenied(403, "execution_unavailable") from None
         if (state.get("multiplayer_guard") or {}).get("sticky_locked") is True:
             raise BYOADenied(403, "multiplayer_locked")
-        if state.get("paused") is False:
-            self.windows.close()
-            self.participants.end_player_windows()
-            raise BYOADenied(409, "game_not_paused")
-        if (state.get("paused") is not True or state.get("authorized") is not True
+        if (state.get("authorized") is not True
                 or record["country_id"] not in state.get("authorized_country_ids", ())):
             raise BYOADenied(403, "execution_unavailable")
         live = self.live_window_key(record["country_id"])
-        date = service._byoa_paused_date
+        date = service._byoa_game_date
         if not live or live[0] != self._scope(record) or not date:
             raise BYOADenied(409, "decision_window_unavailable")
         if service.automatic_turn.active is None:
@@ -687,7 +671,7 @@ class BYOAService:
         else:
             active = self.windows.current(live[0])
             permit = service.automatic_turn.external_permit
-            if not active or active[0] != live[1] or active[1]["game_date"] != date or not permit or not permit.open():
+            if not active or active[0] != live[1] or not permit or not permit.open():
                 raise BYOADenied(409, "decision_window_unavailable")
             sequence = active[1]["window_seq"]
             if record["mode"] == "empire_governor" and not self.participants.can_submit(record, sequence):
@@ -719,7 +703,7 @@ class BYOAService:
             if snapshot is None or snapshot.identity.campaign_id != service.session_id:
                 raise BYOADenied(409, "observation_required")
             scope = {"session_id": service.session_id, "country_id": int(country),
-                     "galaxy_uuid": read_save_galaxy_uuid(snapshot.path)}
+                     "galaxy_uuid": snapshot_galaxy_uuid(snapshot)}
             if not separator:
                 identity = service.bridge.identity()
                 if not identity or not identity["verified"] or identity["country_id"] != scope["country_id"]:
@@ -797,7 +781,7 @@ class BYOAService:
                         or any(previous[k] != v for k, v in request.model_dump().items())):
                     raise BYOADenied(409, "request_id_conflict")
                 receipt = self._public_receipt(existing)
-                if receipt["error_code"] in {"game_not_paused", "quote_expired", "external_action_not_authorized"}:
+                if receipt["error_code"] in {"quote_expired", "external_action_not_authorized"}:
                     raise BYOADenied(403 if receipt["error_code"] == "external_action_not_authorized" else 409,
                                      receipt["error_code"])
                 return receipt
@@ -830,21 +814,19 @@ class BYOAService:
             try:
                 accepted = service.submit(submission, execution_scope=scope)
                 result = {"outcome_tier": accepted.evidence.get("outcome_tier", "indeterminate")}
-                if accepted.error in {"game_not_paused", "quote_expired"}:
+                if accepted.error in {"quote_expired"}:
                     result["error_code"] = accepted.error
                 elif result["outcome_tier"] == "rejected_before_post":
                     result["error_code"] = "native_action_rejected"
-            except SessionWriteDenied as error:
-                reason = str(error)
+            except SessionWriteDenied:
                 result = {"outcome_tier": "rejected_before_post",
-                          "error_code": "game_not_paused" if reason == "game_not_paused"
-                          else "external_action_not_authorized"}
+                          "error_code": "external_action_not_authorized"}
             except (OSError, RuntimeError, ValueError):
                 result = {"outcome_tier": "indeterminate", "error_code": "native_result_unknown"}
             finally:
                 CURRENT_TURN.reset(current)
             service.store.finish_execution(key, result, result["outcome_tier"])
-            if result.get("error_code") in {"game_not_paused", "quote_expired", "external_action_not_authorized"}:
+            if result.get("error_code") in {"quote_expired", "external_action_not_authorized"}:
                 raise BYOADenied(403 if result["error_code"] == "external_action_not_authorized" else 409,
                                  result["error_code"])
             finished = service.store.execution(key)

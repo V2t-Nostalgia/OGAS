@@ -42,15 +42,6 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(estimate_message_tokens(item) for item in messages)
 
 
-def _without_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for message in messages:
-        copy = dict(message)
-        copy.pop("reasoning_content", None)
-        result.append(copy)
-    return result
-
-
 def _truncate_to_tokens(text: str, maximum_tokens: int) -> str:
     if estimate_text_tokens(text) <= maximum_tokens:
         return text.strip()
@@ -61,40 +52,80 @@ def _truncate_to_tokens(text: str, maximum_tokens: int) -> str:
             low = middle
         else:
             high = middle - 1
-    return text[:low].rstrip() + "\n[摘要因本地预算截断]"
+    return text[:low].rstrip() + "\n[cut here to fit]"
 
 
-def _summary_prompt(
-    existing_summary: str,
-    messages: list[dict[str, Any]],
-    target_tokens: int,
-) -> list[dict[str, Any]]:
-    payload = json.dumps(
-        _without_reasoning(messages),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    return [
-        {
-            "role": "system",
-            "content": (
-                "你是持久战役会话的事实压缩器。输出中文概况，不执行工具，不给新建议。"
-                "保留玩家明确要求及其撤销、殖民地分工、长期目标、已确认动作、待存档核验"
-                "动作、失败原因、未决问题、关键日期和仍有用的对象标识。删除寒暄、重复表格"
-                "和已经被后续消息推翻的临时判断。不得把计划或暂定执行写成已完成，不得编造。"
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"请把下面内容压缩为不超过约 {target_tokens} tokens 的概况版上文。\n\n"
-                "已有滚动摘要：\n"
-                + (existing_summary or "（无）")
-                + "\n\n新增历史：\n"
-                + payload
-            ),
-        },
-    ]
+# What a compaction keeps, following Codex (codex-rs/core/src/compact.rs): the player's own
+# recent words, up to this many tokens, and one summary of everything else.
+USER_MESSAGE_TOKENS = 20_000
+# Inputs the system wrote, not the player; a summary covers them.
+SYSTEM_INPUT_KINDS = {"wake", "autonomy_trigger"}
+SUMMARY_PREFIX = (
+    "You were working on this before your context was compacted, and wrote the summary below "
+    "of everything up to that point. The player's own earlier messages are kept above it word "
+    "for word. Continue from here. Your summary:"
+)
+COMPACTION_INSTRUCTION = {
+    "role": "user",
+    "content": (
+        "CONTEXT CHECKPOINT. Your context is nearly full. Write the handoff summary you will resume from, and reply with the summary only.\n"
+        "\n"
+        "Include:\n"
+        "- Progress so far and the decisions made, with game dates\n"
+        "- What the player asked for and prefers, and anything they later withdrew\n"
+        "- Standing plans: what each planet, fleet or relationship is meant for\n"
+        "- Every order you gave and where it stands: done, in progress, or still to issue\n"
+        "- What failed and why, and what you intend to try next\n"
+        "- Names and identifiers you will need again\n"
+        "\n"
+        "Be concise and structured."
+    ),
+}
+
+
+def _carried(retained: list[str], summary_text: str) -> list[dict[str, Any]]:
+    """What stands in for compacted history: the player's kept messages, then the summary."""
+    messages = [{"role": "user", "content": text} for text in retained]
+    if summary_text:
+        messages.append({"role": "user", "content": f"{SUMMARY_PREFIX}\n{summary_text}"})
+    return messages
+
+
+def _newest_within(texts: list[str], budget: int) -> list[str]:
+    """The newest texts that fit the budget, oldest first; the one that overflows is cut."""
+    kept: list[str] = []
+    for text in reversed(texts):
+        cost = estimate_text_tokens(text)
+        if cost > budget:
+            if budget > 0:
+                kept.append(_truncate_to_tokens(text, budget))
+            break
+        kept.append(text)
+        budget -= cost
+    return kept[::-1]
+
+
+def _reported_tokens(rows: list[dict[str, Any]]) -> int:
+    """The context's size by the provider's own count: the input and output of the latest
+    reply that reported usage, plus an estimate of what was stored after it. 0 if none did."""
+    later = 0
+    for row in reversed(rows):
+        usage = row["metadata"].get("usage") if row["role"] == "assistant" else None
+        if isinstance(usage, dict):
+            counts = [usage.get(key) for key in (
+                "prompt_tokens", "input_tokens", "cache_read_input_tokens",
+                "cache_creation_input_tokens", "completion_tokens", "output_tokens")]
+            total = sum(value for value in counts if type(value) is int)
+            if total:
+                return total + later
+        later += 6 + estimate_text_tokens(row["content"]) + estimate_text_tokens(row["tool_calls"] or "")
+    return 0
+
+
+def _over_window(error: Exception) -> bool:
+    text = str(error).lower()
+    return isinstance(error, ContextBudgetExceeded) or "context" in text and any(
+        word in text for word in ("exceed", "too long", "maximum", "length"))
 
 
 def build_context_messages(
@@ -112,16 +143,11 @@ def build_context_messages(
     maximum = endpoint.model_context_window_tokens
     reserve = endpoint.max_output_tokens
     usable = endpoint.input_token_limit()
-    trigger_percent = max(
-        30.0,
-        min(float(config.get("context_compression_trigger_percent", 80)), 98.0),
-    )
-    target_percent = max(
-        10.0,
-        min(float(config.get("context_compression_target_percent", 35)), trigger_percent - 5),
-    )
+    # Compact when the context reaches 90% of the model's window (Codex's rule); a configured
+    # percentage can only make it earlier.
+    trigger_percent = max(30.0, min(float(config.get("context_compression_trigger_percent", 90)), 90.0))
+    limit = min(int(maximum * trigger_percent / 100), int(usable * 0.95))
     enabled = bool(config.get("context_compression_enabled", True))
-    minimum_recent = max(2, min(int(config.get("context_compression_min_recent_segments", 8)), 64))
     summary_key = (
         f"context_summary:{application_id}"
         if application_id
@@ -132,6 +158,7 @@ def build_context_messages(
         summary_state = {}
     through_id = int(summary_state.get("through_message_id") or 0)
     summary_text = str(summary_state.get("content") or "").strip()
+    retained = [str(text) for text in summary_state.get("retained_user_messages") or []]
     segments = store.protocol_segments(
         after_id=through_id,
         application_id=application_id,
@@ -142,87 +169,74 @@ def build_context_messages(
         return estimate_messages_tokens(segment["messages"])
 
     history_tokens = sum(segment_tokens(item) for item in segments)
-    summary_tokens = estimate_text_tokens(summary_text)
-    input_tokens = system_tokens + summary_tokens + history_tokens
-    utilization = input_tokens / max(usable, 1) * 100
+    input_tokens = system_tokens + estimate_messages_tokens(_carried(retained, summary_text)) + history_tokens
+    rows = store.rows(after_id=through_id) if application_id is None else []
+    used = max(_reported_tokens(rows) or 0, input_tokens)
+    utilization = used / max(maximum, 1) * 100
     compression_error: str | None = None
     compacted_now = False
 
-    if enabled and utilization >= trigger_percent and len(segments) > minimum_recent:
-        target_total = max(int(maximum * target_percent / 100), 2_048)
-        recent_budget = max(int(target_total * 0.55) - system_tokens, 512)
-        recent: list[dict[str, Any]] = []
-        recent_tokens = 0
-        for segment in reversed(segments):
-            cost = segment_tokens(segment)
-            if len(recent) >= minimum_recent and recent_tokens + cost > recent_budget:
-                break
-            recent.append(segment)
-            recent_tokens += cost
-        recent.reverse()
-        prefix_count = len(segments) - len(recent)
-        if prefix_count > 0:
-            prefix = segments[:prefix_count]
-            prefix_messages = [
-                message
-                for segment in prefix
-                for message in segment["messages"]
-            ]
-            summary_budget = max(
-                384,
-                min(target_total - system_tokens - recent_tokens, int(maximum * 0.3)),
-            )
-            try:
-                summary_options = dict(request_options)
-                overrides = dict(
-                    summary_options.get("request_body_overrides", {})
-                )
-                overrides.setdefault("max_tokens", summary_budget)
-                summary_options["request_body_overrides"] = overrides
-                response = completion_fn(
-                    endpoint,
-                    _summary_prompt(summary_text, prefix_messages, summary_budget),
-                    request_options=summary_options,
-                    tools=None,
-                )
-                generated = str(response.get("content") or "").strip()
-                if not generated:
-                    raise RuntimeError("摘要模型没有返回正文。")
-                summary_text = _truncate_to_tokens(generated, summary_budget)
-                through_id = int(prefix[-1]["last_id"])
-                summary_state = {
-                    "schema": "iag.context_summary.v1",
-                    "through_message_id": through_id,
-                    "content": summary_text,
-                    "generated_at": now_iso(),
-                    "source_segment_count": len(prefix),
-                    "estimated_summary_tokens": estimate_text_tokens(summary_text),
-                    "target_percent": target_percent,
-                }
-                store.set_state(summary_key, summary_state)
-                segments = recent
-                compacted_now = True
-            except Exception as error:  # A failed summary must not erase history.
-                compression_error = f"{type(error).__name__}: {error}"
+    # An input the agent has not answered yet stays out of the compaction and is replayed raw.
+    pending = bool(segments) and segments[-1]["messages"][-1]["role"] == "user"
+    span = segments[:-1] if pending else segments
+    if enabled and used >= limit and span:
+        # Summarise a prefix once, leaving recent complete exchanges verbatim.
+        tail = 0
+        while (len(span) > 1 and span[-1]["messages"][-1]["role"] == "tool"
+               and tail + segment_tokens(span[-1]) <= usable // 4):
+            tail += segment_tokens(span[-1])
+            span = span[:-1]
+        try:
+            attempt = list(span)
+            while True:
+                try:
+                    response = completion_fn(
+                        endpoint,
+                        [
+                            {"role": "system", "content": system_prompt},
+                            *_carried(retained, summary_text),
+                            *(message for segment in attempt for message in segment["messages"]),
+                            COMPACTION_INSTRUCTION,
+                        ],
+                        request_options=request_options,
+                        tools=tool_schemas or None,
+                    )
+                    break
+                except Exception as error:
+                    if not _over_window(error) or len(attempt) < 2:
+                        raise
+                    attempt = attempt[:max(1, len(attempt) * 3 // 4)]
+                    span = attempt
+            generated = str(response.get("content") or "").strip()
+            if not generated:
+                raise RuntimeError("The model returned no summary.")
+            last_id = int(span[-1]["last_id"])
+            words = ([str(row["metadata"].get("display_text") or row["content"]) for row in rows
+                      if row["role"] == "user" and row["kind"] not in SYSTEM_INPUT_KINDS and row["id"] <= last_id]
+                     if application_id is None else
+                     [str(message["content"]) for segment in span for message in segment["messages"]
+                      if message["role"] == "user"])
+            retained = _newest_within([*retained, *words], USER_MESSAGE_TOKENS)
+            summary_text, through_id = generated, last_id
+            store.set_state(summary_key, {
+                "schema": "iag.context_summary.v2",
+                "through_message_id": through_id,
+                "content": summary_text,
+                "retained_user_messages": retained,
+                "generated_at": now_iso(),
+                "source_segment_count": len(span),
+                "estimated_summary_tokens": estimate_text_tokens(summary_text),
+            })
+            segments = segments[len(span):]
+            compacted_now = True
+        except Exception as error:  # A failed summary must not erase history.
+            compression_error = f"{type(error).__name__}: {error}"
 
-    summary_message = (
-        {
-            "role": "system",
-            "content": (
-                "# 概况版较早会话\n\n"
-                + summary_text
-                + "\n\n以上是本地保存的滚动摘要；当前战略状态板和较新的原始消息优先。"
-            ),
-        }
-        if summary_text
-        else None
-    )
-    base_tokens = system_tokens + (
-        estimate_message_tokens(summary_message) if summary_message else 0
-    )
+    carried = _carried(retained, summary_text)
+    base_tokens = system_tokens + estimate_messages_tokens(carried)
     newest_cost = segment_tokens(segments[-1]) if segments else 0
-    if summary_message and base_tokens + newest_cost > usable:
-        summary_message = None
+    if carried and base_tokens + newest_cost > usable:
+        carried = []
         base_tokens = system_tokens
     if base_tokens + newest_cost > usable:
         raise ContextBudgetExceeded(
@@ -245,16 +259,13 @@ def build_context_messages(
     selected.reverse()
     omitted_segments = len(segments) - len(selected)
 
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-    if summary_message:
-        messages.append(summary_message)
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}, *carried]
     if omitted_segments:
         messages.append(
             {
                 "role": "system",
                 "content": (
-                    f"本次上下文仍因硬预算省略了 {omitted_segments} 个较早协议组。"
-                    "不要猜测其中内容；可要求玩家把必须长期保留的要求写入十年计划。"
+                    f"{omitted_segments} earlier exchange(s) are not shown: they do not fit the model's window."
                 ),
             }
         )
@@ -274,7 +285,6 @@ def build_context_messages(
         "utilization_percent_before": round(utilization, 2),
         "compression_enabled": enabled,
         "compression_trigger_percent": trigger_percent,
-        "compression_target_percent": target_percent,
         "compacted_now": compacted_now,
         "summary_through_message_id": through_id or None,
         "summary_estimated_tokens": estimate_text_tokens(summary_text),

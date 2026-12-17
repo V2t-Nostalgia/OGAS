@@ -4,6 +4,7 @@ No cursor crosses the model boundary. Exact targets use existing binding/witness
 APIs; unsupported index-only construction is reported, never guessed.
 """
 from __future__ import annotations
+from iag.core.tool_timing import acquire, cancelled, phase
 
 import uuid
 from contextlib import contextmanager, nullcontext
@@ -25,10 +26,6 @@ BATCH_SIZE = 16
 SCHEMA = 'native_action_query.v1'
 
 
-class PauseRequired(ValueError):
-    """A quote reader cannot change the pause state."""
-
-
 @contextmanager
 def _window(service, *, allow_pause=True):
     provider = service.provider
@@ -37,37 +34,29 @@ def _window(service, *, allow_pause=True):
         provider.sdk, provider.output / ('action-query-' + uuid.uuid4().hex))
     try:
         with provider.using_operator(op) if owns else nullcontext(provider):
-            frame = service._frame()
-            if not frame['paused']:
-                if not allow_pause:
-                    raise PauseRequired('game_not_paused')
-                if not op.pause():
-                    raise ValueError('Unable to freeze authorized action query')
-            frame = service._frame()
-            if not allow_pause and not frame['paused']:
-                raise PauseRequired('game_not_paused')
+            with phase("window_open"):
+                frame = service._frame()
             provider.world.invalidate_observations()
             provider.world.context['game_date'] = frame['game_date']
             yield op, frame
     finally:
         if owns:
-            try:
-                if allow_pause and not provider.native_suspended:
-                    op.resume()
-            finally:
+            with phase("window_close"):
                 op.close()
 
 
-def _same_frame(service, frame):
+def _same_frame(service, frame, *, same_date=False):
     after = service._frame()
-    keys = ('world_identity', 'instance_id', 'country_id', 'game_date', 'post_invocations', 'paused')
+    keys = ('world_identity', 'instance_id', 'country_id', 'post_invocations')
+    if same_date or frame.get("paused") and after.get("paused"):
+        keys += ('game_date',)
     if any(after.get(k) != frame.get(k) for k in keys):
-        raise ValueError('Action query crossed a frozen state boundary; discard results')
+        raise ValueError('Action query crossed a session boundary; discard results')
 
 
 def query_fleet_navigation(service, *, destination_system_id, fleet_id=None, fleet_ids=None):
-    """Fleet-specific strategic route evidence from one frozen read window."""
-    with service._lock:
+    """Fleet-specific strategic route evidence from the current session."""
+    with acquire(service._lock, "service_wait"):
         authorized = {t['action_type'] for t in service.capabilities()}
         if not {'move_fleet','native_queue_fleet_order_command'} & authorized:
             raise ValueError('Fleet navigation outside Application assignment/risk/authority')
@@ -108,7 +97,7 @@ def query_fleet_navigation(service, *, destination_system_id, fleet_id=None, fle
             estimates = [row['estimated_travel_days'] for row in observations] if complete else []
             return {'status':'native_observation','destination_system_id':destination_system_id,
                 'fleets':observations,'coverage':{'requested':len(selected),'observed':len(observations),
-                    'same_frozen_state':True},
+                    'same_frozen_state':frame.get('paused') is True},
                 'coordination':{'all_automatic_routes_accessible':complete,
                     'latest_estimated_arrival_days':max(estimates) if estimates else None,
                     'estimated_arrival_spread_days':max(estimates)-min(estimates) if estimates else None,
@@ -117,7 +106,7 @@ def query_fleet_navigation(service, *, destination_system_id, fleet_id=None, fle
                         for row in observations} if estimates else None,
                     'departure_delay_use': 'Optional whole-day rendezvous estimate; use PlanTask.due only if strategically chosen. '
                         'Execution revalidates current conditions. depends_on waits for verified completion, not dispatch.',
-                    'time_basis':'native estimated game days from the same paused observation',
+                    'time_basis':'native estimated game days from the same observation',
                     'arrival_guaranteed':False,'combat_risk':'unknown','active_orders_included':False},
                 'execution_authorized':False}
 
@@ -195,8 +184,11 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
     filters = {} if filters is None else filters
     order_by = [] if order_by is None else order_by
     caller_values = {} if caller_values is None else caller_values
-    with service._lock:
-        tools = {t['action_type']: t for t in service.capabilities()}
+    with acquire(service._lock, "service_wait"):
+        if cancelled.get()():
+            raise InterruptedError("Cancelled before quotation")
+        with phase("capabilities"):
+            tools = {t['action_type']: t for t in service.capabilities()}
         if not isinstance(action_type, str) or action_type not in tools:
             raise ValueError('Action outside Application assignment/risk/authority')
         tool = tools[action_type]
@@ -302,11 +294,11 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
 
 
 def quote_automatic_construction(service, target):
-    """Resolve a saved colony/building choice inside an existing Windows pause."""
+    """Resolve an exact colony and building against current Windows positions."""
     from iag.stellaris.execution.native_windows import is_windows_session
 
     action = 'build_building'
-    with service._lock:
+    with acquire(service._lock, "service_wait"):
         tool = next((row for row in service.capabilities() if row['action_type'] == action), None)
         if tool is None or not is_windows_session(service.provider.context):
             raise ValueError('Automatic construction outside Windows Application authority')
@@ -430,7 +422,7 @@ def _indexed_exact(service, op, frame, tool, target, result):
         _same_frame(service, frame)
         if (value.world_identity != frame['world_identity'] or value.instance_id != frame['instance_id']
                 or value.country_id != actor or value.game_date_before != frame['game_date']
-                or value.game_date_after != frame['game_date'] or value.fixture_paused is not True):
+                or value.game_date_after != frame['game_date']):
             raise ValueError('Active fleet order decision frame changed')
         if value.native_is_valid is True:
             candidate = domain.register(value)

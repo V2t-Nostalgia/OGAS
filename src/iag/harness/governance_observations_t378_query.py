@@ -7,19 +7,14 @@ def install_governance(provider, variable_type):
     valid = (isinstance(source, dict)
              and source.get("schema") == "ogas.governance_observations.v1"
              and source.get("snapshot_id") == provider.observation.snapshot_id
-             and source.get("country_id") == provider.observation.country_id
-             and source.get("game_date") == provider.observation.game_date)
-    if source is not None and not valid:
-        raise ValueError("governance_source_outside_pinned_snapshot")
-    records = source.get("records") if valid else None
-    if isinstance(records, list) and any(
-            not isinstance(row, dict)
-            or row.get("country_id") != provider.observation.country_id
-            or row.get("provenance", {}).get("snapshot_id") != provider.observation.snapshot_id
-            or row.get("provenance", {}).get("country_id") != provider.observation.country_id
-            or row.get("provenance", {}).get("game_date") != provider.observation.game_date
-            for row in records):
-        raise ValueError("governance_rows_outside_pinned_country")
+             and source.get("country_id") == provider.observation.country_id)
+    # These rows come from a save and carry that save's date. The observation's own date is
+    # the running game's, which moves on; the two are different facts and are not compared.
+    # Rows of another save or another country are left out; nothing here stops a department.
+    records = [row for row in source.get("records") or [] if isinstance(row, dict)
+               and row.get("country_id") == provider.observation.country_id
+               and row.get("provenance", {}).get("snapshot_id") == provider.observation.snapshot_id
+               ] if valid else None
     provider.governance_complete = valid and isinstance(records, list)
     provider.rows["governance"] = [
         (deepcopy(row), f"/domains/economy/governance_observations/records/{i}")

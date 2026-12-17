@@ -19,7 +19,7 @@ from iag.harness.planner import PlanningOutcome, validate_construction_limit
 from .automatic_planning import PLANNING, PlanningBatch, SavedTargets
 from .byoa import BYOADenied, NAMESPACE, Payload
 from .byoa_contract import REQUEST_ID
-from .campaign_binding import read_save_galaxy_uuid
+from .campaign_binding import snapshot_galaxy_uuid
 
 REGISTRATIONS = "byoa_registrations"
 REVIEWS = "byoa_reviews"
@@ -149,7 +149,7 @@ class Participants:
                     and identity["country_id"] == row.get("controller_country_id", row["country_id"])
                     and self.service.session_id == row["session_id"]
                     and self.service.observations.timeline == row["timeline"]
-                    and snapshot and read_save_galaxy_uuid(snapshot.path) == row["galaxy_uuid"])
+                    and snapshot and snapshot_galaxy_uuid(snapshot) == row["galaxy_uuid"])
 
     def owns_empire(self, session, country):
         return bool(self._registration(session, country))

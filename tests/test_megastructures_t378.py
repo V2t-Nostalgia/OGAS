@@ -238,7 +238,7 @@ def test_registered_megastructure_parameters_preserve_signed_coordinates():
     from iag.stellaris.execution.action_registry import builtin_action_registry
     for action in TARGET_MODELS:
         entry=PRODUCT_ACTIONS[action]
-        assert entry.default_enabled is False and entry.managed_migrated is False
+        assert entry.default_enabled is False and entry.managed_migrated is True
         assert builtin_action_registry().get(action).target_model is not None
         parameters=hook(entry.parameters)(action)
         assert len(parameters)==len(TARGET_MODELS[action].model_fields)

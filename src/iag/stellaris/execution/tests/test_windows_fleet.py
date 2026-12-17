@@ -192,7 +192,7 @@ def test_exact_fleet_target_after_large_save_prefix_is_not_dropped(monkeypatch):
 @pytest.mark.parametrize(
     "fault,reason",
     [
-        ("denied", "runtime_military_authorized_single_player_pause_required"),
+        ("denied", "runtime_military_authorized_single_player_required"),
         ("actor", "runtime_military_actor_mismatch"),
         ("frame", "runtime_military_actor_or_frame_mismatch"),
         ("fog", "destination_not_in_authorized_observation"),

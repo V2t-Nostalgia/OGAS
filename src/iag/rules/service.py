@@ -286,6 +286,58 @@ class RuleService:
                 ruler = {"allows": False, "source": f"{definition.source.relative_path}:{definition.source.line}"}
         return {"game_version": self._load_plan.game_version, "classes": classes, "ruler": ruler}
 
+    def catalog(self, *, family=None, prefix="", after=None, limit=16):
+        return {"version": self.package.game_version, "load_plan": self.load_plan.fingerprint,
+                **self._index.catalog(family=family, prefix=prefix, after=after, limit=limit)}
+
+    def references(self, **filters):
+        return {"version": self.package.game_version, **self._index.references(**filters)}
+
+    def field(self, key, *, family=None, path=(), offset=0, limit=12):
+        """Follow a single path. Numeric steps select a child by its position in the parent."""
+        if not 1 <= limit <= 32 or offset < 0:
+            raise ValueError("Use a nonnegative offset and a limit from 1 to 32")
+        definitions = self.lookup(key, family=family)
+        if not definitions:
+            raise KeyError(f"No active definition for {key!r} in {family!r}")
+        if len(definitions) > 1:
+            raise ValueError(f"Choose a family for {key!r}: {sorted({d.family for d in definitions})}")
+        definition, = definitions
+        source = definition.source
+        node, = self._index.definition_nodes(definition.definition_id)
+        for step in path:
+            children = node.children or ()
+            if type(step) is int and 0 <= step < len(children):
+                node = children[step]
+                continue
+            matches = node.all(step)
+            if not matches:
+                raise KeyError(f"No child {step!r} at line {node.line}")
+            if len(matches) > 1:
+                raise ValueError(f"Repeated field {step!r} at line {node.line}. Select its child index.")
+            node, = matches
+
+        def describe(item):
+            entry = {"field": item.key, "operator": item.operator, "line": item.line}
+            if item.children is not None:
+                return {**entry, "count": len(item.children)}
+            entry["value"] = item.value
+            if isinstance(item.value, str) and item.value.startswith("@"):
+                declarations = self._index.variable_declarations(source, item.value)
+                if len(declarations) == 1:
+                    file, token = declarations[0]
+                    entry["declaration"] = {"value": token.value, "file": file.relative_path, "line": token.line}
+            return entry
+
+        result = {"version": self.package.game_version, "family": definition.family, "key": key,
+                  "file": source.relative_path, "layer": source.layer_name, **describe(node)}
+        if node.children is not None:
+            end = offset + limit
+            result["children"] = [{"index": i, **describe(item)}
+                                  for i, item in enumerate(node.children[offset:end], offset)]
+            result["next"] = end if end < len(node.children) else None
+        return result
+
     def lookup(
         self,
         key: str,

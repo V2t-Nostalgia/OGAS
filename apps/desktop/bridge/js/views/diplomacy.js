@@ -241,11 +241,13 @@ export function createDiplomacyPage(ctx) {
   }
 
   function renderNotes(notes) {
-    const list = filter ? notes.filter((n) => noteInvolves({ mail: n.mail }, filter)) : notes;
+    const matching = filter ? notes.filter(n => noteInvolves({ mail: n.mail }, filter)) : notes;
+    const parents = new Set(matching.map(n => n.replyTo).filter(Boolean));
+    const list = filter ? notes.filter(n => matching.includes(n) || parents.has(n.id)) : notes;
     const head = filter ? h('div', { class: 'row dip-filter' }, h('span', { class: 'small' }, t('dip.filtered', { name: nameOf(filter) })), h('button', { type: 'button', class: 'btn small ghost', on: { click: () => { filter = null; renderLeft(); renderCenter(); } } }, t('dip.clear_filter'))) : null;
     if (!list.length) return h('div', null, head, stateBox('empty', t('dip.no_notes_head'), t('dip.no_notes'), null, h('button', { type: 'button', class: 'btn small', on: { click: () => openComposer(filter ? { recipients: [countryOf(filter)] } : {}) } }, t('dip.write'))));
     return h('div', null, head, list.map((n) => h('button', {
-      type: 'button', class: `note${n.fromMe ? ' out' : ' in'}`, 'aria-selected': String(sel && sel.kind === 'note' && sel.id === n.id), on: { click: () => select({ kind: 'note', id: n.id }) },
+      type: 'button', class: `note${n.fromMe ? ' out' : ' in'}`, dataset: { mailId: n.id }, 'aria-selected': String(sel && sel.kind === 'note' && sel.id === n.id), on: { click: () => select({ kind: 'note', id: n.id }) },
     },
     h('span', { class: 'hd' },
       h('span', { class: `kind k-${n.msgType}` }, t(`dip.kind.${n.msgType}`, { default: humanize(n.msgType) })),

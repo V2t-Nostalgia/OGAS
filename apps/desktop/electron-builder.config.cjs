@@ -17,7 +17,7 @@ module.exports = {
   // The packaged package name feeds electron-builder's per-name paths: the installer cache
   // (%LOCALAPPDATA%\<name>-updater) and the uninstaller's --delete-app-data target
   // (%APPDATA%\<name>). It must be the channel's own data directory name, never the stable one.
-  extraMetadata: { name: channel.userDataName, ogasChannel: channel.id, ogasAutomaticPause: acceptanceCandidate,
+  extraMetadata: { name: channel.userDataName, ogasChannel: channel.id, ogasAutomaticPause: channel.id === "stable" || acceptanceCandidate,
     ogasBuildId: buildId, ogasAcceptanceCandidate: acceptanceCandidate,
     // NSIS writes the packaged description to FileDescription in Windows properties.
     description: `${channel.productName} ${version} (${buildId})` },

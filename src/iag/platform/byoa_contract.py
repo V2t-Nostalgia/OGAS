@@ -30,7 +30,7 @@ TOOLS = {
               _input({"action_type": {"type": "string", "minLength": 2, "maxLength": 120,
                                       "pattern": ACTION_TYPE},
                       "target": {"type": "object", "maxProperties": 24}}, ("action_type", "target"))),
-    "submit_action": ("POST", "actions", "Submit one current quoted action during a paused window. "
+    "submit_action": ("POST", "actions", "Submit one current quoted action in the current session. "
                       "Use the exact instance_id from quote and keep request_id for the receipt. "
                       "An indeterminate result must be polled, never submitted under a new request ID.",
                       _input({"request_id": {"type": "string", "pattern": REQUEST_ID},
@@ -38,7 +38,7 @@ TOOLS = {
                                               "pattern": ACTION_TYPE},
                               "instance_id": {"type": "string", "minLength": 1, "maxLength": 96}},
                              ("request_id", "action_type", "instance_id"))),
-    "window": ("GET", "window", "Read the current paused decision-window state and sequence.", _input()),
+    "window": ("GET", "window", "Read the current decision-window state and sequence.", _input()),
     "receipt": ("GET", "receipts/{request_id}", "Read a receipt for your original external request ID.",
                 _input({"request_id": {"type": "string", "pattern": REQUEST_ID}}, ("request_id",))),
     "events": ("GET", "events", "Read window and receipt events after the supplied sequence.",

@@ -321,13 +321,6 @@ class HarnessAction(StrictModel):
     priority: int = Field(default=50, ge=0, le=100)
     application_id: str | None = Field(default=None, max_length=96)
 
-    @model_validator(mode="after")
-    def validate_owner(self):
-        from iag.core.research_ownership import require_current_application
-
-        require_current_application(self.application_id)
-        return self
-
 
 class PlanReference(StrictModel):
     kind: Literal["technology", "building", "district", "zone", "district_id", "zone_id",

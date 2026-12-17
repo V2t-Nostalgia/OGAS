@@ -102,6 +102,14 @@ class StructuredFixtureParser:
                     ),
                 )
             )
+        if "lab=" in lower:
+            definitions.extend([
+                scalar("@power", "2"),
+                block("lab", block("upkeep", scalar("energy", "@power")),
+                      block("prerequisites", Node(None, value="tech_power"))),
+            ])
+        if "sample=" in lower:
+            definitions.append(block("sample", scalar("cost", "1"), scalar("cost", "2")))
         if "ship_speed" in lower:
             definitions.append(
                 block(
@@ -407,12 +415,85 @@ class RuleServiceFixtureTests(unittest.TestCase):
         self.assertEqual(client.called["country_id"], 8)
         self.assertEqual(client.called["candidate_identity"], candidate.candidate_id)
 
+    def test_single_field_and_reverse_lookup(self) -> None:
+        service = self.service()
+        toolbox = build_rule_toolbox(service)
+        q = {"family": "game_rules", "key": "ship_speed_bonus"}
+        page = toolbox.call("rules_catalog", {"family": "game_rules", "prefix": "ship_"})["result"]
+        self.assertEqual(page["keys"], [q["key"]])
+        root = toolbox.call("rules_field", q)["result"]
+        self.assertEqual(root["children"][0]["field"], "modifier")
+        self.assertNotIn("children", root["children"][0])
+        path = ["modifier", "ship_speed_mult", "value"]
+        leaf = toolbox.call("rules_field", dict(q, path=path))["result"]
+        self.assertEqual(leaf["value"], "0.25")
+        self.assertNotIn("children", leaf)
+        self.assertNotIn("ast", leaf)
+        self.assertEqual(leaf["layer"], root["layer"])
+        self.assertFalse(toolbox.call("rules_field", dict(q, path=["missing"]))["ok"])
+        hits = toolbox.call("rules_references", {"field": "value", "value": "0.25"})["result"]
+        self.assertEqual([r["key"] for r in hits["matches"]], [q["key"]])
+        self.assertIsNone(hits["next"])
+        self.assertFalse(toolbox.call("rules_references", {})["ok"])
+        self.assertEqual(service.references(field="value", family="buildings")["matches"], [])
+        rows = service.references(field="always", limit=1)
+        tail = service.references(field="always", after=rows["next"])
+        self.assertEqual(sorted(r["key"] for r in rows["matches"] + tail["matches"]),
+                         ["alpha", "mod_one_only"])
+
+    def test_field_declaration_and_list_references(self) -> None:
+        (self.mod2_content / "common" / "game_rules" / "lab.txt").write_text(
+            "@power=2 lab={upkeep={energy=@power} prerequisites={tech_power}}", encoding="utf-8")
+        service = self.service()
+        field = service.field("lab", path=["upkeep", "energy"])
+        self.assertEqual(field["value"], "@power")
+        self.assertEqual(field["declaration"]["value"], "2")
+        self.assertEqual(field["file"], field["declaration"]["file"])
+        refs = service.references(value="tech_power")["matches"]
+        self.assertEqual([r["key"] for r in refs], ["lab"])
+        self.assertEqual(service.field("lab", path=["prerequisites", 0])["value"], "tech_power")
+
+    def test_ordered_fields_and_family_pages(self) -> None:
+        (self.mod2_content / "common" / "buildings").mkdir()
+        (self.mod2_content / "common" / "buildings" / "sample.txt").write_text(
+            "sample={cost=1 cost=2}", encoding="utf-8")
+        service = self.service()
+        first = service.catalog(limit=1)
+        second = service.catalog(limit=1, after=first["next"])
+        self.assertEqual(first["families"], {"buildings": 1})
+        self.assertIn("game_rules", second["families"])
+        self.assertIsNone(second["next"])
+        entry = service.field("sample", limit=1)
+        self.assertEqual(entry["children"][0]["value"], "1")
+        entry = service.field("sample", offset=entry["next"])
+        self.assertEqual(entry["children"][0]["index"], 1)
+        self.assertEqual(service.field("sample", path=[1])["value"], "2")
+        self.assertIsNone(entry["next"])
+        with self.assertRaisesRegex(ValueError, "Repeated field"):
+            service.field("sample", path=["cost"])
+
     def test_dynamic_toolbox_returns_uncertainty_and_candidate_requests(self) -> None:
         service = self.service()
         world = ScopedWorldView("session", 1, "d" * 64, "2200.01.01")
         toolbox = build_rule_toolbox(service, world_provider=lambda: world)
         self.assertIsInstance(toolbox, RuleToolbox)
-        self.assertEqual(len(toolbox.schemas()), 6)
+        self.assertEqual({t["function"]["name"] for t in toolbox.schemas()}, {
+            "rules_field", "rules_references", "rules_catalog", "rules_lookup", "rules_search",
+            "rules_conditions", "rules_source", "rules_resolve_candidates", "rules_validate_candidate",
+        })
+        catalog = toolbox.call("rules_catalog", {})["result"]
+        self.assertEqual(catalog["version"], service.package.game_version)
+        family = max(catalog["families"], key=catalog["families"].get)
+        keys = []
+        args = {"family": family, "limit": 1}
+        for _ in range(catalog["families"][family]):
+            page = toolbox.call("rules_catalog", args)["result"]
+            keys.extend(page["keys"])
+            args["after"] = page["next"]
+        self.assertIsNone(args["after"])
+        self.assertEqual(len(set(keys)), catalog["families"][family])
+        self.assertEqual(keys, sorted(keys))
+        self.assertTrue(service.lookup(keys[0], family=family))
         response = toolbox.call("rules_search", {"text": "ship speed"})
         self.assertTrue(response["ok"])
         response = toolbox.call(

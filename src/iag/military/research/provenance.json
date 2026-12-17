@@ -15,24 +15,6 @@
       "integration_branch_sha256": "d0bb3c61ba01abcdf853898243a791c46e5d0a31f5700e1d7385ce963b4034f8",
       "vendored_hash_format": "utf8_lf"
     },
-    "r1_arbitration.py": {
-      "description": "R1 command-source arbitration",
-      "source_path": ".integration/military-research/military_operations/prototype/arbitration.py",
-      "source_sha256": "0337c5e158e8eb33eebd218f0c0a7d64c892c748185fd5d11fda281c61857aa7",
-      "vendored_path": "src/iag/military/research/r1_arbitration.py",
-      "vendored_sha256": "359da89d9eb537cfe13723b8f9ea738a13ccd245399bc6d69fdb7f7db4999d95",
-      "integration_branch_sha256": "071a4cf3bc02334c3e188dd692cdec2ae2e1d58c4df426a8d29b5baeec10f8ec",
-      "vendored_hash_format": "utf8_lf"
-    },
-    "r1_broker_adapter.py": {
-      "description": "R1 broker seam prototype",
-      "source_path": ".integration/military-research/military_operations/prototype/broker_adapter.py",
-      "source_sha256": "e6632c1332707a698c034c19fd69aee6731833461fb142739f2c77e798eb8573",
-      "vendored_path": "src/iag/military/research/r1_broker_adapter.py",
-      "vendored_sha256": "e6632c1332707a698c034c19fd69aee6731833461fb142739f2c77e798eb8573",
-      "integration_branch_sha256": "e6632c1332707a698c034c19fd69aee6731833461fb142739f2c77e798eb8573",
-      "vendored_hash_format": "utf8_lf"
-    },
     "r1_domain.py": {
       "description": "R1 deterministic domain, control semantics, Rotation",
       "source_path": ".integration/military-research/military_operations/prototype/domain.py",
@@ -49,15 +31,6 @@
       "vendored_path": "src/iag/military/research/r2_stability.py",
       "vendored_sha256": "c556a060fe795fd928d25973b66e68af3284b11d353dc0385b2e9590988f0a4c",
       "integration_branch_sha256": "d9ec86e808ebec340fd3888d166fd3115a1ae460aed16242becc767dbefb110e",
-      "vendored_hash_format": "utf8_lf"
-    },
-    "r3_operation_reserves.py": {
-      "description": "R3 reservation and arrival experiment",
-      "source_path": ".integration/military-research/military_operations/prototype/operation_reserves.py",
-      "source_sha256": "41547def298879b7d3a5e18b6b0aab05030302c8f7d8a4801943c80d7b2bb1ae",
-      "vendored_path": "src/iag/military/research/r3_operation_reserves.py",
-      "vendored_sha256": "ff802b30a63af9cbf23567fc51963a8cb65eebe30de5c23ba25c5a7a82b74536",
-      "integration_branch_sha256": "4edcffd4c190cf29eb53ebcde8fea44a672bfcd9c52a089149510731b29b2c08",
       "vendored_hash_format": "utf8_lf"
     },
     "r4_formation.py": {

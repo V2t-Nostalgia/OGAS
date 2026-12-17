@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { aggregateFleets, buildAdjacency, fleetTrack, fleetTracks, splitForces } from '../js/logic/galaxy.js';
-import { summarizeTick } from '../js/logic/execution.js';
 
 test('fleet tracks draw only saved, known hyperlane legs and mark a separate direction', () => {
   const graph = buildAdjacency([[1, 2], [2, 3]]);
@@ -39,13 +38,6 @@ test('Enberg separates orbital stations from ships and never attributes an unkno
   const system = aggregateFleets([...rows, contact], 0).get(36);
   assert.deepEqual(system.own, fleets);
   assert.deepEqual(system.hostile, [contact]);
-});
-
-test('the rate limit outcome uses localized text and retains the technical detail', () => {
-  const raw = 'Department Planner: ModelPoolExhaustedError: Economy=Rate Limited';
-  const [failed] = summarizeTick({ errors: [raw] });
-  assert.equal(failed.tier, 'failed');
-  assert.deepEqual(failed.items, [{ detailKey: 'outcome.model_rate_limited', technicalDetail: raw }]);
 });
 
 test('panorama marks grouped fleets and powerful single fleets, excluding civilian stations', () => {

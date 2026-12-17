@@ -74,6 +74,19 @@ def ordered_packet(*, orders=(100,), initial=None):
     return packet
 
 
+def test_live_order_needs_all_bodies_and_a_later_save():
+    packet = ordered_packet()
+    order = packet["previous_save_effect"]
+    order["source"] = "live_read"
+    order["date"] = order.pop("save_date")
+    assert read(index(done=(100,102)), packet)["verified"] is None
+    complete = index(done=(100,101,102))
+    assert read(complete, packet, date=order["date"])["verified"] is None
+    assert read(complete, packet)["effect_stage"] == "survey_completed"
+    order["source"] = "save"
+    assert read(complete, packet)["verified"] is None
+
+
 def test_before_provider_freezes_all_unsurveyed_bodies_and_source():
     packet = posted()
     scope = packet['department_effect_basis']['before']['survey_required_targets']

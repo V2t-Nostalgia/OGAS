@@ -120,7 +120,8 @@ class SimulatedApplication:
         return self.query("build_building", **kwargs)
 
     def _offer_action(self, handle, _request_id=None):
-        return SimpleNamespace(action_type=self.offers[handle].tool.action_type)
+        return SimpleNamespace(action_type=self.offers[handle].tool.action_type,
+                               target=SimpleNamespace(model_dump=lambda **_: self.offers[handle].target))
 
     def execute_instance(self, handle, *, request_id):
         if not self.runtime.paused or not self.runtime.guard["write_allowed"]:

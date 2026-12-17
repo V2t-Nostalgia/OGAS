@@ -20,6 +20,10 @@ def surveyed_by(planet, owner):
 
 def surveyed_planet_ids(index, owner):
     country = index.numeric_map("country").get(owner) or ""
+    return country_surveyed_planet_ids(country)
+
+
+def country_surveyed_planet_ids(country):
     holders = optional_section(country, "surveyed_deposit_holders")
     return {planet for key, fields in parse_clausewitz(holders, preserve_anonymous=True)
             if key == "__block__" and isinstance(fields, list)

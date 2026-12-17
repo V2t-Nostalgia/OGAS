@@ -38,13 +38,22 @@ def desktop_backend(install, tmp_path, monkeypatch):
     monkeypatch.setattr(platform_module, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(launch_host, "wait_for_pipe", lambda _pipe: True)
     monkeypatch.setattr(native_runtime, "NativeRuntimeClient", lambda *_args, **_kw: runtime)
-    monkeypatch.setattr(native_composition, "build_native_play_service",
-                        lambda *args: SimulatedApplication(runtime, *args))
+    def simulated_application(*args):
+        from iag.stellaris.execution.live_receipts import LiveReceiptReader
+        from iag.stellaris.execution.native_windows import windows_sdk
+
+        app = SimulatedApplication(runtime, *args)
+        app.store.live_receipts = LiveReceiptReader(runtime, app.provider.context, windows_sdk(runtime.build_id))
+        return app
+
+    monkeypatch.setattr(native_composition, "build_native_play_service", simulated_application)
     from iag.applications import native_discovery
     monkeypatch.setattr(native_discovery, "query_native_actions",
                         lambda service, action_type, **kw: service.query(action_type, **kw))
     service = platform(tmp_path, install, FakeHost(world, loader=answer(0, **SUCCESS)),
                        windows_desktop=True, completion_fn=completion, guard_probe=lambda _: runtime.guard)
+    # SimulatedRuntime supplies synthetic saves and has no live object reader.
+    monkeypatch.setattr(service, "_sync_live_reader", lambda: None)
     service._campaign_probe = lambda _: runtime_payload(service, save_dir=runtime.campaign, date=runtime.date)
     service.save_settings({"autonomy_enabled": False})
     root = tmp_path / "saves" / BOUND
@@ -85,8 +94,57 @@ def grant(f, scope, action, enabled=True, *, status=200):
     return f.call("bridge/execution-grants", {**scope, "action_type": action, "enabled": enabled}, status=status)
 
 
-def chat(f, role):
-    return wait_job(f.call, f.call("empires/0/chat", {"role": role, "message": "Review and act on the fixture."}))
+def bind_runtime(f):
+    from iag.platform.tests.test_automatic_turn import advance
+    advance(f, 0, name="pacing-initial.sav")
+    f.runtime.paused = True
+    f.call("tick", {"run_models": False})
+    assert f.runtime.binds
+
+
+def model_for(f, role, *, seen=None, before_post=None):
+    from uuid import uuid4
+    actions = iter(["move_fleet"] if role == "military" else ["start_research", "build_building"])
+    current = None
+
+    def complete(endpoint, messages, **kwargs):
+        nonlocal current
+        if seen is not None:
+            seen.append(str(messages))
+        if current:
+            reply = json.loads(messages[-1]["content"])
+            if not reply.get("instances"):
+                return {"content": "No candidate."}
+            name = "do_action"
+            args = {"action": current, "arguments": {"instance_id": reply["instances"][0]["instance_id"]}}
+            if before_post:
+                before_post()
+            current = None
+        else:
+            current = next(actions, None)
+            if current is None:
+                return {"content": "Review complete."}
+            prefix = "fleet_operations" if role == "military" else "economy_governance"
+            if current == "build_building":
+                name = prefix + "__search_construction_candidates"
+                args = {"resource":"minerals", "objective":"balanced","limit":1}
+            else:
+                name = prefix + "__inspect_native_instances"
+                args = {"action_type": current, "limit": 8}
+        return {"tool_calls": [{"type": "function", "id": uuid4().hex,
+                                "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+    f.service.completion_fn = complete
+
+
+def chat(f, role, message="Review and act on the fixture.", **options):
+    model_for(f, role, **options)
+    start = len(f.service.chat_history(0, role)["items"])
+    assert f.call("empires/0/chat", {"role": role, "message": message})["input_id"]
+    assert f.service.agents.runtime.idle(10)
+    items = f.service.chat_history(0, role)["items"][start:]
+    assert items[-1]["item_type"] == "agent_message", (items, f.service.agents.tail(0,0)["events"][-1])
+    return [row for row in items if row["item_type"] == "tool_call"]
 
 
 def states(f):
@@ -125,7 +183,8 @@ def test_windows_fleet_quotes_use_player_revealed_hyperlanes():
                                index=SimpleNamespace(numeric_map=sections.__getitem__),
                                fleet_profile=lambda **_: {"systems": raw})
     backend = SimpleNamespace(session_id="owned", _campaign_binding={"state": "bound"},
-                              observations=SimpleNamespace(snapshot=snapshot),
+                              _sync_live_reader=lambda: None,
+                              observations=SimpleNamespace(world=lambda owner: snapshot, live_active=lambda: False),
                               require_scope=lambda *_: None, visible=lambda _: visible)
 
     quote = platform_module.PlatformService._windows_fleet_observation(backend, 0)
@@ -138,7 +197,7 @@ def test_desktop_status_explains_different_save_and_loaded_rules(desktop_backend
     f = desktop_backend
     signed_in(f)
     f.call("tick", {"run_models": False})
-    monkeypatch.setattr(platform_module, "read_save_meta", lambda _: {"version": "Corona Borealis v4.6.0"})
+    monkeypatch.setattr(platform_module, "snapshot_meta", lambda _: {"version": "Corona Borealis v4.6.0"})
     rules = SimpleNamespace(package=SimpleNamespace(game_version="4.6.1"))
     with monkeypatch.context() as patch:
         patch.setattr(f.service, "_rules", rules)
@@ -151,9 +210,10 @@ def test_desktop_launch_to_autosave_with_model_queries_and_revoke(desktop_backen
     f = desktop_backend
     launch(f)  # Launch from the login screen before even a save exists.
     scope = signed_in(f)
+    bind_runtime(f)
     f.call("tick", {"run_models": False})
     default = f.call("status")["session"]["desktop_execution"]
-    assert default["paused"] is False and default["granted_actions"] == [] and default["reason"] is None
+    assert default["paused"] is True and default["granted_actions"] == [] and default["reason"] is None
     assert default["schema"] == "ogas.authorization_catalog.v1"
     assert {group["department"] for group in default["groups"]} == {"economy", "military", "diplomacy"}
     assert {row["action_type"] for row in default["actions"]} == {
@@ -164,21 +224,18 @@ def test_desktop_launch_to_autosave_with_model_queries_and_revoke(desktop_backen
     assert all(not row["applied"] for row in default["presets"])
     for action in TARGETS:
         assert action in grant(f, scope, action)["granted_actions"]
-    assert f.call("empires/0/chat", {"role": "economy", "message": "Wait for pause."},
-                  status=403)["error"] == "game_not_paused"
-    assert not f.runtime.posts and f.completion.calls == 0
-    f.runtime.paused = True
-    f.call("tick", {"run_models": False})
-    assert f.call("status")["session"]["desktop_execution"]["paused"] is True
+    assert not f.runtime.posts
     economy, military = chat(f, "economy"), chat(f, "military")
-    assert economy["errors"] == military["errors"] == []
-    assert economy["query_results"][0]["instances"][0]["building"] == BUILD["building_id"]
-    assert military["query_results"][0]["instances"][0]["parameters"] == MOVE
+    assert len(economy) == 4 and len(military) == 2, str((economy, military))
+    assert json.loads(economy[2]["result"])["instances"][0]["building"] == BUILD["building_id"]
+    assert json.loads(military[0]["result"])["instances"][0]["parameters"] == MOVE
     assert set(f.runtime.posts) == set(TARGETS)
     assert {row["raw_state"] for row in states(f).values()} == {"provisional_pending_save"}
 
     f.runtime.paused, f.runtime.date = False, "2231.05.01"
-    auto = save(f.root, "autosave.sav", f.runtime.date, research=True, build=True, after=time.time() + 1)
+    from iag.platform.tests.test_automatic_turn import advance
+    advance(f, 0, name="autosave.sav", research=True, build=True)
+    auto = f.root / "autosave.sav"
     f.call("tick", {"run_models": False})
     rows = states(f)
     for action, expected in (("start_research", "confirmed_by_save"),
@@ -190,23 +247,16 @@ def test_desktop_launch_to_autosave_with_model_queries_and_revoke(desktop_backen
     assert len(f.runtime.posts) == 3
 
     f.runtime.paused = True
-    tick = f.call("tick", {"run_models": False})
-    for job in tick["jobs"]:
-        wait_job(f.call, {"job": job})
-    intents = f.call("empires/0/plans")["intents"]
-    assert {i["request"]["action_type"]: i["state"] for i in intents} == {
-        "start_research": "verified", "build_building": "verified", "move_fleet": "failed"}
-
-    # A native rejection is distinct from a save disagreement.
+    f.call("tick", {"run_models": False})
+    assert all(row["name"] == "do_action" for row in (economy[1], economy[3], military[1]))
     f.runtime.reject.add("move_fleet")
-    assert not chat(f, "military")["errors"]
-    receipts = f.call("bridge/executions")["executions"]
-    assert any(r["raw_state"] == "rejected_before_post"
-               and "Native IsValid" in r["error"] for r in receipts)
-    # Global revoke is immediate in the API and existing plans cannot reach Post.
+    rejected = chat(f, "military")[-1]
+    assert "Native IsValid" in rejected["result"]
+    assert not json.loads(rejected["result"])["accepted"]
     assert grant(f, scope, None, False)["granted_actions"] == []
     f.runtime.reject.clear()
-    assert chat(f, "military")["deferred"]
+    denied = chat(f, "military")
+    assert not denied[-1]["ok"] or "not_granted" in denied[-1]["result"]
     assert len(f.runtime.posts) == 3
 
 
@@ -241,60 +291,40 @@ def test_scheduler_runs_granted_department_on_first_pause(desktop_backend):
     f = desktop_backend
     launch(f)
     scope = signed_in(f)
-    assert f.call("tick", {})["jobs"] == []
-    # The previous free-form authorization cannot enable Windows desktop Posts.
+    bind_runtime(f)
     f.call("empires/0/config", {"execution_authorized": True, "allowed_actions": ["*"]})
     assert f.call("status")["session"]["desktop_execution"]["granted_actions"] == []
     assert grant(f, scope, "start_research")["granted_actions"] == ["start_research"]
     f.call("settings", {"autonomy_enabled": True})
-    assert f.call("tick", {})["reason"] == "game_not_paused"
-    assert f.completion.calls == 0
-    f.runtime.paused = True
-    (job,) = f.call("tick", {})["jobs"]
-    result = wait_job(f.call, {"job": job})
-    assert not result["errors"]
-    assert result["planned_roles"] == ["economy"]
-    assert f.runtime.posts == ["start_research"]
-    assert result["deferred"][0]["action_type"] == "build_building"
+    model_for(f,"economy")
+    router = f.service.agents._router(0)
+    router.observe("science",[("economy", "research", "research ready", "Choose technology")],f.runtime.date)
+    router.check()
+    assert f.service.agents.runtime.idle(10)
+    assert f.runtime.posts == ["start_research"], f.service.chat_history(0,"economy")
     assert grant(f, scope, None, False)["granted_actions"] == []
-    assert f.call("tick", {})["jobs"] == []
+    router.check()
+    assert f.service.agents.runtime.idle(10)
     assert f.runtime.posts == ["start_research"]
 
 
-def test_resuming_during_a_department_turn_waits_for_pause(desktop_backend, monkeypatch):
+def test_resuming_and_revoking_during_a_department_turn_prevents_post(desktop_backend):
     f = desktop_backend
     launch(f)
     scope = signed_in(f)
+    bind_runtime(f)
     grant(f, scope, "start_research")
-    f.runtime.paused = True
-    for job in f.call("tick", {"run_models": False})["jobs"]:
-        wait_job(f.call, {"job": job})
-    harness = f.service.harness(0)
-    original = harness.tick
 
-    def resume_before_harness_check(*args, **kwargs):
+    def resume_and_revoke():
         f.runtime.paused = False
-        return original(*args, **kwargs)
+        grant(f, scope, None, False)
 
-    monkeypatch.setattr(harness, "tick", resume_before_harness_check)
-    payload = f.call("empires/0/chat", {"role": "economy", "message": "Review paused research."})
-    path = "jobs/" + payload["job"]["job_id"]
-    deadline = time.monotonic() + 10
-    while (job := f.call(path))["state"] in {"queued", "running"}:
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
-    assert job["state"] == "cancelled"
-    assert job["error"] == "game_not_paused"
-    assert job["_messages"]["error"]["key"] == "dept.state.waiting_pause"
-    departments = f.call("bridge/overview")["departments"]
-    assert {row["state"] for row in departments if row["configured"]} == {"waiting_pause"}
-    assert not any(event["kind"] == "job_failed" for event in f.call("events")["events"])
+    result = chat(f, "economy", before_post=resume_and_revoke)
+    assert result[0]["ok"] and not result[1]["ok"], result
     assert not f.runtime.posts
-
     f.runtime.guard.update(sticky_locked=True, write_allowed=False, reason="fixture_multiplayer")
-    f.call("tick", {})
-    departments = f.call("bridge/overview")["departments"]
-    assert {row["state"] for row in departments if row["configured"]} == {"write_locked"}
+    f.call("tick", {"run_models": False})
+    assert f.call("status")["session"]["desktop_execution"]["reason"] == "multiplayer_locked"
     assert not f.runtime.posts
 
 
@@ -480,7 +510,7 @@ def test_session_evidence_is_refreshed_while_a_scheduler_tick_is_slow(desktop_ba
     f = desktop_backend
     launch(f)
     signed_in(f)
-    f.call("tick", {"run_models": False})
+    bind_runtime(f)
     service = f.service
     in_tick, leave_tick, polls = Event(), Event(), []
     original = service._poll_session

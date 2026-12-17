@@ -7,12 +7,19 @@ def first_automatic_save(save, posted_unix):
     path = Path(save["path"])
     if not path.name.lower().startswith("autosave"):
         return None
-    candidates = [p for p in path.parent.glob("*.sav")
-                  if p.name.lower().startswith("autosave") and p.stat().st_mtime > posted_unix]
-    if not candidates:
-        return None
-    first = min(candidates, key=lambda p: (p.stat().st_mtime_ns, p.name))
-    return save["sha256"] if first == path else None
+    candidates = []
+    for candidate in path.parent.glob("autosave*.sav"):
+        try:
+            timestamp = candidate.stat().st_mtime
+        except FileNotFoundError:
+            continue  # The game just rotated this directory entry.
+        if timestamp > posted_unix:
+            candidates.append((timestamp, candidate.name))
+    if "mtime" in save:
+        candidates = [row for row in candidates if row[1] != path.name]
+        if save["mtime"] > posted_unix:
+            candidates.append((save["mtime"], path.name))
+    return save["sha256"] if candidates and min(candidates)[1] == path.name else None
 
 
 def consumption_provenance(save, posted):

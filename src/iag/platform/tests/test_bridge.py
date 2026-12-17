@@ -171,8 +171,9 @@ class BridgeRouteTests(unittest.TestCase):
         model = {"model": "same-model", "base_url": "https://example.invalid"}
         explicit = {**model, "model_context_window_tokens": 16384, "max_input_tokens": 14000,
                     "max_output_tokens": 1024}
-        defaults = {"model_context_window_tokens": 32768, "max_input_tokens": 28672,
-                    "max_output_tokens": 4096}
+        # The endpoint reports no limits for this model, so the stated fallback applies.
+        defaults = {"model_context_window_tokens": 200_000, "max_input_tokens": 183_616,
+                    "max_output_tokens": 16_384}
         self.call("empires/0/config", {"roles": {
             "economy": {"model": explicit}, "military": {"model": model},
         }, "max_tool_schemas": 4})
@@ -358,11 +359,34 @@ class BridgeRouteTests(unittest.TestCase):
               patch.object(service, "desktop_execution") as catalog,
               patch.object(service, "_desktop_execution_reason") as reason,
               patch.object(service, "_desktop_window", (time.monotonic(), False))):
-            for value, expected in [(None, "waiting_pause"), ("multiplayer_locked", "write_locked")]:
+            for value, expected in [(None, "idle"), ("multiplayer_locked", "write_locked")]:
                 reason.return_value = value
                 cards = service.bridge._departments(0, config, True)
                 self.assertEqual(next(c["state"] for c in cards if c["role"] == "economy"), expected)
+            reason.return_value = None
+            with patch.object(service.agents.runtime, "busy", side_effect=lambda key: key.startswith("economy-")):
+                cards = service.bridge._departments(0, config, True)
+                self.assertEqual(next(c["state"] for c in cards if c["role"] == "economy"), "working")
             catalog.assert_not_called()
+
+    def test_startup_with_a_delegated_save_keeps_game_date_thread_alive(self):
+        self.establish()
+        self.call("identity/confirm", {"country_id": 0})
+        self.call("empire_selection", {"manage_player": True, "player_country_id": 0})
+        service = self.service
+        self.assertEqual(service.scheduler_state(), "manual")
+        self.assertTrue(service.observations.game_date)
+        self.assertEqual(service.observations.world(0).game_date, service.observations.game_date)
+        service.start()
+        marks = "agent_wake/" + service.session_id
+        end = time.monotonic() + 8
+        while service._thread.is_alive() and not service.store.get(marks, "0/clock") and time.monotonic() < end:
+            time.sleep(.02)
+        self.assertEqual(service.store.get(marks, "0/clock"), service.observations.game_date)
+        self.assertEqual(service.status()["services"]["scheduler"], "running")
+        service.prepare_shutdown()
+        service._thread.join(5)
+        self.assertEqual(service.status()["services"]["scheduler"], "inactive")
 
     def test_overview_and_galaxy_are_viewpoint_projections(self):
         self.establish()
@@ -390,9 +414,10 @@ class BridgeRouteTests(unittest.TestCase):
         systems = galaxy["geometry"]["systems"]
         surveys = {row["id"]: row["surveyed"] for row in galaxy["dynamic"]["systems"]}
         self.assertEqual(overview["territory"]["systems_surveyed"], sum(surveys.values()))
-        self.assertEqual(surveys, {row["id"]: row["survey_status"] == "surveyed"
-                                   for row in self.service.observations.galaxy_map(0)["systems"]})
         known = {s["system_id"] for s in self.service.visible(0)["domains"]["military"]["systems"]}
+        self.assertEqual(surveys, {row["id"]: row["survey_status"] == "surveyed"
+                                   for row in self.service.observations.galaxy_map(0)["systems"]
+                                   if row["id"] in known})
         self.assertEqual({s["id"] for s in systems}, known)
         self.assertLess(len(systems), 140)  # undiscovered systems never leave the backend
         lanes = galaxy["geometry"]["hyperlanes"]

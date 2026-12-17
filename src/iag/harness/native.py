@@ -6,7 +6,6 @@ from contextvars import ContextVar
 
 # Set only by the Harness tool registry after its department visibility check.
 EVENT_QUERY_DEPARTMENT = ContextVar("event_query_department", default=None)
-CAPTURE_OBSERVATION = "capture_current_observation"
 
 from iag.applications.native_tools import (
     INSPECT,
@@ -31,9 +30,6 @@ class NativeHarnessAdapter:
     """Caller-owned (session, country, Application) services retain all authority."""
 
     def __init__(self, services, *, application_id, domain):
-        from iag.core.research_ownership import require_current_application
-
-        require_current_application(application_id)
         self.services = services
         self.application_id, self.domain = application_id, domain
 
@@ -81,21 +77,14 @@ class NativeHarnessAdapter:
                                            "target": {"type": "object", "description": "Optional exact semantic target; filter the saved domain before the limit."},
                                            "definition_key": {"type": "string", "minLength": 1, "maxLength": 160,
                                                "description": "Optional exact tradition or planet-decision key; filters before the bounded result limit."}}}))
-        if self.domain != "general" and getattr(self.services, "observation_capture", None):
-            queries.append(ToolDefinition(name=CAPTURE_OBSERVATION, domain=self.domain,
-                application_id=self.application_id, tags=[self.domain],
-                description="Refresh the department's observed save from the current paused campaign. "
-                            "Creates an OGAS-owned save, requires the player's live permission, and issues no game order. "
-                            "Use when current facts are needed before quoting or when a fresh save can verify an order.",
-                parameters={"type": "object", "properties": {}, "additionalProperties": False}))
         if self.application_id == "etc" and self.domain == "diplomacy":
             from iag.stellaris.execution.diplomatic_menu import supported
             if supported(service):
                 queries.append(ToolDefinition(name="inspect_player_topbar", domain=self.domain,
                     application_id=self.application_id, tags=[self.domain, "observation_detail"], read_only=True,
-                    description="Read this paused player's notification queue with icon attachment flags and "
-                                "active alert icons from the original UI cache. Keys only. No clicks. "
-                                "Widget attachment does not guarantee on-screen visibility.",
+                    description="Read notifications addressed to this empire in the paused game. Only the "
+                                "local player has UI alert icons and widget attachment flags. Both fields "
+                                "are null for a managed empire. Widget attachment does not imply visibility.",
                     parameters={"type": "object", "additionalProperties": False, "properties": {}}))
                 queries.append(ToolDefinition(name="inspect_diplomatic_menu", domain=self.domain,
                     application_id=self.application_id, tags=[self.domain, "observation_detail"], read_only=True,
@@ -123,10 +112,6 @@ class NativeHarnessAdapter:
 
     def invoke(self, *, session_id, country_id, name, arguments):
         service = self.service(session_id, country_id)
-        if name == CAPTURE_OBSERVATION and not arguments and self.domain != "general":
-            capture = getattr(self.services, "observation_capture", None)
-            if capture is not None:
-                return capture(session_id, int(country_id))
         if self.application_id == "etc" and self.domain == "diplomacy" and name == "inspect_player_topbar":
             if arguments != {}:
                 raise ValueError("Player top bar takes no arguments")
@@ -163,7 +148,9 @@ class NativeHarnessAdapter:
                     'into a structured plan. Historical candidates are not executable handles.'}
         if name == 'inspect_native_instances' and not set(arguments)-{'action_type', 'target', 'filters', 'order_by', 'limit', 'caller_values'}:
             query = instance_query_name(arguments.get('action_type'))
-            if query != 'inspect_native_instances':
+            exact_build = (arguments.get("action_type") == "build_building" and
+                           set(arguments.get("target") or {}) == {"building_id","zone_id","colony_id"})
+            if query != 'inspect_native_instances' and not exact_build:
                 raise ValueError(f'This action uses {query}; paging is unavailable')
             from iag.applications.native_discovery import query_native_actions
             return query_native_actions(service, **arguments)

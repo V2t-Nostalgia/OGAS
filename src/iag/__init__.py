@@ -7,4 +7,4 @@
 # The single release version (PEP 440).  Derived from it: pyproject metadata, the platform
 # API version, the diplomacy mod descriptor; apps/desktop/package.json carries the same
 # version in npm form and a desktop test keeps the two equal (`iag.version.semver`).
-__version__ = "0.6.0a7"
+__version__ = "0.6.0"

@@ -24,8 +24,7 @@ from .windows_department import _market_price
 _DIRECTIONS = {"market_buy_resource": "buy", "market_sell_resource": "sell"}
 _SCOPE_FIELDS = ("campaign_id", "timeline_id", "actor_country_id",
                  "controller_country_id", "scope_id", "scope_generation")
-_FRAME_FIELDS = ("world_identity", "instance_id", "country_id", "game_date",
-                 "post_invocations", "paused", "game_day")
+_FRAME_FIELDS = ("world_identity", "instance_id", "country_id", "post_invocations")
 _SCALE = 100000
 
 
@@ -113,13 +112,10 @@ def make_native_market_port(service, *, open_window, check_window, close_window,
                 or frame.get("instance_id") != context.instance_id
                 or frame.get("country_id") != origin["actor_country_id"]):
             return rejection("scope_denied", "current_native_identity_changed"), None
-        if frame.get("paused") is not True:
-            return rejection("window_unavailable", "game_not_paused"), None
         if type(frame.get("game_date")) is not int:
             return rejection("window_unavailable", "current_game_day_unknown"), None
         identity = service.client.inspect_campaign_identity()
         if (type(identity.get("raw_date")) is not int
-                or identity["raw_date"] != frame["game_date"]
                 or not isinstance(identity.get("date"), str)):
             return rejection("quote_unavailable", "current_game_day_mapping_unavailable"), None
         if identity.get("player_country_id") != origin["controller_country_id"]:
@@ -149,7 +145,6 @@ def make_native_market_port(service, *, open_window, check_window, close_window,
 
     def quote_current(intent, window, *, attempt_id, deadline):
         from iag.applications.native_discovery import (
-            PauseRequired,
             query_native_actions,
         )
 
@@ -161,8 +156,6 @@ def make_native_market_port(service, *, open_window, check_window, close_window,
         try:
             result = query_native_actions(service, action_type=intent["action_type"],
                 target=_market_target(intent), limit=1, allow_pause=False)
-        except PauseRequired:
-            return rejection("window_unavailable", "game_not_paused")
         except (ValueError, OSError) as error:
             return rejection("quote_unavailable", "native_quote_failed", detail=str(error))
         denied, after = current(intent, window)
@@ -214,10 +207,6 @@ def make_native_market_port(service, *, open_window, check_window, close_window,
         if (validation.native_is_valid is not True or validation.post_invoked
                 or validation.status != "native_valid"):
             return rejection("quote_unavailable", "current_native_validation_unavailable")
-        if (validation.game_date_before != before["game_date"]
-                or validation.game_date_after != before["game_date"]
-                or prepared.source_snapshot.game_date != str(before["game_date"])):
-            return _expired()
 
         price = _market_price(validation)
         native = validation.native_market_quote

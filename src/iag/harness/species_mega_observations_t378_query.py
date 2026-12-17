@@ -9,20 +9,12 @@ def install_species_mega(provider, variable_type):
     valid = (isinstance(source, dict)
              and source.get("schema") == "ogas.species_mega_observations.v1"
              and source.get("snapshot_id") == provider.observation.snapshot_id
-             and source.get("country_id") == provider.observation.country_id
-             and source.get("game_date") == provider.observation.game_date)
-    if source is not None and not valid:
-        raise ValueError("species_mega_source_outside_pinned_snapshot")
-    rows = source.get("records") if valid else None
-    if rows is not None and (not isinstance(rows, list) or any(
-        not isinstance(row, dict)
-        or row.get("country_id") != provider.observation.country_id
-        or row.get("provenance", {}).get("country_id") != provider.observation.country_id
-        or row.get("provenance", {}).get("snapshot_id") != provider.observation.snapshot_id
-        or row.get("provenance", {}).get("game_date") != provider.observation.game_date
-        for row in rows
-    )):
-        raise ValueError("species_mega_rows_outside_pinned_country")
+             and source.get("country_id") == provider.observation.country_id)
+    # Saved rows keep their save's date; it is not compared with the running game's date.
+    rows = [row for row in source.get("records") or [] if isinstance(row, dict)
+            and row.get("country_id") == provider.observation.country_id
+            and row.get("provenance", {}).get("snapshot_id") == provider.observation.snapshot_id
+            ] if valid else None
     provider.species_mega_complete = valid and isinstance(rows, list)
     provider.rows[DATASET] = [
         (deepcopy(row), f"/domains/economy/species_mega_observations/records/{i}")

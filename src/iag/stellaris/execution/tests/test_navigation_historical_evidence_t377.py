@@ -37,7 +37,7 @@ def test_old_packet_evidence_stays_backend_specific(action, target, old_semantic
     with pytest.raises(ValidationError):
         spec.validate_target(missing_queue)
     assert PRODUCT_ACTIONS[action].default_enabled is False
-    assert PRODUCT_ACTIONS[action].managed_migrated is False
+    assert PRODUCT_ACTIONS[action].managed_migrated is True
 
 
 def test_only_actual_navigation_protocol_overlaps_retain_history():

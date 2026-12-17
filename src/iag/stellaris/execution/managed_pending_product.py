@@ -94,8 +94,8 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
     from iag.applications.native_discovery import _matches, _rank, _same_frame
     from .windows_department import _saved
     provider = service.provider
-    if not supported(provider) or frame.get("paused") is not True:
-        raise ValueError("Managed pending quotation requires the bound paused test instance")
+    if not supported(provider):
+        raise ValueError("Managed pending quotation requires the bound instance")
     action = tool["action_type"];entry = descriptions()[action]
     saved = _saved(service, frame)
     managed = is_managed_session(provider.context)
@@ -165,11 +165,8 @@ def execute(service, action):
     if prior is not None:
         return prior
     frame = service._frame()
-    if frame.get("paused") is not True or str(frame["game_date"]) != action.source_snapshot.game_date:
-        return store.reject_before_post(action.request_id, candidate, "Managed pending quote window changed")
     try:
-        _saved(service, frame)
-        basis = service.windows_save_basis(candidate)
+        basis = service.windows_save_basis(candidate, _saved(service, frame))
         if "department_effect_basis" not in basis:
             raise ValueError("Managed pending pre-Post save basis unavailable")
         route = PendingRoute(service.client, provider.context, local_player=not is_managed_session(provider.context))

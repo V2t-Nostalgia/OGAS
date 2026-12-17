@@ -1,5 +1,11 @@
 # Frontend / Backend Handoff
 
+## 2026-12-17 · OGAS v0.6.0 · 正式版动作与授权
+
+- 后端 `native_editions.read_package` 校验 4.6.2 正式清单，`PlatformService._release_desktop_actions` 返回 160 个玩家帝国动作。原有的 71 项桌面记录与 89 项隔离游戏记录分别保留。授权页列出 159 个单项动作，`select_event_option` 继续按类别授权。
+- 桌面端使用稳定通道和独立数据目录 `ogas-desktop`。自动暂停与动作清单均独立于候选构建开关。适配包状态按实际 Edition 显示，缺报价时仍显示具体动作。
+- 前端已同步。HTTP 路径与字段保持不变。安装包适配 Stellaris 4.6.2 Windows Steam 27144646。
+
 This is the single maintained handoff for frontend-facing backend changes.
 Append dated entries; update frontend completion here with evidence. Do not infer
 frontend completion from backend tests. The root `AGENTS.md` requires an update

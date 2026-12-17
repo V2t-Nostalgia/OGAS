@@ -63,21 +63,6 @@ PRIMARY_RESOURCES = (
     "nanites",
 )
 
-SPECIAL_PLANET_MARKERS = (
-    "habitat",
-    "ringworld",
-    "ecumenopolis",
-    "relic",
-    "hive",
-    "machine",
-    "resort",
-    "thrall",
-)
-CARRIER_PLANET_NAME_KEYS = (
-    "NAME_IAG_Carrier_Enclave",
-    "NAME_IAG_Carrier_Zone_Enclave",
-)
-
 
 def roman_numeral(value: int) -> str:
     numerals = (
@@ -107,16 +92,6 @@ def planet_display_name_hint(
         return name_key
     suffix = roman_numeral(int(match.group(1)))
     return f"{system_name}-{suffix}" if suffix else system_name
-
-
-def is_iag_carrier_planet(
-    planet_block: str, colony_block: str, name: str
-) -> bool:
-    return (
-        "iag_carrier_enclave" in planet_block
-        or "iag_carrier_enclave" in colony_block
-        or any(key in planet_block or name == key for key in CARRIER_PLANET_NAME_KEYS)
-    )
 
 
 
@@ -608,10 +583,14 @@ def colony_metrics(
 
 def colony_is_establishing(colony_block: str) -> bool:
     """Return whether initial colonization growth is still in progress."""
-    return (
-        float_scalar(colony_block, "colonizing_species") is not None
-        or "GROWTH_CAT_COLONIZATION" in colony_block
-    )
+    if float_scalar(colony_block, "colonizing_species") is not None:
+        return True
+    marker = "GROWTH_CAT_COLONIZATION"
+    if marker not in colony_block:
+        return False
+    # A completed colony retains the previous month's growth breakdown.
+    previous = optional_section(colony_block, "last_month_growth_data")
+    return marker in (colony_block.replace(previous, "", 1) if previous else colony_block)
 
 
 def planet_ownership(
@@ -691,12 +670,6 @@ def extract_game_state(
         planet_block = planet_blocks.get(planet_id) or ""
         planet_class = profile.get("planet_class")
         name = str(profile.get("name") or planet_name(planet_block))
-        special_marked = any(
-            marker in str(planet_class or "").lower()
-            or marker in str(colony_block).lower()
-            for marker in SPECIAL_PLANET_MARKERS
-        )
-        is_carrier = is_iag_carrier_planet(planet_block, colony_block, name)
         is_colonizing = colony_is_establishing(colony_block)
         ownership = planet_ownership(planet_block, owner_id)
         metrics = colony_metrics(colony_block, pop_jobs)
@@ -748,17 +721,8 @@ def extract_game_state(
                     "queue_depth": len(queued_items),
                     "pending_items": pending_items,
                 },
-                "safety": {
-                    "is_iag_carrier": is_carrier,
-                    "is_colonizing": is_colonizing,
-                    "is_inherited_colony": ownership["is_inherited_colony"],
-                    "special_planet_requires_manual_review": special_marked,
-                    "eligible_for_first_run": (
-                        not is_carrier
-                        and not is_colonizing
-                        and not special_marked
-                    ),
-                },
+                "is_colonizing": is_colonizing,
+                "is_inherited_colony": ownership["is_inherited_colony"],
                 "metrics": metrics,
                 "districts": profile["districts"],
                 "zones": zones_flat,

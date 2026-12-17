@@ -197,7 +197,6 @@ export default {
   'launch.mode.adapter_missing': '游戏内执行不可用',
   'launch.edition.selected': '群星 {version} · {profile} · {status}',
   'launch.edition.certified': '正式 Edition',
-  'launch.edition.user_test': '内测版',
   'launch.edition.user_test_unpriced': '{actions}：执行前无报价，以引擎校验与月档回执为准。',
   'execution.action.activate_tradition': '采纳传统',
   'execution.action.enact_planet_decision': '执行行星决议',

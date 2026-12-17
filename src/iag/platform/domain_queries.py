@@ -29,17 +29,13 @@ def desktop(service, body=None):
 def _native(service, view, action, where, limit):
     from iag.stellaris.execution.domain_observer import observe
     from iag.stellaris.execution.native_runtime import NativeRuntimeClient
-    from .session_policy import native_seats_confirm_single_player
-    from . import campaign_binding
+    from .session_policy import native_player
 
-    if not service._desktop_native or not native_seats_confirm_single_player(service._require_own_runtime()):
-        raise ValueError("single_player_required")
-    binding = service._campaign_binding
-    if binding["state"] != campaign_binding.BOUND or binding["source"] != campaign_binding.SOURCE_RUNTIME:
-        raise ValueError("campaign_binding_required")
+    if not service._desktop_native or not native_player(service._require_own_runtime(), view["country_id"]):
+        raise ValueError("local_player_required")
     saved = service._windows_department_snapshot(view["country_id"])
-    if not saved or saved.visible["snapshot_id"] != view["snapshot_id"]:
-        raise ValueError("same_snapshot_and_rules_required")
+    if not saved:
+        raise ValueError("department_rules_unavailable")
     return observe(NativeRuntimeClient(service._session_launch["pipe"]), saved, action, where, limit)
 
 
@@ -71,16 +67,28 @@ def query(service, owner, key, args, *, batch=None):
             raise ValueError("invalid_engine_query")
     elif "where" in args:
         raise ValueError("engine_action_required")
-    snapshot = service.observations.snapshot
-    view = batch.observation if batch is not None else service.visible(owner)
+    if batch is not None:
+        view, snapshot = batch.observation, service.observations.world(owner)
+    else:
+        if key in ("system", "outliner", "fleet_orders") and hasattr(service, "focused_world"):
+            view, snapshot = service.focused_world(owner, key)
+        else:
+            view, snapshot = service.visible_world(owner)
     if (not snapshot or str(owner) != str(view["country_id"]) or view["session_id"] != service.session_id
             or snapshot.identity.sha256 != view["snapshot_id"]):
         raise ValueError("domain_snapshot_changed")
     if normalized_version(view.get("game_version") or "") != "4.6.2":
         raise ValueError("unsupported_domain_version")
+    data_source = "running_game_and_rules" if view.get("source") == "running_game" else "save_and_rules"
     answer = {"schema": "ogas.domain_query.v1", "key": key, "country_id": owner,
               "snapshot_id": view["snapshot_id"], "game_date": view["game_date"], "rows": [],
-              "source": "engine" if action else "save_and_rules", "status": "observed"}
+              "source": "engine" if action else data_source, "status": "observed",
+              "errors": view.get("errors", {}), "read_sources": view.get("domain_timestamps", {})}
+    domain = view.get("domains", {}).get(q.domain, {})
+    answer.update(read_status=domain.get("read_status", "read"),
+                  stale_domains=domain.get("stale_domains", []))
+    if q.domain in answer["errors"]:
+        return {**answer, "status": "unavailable", "read_status": "failed", "reason": answer["errors"][q.domain]}
     if action:
         try:
             rows, partial = _native(service, view, action, args.get("where", {}), min(limit, 16))
@@ -113,6 +121,4 @@ def query(service, owner, key, args, *, batch=None):
         answer["coverage"] = {"total": matches, "offset": offset, "has_more": matches > offset + limit}
         if not root:
             answer["rules_status"] = "unavailable"
-    if snapshot is not service.observations.snapshot:
-        raise ValueError("domain_snapshot_changed")
     return answer

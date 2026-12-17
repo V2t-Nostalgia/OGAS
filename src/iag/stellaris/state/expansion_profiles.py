@@ -18,13 +18,13 @@ from iag.stellaris.game_knowledge import (
     starbase_component_rule,
     starbase_level_rule,
 )
+from iag.stellaris.state.expansion_order_facts import country_surveyed_planet_ids, surveyed_by
 from iag.stellaris.state.extract_game_state import (
     construction_queues,
     resource_values,
 )
 from iag.stellaris.state.fleet_profiles import (
     COLONY_SHIP_CLASS,
-    bitset_contains,
     integer_scalar,
     integer_values,
     name_hint,
@@ -379,6 +379,7 @@ def extract_expansion_profiles(
         and starbase.get("shipyard_build_queue") is not None
     ]
 
+    surveyed = country_surveyed_planet_ids(country)
     colonizable_planets: list[dict[str, Any]] = []
     for planet_id, block in sorted(planets.items()):
         if not block:
@@ -394,7 +395,7 @@ def extract_expansion_profiles(
             integer_scalar(block, "owner") is not None
             or integer_scalar(block, "controller") is not None
             or integer_scalar(block, "colony") is not None
-            or not bitset_contains(integer_scalar(block, "surveyed_by"), owner)
+            or (planet_id not in surveyed and not surveyed_by(block, owner))
         ):
             continue
         class_rule = planet_class_rule(game_root, planet_class)

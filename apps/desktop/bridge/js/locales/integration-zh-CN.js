@@ -381,7 +381,7 @@ export default {
   'execution.grant.player_required': '玩家尚未授权此动作。',
   'execution.hold.campaign_mismatch': '游戏中的对局与已确认的存档不一致。',
   'tier.ungrounded': '未落地',
-  'command.leader_strategy': '最高领袖战略回顾',
+  'command.leader_strategy': '首相战略回顾',
   'grounding.strategy_claims': '缺少观测依据的断言',
   'grounding.claim_number': '第 {n} 项断言',
   'grounding.kind.technology': '科技', 'grounding.kind.building': '建筑',

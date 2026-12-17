@@ -1,2 +1,0 @@
-# Optional browser validation; production frontend has no package dependencies.
-playwright==1.62.0

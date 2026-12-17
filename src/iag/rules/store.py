@@ -820,6 +820,7 @@ class RuleIndex:
             "CREATE INDEX definitions_key ON definitions(family, key, effective)",
             "CREATE INDEX definitions_file ON definitions(file_id)",
             "CREATE INDEX nodes_key ON nodes(key, value)",
+            "CREATE INDEX nodes_value ON nodes(value) WHERE value IS NOT NULL",
             "CREATE INDEX nodes_path ON nodes(path)",
         ):
             connection.execute(statement)
@@ -1103,6 +1104,54 @@ class RuleIndex:
         if row is None:
             raise KeyError(f"Unknown definition id: {definition_id}")
         return self._decode_definition(str(row[0]))
+
+    def catalog(self, *, family=None, prefix="", after=None, limit=16):
+        """Seek through the active families or the keys of one family."""
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        column = "family" if family is None else "key"
+        clauses = ["effective=1", f"{column}>?"]
+        params = [after or ""]
+        if prefix:
+            clauses.append(f"substr({column}, 1, length(?))=?")
+            params.extend((prefix, prefix))
+        if family is not None:
+            clauses.append("family=?")
+            params.append(family)
+        with self._lock:
+            rows = self._connection.execute(
+                f"SELECT {column}, COUNT(DISTINCT key) FROM definitions WHERE "
+                + " AND ".join(clauses) + f" GROUP BY {column} ORDER BY {column} LIMIT ?",
+                (*params, limit + 1),
+            ).fetchall()
+        cursor = rows[limit - 1][0] if len(rows) > limit else None
+        if family is None:
+            return {"families": dict(rows[:limit]), "next": cursor}
+        return {"family": family, "keys": [r[0] for r in rows[:limit]], "next": cursor}
+
+    def references(self, *, field=None, value=None, family=None, after=0, limit=8):
+        """Match exact script tokens, including values inside unnamed lists."""
+        if not field and not value:
+            raise ValueError("Supply a field or a value")
+        if not 1 <= limit <= 32:
+            raise ValueError("limit must be between 1 and 32")
+        clauses = ["n.node_id>?", "n.parent_id IS NOT NULL", "d.effective=1"]
+        params = [after]
+        for column, token in (("n.key", field), ("n.value", value), ("d.family", family)):
+            if token is not None:
+                clauses.append(f"{column}=?")
+                params.append(token)
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT n.node_id,d.family,d.key,n.path,n.operator,n.value,n.line "
+                "FROM nodes n JOIN definitions d ON d.definition_id=n.definition_id WHERE "
+                + " AND ".join(clauses) + " ORDER BY n.node_id LIMIT ?",
+                (*params, limit + 1),
+            ).fetchall()
+        return {
+            "matches": [dict(row) for row in rows[:limit]],
+            "next": rows[limit - 1]["node_id"] if len(rows) > limit else None,
+        }
 
     def effective_roots(self, family: str) -> tuple[tuple[SourceRef, Node], ...]:
         """Parsed roots of effective definitions in one family, with their sources."""

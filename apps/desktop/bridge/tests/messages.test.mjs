@@ -8,7 +8,7 @@ import { setupErrorText } from '../js/views/command.js';
 test('setup diagnostics translate role and expert count without treating counts as roles', async () => {
   const i = await createAppI18n('zh-CN');
   assert.equal(setupErrorText(i.t, 'hima_experts_not_configured:need_3_got_0'), '专家组需要 3 个模型，当前已配置 0 个');
-  assert.equal(setupErrorText(i.t, 'model_not_configured:supreme'), '最高领袖：尚未配置模型端点');
+  assert.equal(setupErrorText(i.t, 'model_not_configured:supreme'), '首相：尚未配置模型端点');
   assert.deepEqual(i.missing(), []);
 });
 
@@ -41,7 +41,7 @@ test('presentation descriptors localize nested roles while preserving raw game a
     { key: 'setup.model_not_configured', params: { role: { key: 'role.supreme_leader' } } },
     { key: 'platform.expert_count', params: { required: 3, actual: 0 } },
     'Unrecognized diagnostic',
-  ] } }), '最高领袖：尚未配置模型端点 / 专家组需要 3 个模型，当前已配置 0 个 / Unrecognized diagnostic');
+  ] } }), '首相：尚未配置模型端点 / 专家组需要 3 个模型，当前已配置 0 个 / Unrecognized diagnostic');
   assert.deepEqual(i.missing(), []);
 });
 

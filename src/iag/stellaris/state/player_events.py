@@ -30,7 +30,7 @@ def repeated_top_level_records(index, name):
 
 
 def player_event_records(index):
-    return repeated_top_level_records(index, "player_event")
+    return index._memo(("player_event_records",), lambda: repeated_top_level_records(index, "player_event"))
 
 
 def selection_history(index):
@@ -72,7 +72,7 @@ def project_player_events(index, owner, date, *, limit=16):
     country = dict(parse_clausewitz(index.numeric_map("country").get(owner) or "", preserve_anonymous=True))
     modules = fields(country.get("modules"))
     recorded = []
-    for raw in index._memo(("player_event_records",), lambda: player_event_records(index)):
+    for raw in player_event_records(index):
         if record_id(raw.get("country")) != owner or record_id(raw.get("id")) is None or not raw.get("event"):
             continue
         # A future date on a serialized player event can be its response deadline.

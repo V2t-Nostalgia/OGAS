@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { phaseFromRaw, classifyExecution, classifyCommand, classifyTask, classifyIntent, summarizeTick, taskProgress } from '../js/logic/execution.js';
+import { phaseFromRaw, classifyExecution, classifyCommand, classifyTask, classifyIntent, taskProgress } from '../js/logic/execution.js';
 
 test('raw ledger states map to phases', () => {
   assert.equal(phaseFromRaw('dispatching'), 'submitted');
@@ -58,19 +58,4 @@ test('plan task and intent states', () => {
   assert.equal(classifyIntent('deferred'), 'deferred');
   const p = taskProgress([{ state: 'verified' }, { state: 'accepted' }, { state: 'cancelled' }, { state: 'failed' }]);
   assert.deepEqual(p, { total: 3, done: 1, accepted: 1, failed: 1, uncertain: 0 });
-});
-
-test('tick result is split by truth tier', () => {
-  const rows = summarizeTick({
-    role_responses: [{ role: 'economy', message: 'Raising alloys.' }],
-    planned_roles: ['economy'],
-    submitted: [{ action_type: 'build', accepted: true }, { action_type: 'x', accepted: false, error: 'denied' }],
-    verified: [{ intent_id: 'r1', verified: true, state: 'verified' }],
-    deferred: [{ reason: 'session_write_denied', detail: 'no live game' }],
-    errors: ['boom'],
-  });
-  const tiers = rows.map((r) => r.tier);
-  assert.deepEqual(tiers, ['response', 'proposal', 'submitted', 'accepted', 'verified', 'deferred', 'failed']);
-  assert.equal(rows.find((r) => r.tier === 'deferred').items[0].label, 'session_write_denied');
-  assert.deepEqual(summarizeTick(null), []);
 });

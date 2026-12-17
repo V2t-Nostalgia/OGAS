@@ -62,10 +62,15 @@ class LiveReceiptReader:
 
     def __init__(self, client, context, sdk):
         self.client, self.context, self.sdk = client, context, sdk
+        self.world_source = None
 
     def capture(self, candidate, request_id):
         entry = PRODUCT_ACTIONS.get(candidate.tool.action_type)
-        if entry is None or entry.inspection_tool != "inspect_market_trade":
+        if entry is None:
+            return None
+        if self.world_source and self.context.get("platform") == "windows-x64":
+            return {"request_id": request_id, "source": "running_game"}
+        if entry.inspection_tool != "inspect_market_trade":
             return None
         if not callable(getattr(self.client, "inspect_multiplayer_guard", None)):
             return None
@@ -123,6 +128,31 @@ class LiveReceiptReader:
     def reconcile(self, candidate, request_id, before, receipt):
         if not before or before.get("gap"):
             return None
+        if before.get("source") == "running_game" and receipt.get("submitted"):
+            from .live_world_reader import LiveWorldSnapshot
+            actor = candidate.actor_country_id
+            try:
+                current = self.world_source(actor, PRODUCT_ACTIONS[candidate.tool.action_type].application)
+            except (NativeRuntimeError, OSError, ValueError):
+                return None
+            world = current.snapshot if current else None
+            if (not isinstance(world, LiveWorldSnapshot) or world.world_identity != candidate.context.world_identity
+                    or world.country_id != actor or world.world_generation != self.context["world_generation"]):
+                return None
+            state = {"name": "running_game", "date": world.game_date, "sha256": world.identity.sha256,
+                     "index": world.index, "gamestate": world.text}
+            posted = {**receipt, "game_date": receipt["posted_save_game_date"]}
+            try:
+                effect = PRODUCT_ACTIONS[candidate.tool.action_type].read_effect(candidate.target, actor, state, posted)
+            except (KeyError, ValueError):
+                return None
+            if effect.get("verified") is not True:
+                return None
+            return {"phase": "verified", "raw_state": "confirmed_by_live_read", "verification_tier": "live_read",
+                    "effect_observation_source": "live_read", "automatic_retry_permitted": False,
+                    "request_id": request_id, "live_effect": {"date": world.game_date,
+                        "snapshot_id": world.identity.sha256, **{k: effect[k] for k in (
+                            "observed", "expected", "effect_stage", "cost_settlement") if k in effect}}}
         native = receipt.get("native_reply") or {}
         wire = native.get("response") or {}
         if (receipt.get("correlated_post") is not True or receipt.get("submitted") is not True

@@ -53,7 +53,7 @@ def _missing(family):
             "current_upgrade_and_module_eligibility", "current_engine_price_and_eta"]
 
 
-def species_mega_observations(index, owner, *, snapshot_id, game_date, catalog=None):
+def species_mega_observations(index, owner, *, snapshot_id, game_date, catalog=None, source="save"):
     if type(owner) is not int or not 0 <= owner < 0xFFFFFFFF or not snapshot_id:
         raise ValueError("selected_country_and_pinned_snapshot_required")
     country_raw = index.numeric_map("country").get(owner)
@@ -64,7 +64,7 @@ def species_mega_observations(index, owner, *, snapshot_id, game_date, catalog=N
 
     def add(family, kind, identity, details, path, *, reference_type=None,
             rule_provenance=None):
-        provenance = {"source": "save", "snapshot_id": snapshot_id,
+        provenance = {"source": source, "snapshot_id": snapshot_id,
             "game_date": game_date, "country_id": str(owner), "path": path,
             "parity_gaps": PARITY[family]}
         if rule_provenance is not None:

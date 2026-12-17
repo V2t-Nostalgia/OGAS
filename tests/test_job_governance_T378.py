@@ -52,8 +52,9 @@ def observed(action, target, after, before=None):
 @pytest.mark.parametrize('action', jobs.ACTIONS)
 def test_table_drives_backend_identity_parameters_and_closed_default(action):
     row = PRODUCT_ACTIONS[action]
-    assert row.default_enabled is False and row.managed_migrated is False
-    assert row.parameters.endswith('job_governance:parameters')
+    assert row.default_enabled is False and row.managed_migrated is True
+    module = 'player_parameter_branches_t378_jobs' if action == 'prioritize_job' else 'job_governance'
+    assert row.parameters.endswith(module + ':parameters')
     assert jobs.parameters(action)[0].name == 'colony_id'
 
 

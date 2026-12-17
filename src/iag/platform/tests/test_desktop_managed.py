@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from iag.platform import launch_host
+from iag.platform.native_composition import DESKTOP_ROLES
 from iag.platform.tests.test_automatic_turn import advance
 from iag.platform.tests.test_desktop_execution import desktop_backend, launch, signed_in
 from iag.platform.tests.test_launch import install
@@ -41,76 +42,109 @@ def request(view, operation, country=1):
         "country_id": country, "claim_sequence": row["claim_sequence"], "operation": operation}
 
 
-def test_observation_uses_only_the_acknowledged_actors_grant(ordinary, monkeypatch):
-    from iag.platform import automatic_snapshot
-    from iag.platform.session_policy import SessionWriteDenied
-    from iag.platform.tests.test_managed_automatic_turn import ManagedPauseTransport
+def test_game_date_reviews_both_governments_and_managed_order(ordinary, monkeypatch):
+    from apps.desktop.tests.acceptance.simulation import SimulatedApplication
+    from iag.platform.agents import ROLE_OF
+    from iag.platform.tests.test_byoa_actions import simulator_broker
+    from iag.platform.tests.test_managed_automatic_turn import autosave
 
     f = ordinary
-    s = f.service
-    s.automatic_turn.available = True
-    s.automatic_turn.transport = ManagedPauseTransport(f.runtime)
-    f.call("empire_selection", {"manage_player": False, "player_country_id": 0})
+    service = f.service
+    posted = simulator_broker(f, monkeypatch)
+
+    def internal_order(app, handle, *, request_id):
+        return app.broker.execute(app._offer_action(handle, request_id))
+
+    monkeypatch.setattr(SimulatedApplication, "execute_instance", internal_order)
     f.call(ROUTE, request(f.call(ROUTE), "claim"))
-    captures = []
+    for country in (0, 1):
+        f.call(f"empires/{country}/config", {"roles": {
+            role: {"model": {"model": f"minister-{country}-{role}", "base_url": "http://127.0.0.1:1"}}
+            for role in ROLE_OF}})
+    f.call("settings", {"autonomy_enabled": True})
+    calls = []
+    receipts = []
 
-    def capture(service, batch, endpoint, session, transport, *, force):
-        captures.append((batch.country, session["country_id"], session["decision_actor_identity"][0], force))
-        return {"state": "captured", "snapshot_id": "fresh", "path": "not public"}
+    def review(endpoint, messages, **kwargs):
+        text = messages[-1]["content"]
+        if messages[-1]["role"] == "tool":
+            receipts.append(json.loads(text))
+            if "instances" in receipts[-1]:
+                handle = receipts[-1]["instances"][0]["instance_id"]
+                return {"tool_calls": [{"type": "function", "id": "submit-1", "function": {
+                    "name": "do_action", "arguments": json.dumps({"action": "start_research",
+                                                               "arguments": {"instance_id": handle}})}}]}
+        elif "scheduled_review" in text:
+            calls.append(endpoint.model_id)
+            if endpoint.model_id == "minister-1-economy" and not receipts:
+                return {"tool_calls": [{"type": "function", "id": "research-1", "function": {
+                    "name": "economy_governance__inspect_native_instances",
+                    "arguments": json.dumps({"action_type": "start_research", "limit": 1})}}]}
+        return {"role": "assistant", "content": "Review complete."}
 
-    monkeypatch.setattr(automatic_snapshot, "capture_department_snapshot", capture)
-    grant = {"session_id": s.session_id, "country_id": 1, "action_type": "start_research"}
-    with pytest.raises(SessionWriteDenied):
-        s._capture_model_observation(s.session_id, 1)
-    f.call("bridge/execution-grants", {**grant, "enabled": True})
-    assert not s.execution_config(0)["execution_authorized"]
-    assert not s.automatic_turn.settings(s.automatic_turn.scope(0))["enabled"]
-    assert s._capture_model_observation(s.session_id, 1) == {"state": "captured", "snapshot_id": "fresh"}
-    with pytest.raises(SessionWriteDenied):
-        s._capture_model_observation(s.session_id, 0)
-    f.call(ROUTE, request(f.call(ROUTE), "pause"))
-    with pytest.raises(SessionWriteDenied):
-        s._capture_model_observation(s.session_id, 1)
-    f.call(ROUTE, request(f.call(ROUTE), "resume"))
-    f.call("bridge/execution-grants", {**grant, "enabled": False})
-    with pytest.raises(SessionWriteDenied):
-        s._capture_model_observation(s.session_id, 1)
-    assert captures == [(1, 0, 1, True)]
+    monkeypatch.setattr(service, "completion_fn", review)
+    autosave(SimpleNamespace(f=f), name="two-governments.sav")
+    outcome = service.tick()
+    assert service.agents.runtime.idle(15)
+    expected = {f"minister-{country}-{role}" for country in (0, 1) for role in ROLE_OF}
+    service.tick()  # An idle research slot can wake the office before its review is queued.
+    assert service.agents.runtime.idle(15)
+    assert set(calls) == expected, (calls, outcome, service.errors, receipts)
+    assert [row["country_id"] for row in posted] == [1], receipts
+    assert service.agents.transcript(1, "economy")["items"][-1]["text"] == "Review complete."
+    calls.clear()
+    service.tick()
+    assert service.agents.runtime.idle(15)
+    assert not calls
+    autosave(SimpleNamespace(f=f), name="two-governments-next.sav", advance_days=360)
+    f.runtime.paused = False
+    service.tick()
+    assert service.agents.runtime.idle(15)
+    assert set(calls) == expected
+    assert len(posted) == 1
 
 
 def test_only_ai_governed_reviews_two_autosaves_and_stops(ordinary, monkeypatch):
-    from iag.platform.tests.test_managed_automatic_turn import (
-        ManagedPauseTransport, _blocking_review_controller, autosave, tick_window)
+    from iag.platform.tests.test_managed_automatic_turn import autosave
+    from iag.platform.tests.test_byoa_actions import simulator_broker
+    simulator_broker(ordinary, monkeypatch)
+
     f = ordinary
     service = f.service
-    auto = service.automatic_turn
-    auto.available = True
-    auto.transport = ManagedPauseTransport(f.runtime)
     f.call("empire_selection", {"manage_player": False, "player_country_id": 0})
     f.call(ROUTE, request(f.call(ROUTE), "claim"))
-    f.call("settings", {"autonomy_enabled": True})
     f.call("empires/1/config", {"roles": {"economy": {"model": {
         "model": "ordinary-ai-economy", "base_url": "http://127.0.0.1:1"}}}})
-    grant = {"session_id": service.session_id, "country_id": 1, "enabled": True}
-    f.call("bridge/execution-grants", {**grant, "action_type": "start_research"})
-    setting = {**grant, "campaign_id": auto.scope(1), "minimum_game_days": 1}
-    f.call("bridge/automatic-pause", setting)
-    _, release, calls = _blocking_review_controller(service, monkeypatch)
-    release.set()
-    monkeypatch.setattr(service, "rules", lambda: None)
-    f.runtime.paused = False
+    f.call("settings", {"autonomy_enabled": True, "autonomy": {"wake_months": {"economy": 1}}})
+    calls = []
+
+    def review(endpoint, messages, **kwargs):
+        calls.append((endpoint.model_id, messages[-1]["content"]))
+        return {"role": "assistant", "content": "Review complete."}
+
+    monkeypatch.setattr(service, "completion_fn", review)
     for i in range(2):
         autosave(SimpleNamespace(f=f), name=f"autosave-{i}.sav", advance_days=i*30)
-        window = tick_window(service)["window"]
-        assert window["country_id"] == 1 and window["reason"] == "game_resumed_by_ogas"
-        assert window["review"]["kind"] == "managed_monthly"
-        assert window["snapshot_capture"]["state"] == "same_date"
-        assert window["observation_date"] == window["decision_date"] == f.runtime.date
-        assert len(calls) >= i + 1 and set(calls) == {"ordinary-ai-economy"}
-    f.call("bridge/automatic-pause", {**setting, "enabled": False})
-    count = len(calls)
+        outcome = service.tick()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            transcript = service.agents.transcript(1, "economy")
+            if not transcript["running"] and not transcript["queued"]:
+                break
+            time.sleep(.02)
+        assert len(calls) == i + 1, (outcome, transcript, service.errors)
+        model, message = calls[-1]
+        assert model == "ordinary-ai-economy"
+        assert "scheduled_review" in message and f.runtime.date in message
+        assert transcript["items"][-1]["text"] == "Review complete."
+        assert not service.agents.transcript(0, "economy")["items"]
+        service.tick()
+        assert len(calls) == i + 1
+
+    f.call("settings", {"autonomy": {"wake_months": {"economy": 0}}})
     autosave(SimpleNamespace(f=f), name="autosave-stop.sav", advance_days=30)
-    assert not service.tick().get("window") and len(calls) == count
+    service.tick()
+    assert len(calls) == 2 and not service.agents.transcript(1, "economy")["running"]
 
 
 def test_ordinary_active_grant_and_automatic_permission_are_scoped(ordinary):
@@ -124,7 +158,9 @@ def test_ordinary_active_grant_and_automatic_permission_are_scoped(ordinary):
     def controls():
         return next(row for row in f.call(ROUTE)["empires"] if row["country_id"] == 1).get("execution")
     initial = controls()
-    assert initial["granted_actions"] == []
+    assert set(initial["granted_actions"]) == set(DESKTOP_ROLES)
+    f.call("bridge/execution-grants", {"session_id": f.service.session_id, "country_id": 1, "enabled": False})
+    assert controls()["granted_actions"] == []
     assert not initial["automatic_pause"]["enabled"]
     assert "research_sampling" not in initial["automatic_pause"]
     grant = {"session_id": f.service.session_id, "country_id": 1, "enabled": True}
@@ -147,7 +183,10 @@ def test_ordinary_active_grant_and_automatic_permission_are_scoped(ordinary):
     f.call("bridge/automatic-pause", setting)
     f.call(ROUTE, request(f.call(ROUTE), "release"))
     assert not auto.enabled_managed_countries()
-    assert not auto.settings(auto.scope(1))["enabled"] and not f.service._desktop_grants(1)
+    assert not auto.settings(auto.scope(1))["enabled"]
+    assert not f.service._managed_actor_ready(1)
+    assert not f.service.execution_config(1)["execution_authorized"]
+    assert f.service._desktop_grants(1) == ["start_research"]  # saved preference survives release
 
 
 def test_managed_settings_acknowledge_controls_without_private_windows(ordinary, monkeypatch):
@@ -171,7 +210,7 @@ def test_managed_settings_acknowledge_controls_without_private_windows(ordinary,
     monkeypatch.setattr(auto, "status", with_private_data)
     target = {"session_id": f.service.session_id, "country_id": 1, "enabled": True}
     updated = f.call("bridge/execution-grants", {**target, "action_type": "start_research"})
-    assert updated["granted_actions"] == ["start_research"]
+    assert set(updated["granted_actions"]) == set(DESKTOP_ROLES)
     acknowledged = f.call("bridge/automatic-pause", {**target, "campaign_id": auto.scope(1)})
     assert acknowledged["enabled"]
     current = next(row["execution"] for row in f.call(ROUTE)["empires"] if row["country_id"] == 1)
@@ -219,7 +258,7 @@ def test_two_claimed_empires_answer_each_other_and_reload_private_correspondence
         f.call(ROUTE, request(f.call(ROUTE), "claim", actor))
         f.call(f"empires/{actor}/config", {"roles": {"diplomacy": {"model": {
             "model": f"envoy-{actor}", "base_url": "http://127.0.0.1:1"}}}})
-    f.call("settings", {"autonomy_enabled": True})
+    f.call("settings", {"autonomy_enabled": True, "autonomy": {"wake_months": {"diplomacy": 0}}})
     auto = service.automatic_turn
     auto.available = True
     for actor in (1, 2):
@@ -233,6 +272,8 @@ def test_two_claimed_empires_answer_each_other_and_reload_private_correspondence
     def act(model_id, payload):
         replies = []
         def answer(endpoint, messages, **kwargs):
+            if any(t["function"]["name"] == "work_stack" for t in kwargs.get("tools") or ()):
+                return {"content": "Review complete."}
             replies.append(endpoint.model_id)
             return {"content": json.dumps({
                 "title": "Review", "objective": "Negotiate", "evidence_basis": [],
@@ -249,7 +290,7 @@ def test_two_claimed_empires_answer_each_other_and_reload_private_correspondence
             if jobs and all(j["state"] == "completed" for j in jobs):
                 break
             time.sleep(.05)
-        assert replies == [model_id], (result, jobs, service.errors)
+        assert replies == [model_id], (result, jobs, service.errors, service.gate.status())
     f.call("diplomacy/0", {"action": "mail_send", "recipients": ["1"], "content": "Open talks"})
     act("envoy-1", {"recipients": ["2"], "content": "Private agenda", "msg_type": "message"})
     assert "Private agenda" in json.dumps(view(2))
@@ -286,22 +327,21 @@ def test_desktop_preference_allows_only_persisted_read_without_private_writes(or
     f.call("empires/1/chat", {"role": "economy", "message": "private"}, status=400)
     f.call("empires/1/plans", status=400)
     session = service.session_id
-    service.store.message(session, 1, "economy", "agent", "AI draft")
-    service.store.message(session, 0, "economy", "agent", "Player text")
-    db = HarnessStore(service.data_dir / "harness.sqlite3")
-    db.register_empire(session, "1", directive="AI mandate")
-    with db.connect() as conn:
-        conn.execute("INSERT INTO current_plans(session_id,country_id,role,plan_id,plan_json,updated_at) VALUES(?,?,?,?,?,?)",
-                     (session, "1", "economy", "ai-1", '{"title":"Private plan"}', "2026-12-12"))
+    for actor, text in ((1, "AI draft"), (0, "Player text")):
+        key = service.agents.key(actor, "economy")
+        service.agents._session(key).store.append("assistant", text)
+    note = {"date": "2232.01.01", "reason": "Private plan"}
+    service.store.put("agent_reminders/" + session, "1/economy", [note])
+    service.store.put("agent_wake/" + session, "1/economy", "2231.12.01")
     before = service.store.db.total_changes, len(f.lanes.control_calls), len(f.runtime.binds)
     monkeypatch.setattr(service, "harness", lambda *_: pytest.fail("must not start an agent"))
     monkeypatch.setattr(HarnessStore, "_initialize", lambda *_: pytest.fail("must not initialize a database"))
     response = f.call(route)
     assert response["read_only"]
     row, = response["empires"]
-    assert row["country_id"] == 1 and row["chat"][0]["text"] == "AI draft"
-    assert row["plans"][0]["plan"]["title"] == "Private plan"
-    assert row["state"]["empire"]["directive"] == "AI mandate"
+    assert row["country_id"] == 1 and row["chat"]["economy"][0]["text"] == "AI draft"
+    assert row["plans"]["economy"] == [note]
+    assert row["state"]["last_review"]["economy"] == "2231.12.01"
     assert "Player text" not in json.dumps(response)
     assert before == (service.store.db.total_changes, len(f.lanes.control_calls), len(f.runtime.binds))
     prefs.write_text('{"developer":{"enabled":false}}', encoding="utf-8")
@@ -311,9 +351,60 @@ def test_desktop_preference_allows_only_persisted_read_without_private_writes(or
     f.call(route, status=403)
 
 
-def test_ordinary_claim_pause_resume_release_and_meeting_history(ordinary):
+def test_foreign_office_closes_mail_on_received_reply(ordinary, monkeypatch):
+    from uuid import uuid4
+    from iag.agent.tools import ToolCall
+    from iag.platform.tests.test_byoa_actions import simulator_broker
+
     f = ordinary
     service = f.service
+    simulator_broker(f, monkeypatch)
+    f.call(ROUTE, request(f.call(ROUTE), "claim"))
+    f.call("settings", {"autonomy_enabled": True})
+    for country in (0, 1):
+        f.call(f"empires/{country}/config", {"roles": {"diplomacy": {"model": {
+            "model": f"minister-{country}", "base_url": "http://127.0.0.1:1"}}}})
+    f.call("bridge/execution-grants", {"session_id": service.session_id, "country_id": 0,
+                                       "action_type": "start_research", "enabled": True})
+    agents = service.agents
+
+    def invoke(country, name, role="diplomacy", **args):
+        tool = next(t for t in agents._tools(country, role) if t.name == name)
+        return tool.handler(args, ToolCall(agents.key(country, role), uuid4().hex, uuid4().hex, name, lambda: False))
+
+    assert all(t.name != "mail_send" for t in agents._tools(0, "supreme_leader"))
+    first = invoke(1, "mail_send", to_country_id=0, content="Can you hear us?")
+    assert first["delivered"]
+    agents.mail_work(0, service.observations.game_date)
+    key = first["mail_id"]
+    report = invoke(0, "work_stack", event_id="mail/" + key, result="Request permission to confirm.")
+    assert report["external_reply_sent"] is False
+    invoke(0, "work_stack", role="supreme_leader", event_id=report["awaiting_confirmation"], result="Approved")
+    bucket = agents._router(0).buckets["diplomacy"]
+    assert [e.event_id for e in bucket.bucket if "Approved" in e.detail] == ["mail/" + key]
+    assert "mail/" + key not in bucket.delivered
+    assert not [e for e in service.store.events_after(service.session_id, (0,)) if e["kind"] == "diplomatic_mail_settled"]
+    with pytest.raises(ValueError):
+        invoke(0, "mail_send", reply_to=key, to_country_id=1, content="Ambiguous")
+    reply = invoke(0, "mail_send", reply_to=key, content="Confirmed.")
+    assert reply == invoke(0, "mail_send", reply_to=key, content="Confirmed.")
+    assert not any(e.event_id == "mail/" + key for e in bucket.bucket)
+    gm = service.diplomacy()._service
+    assert len(gm.outbox) == 2
+    assert gm.notes[-1]["mail"]["replyTo"] == key
+    assert gm.notes[-1]["received_event_id"] == reply["received_event_id"]
+    agents.mail_work(1, service.observations.game_date, planned=f"mail:{reply['mail_id']}:1")
+    pending = service.async_runtime.run(service.diplomacy().pending_triggers(1))
+    assert any(t["id"] == f"mail:{reply['mail_id']}:1" for t in pending)
+    assert not service.async_runtime.run(service.diplomacy().model_invocations(1))
+    assert gm.identities["0"].control == "human"
+
+
+def test_ordinary_claim_pause_resume_release_and_meeting_history(ordinary, monkeypatch):
+    f = ordinary
+    service = f.service
+    from iag.platform.tests.test_byoa_actions import simulator_broker
+    simulator_broker(f, monkeypatch)
     assert not f.call("bridge/overview")["diplomacy"]["available"]
     view = f.call(ROUTE)
     assert view["available"], view
@@ -323,21 +414,23 @@ def test_ordinary_claim_pause_resume_release_and_meeting_history(ordinary):
     f.call(ROUTE, claim, status=403)
     assert [c for c in f.lanes.control_calls if c[1] != "status"] == [(1, "claim")]
     assert service._managed_actor_ready(1)
-    assert not service.execution_config(1)["execution_authorized"]
+    assert service.execution_config(1)["execution_authorized"]
     assert f.call("bridge/overview")["diplomacy"]["counterparts"] == 1
     assert service.modules.status()["modules"][0]["loaded"], service.errors
     f.call("empire_selection", {"manage_player": True, "player_country_id": 0})
     f.call("empires/1/config", {"roles": {"diplomacy": {"model": {
         "model": "fixture-diplomacy", "base_url": "http://127.0.0.1:1"}}}})
     assert not service._diplomacy_dialogue_selected(1)
-    f.call("settings", {"autonomy_enabled": True})
+    f.call("settings", {"autonomy_enabled": True, "autonomy": {"wake_months": {"diplomacy": 0}}})
     assert service._diplomacy_dialogue_selected(1)
-    assert not service.execution_config(1)["execution_authorized"]
+    assert service.execution_config(1)["execution_authorized"]
     assert f.call("diplomacy/0")["participant_country_ids"] == ["0", "1"]
     reply = {"recipients": ["0"], "msg_type": "message", "content": "AI note"}
     models = []
 
     def answer(endpoint, messages, **kwargs):
+        if any(t["function"]["name"] == "work_stack" for t in kwargs.get("tools") or ()):
+            return {"content": "Review complete."}
         models.append(endpoint.model_id)
         return {"content": json.dumps({
             "title": "Consider the note", "objective": "Send a reply", "evidence_basis": [],
@@ -377,10 +470,8 @@ def test_ordinary_claim_pause_resume_release_and_meeting_history(ordinary):
     assert f.call(ROUTE, request(f.call(ROUTE), "pause"))["state"] == "decision_paused"
     assert not f.call("bridge/overview")["diplomacy"]["available"]
     resume = request(f.call(ROUTE), "resume")
-    f.call(ROUTE, resume, status=403)
-    service._desktop_window = (time.monotonic(), True)
-    f.runtime.paused = True
     assert f.call(ROUTE, resume)["state"] == "active"
+    f.call(ROUTE, resume, status=403)  # this operation no longer matches the current state
     assert f.call(ROUTE, request(f.call(ROUTE), "release"))["state"] == "released"
     assert not service.empire_enabled(1) and not service.managed_reload_environment()
     assert not f.call("bridge/overview")["diplomacy"]["available"]
@@ -425,7 +516,7 @@ def test_ordinary_restored_claim_needs_explicit_adoption_then_resume(ordinary):
     assert f.call(ROUTE, request(view, "claim"))["state"] == "decision_paused"
     assert not service._managed_actor_ready(1)
     assert f.call(ROUTE, request(f.call(ROUTE), "resume"))["state"] == "active"
-    assert not service.execution_config(1)["execution_authorized"]
+    assert service.execution_config(1)["execution_authorized"]
 
 
 def test_loader_only_receives_explicit_local_claims_file(monkeypatch):

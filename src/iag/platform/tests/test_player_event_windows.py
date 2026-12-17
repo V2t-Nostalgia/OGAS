@@ -50,13 +50,13 @@ def choices():
     )
 
 
-def test_open_event_waits_during_running_play_and_is_rechecked_in_next_ogas_window():
+def test_open_event_is_quoted_during_running_play_and_rechecked_in_next_ogas_window():
     wire = option_wire(option(0, "safe"), option(1, "hidden", False), option(4, "uncertain"), option(7, "ban"))
     args = {"rules": choices(), "locale": "zh-CN", "country": 0, "categories": ["colony"], "role": "economy"}
 
     running = pause(paused=False)
     report, offers = prepare_event_window(paired_event_state(running, wire, running), **args)
-    assert not offers
+    assert {target["option_index"] for target, _ in offers} == {0, 4}
     shown, = player_event_cards(None, None, "zh-CN", live=report)["items"]
     assert shown["body"] == "定居者要求听证。"
     assert shown["title"] == "紧急会议"

@@ -322,6 +322,11 @@ def department_transition(action, target, owner, before, after, basis, post_date
     return None
 
 
+def _order_date(evidence):
+    field = "date" if evidence.get("source") == "live_read" else "save_date"
+    return game_date_parts(evidence.get(field))
+
+
 def _survey_stage(before, after, expected, prior, post_date, save_date):
     # Only the authorized BEFORE provider defines the complete required set.
     scope = before.get("survey_required_targets")
@@ -346,7 +351,7 @@ def _survey_stage(before, after, expected, prior, post_date, save_date):
                   and all(row in old_after.get("orders", ())
                                 and row not in before["orders"] and row["planet_id"] in required
                           for row in ordered))
-        order_date = game_date_parts(prior.get("save_date"))
+        order_date = _order_date(prior)
         completed = {row["planet_id"] for row in after["completed"]}
         if linked and order_date and post_date <= order_date < save_date and required <= completed:
             return "survey_completed", ordered
@@ -364,7 +369,7 @@ def _expansion_stage(action, before, after, expected, prior, post_date, save_dat
     if (prior.get("verified") is True and prior.get("effect_stage") == "order_recorded"
             and prior.get("expected") == expected and (observed := prior.get("observed"))
             and observed.get("before") == before):
-        order_date = game_date_parts(prior.get("save_date"))
+        order_date = _order_date(prior)
         targets = {row["planet_id"] for row in observed.get("ordered", ())} - completed_before
         completed = {row["planet_id"] for row in after["completed"]} - completed_before
         if order_date and post_date <= order_date < save_date and targets and targets <= completed:
@@ -436,7 +441,7 @@ def _station_stage(before, after, expected, prior, post_date, save_date, scope):
             and observed.get("station_scope") == scope):
         ordered = observed.get("ordered", [])
         order_after = observed.get("after") or {}
-        order_date = game_date_parts(prior.get("save_date"))
+        order_date = _order_date(prior)
         order_new = [r for r in order_after.get("orders", []) if r not in before["orders"]]
         if (not complete_orders(ordered) or order_new != ordered or not order_date
                 or order_after.get("existing_owned_ship_ids") is None
@@ -468,7 +473,7 @@ def read_department_effect(action, target, owner, save, posted):
 
     basis = dict(posted.get("department_effect_basis") or {})
     before = basis.get("before")
-    after = measure_department_effect(action, target, owner, WorldStateIndex(save["gamestate"]), basis) if before is not None else None
+    after = measure_department_effect(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]), basis) if before is not None else None
     expected = dict(target)
     observed = {"before": before, "after": after}
     post_date, save_date = game_date_parts(posted["game_date"]), game_date_parts(save["date"])

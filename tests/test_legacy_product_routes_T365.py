@@ -25,7 +25,7 @@ def test_registration_preserves_native_domain_and_does_not_extend_edition():
         assert COMMANDS[action] == entry.command
         assert entry.route == 'native_domain' and entry.semantic_model is None
         assert entry.builds == (table.WINDOWS_462,) and entry.presets == ()
-        assert not entry.default_enabled and not entry.managed_migrated
+        assert not entry.default_enabled and entry.managed_migrated
         assert rows[action]['status'] == 'unsupported' and not rows[action]['granted']
         assert rows[action]['capability']['qualification'] == 'qualification_pending'
         assert rows[action]['capability']['quote_totals_pending']

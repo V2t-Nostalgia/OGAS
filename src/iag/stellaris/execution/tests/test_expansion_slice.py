@@ -28,7 +28,7 @@ class SaveRows:
             "fleet": {key: "owner=0\ncontroller=0\n" + ("current_order={ move_order={} }" if key in busy else "")
                       for key in (1, 2, 3)},
             "leaders": {7: 'class="scientist"\ncountry=0', 8: 'class="scientist"\ncountry=1'},
-            "galactic_object": {10: 'starbases={ 0 }\nplanet=100\nplanet=101\nplanet=102\nplanet=103',
+            "galactic_object": {10: 'starbases={ 0 }\nhyperlane={ { to=11 } { to=12 } { to=13 } { to=15 } }\nplanet=100\nplanet=101\nplanet=102\nplanet=103',
                                 11: 'starbases={ 4294967295 }\nplanet=111',
                                 12: 'starbases={ 4294967295 }\nplanet=121',
                                 13: 'starbases={ 4294967295 }\nplanet=131',
@@ -131,6 +131,8 @@ def test_expansion_binding_comes_from_sdk_and_action_is_disabled(action):
     assert description.default_enabled is False and description.authorization_group == "economy"
     selected_sdk = {description.station_class: 42} if description.station_class else {}
     target = {"fleet_id": 16777402, "system_id": 130}
+    if action == "build_observation_station":
+        target["planet_id"] = 121
     bindings = {binding.field: binding.value for binding in windows_expansion_bindings(action, target, selected_sdk)}
     assert bindings == {"fleet": 16777402, "galactic_object": 130, "queue": 0, "queue_to_front": 0,
                         **({"class": 42} if selected_sdk else {})}

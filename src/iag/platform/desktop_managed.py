@@ -27,7 +27,7 @@ def participant(service, country):
 
 def inspect_persisted(service, country_id):
     """The desktop toggle permits just the acknowledged AI empires, never an operator write."""
-    from iag.harness.storage import HarnessStore
+    from .agents import ROLE_OF
 
     try:
         prefs = json.loads(service.desktop_preferences.read_text(encoding="utf-8"))
@@ -49,19 +49,15 @@ def inspect_persisted(service, country_id):
         raise PermissionError("Managed empire required.")
     names = {row["country_id"]: row["name"] for row in service.empires()}
     rows = []
-    path = service.data_dir / "harness.sqlite3"
     for country in sorted(allowed if country_id is None else {country_id}):
-        key = str(country)
-        row = {"country_id": country, "name": names.get(country),
-               "chat": service.store.messages(session, country), "plans": [],
-               "state": {"control": claimed[key]["state"]}}
-        if path.is_file():
-            store = HarnessStore(path, read_only=True)
-            with store.read_snapshot():
-                row["plans"] = store.current_plans(session, key)
-                row["state"].update(empire=store.empire(session, key), schedule=store.schedule(session, key),
-                                    baseline=store.baseline(session, key))
-        rows.append(row)
+        # What its ministers said and did, what they asked to be woken for, and when each last reviewed.
+        wake = service.store.items("agent_wake/" + service.agent_history.scope)
+        notes = service.store.items("agent_reminders/" + service.agent_history.scope)
+        rows.append({"country_id": country, "name": names.get(country),
+                     "chat": {role: service.agents.transcript(country, role)["items"] for role in ROLE_OF},
+                     "plans": {role: notes.get(f"{country}/{role}", []) for role in ROLE_OF},
+                     "state": {"control": claimed[str(country)]["state"],
+                               "last_review": {role: wake.get(f"{country}/{role}") for role in ROLE_OF}}})
     if service.gate.status().sticky_locked or service.session_id != session:
         raise SessionWriteDenied("campaign_identity_required")
     return {"schema": "ogas.platform.developer_empires.v1", "read_only": True, "session_id": session,
@@ -70,7 +66,7 @@ def inspect_persisted(service, country_id):
 
 def _pause_controls(pause):
     result = {key: pause[key] for key in (
-        "supported", "campaign_id", "enabled", "capability", "permission_issue")}
+        "supported", "campaign_id", "enabled", "pause_on_submit", "capability", "permission_issue")}
     external = pause.get("external_pause")
     if external:
         result["external_pause"] = {"game_date": external.get("game_date"),
@@ -155,8 +151,6 @@ def _view(service):
             operations = [op for op in operations if op not in ("claim", "resume")]
         if revoked:
             operations = ["release"]
-        if paused is not True:
-            operations = [op for op in operations if op == "pause"]
         row = {"country_id": ident, "name": country["name"], "state": state, "selected": managed,
                "operations": operations, "claim_sequence": sequence}
         if not revoked and state == "active" and service.empire_enabled(ident):

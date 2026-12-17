@@ -66,6 +66,7 @@ hiddenimports.extend([
 datas = collect_data_files("iag", excludes=["**/tests/**"])
 datas.extend([
     (str(PROJECT_ROOT / "content_packs"), "content_packs"),
+    (str(PROJECT_ROOT / "plugins"), "plugins"),
 ])
 try:
     from PyInstaller.utils.hooks import collect_all
@@ -75,13 +76,13 @@ try:
     hiddenimports.extend(pydivert_hidden)
 except Exception:
     pydivert_binaries = []
-try:
-    monty_datas, monty_binaries, monty_hidden = collect_all("pydantic_monty")
-    datas.extend(monty_datas)
-    pydivert_binaries.extend(monty_binaries)
-    hiddenimports.extend(monty_hidden)
-except Exception:
-    pass
+monty_datas, monty_binaries, monty_hidden = collect_all("pydantic_monty")
+datas.extend(monty_datas)
+from importlib.metadata import files
+worker = next(f.locate().resolve() for f in files("pydantic_monty_runtime") if f.name == "monty.exe")
+pydivert_binaries.append((str(worker), "."))
+pydivert_binaries.extend(monty_binaries)
+hiddenimports.extend(monty_hidden)
 
 a = Analysis(
     [*bootstraps, str(ENTRYPOINT)],

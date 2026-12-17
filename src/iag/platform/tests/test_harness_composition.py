@@ -212,14 +212,14 @@ class HarnessCompositionReviewTests(unittest.TestCase):
                 return_value=SimpleNamespace(poll=lambda _payload: None),
             ),
             patch.object(self.service, "empire_enabled", return_value=True),
-            patch.object(
-                self.service,
-                "queue_job",
-                return_value={"state": "queued"},
-            ) as queue_job,
+            patch.object(self.service.agents, "wake_due") as wake,
+            patch.object(self.service, "_prepare_native_control") as prepare,
         ):
             self.service.tick(run_models=False)
-        queue_job.assert_called()
+            wake.assert_not_called()
+            prepare.assert_called()
+            self.service.tick(run_models=True)
+            wake.assert_called_once()
 
     def test_domain_bridge_writes_require_explicit_autonomous_grant(self) -> None:
         decisions = []
@@ -353,6 +353,9 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         finished: list[str] = []
 
         class FakeDiplomacy:
+            def action_contracts(self, action=None):
+                return {"actions": {}}
+
             async def model_invocations(self, _country_id):
                 return [
                     {
@@ -366,61 +369,20 @@ class HarnessCompositionReviewTests(unittest.TestCase):
                 finished.append(trigger_id)
                 return {"ok": True}
 
-        class FakeHarness:
-            def configure_empire(self, *_args, **_kwargs):
-                return {}
-
-            def tick(self, *_args, **_kwargs):
-                return {
-                    "session_id": "default",
-                    "country_id": "0",
-                    "game_date": "2200.01.01",
-                    "role_responses": [
-                        {"role": "economy", "message": "Economy response"}
-                    ],
-                }
-
-            def run_diplomacy_trigger(self, *_args, **_kwargs):
-                return {"ok": True, "response": {"actions": []}}
-
-        self.service.save_empire_config(
-            0,
-            {
-                "execution_authorized": True,
-                "allowed_actions": ["diplomacy_action"],
-            },
-        )
+        self.service.save_empire_config(0, {
+            "execution_authorized": True, "allowed_actions": ["diplomacy_action"],
+            "roles": {"economy": {"model": {"model": "fixture", "base_url": "http://127.0.0.1:1"}}}
+        })
         self.service._diplomacy = FakeDiplomacy()
-        observation = {
-            "session_id": "default",
-            "country_id": 0,
-            "game_date": "2200.01.01",
-            "snapshot_id": "a" * 64,
-            "revision": 1,
-            "timeline": 0,
-            "domains": {},
-            "errors": {},
-        }
-        with (
-            patch.object(self.service, "empire_enabled", return_value=True),
-            patch.object(self.service, "visible", return_value=observation),
-            patch.object(self.service, "political_context", return_value={}),
-            patch.object(self.service, "harness", return_value=FakeHarness()),
-        ):
-            queued = self.service.chat(
-                0,
-                {"role": "economy", "message": "Review the budget only."},
-            )
-            job_id = queued["job"]["job_id"]
-            deadline = time.monotonic() + 3
-            while (
-                self.service.jobs[job_id]["state"] in {"queued", "running"}
-                and time.monotonic() < deadline
-            ):
-                time.sleep(0.01)
+        self.service.completion_fn = lambda *a, **kw: {"content":"Economy response"}
+        with patch.object(self.service.agents, "_state", return_value=""):
+            queued = self.service.chat(0, {"role": "economy", "message": "Review the budget only."})
+            runtime = self.service.agents.runtime
+            self.assertTrue(runtime.idle(10))
+            self.assertFalse(any(runtime.state(queued["session_id"]).values()))
         self.assertEqual(finished, [])
-        messages = self.service.store.messages(self.service.session_id, 0, "economy")
-        self.assertEqual(messages[-1]["text"], "Economy response")
+        messages = self.service.chat_history(0, "economy")["items"]
+        self.assertEqual(messages[-1]["text"], "Economy response", self.service.agents.tail(0, 0)["events"][-1])
 
     def test_session_switch_hides_old_process_jobs(self) -> None:
         queued = self.service.queue_job(
@@ -662,6 +624,9 @@ class HarnessCompositionReviewTests(unittest.TestCase):
     def test_diplomacy_exception_preserves_harness_tick_event(self) -> None:
         self.allow_native_guard()
         class FakeDiplomacy:
+            def action_contracts(self, action=None):
+                return {"actions": {}}
+
             async def model_invocations(self, _country_id):
                 raise RuntimeError("diplomacy unavailable")
 
@@ -710,6 +675,9 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         calls = []
 
         class FakeDiplomacy:
+            def action_contracts(self, action=None):
+                return {"actions": {}}
+
             async def model_invocations(self, _country_id):
                 return [
                     {"trigger_id": "pending-trigger", "kind": "meeting", "context": {}}
@@ -732,6 +700,8 @@ class HarnessCompositionReviewTests(unittest.TestCase):
         captured = {}
 
         class FakeAdapter:
+            module_entrypoint = "fixture"
+
             def __init__(self, _path, **_kwargs):
                 pass
 

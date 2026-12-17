@@ -58,7 +58,6 @@ async function commandFixture(t, locale, source, action = 'build_mining_station'
     sound: { play() {} }, data: { refresh() {} }, navigate() {}, flash() {} };
   const page = createCommandPage(ctx);
   t.after(() => { page.destroy(); conversation.dispose(); setFormatLocale('en'); });
-  await conversation.trackJob(job);
   const evidenceTab = () => page.el.querySelectorAll('button')
     .find(el => el.textContent === i18n.t('command.tab.evidence')).dispatch('click');
   const openReceipt = () => page.el.querySelector('.exec-row').dispatch('click');
@@ -72,7 +71,7 @@ for (const [locale, refund, unknown, empty] of [
   test(`${locale}: cancelling shows upfront cost and refund independently`, async t => {
     const source = { price_status: 'current_engine', price: {}, refund_status: 'current_engine', refund: { minerals: 1000 } };
     const { page, store, receipt, evidenceTab, openReceipt } = await commandFixture(t, locale, source, 'cancel_construction');
-    const lines = priceText(page.el.querySelector('.job-card'));
+    const lines = priceText(page.el.querySelector('.plan-card'));
     assert.equal(lines.length, 2);
     assert.match(lines[0], /无花费|No cost/);
     assert.equal(lines[1], refund);
@@ -95,7 +94,7 @@ for (const [locale, lines] of [
     const source = { price_basis: 'per_ship_expected_debit', price_status: 'current_engine',
       price: { alloys: 92.5 }, engine_display_price: { alloys: 113.5 }, price_differs_from_game_ui: true };
     const { page, store, receipt, evidenceTab, openReceipt } = await commandFixture(t, locale, source, 'upgrade_fleet');
-    for (const sel of ['.job-card', '.plan-card']) assert.deepEqual(priceText(page.el.querySelector(sel)), lines);
+    for (const sel of ['.plan-card']) assert.deepEqual(priceText(page.el.querySelector(sel)), lines);
     evidenceTab();
     openReceipt();
     const detail = page.el.querySelector('.exec-detail');
@@ -129,7 +128,7 @@ for (const [locale, expected] of [
       const source = stationPrice(scenario === 'single' ? 1 : 2);
       if (scenario === 'legacy') delete source.price_schedule;
       const { page, store, receipt, evidenceTab, openReceipt } = await commandFixture(t, locale, source);
-      assert.deepEqual(priceText(page.el.querySelector('.job-card')), expected[scenario]);
+      assert.deepEqual(priceText(page.el.querySelector('.plan-card')), expected[scenario]);
       assert.deepEqual(priceText(page.el.querySelector('.plan-card')), expected[scenario]);
       assert.equal(page.el.querySelector('.exec-detail'), null);
       evidenceTab();
