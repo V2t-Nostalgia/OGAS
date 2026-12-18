@@ -47,6 +47,12 @@ test("installer identity is derived from package.json version", () => {
   assert.equal(builder.productName, channel.productName);
   assert.equal(builder.nsis.shortcutName, channel.productName);
   assert.equal(builder.nsis.uninstallDisplayName, `${channel.productName} ${manifest.version.replace("+hotfix.", ".")}`);
+  if (manifest.version.includes("+hotfix.")) {
+    const packager = { appInfo: { version: manifest.version } };
+    builder.afterPack({ packager });
+    assert.equal(packager.appInfo.version, builder.buildVersion);
+    assert.equal(builder.buildNumber, builder.buildVersion.split(".")[3]);
+  }
   assert.equal(builder.extraMetadata.ogasChannel, channel.id);
   // electron-builder derives the installer cache and the uninstaller's --delete-app-data target from it.
   assert.equal(builder.extraMetadata.name, channel.userDataName);

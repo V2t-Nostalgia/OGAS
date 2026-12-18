@@ -13,7 +13,12 @@ const buildId = desktopBuildId();
 const acceptanceCandidate = Boolean(process.env.OGAS_ACCEPTANCE_CANDIDATE);
 
 module.exports = {
-  ...(release !== version ? {buildVersion: release} : {}),
+  ...(release !== version ? {
+    buildVersion: release,
+    buildNumber: release.split(".")[3],
+    // The packaged npm manifest keeps SemVer. NSIS uses the four-part Windows release.
+    afterPack({ packager }) { packager.appInfo.version = release; },
+  } : {}),
   appId: channel.appId,
   productName: channel.productName,
   // The packaged package name feeds electron-builder's per-name paths: the installer cache
