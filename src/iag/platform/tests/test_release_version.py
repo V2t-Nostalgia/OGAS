@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[4]
 
 
 @pytest.mark.parametrize("pep440, npm", [("0.6.0a2", "0.6.0-alpha.2"), ("0.6.0b1", "0.6.0-beta.1"),
-                                         ("1.0.0rc3", "1.0.0-rc.3"), ("0.6.0", "0.6.0")])
+                                         ("1.0.0rc3", "1.0.0-rc.3"), ("0.6.0", "0.6.0"),
+                                         ("0.6.0.01", "0.6.0+hotfix.01")])
 def test_npm_form_of_the_release_version(pep440, npm):
     assert semver(pep440) == npm
 

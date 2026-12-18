@@ -7,7 +7,7 @@
 
 See the [overview](../README.md), [contribution rules](../CONTRIBUTING.md),
 [architecture](ARCHITECTURE.md) and [file index](code-map/FILE_INDEX.md).
-The source alpha is `v0.6.0-alpha.1`; Python metadata uses `0.6.0a1`.
+The current release is `v0.6.0.01`. npm uses `0.6.0+hotfix.01`.
 
 ## Environment and Entry Points
 

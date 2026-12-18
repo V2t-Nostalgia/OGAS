@@ -106,6 +106,8 @@ def query(service, owner, key, args, *, batch=None):
     else:
         root = service.settings().get("game_root")
         needle = search.strip().casefold()
+        if key == "system" and needle.replace(" ", "") in {"l-gate", "l_gate", "lgate", "l星门", "l-星门"}:
+            needle = "lgate"
         matches = 0
         for kind, identity, data in records(q, snapshot, view, Path(root) if root else None):
             row = {"kind": kind, "identity": str(identity), "details": data}

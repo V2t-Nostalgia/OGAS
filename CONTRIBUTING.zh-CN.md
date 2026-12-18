@@ -3,7 +3,7 @@
 
 # 参与 OGAS
 
-本指南对应 `v0.6.0-alpha.1`。
+本指南对应 `v0.6.0.01`。
 
 **[English](CONTRIBUTING.md) | 简体中文**
 

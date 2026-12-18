@@ -11,6 +11,9 @@ _LABELS = {"a": "alpha", "b": "beta", "rc": "rc"}
 
 def semver(version: str = __version__) -> str:
     """``0.6.0a2`` -> ``0.6.0-alpha.2``: the npm / installer / mod-descriptor form."""
+    hotfix = re.fullmatch(r"(\d+\.\d+\.\d+)\.(\d+)", version)
+    if hotfix:
+        return f"{hotfix[1]}+hotfix.{hotfix[2]}"
     match = _PEP440.fullmatch(version)
     if match is None:
         raise ValueError(f"Unsupported OGAS release version: {version!r}")

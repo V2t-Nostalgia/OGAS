@@ -12,7 +12,7 @@ state, keeps persistent plans, issues real commands within the authority you
 grant, and shows from a later save that each command took effect. It is not a
 chat assistant that only suggests what to click.
 
-**Current version: `v0.6.0`**. Supports Stellaris 4.6.2 on Windows (Steam build 27144646).
+**Current version: `v0.6.0.01`**. Supports Stellaris 4.6.2 on Windows (Steam build 27144646).
 
 > [!WARNING]
 > OGAS is an unofficial project and is not affiliated with or endorsed by Paradox Interactive.
@@ -79,7 +79,7 @@ effect only against the one effect it declares.
 
 ## Install and Get Started
 
-[Download OGAS v0.6.0 for Windows x64](https://github.com/V2t-Nostalgia/OGAS/releases/tag/v0.6.0).
+[Download OGAS v0.6.0.01 for Windows x64](https://github.com/V2t-Nostalgia/OGAS/releases/tag/v0.6.0.01).
 
 Running from source needs Python 3.11+ and your own legal Stellaris copy:
 

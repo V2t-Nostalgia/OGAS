@@ -1,5 +1,12 @@
 # Frontend / Backend Handoff
 
+## 2026-12-17 · OGAS v0.6.0.01 · 照会继承与星图查询
+
+- `History.mail_ancestors` 沿检查点父链找出各分支的存档边界。`PlatformService.diplomacy` 启动时由 `DiplomacyAdapter.inherit_mail` 合并边界前已送达的照会和回执，保留当前分支新信。兼容 v0.6.0 旧存档。原有照会 ID、replyTo 和查看权限保持不变，不重放发送队列。
+- `ObservationSource.galaxy_map` 和 Agent 工具 `galaxy_map` 支持 `adjacent_to`、`direction`、`feature`。例如 `{"adjacent_to":342,"direction":"SE"}` 按默认视角查东南一跳。`map_known` 与 `discovered`、`surveyed` 分开，地图可见的未探索星系提供名称、星体类别和 `map_features`。玩家与部门共用的 `system` 查询可搜索 L 星门。未勘测天体详情仍按原权限过滤。
+- 前端沿用现有照会和星图接口，无需迁移。桌面显示版本为 0.6.0.01，npm 元数据为 0.6.0+hotfix.01，沿用稳定版目录。前端测试 448 项通过。
+- 后端验证覆盖旧库副本合并、同日回档、重复启动、权限和模型精简结果。真实存档验证了未探索 L 星门定位。未改动正在运行的游戏。
+
 ## 2026-12-17 · OGAS v0.6.0 · 正式版动作与授权
 
 - 后端 `native_editions.read_package` 校验 4.6.2 正式清单，`PlatformService._release_desktop_actions` 返回 160 个玩家帝国动作。原有的 71 项桌面记录与 89 项隔离游戏记录分别保留。授权页列出 159 个单项动作，`select_event_option` 继续按类别授权。

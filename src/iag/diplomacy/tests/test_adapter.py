@@ -51,6 +51,34 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.adapter.close()
         self.temp.cleanup()
 
+    async def test_inherit_only_delivered_letters_before_the_save(self):
+        from iag.platform.agent_history import recorded_ns
+
+        async def send(adapter, content):
+            result = await adapter.execute("1", {"action": "mail_send", "recipients": ["2"], "content": content})
+            return result["mail_id"]
+
+        first = await send(self.adapter, "before")
+        cutoff = recorded_ns()
+        future = await send(self.adapter, "after")
+        sources = [(self.adapter._db_path(), cutoff)]
+        path = Path(self.temp.name) / "branch.sqlite3"
+        for restart in (False, True):
+            child = DiplomacyAdapter(path, transport_mode="memory")
+            try:
+                await child.start()
+                await child.configure_session(self.config)
+                if not restart:
+                    current = await send(child, "new branch")
+                await child.inherit_mail(self.config.session_id, sources)
+                self.assertEqual([i["mail"]["id"] for i in child.view("2")["notes"]], [first, current])
+                self.assertEqual(await child.delivery(first), await self.adapter.delivery(first))
+                self.assertEqual(await child.reply_recipient(2, first), "1")
+                self.assertIsNone(await child.delivery(future))
+                self.assertEqual(set(child._service.triggers), {f"mail:{current}:2"})
+            finally:
+                await child.close()
+
     async def test_desktop_post_derives_identity_from_route(self):
         await self.adapter.execute(
             "1",

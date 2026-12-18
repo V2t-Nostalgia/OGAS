@@ -141,9 +141,9 @@ SMALL_ENUM_TYPES: tuple[str, ...] = (
 DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "economy": ("colony", "planets", "districts", "zones", "zone_slots", "buildings", "pop_groups", "pop_jobs",
                 "deposit"),
-    "military": ("starbase", "fleet", "ships", "ship_design", "fleet_template", "army", "megastructures"),
+    "military": ("starbase", "fleet", "ships", "ship_design", "fleet_template", "army", "megastructures", "bypasses"),
     "diplomacy": ("leaders", "species_db", *(NATIVE_TO_TABLE[kind] for kind in SMALL_ENUM_TYPES
-                                             if kind != "CMegaStructure")),
+                                             if kind not in {"CMegaStructure", "CBypass"})),
 }
 DOMAIN_PROJECTION = {"economy": "economy_state", "military": "fleet_profile"}
 
@@ -1523,34 +1523,31 @@ class LiveWorldReader:
                             if ("CFleet", afid) in extra:
                                 tables["fleet"][afid] = extra[("CFleet", afid)]
 
-                # Construction queues & items (own queues + megastructure queues).
-                mega_refs = self._enumerate(
-                    catalog=catalog,
-                    country_id=country_id,
-                    world_identity=world_identity,
-                    native_date=native_date,
-                    token=token,
-                    native_type="CMegaStructure",
-                    metrics=metrics,
-                    cache_same_date=True,
-                    force=force_refresh,
-                )
-                if mega_refs:
-                    mega_data = self._fetch_objects(
+                # Map markers must also be present on military-only reads.
+                map_requests = []
+                for kind in ("CMegaStructure", "CBypass"):
+                    refs = self._enumerate(
+                        catalog=catalog, country_id=country_id, world_identity=world_identity,
+                        native_date=native_date, token=token, native_type=kind, metrics=metrics,
+                        cache_same_date=True, force=force_refresh,
+                    )
+                    map_requests.extend((kind, ref) for ref in refs)
+                if map_requests:
+                    map_data = self._fetch_objects(
                         catalog=catalog,
                         country_id=country_id,
                         world_identity=world_identity,
                         native_date=native_date,
                         token=token,
-                        requests=[("CMegaStructure", r) for r in mega_refs],
+                        requests=map_requests,
                         metrics=metrics,
                         refresh=force_refresh,
                         refresh_if_older_than_date=native_date,
                         max_bytes_per_object=128 * 1024,
                     )
-                    for (_, mid), mblk in mega_data.items():
-                        tables["megastructures"][mid] = mblk
-                        if _scalar_ref(mblk, "owner") == country_id:
+                    for (kind, mid), mblk in map_data.items():
+                        tables[NATIVE_TO_TABLE[kind]][mid] = mblk
+                        if kind == "CMegaStructure" and _scalar_ref(mblk, "owner") == country_id:
                             mq = _scalar_ref(mblk, "build_queue")
                             if mq is not None:
                                 queue_ids.add(mq)
@@ -1680,7 +1677,7 @@ class LiveWorldReader:
                 # All small governance & diplomacy databases in one batched pass.
                 small_reqs: list[tuple[str, int]] = []
                 for ntype in SMALL_ENUM_TYPES:
-                    if ntype == "CMegaStructure":
+                    if ntype in {"CMegaStructure", "CBypass"}:
                         continue  # Already fetched above.
                     refs = self._enumerate(
                         catalog=catalog,

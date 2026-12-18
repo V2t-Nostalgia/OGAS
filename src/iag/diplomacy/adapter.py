@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
+import sqlite3
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -184,6 +188,34 @@ class DiplomacyAdapter:
     def _parties(mail, side):
         refs = mail[side + "PoliticalEntityRef"]
         return {r["mxid"] for r in (refs if isinstance(refs, list) else [refs])}
+
+    async def inherit_mail(self, session, ancestors):
+        """Restore delivered letters and matching receipts only. Never replay transport or triggers."""
+        service = self._ensure_service()
+        notes, sent = {}, {}
+        for path, written_ns in ancestors:
+            if not path.is_file():
+                continue
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT state FROM sessions WHERE id=?", (session,)).fetchone()
+            if row is None:
+                continue
+            state = json.loads(row[0])
+            for note in state["notes"]:
+                event = note.get("received_event_id")
+                if not event or datetime.fromisoformat(note["received_at"]).timestamp() * 1e9 > written_ns:
+                    continue
+                key = note["mail"]["id"]
+                entry = state["outbox"].get(key)
+                if entry:
+                    if entry["status"] != "sent" or entry["event_id"] != event or entry["mail"] != note["mail"]:
+                        continue
+                    sent[key] = entry
+                notes[key] = note
+        if notes:
+            notes.update((item["mail"]["id"], item) for item in service.notes)
+            service.notes = list(notes.values())
+            service.outbox = {**sent, **service.outbox}
 
     def _received(self):
         service = self._ensure_service()

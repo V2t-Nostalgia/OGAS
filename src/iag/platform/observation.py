@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 import copy
 import functools
 import hashlib
+import math
 import io
 import json
 import re
@@ -20,7 +21,7 @@ from iag.stellaris.game_knowledge import detect_game_root, parse_clausewitz
 from iag.stellaris.state.empire_profiles import cultural_envoy_ships, ideology_eligibility, leader_roster, market_profile, willpower_observation
 from iag.stellaris.state.decision_evidence import project_decision_evidence
 from iag.stellaris.state.expansion_order_facts import surveyed_by, surveyed_planet_ids
-from iag.stellaris.state.fleet_profiles import float_scalar, hyperlane_neighbors, optional_section
+from iag.stellaris.state.fleet_profiles import float_scalar, hyperlane_neighbors, integer_values, optional_section
 from iag.stellaris.state.planet_profiles import outer_blocks, quoted_scalar
 from iag.platform.game_names import game_names, name_sources
 from iag.stellaris.state.saved_names import name_projection, saved_object_name
@@ -30,6 +31,24 @@ from iag.stellaris.state.world_snapshot import SnapshotIdentity, WorldSnapshot
 DATE = re.compile(r'(?m)^date="([^"]+)"')
 MONTHLY_AUTOSAVE = re.compile(r'autosave_(\d{4}\.\d{2}\.01)\.sav', re.IGNORECASE)
 COUNTRY_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|#[^\n]*|[{}=]|[^\s{}=#"]+')
+
+
+def _map_systems(index, systems):
+    objects = index.optional_numeric_map("galactic_object")
+    bypasses = index.optional_numeric_map("bypasses")
+    for system in systems:
+        visited = system.get("discovered_by_owner") or system.get("owned_by_owner")
+        if not visited:
+            if not system.get("map_known"):
+                continue
+            system = {k: system[k] for k in ("system_id", "name_key", "saved_name", "star_class",
+                                             "galactic_position", "hyperlane_neighbors", "map_known")}
+            system.update(discovered_by_owner=False, owned_by_owner=False, survey_status="unknown")
+        block = objects.get(system["system_id"]) or ""
+        features = {quoted_scalar(bypasses.get(i) or "", "type")
+                    for key in ("bypasses", "natural_wormholes") for i in integer_values(block, key)}
+        system["map_features"] = sorted(features & {"lgate", "gateway", "wormhole"})
+        yield system
 
 
 def _map_survey_status(bodies, surveyed, planets, owner):
@@ -628,17 +647,15 @@ class ObservationSource:
         game_version = snapshot.game_version if is_live else source_save.get("version")
         fleet = domains.get("military", {})
         fleet.pop("player_country_ids", None)
-        visible_systems = [
-            s
-            for s in fleet.get("systems", [])
-            if s.get("discovered_by_owner") or s.get("owned_by_owner")
-        ]
+        visible_systems = list(_map_systems(snapshot.index, fleet.get("systems", [])))
         known = {s["system_id"] for s in visible_systems}
         surveyed = surveyed_planet_ids(snapshot.index, country_id) if visible_systems else set()
         for system in visible_systems:
             system["hyperlane_neighbors"] = [
                 n for n in system.get("hyperlane_neighbors", []) if n in known
             ]
+            if "planet_ids" not in system:
+                continue
             system["survey_status"] = _map_survey_status(
                 system["planet_ids"], surveyed, snapshot.index.planets(), country_id
             )
@@ -813,27 +830,40 @@ class ObservationSource:
                     self._visible[country_id] = (projection_key, cached)
         return result, snapshot
 
-    def galaxy_map(self, country_id: int) -> dict:
-        """Full galaxy geometry (all systems & hyperlanes, unclipped by discovered)."""
-        state = self.visible(country_id)
+    def galaxy_map(self, country_id: int, *, adjacent_to=None, direction=None, feature=None) -> dict:
+        """Default camera orientation. A filtered answer contains only matching systems and their approach."""
+        state, snapshot = self.visible_snapshot(country_id, None, presentation=None, focus="system")
         visible_by_id = {
             s["system_id"]: s
             for s in state["domains"].get("military", {}).get("systems", [])
         }
-        snapshot = self.world(country_id)
-        raw = (
-            snapshot.index.optional_numeric_map("galactic_object")
-            if snapshot
-            else {}
-        )
-        localization = self._name_catalog()
+        raw = snapshot.index.optional_numeric_map("galactic_object")
+        if direction and adjacent_to is None:
+            raise ValueError("direction requires adjacent_to")
+        if adjacent_to is not None:
+            origin = visible_by_id.get(adjacent_to)
+            if not origin:
+                raise ValueError("Choose a known origin system_id")
+            candidates = set(origin["hyperlane_neighbors"])
+            center = origin["galactic_position"]
+        else:
+            candidates = visible_by_id if feature else raw
         output = []
         edges = set()
-        for key in sorted(raw):
+        for key in sorted(candidates):
             block = raw.get(key) or ""
             coordinate = optional_section(block, "coordinate")
             x, y = float_scalar(coordinate, "x"), float_scalar(coordinate, "y")
             vis = visible_by_id.get(key)
+            features = vis["map_features"] if vis else []
+            if feature and feature not in features:
+                continue
+            bearing = None
+            if adjacent_to is not None:
+                angle = math.atan2(center["x"] - x, center["y"] - y)
+                bearing = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")[round(angle * 4 / math.pi) % 8]
+                if direction and direction != bearing:
+                    continue
             display_name = vis.get("display_name") if vis is not None else None
             survey_status = vis["survey_status"] if vis is not None else "unknown"
             output.append(
@@ -844,15 +874,20 @@ class ObservationSource:
                     "x": x,
                     "y": y,
                     "star_class": quoted_scalar(block, "star_class") if vis else None,
-                    "discovered": vis is not None,
+                    "discovered": bool(vis and (vis.get("discovered_by_owner") or vis.get("owned_by_owner"))),
+                    **({"map_known": True, "map_features": features} if vis else {}),
+                    **({"direction": bearing} if bearing else {}),
                     "owned": bool(vis.get("owned_by_owner", False)) if vis is not None else False,
                     "surveyed": survey_status == "surveyed",
                     "survey_status": survey_status,
                 }
             )
-            for neighbor in hyperlane_neighbors(block):
-                if neighbor in raw:
-                    edges.add(tuple(sorted((key, neighbor))))
+            if adjacent_to is not None:
+                edges.add((adjacent_to, key))
+            elif not feature:
+                for neighbor in hyperlane_neighbors(block):
+                    if neighbor in raw:
+                        edges.add(tuple(sorted((key, neighbor))))
         result = {
             "systems": output,
             "edges": [{"source": a, "target": b} for a, b in sorted(edges)],

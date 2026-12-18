@@ -10,7 +10,7 @@
 OGAS 让 AI 在整场战役里持续治理一个帝国：读取局面、制定并保持计划、在你授权的范围内
 实际下达指令，并用新的存档证明每一条指令确实生效。它不是在聊天窗口里给操作建议的助手。
 
-**当前版本：`v0.6.0`**。支持 Windows 上的 Stellaris 4.6.2（Steam 构建 27144646）。
+**当前版本：`v0.6.0.01`**。支持 Windows 上的 Stellaris 4.6.2（Steam 构建 27144646）。
 
 > [!WARNING]
 > OGAS 是非官方项目，与 Paradox Interactive 没有隶属或背书关系。它通过在游戏进程里加载自己的
@@ -69,7 +69,7 @@ flowchart LR
 
 ## 安装与上手
 
-[下载 OGAS v0.6.0 Windows x64 安装包](https://github.com/V2t-Nostalgia/OGAS/releases/tag/v0.6.0)。
+[下载 OGAS v0.6.0.01 Windows x64 安装包](https://github.com/V2t-Nostalgia/OGAS/releases/tag/v0.6.0.01)。
 
 从源码运行需要 Python 3.11+ 和你自己合法拥有的 Stellaris：
 

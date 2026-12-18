@@ -1981,6 +1981,7 @@ def extract_fleet_profiles(
                 "fully_surveyed_by_owner": bool(planet_ids)
                 and len(surveyed_planet_ids) == len(planet_ids),
                 "starbase_indices": starbase_indices,
+                "map_known": system_id in strategic_known_system_ids,
                 "discovered_by_owner": owner in discovery,
                 "hyperlane_neighbors": hyperlane_neighbors(block),
                 "owned_by_owner": True if ownership_evidence else False if other_starbases_proven else None,

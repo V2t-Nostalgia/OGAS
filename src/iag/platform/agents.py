@@ -496,10 +496,16 @@ class PlatformAgents:
             if (reads.get("scope") != (session, country, service.observations.timeline)
                     or "military" not in reads["domains"]):
                 service.read_now(country, frozenset({"military"}))
-            return reply("galaxy_map", service.observations.galaxy_map(country))
+            return reply("galaxy_map", service.observations.galaxy_map(country, **arguments))
 
-        tools.append(Tool("galaxy_map", "All system coordinates and hyperlanes. Undiscovered systems carry geometry only.",
-                          {"type": "object", "properties": {}}, galaxy_map))
+        tools.append(Tool("galaxy_map", "Find map-visible features even before exploration. Use feature=lgate for L-Gates, "
+                          "adjacent_to=system_id for one jump, direction=SE for southeast (default view: east -X, south +Y). "
+                          "Without filters returns the full geometry and edges (source,target).",
+                          {"type": "object", "properties": {
+                              "adjacent_to": {"type": "integer"},
+                              "direction": {"enum": ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]},
+                              "feature": {"enum": ["lgate", "gateway", "wormhole"]},
+                          }, "additionalProperties": False}, galaxy_map))
 
         def read_handbook(arguments, call):
             pages = self.handbook()

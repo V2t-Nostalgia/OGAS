@@ -3913,13 +3913,15 @@ class PlatformService:
             policies = dict(config.get("policies", {}) or {})
             start_date = config.get("start_date") or self.observations.game_date
             adapter = DiplomacyAdapter(
-                self.data_dir / "diplomacy" / hashlib.sha256(self.agent_history.scope.encode()).hexdigest()[:20],
+                self.data_dir / "diplomacy" / suffix(self.agent_history.scope),
                 write_allowed=self._current_autonomy_allowed,
                 participant_allowed=self._diplomacy_participant if self._desktop_native else None,
                 game_effects=not self._desktop_native,
             )
             try:
                 self.async_runtime.run(adapter.start())
+                if ancestors := self.agent_history.mail_ancestors():
+                    self.async_runtime.run(adapter.inherit_mail(self.session_id, ancestors))
                 restored = getattr(adapter, "_service", None)
                 if restored is not None and restored.start_date is not None and self._desktop_native:
                     known = {item["country_id"]: item for item in identities}

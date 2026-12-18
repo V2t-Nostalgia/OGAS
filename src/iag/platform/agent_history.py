@@ -54,6 +54,21 @@ class History:
     def scope(self):
         return branch(self.session, self.timeline)
 
+    def mail_ancestors(self):
+        """Last reachable save in each parent branch, oldest first (also for v0.6.0 saves)."""
+        with self.lock:
+            timeline = self.timeline
+            checkpoint = self.head.get("checkpoint_id")
+            sources = []
+            while timeline and checkpoint:
+                point = self.store.get("agent_checkpoint/" + self.session, checkpoint)
+                if point["timeline"] != timeline:
+                    timeline = point["timeline"]
+                    folder = self.service.data_dir / "diplomacy" / suffix(branch(self.session, timeline))
+                    sources.append((folder / "galaxy_meeting.sqlite3", point["written_ns"]))
+                checkpoint = point["parent"]
+            return sources[::-1]
+
     def _cut(self, date, written):
         # Files can arrive several ticks late. Walk only the tail since the previous save.
         from .agents import ROLE_OF, session_key

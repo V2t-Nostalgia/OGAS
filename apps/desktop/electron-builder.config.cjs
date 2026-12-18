@@ -7,11 +7,13 @@ const { version } = require("./package.json");
 const { channelFor } = require("./src/channel");
 
 const channel = channelFor(version);
+const release = version.replace("+hotfix.", ".");
 const { desktopBuildId } = require("./src/build-id");
 const buildId = desktopBuildId();
 const acceptanceCandidate = Boolean(process.env.OGAS_ACCEPTANCE_CANDIDATE);
 
 module.exports = {
+  ...(release !== version ? {buildVersion: release} : {}),
   appId: channel.appId,
   productName: channel.productName,
   // The packaged package name feeds electron-builder's per-name paths: the installer cache
@@ -20,7 +22,7 @@ module.exports = {
   extraMetadata: { name: channel.userDataName, ogasChannel: channel.id, ogasAutomaticPause: channel.id === "stable" || acceptanceCandidate,
     ogasBuildId: buildId, ogasAcceptanceCandidate: acceptanceCandidate,
     // NSIS writes the packaged description to FileDescription in Windows properties.
-    description: `${channel.productName} ${version} (${buildId})` },
+    description: `${channel.productName} ${release} (${buildId})` },
   asar: true,
   electronDist: "node_modules/electron/dist",
   directories: { output: "../../dist/desktop", buildResources: "build" },
@@ -41,7 +43,7 @@ module.exports = {
     createDesktopShortcut: true,
     createStartMenuShortcut: true,
     shortcutName: channel.productName,
-    uninstallDisplayName: `${channel.productName} ${version}`,
+    uninstallDisplayName: `${channel.productName} ${release}`,
     deleteAppDataOnUninstall: false,
     runAfterFinish: true,
   },

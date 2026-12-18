@@ -185,7 +185,7 @@ def systems(index, military, owner):
                 sites[pid].append({"id": sid, **select(site, "type index clues difficulty days_left")})
     for system in military.get("systems", []):
         sid = system["system_id"]
-        data = select(system, "system_id display_name star_class galactic_position hyperlane_neighbors survey_status owned_by_owner")
+        data = select(system, "system_id display_name star_class galactic_position hyperlane_neighbors survey_status owned_by_owner discovered_by_owner map_features")
         data["fleet_ids"] = fleets[sid]
         data["owned_megastructures"] = megas[sid]
         if "planet_ids" in system:

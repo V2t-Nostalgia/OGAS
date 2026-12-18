@@ -113,3 +113,33 @@ def test_template_command_does_not_imply_editor_access(monkeypatch):
     details = response["rows"][0]["details"]
     assert details["native_command_valid"] is True and details["eligible"] is None
     assert details["reason"] == "template_editor_availability_unknown"
+
+
+def test_strategic_map_before_discovery(monkeypatch):
+    from iag.platform.observation import ObservationSource, _map_systems
+
+    raw = {342: 'coordinate={ x=301 y=67 }', 385: 'coordinate={ x=312 y=99 }',
+           426: 'coordinate={ x=276 y=83 }\nstar_class="sc_black_hole"\nbypasses={ 12 }',
+           500: 'coordinate={ x=271 y=86 }\nstar_class="sc_black_hole"\nbypasses={ 13 }'}
+    tables = {"galactic_object": raw, "bypasses": {12: 'type="lgate"', 13: 'type="lgate"'}}
+    index = SimpleNamespace(optional_numeric_map=tables.get)
+    profiles = [dict(system_id=i, map_known=i != 500, discovered_by_owner=i == 342,
+                     name_key="key", saved_name={}, star_class="sc_black_hole", planet_ids=[11],
+                     galactic_position={"x": 301, "y": 67}, hyperlane_neighbors=[385, 426] if i == 342 else [342])
+                for i in raw]
+    systems = list(_map_systems(index, profiles))
+    systems[0]["survey_status"] = "surveyed"
+    assert [row["system_id"] for row in systems] == [342, 385, 426]
+    assert "planet_ids" not in systems[2]
+    view = dict(domains={"military": {"systems": systems}}, source="save", game_date="2218.06.01", snapshot_id="save")
+    obs = SimpleNamespace(visible_snapshot=lambda *a, **kw: (view, SimpleNamespace(index=index)))
+    target, = ObservationSource.galaxy_map(obs, 0, adjacent_to=342, direction="SE")["systems"]
+    from iag.platform.office_brief import reply
+    assert reply("galaxy_map", ObservationSource.galaxy_map(obs, 0, feature="lgate"))["systems"][0]["id"] == 426
+    assert target["id"] == 426 and target["map_features"] == ["lgate"] and not target["discovered"]
+    assert [r["id"] for r in ObservationSource.galaxy_map(obs, 0, feature="lgate")["systems"]] == [426]
+    hidden = ObservationSource.galaxy_map(obs, 0)["systems"][-1]
+    assert not hidden["name"] and not hidden["star_class"] and "map_features" not in hidden
+    monkeypatch.setattr(api, "records", lambda *_: iter([("system", 426, systems[2])]))
+    for word in ("L-Gate", "L 星门", "l_gate"):
+        assert api.query(service(), 0, "system", {"search": word})["rows"][0]["identity"] == "426"

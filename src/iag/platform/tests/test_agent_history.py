@@ -68,6 +68,7 @@ def test_two_governments_same_day_forks_and_restart(tmp_path):
         b = save(service, "b")
         b_point = agents.history.head["checkpoint_id"]
         assert service.store.get("agent_checkpoint/" + session, b_point)["parent"] == origin
+        assert [cut for _, cut in agents.history.mail_ancestors()] == [point["written_ns"]]
         agents.send(country, "economy", "on B")
         assert agents.runtime.idle(15), agents.transcript(country, "economy")["turns"]
         assert requests, agents.transcript(country, "economy")["turns"]

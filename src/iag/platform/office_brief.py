@@ -6,12 +6,12 @@ def reply(name, data):
     if batch.get() is not None or not isinstance(data, dict):
         return data
     if name == "galaxy_map":
-        known = {s["system_id"] for s in data["systems"] if s["discovered"] or s["owned"]}
+        known = {s["system_id"] for s in data["systems"] if s.get("map_known") or s["discovered"] or s["owned"]}
         edges = [e for e in data["edges"] if e["source"] in known or e["target"] in known]
         nearby = known | {ref for edge in edges for ref in (edge["source"], edge["target"])}
         return {**data, "systems":[s for s in data["systems"] if s["system_id"] in nearby],
                 "edges":edges, "total_systems":len(data["systems"]),
-                "scope":"Discovered systems and adjacent lanes. Use galaxy_map() in run_python for full geometry."}
+                "scope":"Map-known systems and adjacent lanes. Use galaxy_map() in run_python for full geometry."}
     if name == "military_status" and data.get("map"):
         return {**{k:v for k,v in data.items() if k not in ("map", "ship_names")},
                 "detail":"Use military_status() in run_python for map and ship_names."}
