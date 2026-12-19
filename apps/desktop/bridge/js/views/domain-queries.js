@@ -1,3 +1,4 @@
+import { recordDetails } from './observation-panel.js';
 import { h, mount } from '../core/dom.js';
 import { detailToggle } from './ui.js';
 
@@ -68,11 +69,12 @@ export function domainPanel(ctx, execution) {
     const live = r.source === 'engine';
     const page = (key, index) => h('button', { type: 'button', class: 'btn', on: { click: () => read(index) } }, text(key));
     const cards = r.rows.map(({ kind, identity, details }) => {
+      const reading = recordDetails(t, {kind,identity,details});
       const title = details.name || details.display_name || details.type || details.government_key || details.component_set;
       const facts = Object.entries(details).filter(([k, v]) =>
         !['eligible', 'native_command_valid', 'reason', 'source', 'stat_basis', 'effective_fee_percent', 'fee_fixed'].includes(k) && v != null && typeof v !== 'object').slice(0, 6);
       return h('article', { class: 'exec-wrap' },
-        h('b', null, [typeof title === 'string' && title, live ? actionLabel(kind) : titleOf(kind), identity].filter(Boolean).join(' · ')),
+        h('b', null, [typeof title === 'string' ? title : null, live ? actionLabel(kind) : titleOf(kind), identity].filter(x => x != null && x !== '').join(' · ')),
         live && note(text(details.eligible == null ? 'unknown' : details.eligible ? 'allowed' : 'denied')),
         details.eligible !== true && details.reason && note(details.reason === 'template_editor_availability_unknown'
           ? text('templateUnknown') : details.reason === 'native_is_valid_false_unclassified'
@@ -83,10 +85,15 @@ export function domainPanel(ctx, execution) {
           details.effective_fee_percent.toLocaleString(ctx.i18n.locale, { maximumFractionDigits: 5 }) + '%'),
         details.weapon_stats && note(text('baseStats')),
         details.price && note(text('cost') + ' ' + JSON.stringify(details.price)),
-        facts.length > 0 && note(facts.map(([k, v]) => titleOf(k) + ' ' + v).join(' · ')),
+        reading,
+        !reading && facts.length > 0 && note(facts.map(([k, v]) => titleOf(k) + ' ' + v).join(' · ')),
         detailToggle(t, details));
     });
-    mount(result, note([r.game_date, text(live ? 'live' : 'saved'), r.coverage?.total].filter(v => v != null).join(' · ')),
+    const source = live ? 'live' : r.source === 'running_game_and_rules' ? 'running' : 'saved';
+    const stamps = Object.entries(r.read_sources || {}).filter(([, stamp]) => stamp?.game_date && stamp.game_date !== r.game_date);
+    mount(result, note([r.game_date, text(source), r.coverage?.total].filter(v => v != null).join(' · ')),
+      r.refreshed_system_id != null && note(t('obs.refreshedSystem',{id:r.refreshed_system_id})),
+      stamps.length > 0 && note(text('otherDates') + ' · ' + stamps.map(([key,s]) => key + ' ' + s.game_date).join(' / ')),
       r.status === 'unavailable' ? note(text('unavailable') + ' · ' + r.reason) :
         !cards.length && note(text('empty')),
       live && note(text('bounded')), ...cards,

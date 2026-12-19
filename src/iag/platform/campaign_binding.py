@@ -42,7 +42,7 @@ SOURCE_NONE = "none"
 
 RUNTIME_SCHEMA = "ogas.campaign_identity.v1"
 
-_GALAXY_BLOCK_RE = re.compile(r"(?:^|\n)galaxy=\s*\{(.*?)\n\}", re.S)
+_GALAXY_BLOCK_RE = re.compile(r"^galaxy=\s*\{(.*?)\n\}", re.S | re.M)
 _GALAXY_NAME_RE = re.compile(r'(?:^|\n)\s*name="([^"\r\n]+)"')
 _UUID_CACHE_LOCK = threading.Lock()
 _UUID_CACHE: dict[tuple[str, int, int], str | None] = {}
@@ -100,7 +100,8 @@ def read_save_galaxy_uuid(path: Path | None) -> str | None:
         with zipfile.ZipFile(path, "r") as archive:
             if "gamestate" in archive.namelist():
                 gamestate = archive.read("gamestate").decode("utf-8", errors="replace")
-                block = _GALAXY_BLOCK_RE.search(gamestate)
+                start = 0 if gamestate.startswith("galaxy=") else gamestate.find("\ngalaxy=") + 1
+                block = _GALAXY_BLOCK_RE.match(gamestate, start)
                 if block:
                     match = _GALAXY_NAME_RE.search(block.group(1))
                     if match:

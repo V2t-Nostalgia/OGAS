@@ -60,8 +60,6 @@ def measure_department_effect(action, target, owner, index, basis):
     if action in EXPANSION_ACTIONS:
         if action in STATION_ACTIONS:
             return station_effect_facts(target, owner, index, EXPANSION_ACTIONS[action])
-        if action in STATION_ACTIONS:
-            return station_effect_facts(target, owner, index, EXPANSION_ACTIONS[action])
         measured = measure_expansion(action, target, owner, index, EXPANSION_ACTIONS[action])
         if action == "survey_system" and measured is not None:
             return {**measured, "country_id": owner, "target": dict(target)}
@@ -391,7 +389,10 @@ def _station_scope_error(action, target, owner, basis, post_date):
             or scope.get("station_class") != EXPANSION_ACTIONS[action].station_class
             or not scope.get("rule_load_fingerprint") or not scope.get("system_ownership")
             or not scope.get("snapshot_sha256") or scope["snapshot_sha256"] != basis.get("save_sha256")
-            or game_date_parts(scope.get("game_date")) != post_date):
+            or game_date_parts(scope.get("game_date")) != (
+                game_date_parts(basis["station_observed_on"]) if "station_observed_on" in basis else post_date)
+            or not post_date or not game_date_parts(scope.get("game_date"))
+            or game_date_parts(scope["game_date"]) > post_date):
         return "station_effect_scope_identity_mismatch"
     points = scope.get("eligible_planets") or []
     if (not points or any(type(p.get("planet_id")) is not int for p in points)
@@ -407,8 +408,18 @@ def _station_scope_error(action, target, owner, basis, post_date):
 
 
 def _station_points_match(scope, facts):
-    if facts.get("system_owner_country_ids") != [scope["actor_country_id"]]:
+    # More than one country may have a station here. Follow the specific base
+    # that licensed this order, including its generation-bearing station ship.
+    owner = scope["actor_country_id"]
+    if owner not in facts.get("system_owner_country_ids", ()):
         return False
+    if "actor_starbases" in facts or facts["system_owner_country_ids"] != [owner]:
+        bases = [r for r in scope.get("system_ownership", ())
+                 if r.get("owner_country_id") == owner and r.get("system_id") == scope["system_id"]
+                 and r.get("ownership_status") == "resolved"]
+        if not bases or not any([r["starbase_index"], r["station_ship_id"]] in facts.get("actor_starbases", ())
+                                for r in bases):
+            return False
     for point in scope["eligible_planets"]:
         wanted = [{key: deposit[key] for key in ("deposit_id", "rule_key", "deposit_holder")}
                   for deposit in point["deposits"]]
@@ -420,8 +431,13 @@ def _station_points_match(scope, facts):
 def _station_stage(before, after, expected, prior, post_date, save_date, scope):
     """A complete frozen order set, then new hulls after that same order witness."""
     wanted = {point["planet_id"] for point in scope["eligible_planets"]}
+    # Earlier receipts froze the base in station_scope, without duplicating it in before.
+    baseline = before
+    if "actor_starbases" not in before and len(before.get("system_owner_country_ids") or ()) > 1:
+        baseline = {**before, "actor_starbases": [[r.get("starbase_index"), r.get("station_ship_id")]
+                  for r in scope["system_ownership"] if r.get("owner_country_id") == scope["actor_country_id"]]}
     if (any(before.get(key) is None for key in ("orders", "completed", "existing_owned_ship_ids", "existing_owned_fleet_ids"))
-            or save_date < post_date or not _station_points_match(scope, before)
+            or save_date < post_date or not _station_points_match(scope, baseline)
             or not _station_points_match(scope, after)
             or wanted & {row["planet_id"] for row in before["completed"]}):
         return None, [], "station_effect_before_or_point_evidence_incomplete"
@@ -473,10 +489,18 @@ def read_department_effect(action, target, owner, save, posted):
 
     basis = dict(posted.get("department_effect_basis") or {})
     before = basis.get("before")
-    after = measure_department_effect(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]), basis) if before is not None else None
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
+    after = measure_department_effect(action, target, owner, index, basis) if before is not None else None
     expected = dict(target)
     observed = {"before": before, "after": after}
     post_date, save_date = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
+    if (action == "survey_system" and before and post_date and save_date and save_date > post_date
+            and before.get("target") == expected and before.get("country_id") == owner
+            and after is None and "gamestate" in save):
+        from iag.stellaris.state.fleet_profiles import owned_fleet_ids
+        country = index.numeric_map("country").get(owner)
+        if country and target["fleet_id"] not in owned_fleet_ids(country) and not index.numeric_map("fleet").get(target["fleet_id"]):
+            return _evidence(save, posted, expected, observed, False, "survey_fleet_lost")
     if before is None or after is None or not post_date or not save_date:
         return _evidence(save, posted, expected, observed, None, "department_effect_evidence_incomplete")
     basis["same_game_day"] = post_date == save_date
@@ -495,7 +519,8 @@ def read_department_effect(action, target, owner, save, posted):
         if stage == "order_recorded":
             evidence["cost_settlement"] = {
                 **settle_station_costs(scope, ordered, before, after,
-                    receipt_quote(posted, basis, scope), same_game_day=post_date == save_date),
+                    receipt_quote(posted, basis, scope),
+                    same_game_day=game_date_parts(scope["game_date"]) == post_date == save_date),
                 "basis_save_sha256": basis.get("save_sha256"),
                 "save_sha256": save["sha256"], "save_date": save["date"],
             }

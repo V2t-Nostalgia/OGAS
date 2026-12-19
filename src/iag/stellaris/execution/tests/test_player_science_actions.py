@@ -251,14 +251,13 @@ class TestEffects:
         result = self._read(monkeypatch, "research_anomaly", target, before_index, wrong)
         assert result["verified"] is None
 
-    def test_anomaly_completion_removal_provisional(self, monkeypatch):
+    def test_anomaly_removal_does_not_identify_the_fleet(self, monkeypatch):
         before_index = Index()
         cleared = Index(anomaly=False)
         target = {"fleet_id": FLEET, "planet_id": ANOMALY_PLANET}
         result = self._read(monkeypatch, "research_anomaly", target, before_index, cleared)
-        assert result["verified"] is True
-        assert result["effect_stage"] == "anomaly_completed"
-        assert result["observed"]["completion_evidence"] == "anomaly_key_removed_provisional_not_click_verified"
+        assert result["verified"] is None
+        assert result["effect_stage"] == "target_resolved"
 
     def test_excavate_new_order_records_and_other_site_does_not(self, monkeypatch):
         target = {"fleet_id": FLEET, "archaeological_site_id": SITE}

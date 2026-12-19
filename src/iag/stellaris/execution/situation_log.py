@@ -57,7 +57,7 @@ def read_effect(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     matches = basis.get("owner") == owner and basis.get("target") == target and basis.get("action") == action
     before = basis.get("before") if matches else None
-    after = _states(action, WorldStateIndex(save["gamestate"]), owner).get(target[_field(action)])
+    after = _states(action, save.get("index") or WorldStateIndex(save["gamestate"]), owner).get(target[_field(action)])
     verified = before is not None and before != after == target["enabled"]
     return _evidence(save, posted, target, {"before": before, "after": after}, True if verified else None,
                      "situation_log_setting_changed" if verified else "situation_log_setting_unconfirmed")

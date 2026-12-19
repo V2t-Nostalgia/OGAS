@@ -81,3 +81,22 @@ def test_only_gather_information_and_the_selected_network_are_supported():
     with pytest.raises(ValueError):
         spy.bindings(spy.START, {"spy_network_id": 267, "operation_type_key": spy.GATHER},
                      0, state(operation=7))
+
+
+@pytest.mark.parametrize("kind", ["enclave", "marauder_raiders", "guardian_horror", "primitive"])
+def test_generated_network_is_not_permission_to_assign(kind):
+    raw = state(assigned=False).text.replace("1={ type=default }", f'1={{ type="{kind}" }}')
+    index = WorldStateIndex(raw)
+    assert spy._networks(index, 0)[267] == (1, None)
+    assert spy.network_exclusion(index, 0, 1)
+    assert not list(spy._targets(spy.ASSIGN, index, 0))
+    with pytest.raises(ValueError):
+        spy.bindings(spy.ASSIGN, {"spy_network_id": 267, "leader_id": 13}, 0, index)
+
+
+def test_pre_ftl_assignment_needs_permission_and_our_station(monkeypatch):
+    raw = state(assigned=False).text.replace("1={ type=default }", "1={ type=primitive }")
+    monkeypatch.setattr(spy, "_observing", lambda index, actor, other: other == 1)
+    assert len(list(spy._targets(spy.ASSIGN, WorldStateIndex(raw), 0))) == 1
+    denied = raw.replace("0={ type=default }", '0={ type=default policy_flags={ "interference_not_allowed" } }')
+    assert spy.network_exclusion(WorldStateIndex(denied), 0, 1) == "pre_ftl_interference_forbidden"

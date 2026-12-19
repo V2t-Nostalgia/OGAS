@@ -30,7 +30,7 @@ def effect_basis(action, target, owner, saved, **proof):
 
 def read_effect(action, target, owner, save, posted):
     before = (posted.get("department_effect_basis") or {}).get("before")
-    after = queued_stance(target, owner, WorldStateIndex(save["gamestate"]))
+    after = queued_stance(target, owner, save.get("index") or WorldStateIndex(save["gamestate"]))
     verified = True if (before and after and before["type"] == after["type"]
                         and before["stance"] != target["stance"] == after["stance"]) else None
     return _evidence(save, posted, target, {"before": before, "after": after}, verified,
@@ -57,7 +57,7 @@ def withdraw_basis(action, target, owner, saved, **proof):
 def read_withdrawal(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if basis.get("owner") == owner and basis.get("target") == target else None
-    after = withdrawal(target, owner, WorldStateIndex(save["gamestate"]))
+    after = withdrawal(target, owner, save.get("index") or WorldStateIndex(save["gamestate"]))
     same_day = game_date_parts(save["date"]) == game_date_parts(posted["game_date"])
     verified = True if (same_day and before and after and before["queued"] and not after["queued"]
                         and before["type"] == after["type"] and before["floor"] == after["floor"]

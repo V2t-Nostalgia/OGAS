@@ -233,16 +233,16 @@ def basis(action, target, owner, saved, **proof):
 
 
 def read_effect(action, target, owner, save, posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
     target = target_for(action, target)
     proof = posted.get("department_effect_basis") or {}
     before, after, error = proof.get("before"), None, None
     bound = (proof.get("action_type") == action and proof.get("target") == target and proof.get("owner") == owner
-             and proof.get("before_game_date") == posted["game_date"] and _probeable(action, target, before))
+             and baseline_date_matches(proof, posted, owner) and _probeable(action, target, before))
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     if bound and all(dates) and dates[1] >= dates[0]:
         try:
-            after = measure(action, target, owner, WorldStateIndex(save["gamestate"]))
+            after = measure(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]))
         except ValueError as exc:
             error = str(exc)
     verdict, stage = None, None

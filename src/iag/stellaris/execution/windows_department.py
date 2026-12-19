@@ -98,16 +98,22 @@ def _scope_actor_matches(service, live):
         service.authority.actor_country_id, live)
 
 
-def _saved(service, frame, *, station_order=False):
+def _saved(service, frame, *, station_order=False, yard=None, market=False, government=False, leader=None):
     source = getattr(service, "department_snapshot_source", None)
-    saved = source(service.authority.actor_country_id) if source else None
+    target = {"market": True} if market else {"yard": yard} if yard is not None else {}
+    if government:
+        target = {"government": True}
+    elif leader is not None:
+        target = {"leader": leader}
+    saved = source(service.authority.actor_country_id, **target) if source else None
     live = service.client.inspect_campaign_identity()
     if saved is None or not saved.same_version or not _scope_actor_matches(service, live):
         raise ValueError("Department observation or actor changed")
     from .live_world_reader import LiveWorldSnapshot
-    if station_order and isinstance(saved.snapshot, LiveWorldSnapshot) and saved.visible["game_date"] != live["date"]:
+    if station_order and isinstance(saved.snapshot, LiveWorldSnapshot) and (
+            isinstance(station_order, dict) or saved.visible["game_date"] != live["date"]):
         # The game may have advanced while this order waited for the submission lock.
-        saved = source(service.authority.actor_country_id, station_order=True)
+        saved = source(service.authority.actor_country_id, station_order=station_order)
         if saved is None or not saved.same_version or not isinstance(saved.snapshot, LiveWorldSnapshot):
             raise ValueError("Station observation changed before dispatch")
     if not isinstance(saved.snapshot, LiveWorldSnapshot) and saved.visible["game_date"] != live["date"]:
@@ -157,12 +163,26 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
     ordered = matched if semantic and not result["ranking"]["order_by"] else _rank(matched, result["ranking"]["order_by"])
     candidate_tool = next(t for t in tools(provider) if t.action_type == action).model_copy(
             update={"verification_state": "native_valid"})
+    verified = []
+    menus = {}
     for row in ordered:
         if cancelled.get()():
             raise InterruptedError("Cancelled during candidate validation")
         if result["coverage"]["validation_attempts"] >= VALIDATION_BUDGET:
             break
         parameters = row["parameters"]
+        if action == "propose_diplomatic_action" and not target and not filters and not caller_values:
+            from .diplomatic_menu import current_menu, supported as has_menu
+            from .player_diplomacy_receipts import PROPOSALS
+            if has_menu(service):
+                other = parameters["target_country_id"]
+                if other not in menus:
+                    menu, date = current_menu(service, other)
+                    menus[other] = {item["action_key"] for item in menu["items"] if item["enabled"]}
+                    result["coverage"].setdefault("menus", []).append({"target_country_id": other,
+                        "date": date, "can_open": menu["can_open"], "reason": menu["reason_text"]})
+                if PROPOSALS[parameters["proposal"]][0] not in menus[other]:
+                    continue
         command_name = _candidate_command(action, parameters)
         if command_name not in catalog.commands:
             raise ValueError("Reviewed department command missing from this runtime")
@@ -190,6 +210,15 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
             from .subject_relationship import quote
             diplomatic = {"diplomatic_quote": quote(parameters, validation)}
         if validation.native_is_valid is not True:
+            if action in ("survey_system", "build_outpost", "build_mining_station", "build_research_station"):
+                military = saved.order_domain("military")
+                fleet = next((f for f in military["fleets"] if f["fleet_id"] == parameters["fleet_id"]), {})
+                diplomatic["observation"] = {
+                    "origin": fleet.get("movement", {}).get("current_system_id"),
+                    "current_order": fleet.get("has_current_order"),
+                    "sensor_contacts": [c for c in military.get("sensor_contacts", ())
+                                        if c["system_id"] == parameters["system_id"]],
+                }
             result["rejected"].append({"target": parameters, "native_rule_false": validation.native_is_valid is False,
                 "reason": validation.native_reason or validation.reason,
                 "native_validation": validation.model_dump(mode="json"), **diplomatic})
@@ -205,9 +234,6 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
                 "native_validation": validation.model_dump(mode="json")})
             continue
         candidate = candidate.model_copy(update={"class_name": validation.class_name})
-        _same_frame(service, frame)
-        service.store.validated(candidate, validation)
-        candidate = service.store.get(identity)
         source = {"source": "scoped_department_observation_and_current_native_validation",
                   "snapshot_id": saved.visible["snapshot_id"], "game_date": saved.visible["game_date"],
                   "candidate_evidence": row.get("evidence", {}), "price": None,
@@ -241,10 +267,18 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
         if action == "set_monthly_trade":
             from .monthly_trade_t378 import quote_data as _monthly_quote
             source.update(_monthly_quote(validation))
-        result["instances"].append(service._record_offer(action, candidate, frame, tool, source))
-        result["coverage"]["validated"] += 1
-        if len(result["instances"]) >= limit:
+        verified.append((candidate, validation, source))
+        if len(verified) >= limit:
             break
+    # All candidates share one frame. Discard the page before publishing any
+    # handle if a concurrent command crossed its validation window.
+    if verified:
+        _same_frame(service, frame)
+    for candidate, validation, source in verified:
+        service.store.validated(candidate, validation)
+        admitted = service.store.get(candidate.candidate_id)
+        result["instances"].append(service._record_offer(action, admitted, frame, tool, source))
+        result["coverage"]["validated"] += 1
     result["coverage"].update(enumerated=len(rows["candidates"]), matched=len(matched),
         domain_complete=not rows.get("truncated", False), scope="scoped_observation_exact_native_validation")
     if semantic:
@@ -411,10 +445,10 @@ def _market_price(validation):
     return result
 
 
-def _matched(reply, candidate, frame, posted):
+def _matched(reply, candidate, frame, posted, *, status=None):
     body = reply.get("payload") or {}
     return (reply["response"].get("outcome") == ("pending" if posted else "confirmed")
-        and body.get("status") == ("post_invoked" if posted else "candidate_approved")
+        and body.get("status") == (status or ("post_invoked" if posted else "candidate_approved"))
         and body.get("post_invoked") is posted and body.get("ownership_transferred") is posted
         and body.get("native_is_valid") is True and body.get("candidate_identity") == candidate.candidate_id
         and body.get("command_name") == candidate.command_name and body.get("class_name") == candidate.class_name
@@ -422,6 +456,17 @@ def _matched(reply, candidate, frame, posted):
         and body.get("country_id") == candidate.actor_country_id
         and body.get("world_identity") == frame["world_identity"]
         and body.get("game_date_before") is not None and body["game_date_before"] == body.get("game_date_after"))
+
+
+def _save_interrupted(payload, wait, current_frame):
+    # The 4.6.2 runtime reports the multiplayer gate's label even when the
+    # writer closed. Require an observed save and the same in-game day.
+    if payload.get("reason") != "single_player_confirmed" or payload.get("submitted") is not False:
+        return False
+    if wait() is not True:
+        return False
+    frame = current_frame()
+    return frame["world_identity"] == payload["world_identity"] and frame["game_date"] == payload["game_date_after"]
 
 
 def execute(service, action):
@@ -440,7 +485,13 @@ def execute(service, action):
     try:
         system_station = (action.action_type in {"build_mining_station", "build_research_station"}
                           and candidate.target.get("planet_id") is None)
-        saved = _saved(service, frame, station_order=system_station)
+        yard = candidate.target.get("shipyard_starbase_id") if action.action_type == "build_ship" else None
+        from .empire_governance_t378 import SELECT, LAUNCH, EARLY
+        from .leader_actions import ROSTER_ACTIONS
+        saved = _saved(service, frame, station_order=candidate.target if system_station else False,
+                       yard=yard, market=action.action_type == "set_monthly_trade",
+                       government=action.action_type in (SELECT, LAUNCH, EARLY),
+                       leader=candidate.target if action.action_type in ROSTER_ACTIONS else None)
         catalog = _catalog(service, action.action_type)
         if candidate.bindings != bindings_for(action.action_type, candidate.target, candidate.actor_country_id,
                                                saved.snapshot.index, catalog, native_game_date=frame["game_date"]):
@@ -449,7 +500,11 @@ def execute(service, action):
         if "department_effect_basis" not in basis:
             return store.reject_before_post(action.request_id, candidate, "Department pre-Post save basis unavailable")
         if system_station and basis["department_effect_basis"]["station_scope"]["game_date"] != basis["posted_save_game_date"]:
-            return store.reject_before_post(action.request_id, candidate, "station_observation_date_changed")
+            if basis.get("observation_source") != "running_game":
+                return store.reject_before_post(action.request_id, candidate, "station_observation_date_changed")
+            # A running game can tick between the targeted observation and the Post.
+            # Preserve both dates. Only the engine can confirm the target count.
+            basis["department_effect_basis"]["station_observed_on"] = saved.visible["game_date"]
         validation = _validate(provider, candidate, catalog, frame)
     except (ValueError, OSError) as error:
         return store.reject_before_post(action.request_id, candidate, str(error))
@@ -459,6 +514,10 @@ def execute(service, action):
     if action.action_type in {"build_mining_station", "build_research_station"}:
         effect = basis["department_effect_basis"]
         scope = effect.get("station_scope") or {}
+        if effect.get("station_observed_on"):
+            price = _station_price(validation, {"target_deposit_count":len(scope["eligible_planets"])})
+            if price["price_status"] != "current_engine_total":
+                return store.reject_before_post(action.request_id, candidate, price["price_status"])
         effect["station_payment_quote"] = quote_schedule(
             validation.native_cost, validation.native_cost_check, scope.get("eligible_planets"))
     from .job_governance import current_quote_error
@@ -481,19 +540,38 @@ def execute(service, action):
     context = dict(provider.context, game_date=frame["game_date"])
     kwargs = dict(catalog=catalog, command_name=candidate.command_name, candidate_identity=candidate.candidate_id,
                   bindings=candidate.bindings, actor_field=candidate.actor_field, proof=proof)
-    # Approval cannot Post. Transport uncertainty before the Post is a closed refusal.
-    approval = constraint_request(service.client, context, directory, request_id="approve-" + uuid.uuid4().hex, **kwargs)
-    if not _matched(approval, candidate, frame, False):
-        return store.reject_before_post(action.request_id, candidate, approval["response"]["detail"],
-                                         {"native_approval": approval,
-                                          "native_validation": approval.get("payload") or {}})
-    try:
-        reply = constraint_request(service.client, context, directory, post=True,
-                                   request_id="post-" + uuid.uuid4().hex, **kwargs)
-    except Exception as error:
-        return store.finish(action.request_id, candidate, {
-            "submitted": False, "uncertainty": str(error), **basis,
-        })
+    from .native_capabilities import BEFORE_POST
+    # A save can start inside the game between our last check and the
+    # handoff. The engine consumes the permit even on a proven zero Post.
+    for attempt in range(2):
+        # Approval cannot Post. Transport uncertainty before the Post is a closed refusal.
+        approval = constraint_request(service.client, context, directory, request_id="approve-" + uuid.uuid4().hex, **kwargs)
+        if not _matched(approval, candidate, frame, False):
+            return store.reject_before_post(action.request_id, candidate, approval["response"]["detail"],
+                                             {"native_approval": approval,
+                                              "native_validation": approval.get("payload") or {}})
+        try:
+            BEFORE_POST.get()()
+        except (OSError, RuntimeError) as error:
+            return store.reject_before_post(action.request_id, candidate, str(error))
+        try:
+            reply = constraint_request(service.client, context, directory, post=True,
+                                       request_id="post-" + uuid.uuid4().hex, **kwargs)
+        except Exception as error:
+            return store.finish(action.request_id, candidate, {
+                "submitted": False, "uncertainty": str(error), **basis,
+            })
+        if attempt or not _matched(reply, candidate, frame, False, status="submission_blocked"):
+            break
+        try:
+            if not _save_interrupted(reply["payload"], BEFORE_POST.get(), service._frame):
+                break
+        except (ValueError, OSError, RuntimeError) as error:
+            return store.reject_before_post(action.request_id, candidate, str(error))
+        basis["save_interrupted_request_id"] = reply["response"]["request_id"]
+    if _matched(reply, candidate, frame, False, status="submission_blocked"):
+        return store.reject_before_post(action.request_id, candidate, "Native submission blocked before Post",
+                                        {"native_reply": reply, "native_validation": reply["payload"]})
     if reply["response"]["outcome"] in {"rejected", "conflict"} and not (reply.get("payload") or {}).get("post_invoked"):
         return store.reject_before_post(action.request_id, candidate, reply["response"]["detail"],
                                         {"native_reply": reply, "native_validation": reply.get("payload") or {}})

@@ -284,6 +284,30 @@ def test_runtime_mismatch_blocks_immediately_before_any_save_and_restores_on_swi
     assert kinds(service).count("campaign_binding_restored") == 1
 
 
+def test_event_history_boundary_precedes_live_delivery_and_survives_pagination(launched, monkeypatch):
+    service, _, _ = launched
+    def letter(i):
+        service.store.event(service.session_id, 0, "diplomacy_inbound", {"mail_id": str(i), "detail": str(i)})
+    monkeypatch.setattr(service.bridge, "player_country_id", lambda: 0)
+    for i in range(203):
+        letter(i)
+    last = service.store.latest_event_id()
+    monkeypatch.setattr(service.bridge, "_watch_diplomacy", lambda _: letter(203))
+    page = service.bridge.events()
+    assert page["history_through"] == last > page["latest_seq"]
+    monkeypatch.setattr(service.bridge, "_watch_diplomacy", lambda _: None)
+    feed = []
+    while True:
+        feed.extend(e for e in page["events"] if e["kind"] == "diplomacy_inbound")
+        if page["latest_seq"] > last:
+            break
+        after = page["latest_seq"]
+        page = service.bridge.events(after)
+        assert page["latest_seq"] > after
+    assert len(feed) == 204
+    assert [e["refs"]["mail_id"] for e in feed if e["seq"] > last] == ["203"]
+
+
 def test_player_feed_explains_binding_recovery_only_after_confirmation(launched):
     service, _, _ = launched
     old = {"campaign": BOUND, "galaxy_uuid": UUID_A}

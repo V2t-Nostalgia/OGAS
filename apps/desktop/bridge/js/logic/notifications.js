@@ -16,14 +16,27 @@ export function isToastWorthy(event, { minSeverity = 'notice' } = {}) {
 // --- Event center ---------------------------------------------------------
 export function createEventCenter() {
   const bySeq = new Map();
+  const latestByRequest = new Map();
+  const receiptKey = e => ['execution_finished', 'execution_uncertain'].includes(e.kind) && e.refs?.request_id;
   let latestSeq = null;
+  let historyThrough = null;
 
   return {
     // Merge a GET events response. Returns newly-seen events (sorted by seq).
-    ingest(resp) {
+    ingest(resp, retire = () => {}) {
       const fresh = [];
       for (const ev of (resp && Array.isArray(resp.events) ? resp.events : [])) {
         if (ev == null || ev.seq === undefined) continue;
+        const key = receiptKey(ev);
+        if (key) {
+          const older = latestByRequest.get(key);
+          if (older > ev.seq) continue;
+          if (older != null && older < ev.seq) {
+            bySeq.delete(older);
+            retire(older);
+          }
+          latestByRequest.set(key, ev.seq);
+        }
         const prev = bySeq.get(ev.seq);
         if (!prev) fresh.push(ev);
         // server is authoritative for read/ack flags
@@ -32,8 +45,10 @@ export function createEventCenter() {
       const ls = resp && resp.latest_seq;
       if (ls !== undefined && ls !== null && (latestSeq === null || ls > latestSeq)) latestSeq = ls;
       for (const ev of fresh) if (latestSeq === null || ev.seq > latestSeq) latestSeq = ev.seq;
-      return fresh.sort((a, b) => a.seq - b.seq);
+      historyThrough ??= resp?.history_through ?? latestSeq;
+      return fresh.filter(ev => bySeq.has(ev.seq)).sort((a, b) => a.seq - b.seq);
     },
+    isLive(event) { return event.seq > historyThrough; },
     // Apply server-confirmed flag changes after an explicit read/ack call succeeded.
     applyRead(seqs) { for (const s of seqs) { const e = bySeq.get(s); if (e) bySeq.set(s, { ...e, read: true }); } },
     applyReadThrough(through) { for (const [s, e] of bySeq) if (s <= through) bySeq.set(s, { ...e, read: true }); },

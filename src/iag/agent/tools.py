@@ -26,6 +26,7 @@ class Tool:
     description: str
     parameters: dict[str, Any]
     handler: Callable[[dict[str, Any], ToolCall], Any]
+    prepare_from_batch: bool = False
 
     def schema(self) -> dict[str, Any]:
         return {"type": "function", "function": {

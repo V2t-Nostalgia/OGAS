@@ -67,7 +67,7 @@ def effect_basis(action, target, owner, saved, **proof):
 def read_effect(action, target, owner, save, posted):
     basis = posted.get('department_effect_basis') or {}
     before = basis.get('before') if (basis.get('owner'), basis.get('target')) == (owner, target) else None
-    after = _facts(WorldStateIndex(save['gamestate']), owner, target)
+    after = _facts(save.get("index") or WorldStateIndex(save["gamestate"]), owner, target)
     stage = 'unconfirmed'
     if before and after:
         if before['associated'] != after['associated'] == (target['operation'] not in ASSOCIATION_ENDS):

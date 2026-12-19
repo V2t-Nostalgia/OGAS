@@ -264,7 +264,7 @@ def read_effect(action, target, owner, save, posted):
     before = proof.get("before")
     species = proof.get("species")
     sums_before = proof.get("counter_sums_before") or {}
-    index = WorldStateIndex(save["gamestate"])
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
     section = _attribution_section(posted.get("game_date"), save["date"])
     after_source = _group(index, target["pop_group_id"])
     identity = (after_source is not None and before is not None

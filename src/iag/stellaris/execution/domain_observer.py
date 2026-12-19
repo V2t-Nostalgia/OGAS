@@ -88,14 +88,25 @@ def _planet_preview(bindings):
                  for b in bindings)
 
 
-def observe(client, saved, action, where, limit):
+def observe(client, saved, action, where, limit, *, context=None):
     """Only targets generated within the actor's pinned candidate source may reach Native."""
     if not saved.same_version or action not in COMMANDS:
         raise ValueError("unsupported_observation")
     actor = saved.actor
     frame = client.session_identity(request_id="domain-" + uuid.uuid4().hex)
     live = client.inspect_campaign_identity()
-    if frame["country_id"] != actor or live.get("player_country_id") != actor:
+    snapshot = saved.snapshot
+    if (getattr(snapshot, "world_identity", frame["world_identity"]) != frame["world_identity"]
+            or getattr(snapshot, "world_generation", frame.get("world_generation")) != frame.get("world_generation")):
+        raise ValueError("observation_frame_changed")
+    if context is not None:
+        from .execution_scope import campaign_actor_matches, is_managed_session
+        if (not is_managed_session(context) or not campaign_actor_matches(context, actor, live)
+                or frame["country_id"] != context["controller_country_id"]
+                or frame["world_identity"] != context["world_identity"]
+                or frame["process_id"] != context["pid"]):
+            raise ValueError("managed_actor_changed")
+    elif frame["country_id"] != actor or live.get("player_country_id") != actor:
         raise ValueError("current_player_required")
     if not isinstance(where, dict):
         raise ValueError("invalid_target_filter")
@@ -123,6 +134,10 @@ def observe(client, saved, action, where, limit):
                 expected_world=frame["world_identity"], expected_date=frame["game_date"],
                 candidate_identity=identity, bindings=bindings, country_id=actor)
             info = {"eligible": result.native_is_valid, "reason": result.native_reason or result.reason}
+            if result.native_is_valid is not None:
+                # The transport verifies equal dates before/after each IsValid.
+                # A running campaign can advance between two different candidates.
+                info["native_game_date"] = result.game_date_before
             if result.native_is_valid:
                 info.update(_price(action, result))
                 if result.native_monthly_upkeep:
@@ -135,6 +150,11 @@ def observe(client, saved, action, where, limit):
                 "clear_blocker_native_can_build_denied", "clear_blocker_native_can_add_denied"}
             info = {"eligible": False if denied else None, "reason": reason}
         results.append({"kind": action, "identity": identity[:12], "details": {"target": target, **info}})
-    if client.session_identity(request_id="domain-" + uuid.uuid4().hex) != frame:
+    end = client.session_identity(request_id="domain-" + uuid.uuid4().hex)
+    if (any(end.get(key) != frame.get(key) for key in
+            ("process_id", "world_identity", "world_generation", "country_id", "runtime_revision"))
+            or end["game_date"] < frame["game_date"] or any(
+                not frame["game_date"] <= row["details"]["native_game_date"] <= end["game_date"]
+                for row in results if "native_game_date" in row["details"])):
         raise ValueError("observation_frame_changed")
     return results, partial or len(matched) > limit

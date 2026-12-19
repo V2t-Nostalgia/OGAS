@@ -40,6 +40,24 @@ def read_save(path: Path) -> dict[str, Any]:
             "mtime": mtime / 1_000_000_000, "date": date, "gamestate": gamestate}
 
 
+def baseline_date_matches(proof, posted, owner):
+    """Live observation and validation can straddle a game tick."""
+    before = game_date_parts(proof.get("before_game_date"))
+    sent = game_date_parts(posted.get("game_date"))
+    if not before or not sent:
+        return False
+    if before == sent:
+        return True
+    native = (posted.get("native_reply") or {}).get("payload") or {}
+    return (before < sent and posted.get("observation_source") == "running_game"
+            and posted.get("submitted") is True and posted.get("correlated_post") is True
+            and bool(proof.get("snapshot_id")) and native.get("country_id") == owner
+            and native.get("status") == "post_invoked" and native.get("post_invoked") is True
+            and native.get("ownership_transferred") is True and native.get("native_is_valid") is True
+            and native.get("game_date_before") is not None
+            and native["game_date_before"] == native.get("game_date_after"))
+
+
 def _evidence(save: Mapping, posted: Mapping, expected: dict, observed: dict, verified: bool | None,
               reason: str) -> dict[str, Any]:
     return {"source": "save", "save_name": save["name"], "save_sha256": save["sha256"],
@@ -51,14 +69,21 @@ def research_effect(target: Mapping, country_id: int, save: Mapping, posted: Map
     """The area's saved queue holds the chosen technology."""
     area, technology = target["area"], target["technology_id"]
     expected = {"area": area, "technology_id": technology}
-    fields = extract_research_profile(save["gamestate"], country_id, state_index=save.get("index"))["fields"]
-    slot = fields[area]
+    profile = extract_research_profile(save["gamestate"], country_id, state_index=save.get("index"))
+    slot = profile["fields"][area]
     current = (slot.get("current") or {}).get("technology_id")
     queue = [item.get("technology_id") for item in slot.get("queue") or []]
     observed = {"area": area, "current_technology_id": current, "queue": queue,
                 "queue_observation": slot.get("queue_observation")}
     if technology == current or technology in queue:
         return _evidence(save, posted, expected, observed, True, "chosen_technology_in_saved_queue")
+    if technology in profile.get("known_technologies", ()):
+        observed["known_level"] = profile["known_technology_levels"][technology]
+        level = posted.get("known_level_before")
+        if level is not None and observed["known_level"] > level:
+            observed["previous_level"] = level
+            return _evidence(save, posted, expected, observed, True, "chosen_technology_level_increased")
+        return _evidence(save, posted, expected, observed, None, "already_researched_before_queue_readback")
     if game_date_parts(save["date"]) > game_date_parts(posted["game_date"]):
         return _evidence(save, posted, expected, observed, False, "saved_queue_lacks_chosen_technology")
     # Same game day as the Post: the command may not have executed before this save.
@@ -101,6 +126,10 @@ def _live_construction_effect(target, country_id, save, posted, basis):
     observed = {"queue_id": basis["queue_id"], "construction_baseline": basis, "new_queue_item_ids": new_items}
     if new_items:
         return _evidence(save, posted, dict(target), observed, True, "building_added_to_saved_queue")
+    from .live_world_reader import LiveWorldStateIndex
+    if isinstance(index, LiveWorldStateIndex):
+        # A queue witness contains no fresh district/building tree.
+        return _evidence(save, posted, dict(target), observed, None, "awaiting_construction_save")
     pre_buildings = set(basis["existing_building_ids"])
     planets = extract_profiles(save["gamestate"], country_id, state_index=index)["planets"]
     new_buildings = [row["object_id"] for planet in planets if planet["colony_id"] == colony
@@ -144,7 +173,7 @@ EFFECT_READERS: dict[str, Callable[[Mapping, int, Mapping, Mapping], dict[str, A
 }
 
 
-def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expected_sha256=None, observed=None) -> list:
+def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expected_sha256=None, observed=None, eligible=None) -> list:
     """Settle the store's pending requests from a save the platform just observed.
 
     A request is considered only once its dispatch-time Broker result exists and
@@ -155,6 +184,8 @@ def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expect
     import json
 
     pending = store.pending()
+    if eligible is not None:
+        pending = [row for row in pending if eligible(row["request_id"])]
     if not pending:
         return []
     save = observed() if observed else read_save(Path(save_path))
@@ -172,6 +203,8 @@ def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expect
         post_date = receipt.get("posted_save_game_date")
         info = {"game_date": post_date if game_date_parts(post_date) else seen.setdefault(row["request_id"], date),
                 "unix": created}
+        if "known_level_before" in receipt:
+            info["known_level_before"] = receipt["known_level_before"]
         if "baseline_queued" in receipt:
             info["baseline_queued"] = receipt["baseline_queued"]
         elif expected_sha256 is not None:
@@ -180,7 +213,8 @@ def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expect
             info["department_effect_basis"] = receipt["department_effect_basis"]
         if "construction_baseline" in receipt:
             info["construction_baseline"] = receipt["construction_baseline"]
-        info["native_post"] = receipt.get("native_post")
+        for field in ("native_post", "submitted", "correlated_post", "observation_source", "native_reply"):
+            info[field] = receipt.get(field)
         from .save_consumption import first_automatic_save
         first = first_automatic_save(save, created)
         first_key = "first_automatic_save/" + row["request_id"]
@@ -189,7 +223,7 @@ def reconcile_observed_save(store, save_path: Path, ledger_path: Path, *, expect
         info["first_automatic_save_sha256"] = seen.get(first_key)
         posted[row["request_id"]] = info
     ledger.write_text(json.dumps(seen, indent=1, sort_keys=True), encoding="utf-8")
-    return _reconcile(store, save, posted)
+    return _reconcile(store, save, posted, pending)
 
 
 def reconcile_pending_with_save(store, save_path: Path, posted: Mapping[str, Mapping]) -> list:
@@ -202,9 +236,9 @@ def reconcile_pending_with_save(store, save_path: Path, posted: Mapping[str, Map
     return _reconcile(store, read_save(save_path), posted)
 
 
-def _reconcile(store, save, posted):
+def _reconcile(store, save, posted, rows=None):
     responses = []
-    for pending in store.pending():
+    for pending in store.pending() if rows is None else rows:
         request_id = pending["request_id"]
         if request_id not in posted:
             continue
@@ -220,7 +254,7 @@ def _reconcile(store, save, posted):
         elif not game_date_parts(save["date"]) or game_date_parts(save["date"]) < game_date_parts(info["game_date"]):
             evidence = _evidence(save, info, dict(target), {}, None, "save_before_post_game_date")
         else:
-            if action in {"colonize_with_existing_ship", "vote_on_diplomatic_action"} or action in EXPANSION_ACTIONS:
+            if action in {"colonize_with_existing_ship", "vote_on_diplomatic_action", "propose_diplomatic_action"} or action in EXPANSION_ACTIONS:
                 previous = (pending.get("result") or {}).get("evidence", {}).get("save_evidence")
                 if previous:
                     info = {**info, "previous_save_effect": previous}

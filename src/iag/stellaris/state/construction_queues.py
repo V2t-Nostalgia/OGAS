@@ -41,6 +41,29 @@ def construction_queue_context(gamestate: str, country_id: int) -> dict[int, dic
     return construction_queue_context_from_index(index, country_id)
 
 
+def occupied_colonies(index, country_id, game_date):
+    from .fleet_profiles import _direct_reference, direct_bare_scalar, integer_values, optional_section
+    from .extract_game_state import planet_ownership
+
+    colonies = index.optional_numeric_map("colony")
+    planets = index.planets()
+    actor = index.optional_numeric_map("country").get(country_id)
+    occupied = {}
+    for cid in integer_values(actor or "", "owned_planets"):
+        carrier = optional_section(colonies.get(cid) or "", "carrier")
+        if not carrier or direct_bare_scalar(carrier, "type") != "planet":
+            continue
+        pid = _direct_reference(carrier, "reference")
+        planet = planets.get(pid)
+        if not planet or _direct_reference(planet, "colony") != cid:
+            continue
+        control = planet_ownership(planet, country_id)
+        if control["owner_id"] == country_id and control["occupied"]:
+            occupied[cid] = {"colony_id": cid, "planet_id": pid, "owner_id": country_id,
+                             "controller_id": control["controller_id"], "observed_game_date": game_date}
+    return occupied
+
+
 def live_construction_queue_context(
     index: WorldStateIndex, country_id: int, *, game_date: str | None = None
 ) -> dict:
@@ -48,6 +71,7 @@ def live_construction_queue_context(
         "source": "running_game_construction_item_mgr",
         "save_path": None,
         "observed_game_date": game_date,
+        "occupied": occupied_colonies(index, country_id, game_date),
         "colonies": construction_queue_context_from_index(index, country_id),
     }
 

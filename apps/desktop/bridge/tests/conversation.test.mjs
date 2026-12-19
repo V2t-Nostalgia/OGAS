@@ -51,6 +51,16 @@ function harness(t, options) {
   return { ...backend, conv };
 }
 
+test('a handoff stays after the department report when the conversation is restored', async t => {
+  const { conv, data } = harness(t);
+  const history = data.transcripts.economy;
+  history.items = ['a', 'b'].map(id => ({turn_id:id,item_id:id,item_type:'agent_message',text:id}));
+  history.turns = [{type:'review.handoff',turn_id:'a'}, {type:'turn.completed',turn_id:'a'}];
+  conv.start();
+  await settle();
+  assert.deepEqual(conv.roleState('economy').entries.map(e => e.key), ['item:a','handoff:a','item:b']);
+});
+
 test('validateMessage', () => {
   assert.equal(validateMessage('economy', ''), 'chat.err.empty');
   assert.equal(validateMessage('economy', '   '), 'chat.err.empty');

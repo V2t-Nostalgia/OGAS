@@ -96,6 +96,11 @@ class WorldStateIndex:
     def player_countries(self) -> list[int]:
         return sorted(set(self.player_slots()))
 
+    def country_entries(self, owner: int):
+        """Share the parsed country across projections of this reading."""
+        return self._memo(("country_entries", owner), lambda: parse_clausewitz(
+            self.numeric_map("country").get(owner) or "", preserve_anonymous=True))
+
     def country_profile_fields(self, owner: int) -> dict:
         """Share leader and market input without retaining the full country AST."""
         def build():
@@ -167,6 +172,8 @@ class WorldStateIndex:
         def build() -> dict[int, str | None]:
             construction = self.optional_section("construction", allow_indent=True)
             if not construction:
+                return {}
+            if "item_mgr" not in construction:
                 return {}
             manager = find_braced_section(
                 construction,

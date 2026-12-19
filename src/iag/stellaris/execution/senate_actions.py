@@ -1,10 +1,9 @@
 """Player council actions on an exact resolution in the saved proposal queue."""
 from iag.stellaris.game_knowledge import parse_clausewitz
-from iag.stellaris.state.fleet_profiles import integer_scalar, optional_section
+from iag.stellaris.state.fleet_profiles import integer_scalar, named_sections, optional_section
 from iag.stellaris.state.state_index import WorldStateIndex
 
 from .native_runtime import NativeProbeBinding
-from .player_diplomacy_receipts import relation
 from .queued_galactic_stance import _community, _refs
 from .save_reconciliation import _evidence
 
@@ -25,29 +24,38 @@ def _floor(index, owner, ref):
             "days": community.get("days")}
 
 
-def _favor_state(index, owner, target):
-    ref, lender = target["resolution_id"], target["target_country_id"]
-    community = _community(index)
-    if (owner == lender or not {owner, lender} <= _refs(community, "members")
-            or community.get("voting") != str(ref)):
-        return None
-    body = index.optional_numeric_map("resolution").get(ref)
-    if not body:
-        return None
-    resolution = dict(parse_clausewitz(body))
-    country = index.optional_numeric_map("country").get(owner, "")
-    rel = relation(country, lender)
-    borrowed = 0
+def floor_favors(index, owner, ref, community):
+    """Read all lenders in one pass over the actor's relations and floor loans."""
+    members = _refs(community, "members")
+    if owner not in members or community.get("voting") != str(ref):
+        return {}
+    lenders = members - {owner}
+    country = index.optional_numeric_map("country").get(owner) or ""
+    balances = {cid: {"available": 0, "borrowed": 0} for cid in sorted(lenders)}
+    for row in named_sections(optional_section(country, "relations_manager"), "relation"):
+        cid = integer_scalar(row, "country")
+        if cid in balances:
+            balances[cid]["available"] = integer_scalar(row, "num_favors") or 0
     for _, group in parse_clausewitz(optional_section(country, "borrowed_diplomatic_weight_array"),
                                       preserve_anonymous=True):
         if not isinstance(group, list) or dict(group).get("resolution") != str(ref):
             continue
         for field, entry in group:
-            if field == "favors" and isinstance(entry, list) and dict(entry).get("country") == str(lender):
-                borrowed += int(dict(entry)["num_favors"])
-    return {"available": (integer_scalar(rel, "num_favors") or 0) if rel else 0,
-            "type": resolution.get("type"),
-            "borrowed": borrowed}
+            if field == "favors" and isinstance(entry, list):
+                values = dict(entry)
+                cid = values.get("country")
+                if str(cid).isdigit() and int(cid) in balances:
+                    balances[int(cid)]["borrowed"] += int(values["num_favors"])
+    return balances
+
+
+def _favor_state(index, owner, target):
+    ref, lender = target["resolution_id"], target["target_country_id"]
+    body = index.optional_numeric_map("resolution").get(ref)
+    if body:
+        balance = floor_favors(index, owner, ref, _community(index)).get(lender)
+        if balance is not None:
+            return {**balance, "type": dict(parse_clausewitz(body)).get("type")}
 
 
 def _favor_candidates(index, owner, limit, target, where):
@@ -55,19 +63,20 @@ def _favor_candidates(index, owner, limit, target, where):
     ref = community.get("voting")
     rows = []
     if str(ref).isdigit():
-        for lender in sorted(_refs(community, "members") - {owner}):
+        body = index.optional_numeric_map("resolution").get(int(ref))
+        if not body:
+            return {"candidates": [], "truncated": False}
+        definition = dict(parse_clausewitz(body)).get("type")
+        for lender, facts in floor_favors(index, owner, int(ref), community).items():
             pair = {"resolution_id": int(ref), "target_country_id": lender}
             if target and any(target[k] != v for k, v in pair.items()):
-                continue
-            facts = _favor_state(index, owner, pair)
-            if not facts:
                 continue
             for count in range(1, min(facts["available"], 10) + 1):
                 params = {**pair, "favors": count}
                 if (target and params != target) or (where and any(params.get(k) != v for k, v in where.items())):
                     continue
                 rows.append({"parameters": params, "evidence": {"source": "saved_senate_floor",
-                             "definition": facts["type"], "available": facts["available"],
+                             "definition": definition, "available": facts["available"],
                              "eligibility": "requires_current_engine"}})
                 if len(rows) > limit:
                     return {"candidates": rows[:limit], "truncated": True}
@@ -154,7 +163,7 @@ def read_effect(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if (basis.get("action"), basis.get("owner"), basis.get("target")) == (
         action, owner, target) else None
-    index = WorldStateIndex(save["gamestate"])
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
     after = (_favor_state(index, owner, target) if action == BORROW
              else _floor(index, owner, target["resolution_id"]) if action == END
              else _facts(index, owner, target["resolution_id"]))

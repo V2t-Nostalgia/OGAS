@@ -149,12 +149,12 @@ def current_session_status(client, context: dict, *, identity: dict | None = Non
     if status["country_id"] != context["country_id"] or status["world_identity"] != identity["world_identity"] or (
             status["instance_id"] != context["instance_id"]):
         raise RuntimeError("Runtime status belongs to another decision window")
-    from .execution_scope import is_managed_session, qualify_managed_capabilities
+    from .execution_scope import is_managed_session
     if is_managed_session(context):
-        capabilities = qualify_managed_capabilities(client.describe_managed_empire_control(),
-            build_id=context["build_id"], sdk_fingerprint=context["sdk_fingerprint"])
+        # Bind qualifies the runtime. Control checks both counters against live
+        # ownership before returning this status, in the same main-thread visit.
         scope = context["execution_scope"]
-        if (scope["world_generation"] != capabilities["world_generation"]
+        if (scope["world_generation"] != status.get("world_generation")
                 or status.get("claim_sequence") != scope["claim_sequence"]):
             raise RuntimeError("Managed execution scope generation changed")
     return status

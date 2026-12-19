@@ -54,6 +54,7 @@ EXECUTION_PHASES = {
     "execution_observed": ("accepted", None),
     "pending_save": ("accepted", None),
     "confirmed_by_packet": ("verified", "packet"),
+    "confirmed_by_live_read": ("verified", "live_read"),
     "confirmed_by_save": ("verified", "save"),
     "effect_refuted_by_save": ("failed", "save"),
     "rejected_before_post": ("rejected", None),
@@ -336,6 +337,36 @@ class BridgeService:
         }
 
     # ------------------------------------------------------------------ overview
+    def diagnostics(self) -> dict:
+        """Read the player's latest timing samples only when requested by the developer panel."""
+        service = self.service
+        player = self.require_player()
+        branch = (service.session_id, service.observations.timeline)
+        data = {}
+        poll = getattr(service, "last_poll", None)
+        if poll and poll[:2] == branch:
+            sample = poll[2]
+            rows = [row for row in sample["observations"] if row["country"] == player]
+            if rows:
+                data["observation_timing"] = {"poll_ms": sample["elapsed_ms"], "observations": rows}
+        coverage = getattr(service, "last_notification_coverage", None)
+        if coverage and coverage[:3] == (*branch, player):
+            data["notification_coverage"] = coverage[3]
+
+        def timing(row):
+            result = {key: row[key] for key in ("name", "at", "elapsed_ms", "thread_cpu_ms") if key in row}
+            result["phases"] = row.get("phases", {})
+            if row.get("callbacks"):
+                result["callbacks"] = [timing(child) for child in row["callbacks"]]
+            return result
+
+        for role in ROLE_LABELS:
+            key = service.agents.key(player, role)
+            latest = service.agents.events.history(key, ("tool.timing",), limit=1)
+            if latest:
+                data.setdefault("tool_timing", {})[role] = timing(latest[0])
+        return data
+
     def overview(self, locale: str | None = None) -> dict:
         service = self.service
         player = self.require_player()
@@ -442,10 +473,10 @@ class BridgeService:
         # colony/queue records), not all owned colonies. Both overview sections
         # use the same player-scoped ownership projection, even without details.
         colony_count = (
-            len({planet_id for system in systems for planet_id in system["owned_colony_ids"]})
+            len({planet_id for system in systems for planet_id in system["owned_planet_ids"]})
             if "military" not in errors
             and isinstance(military_raw.get("systems"), list)
-            and all(isinstance(system.get("owned_colony_ids"), list) for system in systems)
+            and all(isinstance(system.get("owned_planet_ids"), list) for system in systems)
             else None
         )
         country = economy_raw.get("country") or {}
@@ -567,6 +598,9 @@ class BridgeService:
         from .agents import session_key
         reason = service.desktop_window_state(player)[0] if service._desktop_native else None
         session = service.agent_history.scope
+        from .office_tasks import scope
+        routines = service.store.items(scope(service, player, "routines")) if governed else {}
+        published = getattr(service.agents, "_published_work", {})
         departments = []
         for role, label in ROLE_LABELS.items():
             model = ((roles.get(role) or {}).get("model") or {})
@@ -585,6 +619,8 @@ class BridgeService:
             else:
                 state = "idle"
             department = {
+                "turn_started_at": service.agents.runtime.started_at(session_key(session, player, role)),
+                "last_observation_at": service.agents.last_observation.get((session, player, role)),
                 "role": role,
                 "label": label,
                 "kind": "model",
@@ -594,6 +630,18 @@ class BridgeService:
                 "active_plan": plans_by_role.get(harness_role),
                 "error": failure if state == "error" else None,
             }
+            # Only the player's own branch. Project actionable exceptions, never program source.
+            work = [dict(id=e.event_id, name=e.event_name, game_date=e.game_date, detail=e.detail)
+                    for e in published.get((session, player, role), ()) if governed and e.event_name in {
+                        "occupied_colony", "resource_deficit", "planetary_revolt", "front_blocked", "review_proposal"}]
+            for name, script in routines.get(role, {}).items():
+                if script.get("timeouts", 0) >= 2:
+                    last = script["last"]
+                    work.append(dict(id="routine/" + name, name="paused_routine", game_date=last["game_date"],
+                                     detail={"name": name, "revision": script["revision"],
+                                             "orders": last.get("orders", []), "error": last.get("error")}))
+            if work:
+                department["work"] = work
             if department["error"]:
                 department = tagged(department, error=error_message(failure) or message("platform.api.job_failed"))
             departments.append(department)
@@ -761,7 +809,7 @@ class BridgeService:
                         "survey_status": s["survey_status"],
                         "owner_country_id": player if s.get("owned_by_owner") else owners.get(s["system_id"]),
                         "owned_by_player": bool(s.get("owned_by_owner")),
-                        "colonies": len(s.get("owned_colony_ids") or []),
+                        "colonies": len(s.get("owned_planet_ids") or []),
                         "starbase": bool(s.get("owned_starbase_indices")),
                     }
                     for s in systems
@@ -851,6 +899,7 @@ class BridgeService:
     def executions(self, limit: int = 50) -> dict:
         player = self.require_player()
         limit = min(max(limit, 1), 200)
+        from .store import verification_tier
         rows = self.service.store.executions(self.service.session_id, player, limit=limit)
         ledger_saves = self._ledger_saves(player, rows)
         output = []
@@ -863,6 +912,8 @@ class BridgeService:
             agent = payload.get("origin") == "agent"
             if agent and receipt.get("verified"):
                 verified = True
+                if raw == "confirmed_by_packet" and verification_tier(receipt) == "live_read":
+                    raw = "confirmed_by_live_read"
             provenance = {}
             if row["request_id"] in ledger_saves:
                 from .game_diplomacy import response_status
@@ -1081,10 +1132,13 @@ class BridgeService:
     def events(self, after: int = 0, limit: int = 100) -> dict:
         service = self.service
         player = self.player_country_id()
+        # The first page may cover only a fraction of the saved notifications.
+        history = {"history_through": service.store.latest_event_id()} if after == 0 else {}
         self._watch_diplomacy(player)
         rows = service.store.events_after(service.session_id, (player,) if player is not None else (), after, limit)
         events = [event_messages(event, row["payload"] or {}, row["kind"]) for row in rows if (event := self._project_event(row)) is not None]
-        return {"events": events, "latest_seq": rows[-1]["id"] if rows else max(int(after), 0), "scanned_through": rows[-1]["id"] if rows else int(after)}
+        cursor = rows[-1]["id"] if rows else max(int(after), 0)
+        return {**history, "events": events, "latest_seq": cursor, "scanned_through": cursor}
 
     def mark(self, payload: dict, column: str) -> dict:
         service = self.service
@@ -1144,10 +1198,25 @@ class BridgeService:
             return {**base, "kind": "plan_updated", "category": "department", "severity": "warning" if errors else "info", "requires_attention": bool(payload.get("corrections")), "title": "Departments reported progress", "detail": "; ".join(parts + errors[:3]), "game_date": payload.get("game_date")}
         if kind == "department_reply":
             return {**base, "kind": kind, "category": "department", "severity": "info", "requires_attention": False, "title": f"{ROLE_LABELS.get(payload.get('role'), payload.get('role'))} replied", "detail": str(payload.get("excerpt") or ""), "refs": {"role": payload.get("role"), "job_id": payload.get("job_id")}}
+        if kind == "proposal_observed":
+            target = payload["target"]
+            stage = payload["stage"]
+            if stage in {"sent", "awaiting_reply", "established", "declined", "outcome_unknown", "ended"}:
+                return {**base, "kind": kind, "category": "diplomacy", "severity": "info",
+                        "requires_attention": False, "title": target["proposal"], "detail": stage,
+                        "game_date": payload.get("observed") or payload["submitted"],
+                        "refs": {"run_id": payload["run_id"], "stage": stage, **target,
+                                 "pending_ids": (payload.get("witness") or {}).get("ids", [])}}
+        if kind in {"diplomatic_mail_archived", "diplomatic_mail_settled"}:
+            return {**base, "kind": kind, "category": "diplomacy", "severity": "info",
+                    "requires_attention": False, "title": kind, "detail": "",
+                    "refs": {k: payload[k] for k in ("mail_id", "reply_id", "received_event_id") if k in payload}}
         if kind == "execution_finished":
             phase, tier = EXECUTION_PHASES.get(payload.get("state"), ("uncertain", None))
             severity = {"verified": "info", "accepted": "info", "submitted": "info", "uncertain": "warning", "failed": "warning", "rejected": "warning", "cancelled": "notice"}[phase]
             label = {"verified": "verified" if tier != "domain_state" else "recorded", "accepted": "accepted by the runtime (effect not yet verified)", "submitted": "submitted", "uncertain": "outcome uncertain", "failed": "failed", "rejected": "rejected", "cancelled": "cancelled"}[phase]
+            if payload.get("verification_tier") == "live_read" and phase == "verified":
+                tier = "live_read"
             return {**base, "kind": "execution_uncertain" if phase == "uncertain" else "execution_finished", "category": "execution", "severity": severity, "requires_attention": phase in {"uncertain", "failed"}, "title": f"{payload.get('action_type') or 'Action'} {label}", "detail": str(payload.get("error") or ""), "refs": {"request_id": payload.get("request_id")}, "phase": phase, "verification_tier": tier}
         if kind == "job_failed":
             if payload.get("job_kind") in {"governance", "chat"} and is_decision_window_hold(payload.get("error")):

@@ -178,7 +178,7 @@ def read_effect(action, target, owner, save, posted):
     target = target_for(action, target)
     proof = posted.get('department_effect_basis') or {}
     before = proof.get('before')
-    after = measure(WorldStateIndex(save['gamestate']), owner, target['colony_id'])
+    after = measure(save.get("index") or WorldStateIndex(save["gamestate"]), owner, target['colony_id'])
     dates = game_date_parts(posted['game_date']), game_date_parts(save['date'])
     valid = (before is not None and after is not None and proof.get('owner') == owner
              and proof.get('target') == target and before['planet_id'] == after['planet_id']

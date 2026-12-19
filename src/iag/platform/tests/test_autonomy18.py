@@ -95,6 +95,15 @@ def test_only_handle_is_executed_and_requotes_cannot_double_post(tmp_path):
     assert choose(agent,0,"diplomacy",dict(instance_id="a",option_index=1),None)["error"]
     assert choose(agent,0,"diplomacy",dict(instance_id="a",**target),None)["accepted"]
     assert choose(agent,0,"diplomacy",dict(instance_id="b"),None)["duplicate"]
+    from iag.platform.minister_work import settle_consumed
+    from iag.platform.office_tasks import scope
+    ns = scope(s, 0, "event_orders")
+    s.store.put(ns, "277", dict(accepted=True, verified=True, run_id="play-a",
+                                 evidence={"offered_parameters": target}))
+    settle_consumed(s, 0, NS(buckets={}), set())
+    replay = choose(agent, 0, "diplomacy", dict(instance_id="c"), None)
+    assert replay["duplicate"] and replay["previous"]["run_id"] == "play-a"
+    assert not replay["accepted"]
     assert agent._submit_action.call_args.args[3]=={"instance_id":"a"}
     assert agent._submit_action.call_count==1
 

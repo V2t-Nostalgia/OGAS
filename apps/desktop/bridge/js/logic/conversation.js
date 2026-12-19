@@ -48,12 +48,21 @@ function transcriptEntries(data) {
     entries.push({ key, item, event: null, streaming: false });
     if (item.turn_id) lastIndexByTurn.set(item.turn_id, entries.length - 1);
   }
+  const handoffs = new Map();
   for (const mark of data.turns || []) {
+    if (mark.type === 'review.handoff') {
+      const idx = lastIndexByTurn.get(mark.turn_id);
+      if (idx !== undefined) handoffs.set(idx, mark);
+      continue;
+    }
     if (!TURN_ENDS.includes(mark.type) || mark.type === 'turn.completed') continue;
     const endMark = { type: mark.type, turn_id: mark.turn_id, at: mark.at, error: mark.error };
     const idx = lastIndexByTurn.get(mark.turn_id);
     if (idx !== undefined) entries[idx].endMark = endMark;
     else entries.push({ key: `mark:${mark.type}:${mark.turn_id}`, item: null, event: endMark, streaming: false });
+  }
+  for (const [idx, event] of [...handoffs].sort(([a], [b]) => b - a)) {
+    entries.splice(idx + 1, 0, { key: 'handoff:' + event.turn_id, event, streaming: false });
   }
   return { entries, itemKeys };
 }
@@ -304,8 +313,9 @@ export function createConversation({ api, countryId, waitSeconds = WAIT_SECONDS 
           upsertItem(role, item, { streaming: false });
           break;
         }
+        case 'review.handoff':
         case 'context.compacted': {
-          addMark(st, { type: 'context.compacted', turn_id: event.turn_id, at: event.at, seq: event.seq });
+          addMark(st, { type: event.type, turn_id: event.turn_id, at: event.at, seq: event.seq });
           break;
         }
         default:

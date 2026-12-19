@@ -13,7 +13,7 @@ from iag.stellaris.execution.native_runtime import NativeRuntimeTool
 from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
 
 TASK = Path(os.environ.get("OGAS_T378_BRANCH_ARTIFACTS",
-    Path(__file__).resolve().parents[5] / "../../../.ogas-team/theaters/actions/S-12/W6-player-parameter-branches"))
+    Path(__file__).resolve().parents[5] / ".ogas-team/theaters/actions/S-12/W6-player-parameter-branches"))
 
 
 class ActualIndex:
@@ -74,6 +74,22 @@ def test_actual_t375_other_fleet_reservation_is_excluded(saved):
     assert 2400 in branch.active_station_order_targets(saved.snapshot.index, 0)
     assert branch.point_evidence("build_research_station", saved,
         {"fleet_id": 2, "system_id": 217, "planet_id": 2400}) is None
+    # Fleet 660 has a queued order for 2405, distinct from its active order.
+    index = saved.snapshot.index
+    assert 2405 in branch.active_station_order_targets(index, 0)
+    assert branch.point_evidence("build_research_station", saved,
+        {"fleet_id": 2, "system_id": 217, "planet_id": 2405}) is None
+
+
+def test_exact_point_is_available_after_queued_reservation_clears(saved):
+    index = saved.snapshot.index
+    fleet = index.numeric_map("fleet")
+    old = fleet[660]
+    from iag.stellaris.state.fleet_profiles import optional_section
+    order = optional_section(old, "order")
+    assert "2405" in order
+    fleet[660] = old.replace(order, "")
+    assert 2405 not in branch.active_station_order_targets(index, 0)
     point = branch.point_evidence("build_research_station", saved,
         {"fleet_id": 2, "system_id": 217, "planet_id": 2405})
     assert point["target_deposit_count"] == 1

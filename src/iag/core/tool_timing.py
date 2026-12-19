@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 
+assignments = ContextVar("assignments", default=None)
 cancelled = ContextVar("tool_interrupted", default=lambda: False)
 current = ContextVar("tool_timing", default=None)
 batch = ContextVar("python_reads", default=None)
@@ -57,9 +58,17 @@ def timed(name):
 
 @contextmanager
 def acquire(lock, name):
+    row = current.get()
+    if row is not None:
+        span = {"lock": name, "queued_ns": time.time_ns(), "id": id(lock)}
+        row.setdefault("locks", []).append(span)
     with phase(name):
         lock.acquire()
     try:
+        if row is not None:
+            span["entered_ns"] = time.time_ns()
         yield
     finally:
+        if row is not None:
+            span["released_ns"] = time.time_ns()
         lock.release()

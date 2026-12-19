@@ -697,14 +697,14 @@ class NativeRuntimeBackend:
             error=error,
         )
 
-    def execute(self, action: PreparedAction) -> BackendExecutionResult:
+    def execute(self, action: PreparedAction, *, manifest: NativeRuntimeManifest | None = None) -> BackendExecutionResult:
         country_id = action.authority.actor_country_id
         if country_id is None:
             raise ExecutionBrokerError(
                 "Native execution requires an authority country id."
             )
         try:
-            tool = self.manifest().get(action.action_type, action.action_version)
+            tool = (manifest or self.manifest()).get(action.action_type, action.action_version)
             if tool.source == "sdk_recovered":
                 response = self._client.execute_recovered(
                     request_id=action.request_id,action_type=action.action_type,country_id=country_id,
@@ -772,7 +772,7 @@ class ExecutionBroker:
         self.candidate_validator = candidate_validator
         self.audit_sink = audit_sink
 
-    def capabilities(self) -> BrokerCapabilities:
+    def _native_manifests(self) -> dict[NativeRuntimeBackend, NativeRuntimeManifest | None]:
         # One description snapshot per query, never a cache across calls or a
         # substitute for the fresh invocation/IsValid checks during execution.
         native_manifests: dict[NativeRuntimeBackend, NativeRuntimeManifest | None] = {}
@@ -783,6 +783,10 @@ class ExecutionBroker:
                 except NativeRuntimeError:
                     native_manifests[backend] = None
         self.refresh_native_capabilities(_manifests=native_manifests)
+        return native_manifests
+
+    def capabilities(self) -> BrokerCapabilities:
+        native_manifests = self._native_manifests()
         capabilities = {"stellaris.execution.v1"}
         backend_ids: set[BackendId] = set()
         tools: dict[
@@ -927,7 +931,6 @@ class ExecutionBroker:
         return result
 
     def _validate_action(self, action: PreparedAction) -> ActionSpec:
-        self.refresh_native_capabilities()
         try:
             spec = self.registry.get(action.action_type, action.action_version)
         except KeyError as error:
@@ -960,33 +963,22 @@ class ExecutionBroker:
         return spec
 
     def _select_backend(
-        self, specifications: tuple[ActionSpec, ...]
-    ) -> ExecutionBackend:
-        backend = next(
-            (
-                backend
-                for backend in self.backends
-                if all(
-                    backend.backend_id in spec.broker_enabled_backends
-                    and backend.supports(spec)
-                    for spec in specifications
-                )
-            ),
-            None,
-        )
-        if backend is None:
-            capabilities = ", ".join(
-                spec.semantic_capability for spec in specifications
-            )
-            raise ExecutionBrokerError(
-                f"No available backend supports the requested action set: "
-                f"{capabilities}."
-            )
-        return backend
-
-    def _validate(self, action: PreparedAction) -> tuple[ActionSpec, ExecutionBackend]:
-        spec = self._validate_action(action)
-        return spec, self._select_backend((spec,))
+        self, specifications: tuple[ActionSpec, ...],
+        manifests: Mapping[NativeRuntimeBackend, NativeRuntimeManifest | None],
+    ) -> tuple[ExecutionBackend, NativeRuntimeManifest | None]:
+        # Selection, durable reservation and dispatch use one description of
+        # the command. The next submission obtains its own manifest.
+        for backend in self.backends:
+            if not all(backend.backend_id in spec.broker_enabled_backends for spec in specifications):
+                continue
+            if isinstance(backend, NativeRuntimeBackend):
+                manifest = manifests[backend]
+                if manifest is not None and all(backend.supports(spec, manifest=manifest) for spec in specifications):
+                    return backend, manifest
+            elif all(backend.supports(spec) for spec in specifications):
+                return backend, None
+        capabilities = ", ".join(spec.semantic_capability for spec in specifications)
+        raise ExecutionBrokerError(f"No available backend supports the requested action set: {capabilities}.")
 
     def execute(self, action: PreparedAction) -> ExecutionResult:
         """Execute once; repeating an identical request id returns cached truth."""
@@ -1022,7 +1014,8 @@ class ExecutionBroker:
                 _COMPLETED_REQUESTS.move_to_end(cache_key)
                 return cached[1]
             try:
-                _specification, backend = self._validate(action)
+                manifests = self._native_manifests()
+                backend, manifest = self._select_backend((self._validate_action(action),), manifests)
             except Exception as error:  # noqa: BLE001 - rejected pre-dispatch
                 result = self._result(action, "rejected", error=str(error),
                     evidence={'outcome_tier': 'rejected_before_post'})
@@ -1030,7 +1023,7 @@ class ExecutionBroker:
                 durable = getattr(backend, 'durable_store', None)
                 if durable is not None:
                     try:
-                        tool = backend.manifest().get(action.action_type, action.action_version)
+                        tool = (manifest or backend.manifest()).get(action.action_type, action.action_version)
                         reserved = durable.reserve_broker(action.request_id, fingerprint,
                             candidate_id=action.candidate.candidate_id, source=tool.source)
                     except ValueError as error:
@@ -1040,7 +1033,8 @@ class ExecutionBroker:
                             error='Concurrent durable Broker reservation; no replay',
                             evidence={'execution_outcome': 'indeterminate', 'automatic_retry_permitted': False})
                 try:
-                    backend_result = backend.execute(action)
+                    backend_result = (backend.execute(action, manifest=manifest) if manifest is not None
+                                      else backend.execute(action))
                 except Exception as error:  # noqa: BLE001 - uncertain backend failure
                     result = self._result(action, "provisional_pending_save", error=str(error),
                         evidence={"execution_outcome":"indeterminate","automatic_retry_permitted":False})
@@ -1131,10 +1125,11 @@ class ExecutionBroker:
                         "already completed outside this sequence."
                     )
             try:
+                manifests = self._native_manifests()
                 specifications = tuple(
                     self._validate_action(action) for action in sequence.actions
                 )
-                backend = self._select_backend(specifications)
+                backend, _ = self._select_backend(specifications, manifests)
             except Exception as caught:  # noqa: BLE001 - rejected pre-dispatch
                 public_results = []
                 status = "rejected"

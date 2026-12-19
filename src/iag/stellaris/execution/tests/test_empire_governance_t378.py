@@ -50,6 +50,31 @@ def receipt(action, target, before, after, *, changes=None, date=DATE):
     }, {"game_date": DATE, "department_effect_basis": proof})
 
 
+def test_agenda_offers_use_effective_definitions_even_without_history():
+    state = saved(fixture(agenda=None))
+    state.rules = SimpleNamespace(agenda_keys_for=lambda index, owner: ("agenda_alpha", "agenda_beta"))
+    offers = a.candidates(a.SELECT, state)["candidates"]
+    assert [row["parameters"]["agenda_key"] for row in offers] == ["agenda_alpha", "agenda_beta"]
+    assert all(row["evidence"]["key_source"] == "effective_council_agendas" for row in offers)
+
+
+def test_agenda_ethics_respect_fanatic_variants_and_leave_alternatives_for_native_validation():
+    from iag.rules.parser import Node
+    from iag.rules.saved_department_actions import SavedDepartmentRules
+
+    def agenda(key, trigger):
+        return Node(key=key, children=(Node(key="allow", children=(trigger,)),))
+
+    faith = Node(key="is_spiritualist", value="yes")
+    military = Node(key="is_militarist", value="yes")
+    definitions = [agenda("faith", Node(key="custom_tooltip", children=(faith,))),
+                   agenda("war", military), agenda("choice", Node(key="OR", children=(faith, military)))]
+    source = SimpleNamespace(relative_path="common/council_agendas/fixture.txt")
+    rules = SavedDepartmentRules(SimpleNamespace(effective_roots=lambda _: [(source, d) for d in definitions]))
+    state = saved(fixture(agenda=None, extra='ethos={ethics={"ethic_fanatic_militarist"}}'))
+    assert rules.agenda_keys_for(state.snapshot.index, 0) == ("war", "choice")
+
+
 def test_select_country_string_and_actual_selected_agenda():
     target = {"agenda_key": "agenda_next"}
     bindings = a.bindings(a.SELECT, target, 0, WorldStateIndex(fixture()))
@@ -190,3 +215,22 @@ def test_retained_real_462_government_colony_and_situation_layout(filename):
     assert a._situations(index)
     # The first real situation belongs to country 9; it is never actor 0's.
     assert a._situation(index, 0, 0) is None
+
+
+def test_live_post_across_ticks_uses_the_object_index_and_bound_actor():
+    target = {"agenda_key": "agenda_new"}
+    proof = a.basis(a.SELECT, target, 0, saved(fixture()))
+    native = dict(country_id=0, post_invoked=True, ownership_transferred=True, native_is_valid=True,
+                  game_date_before=1234, game_date_after=1234, status="post_invoked")
+    post = dict(game_date="2215.01.02", submitted=True, correlated_post=True,
+                observation_source="running_game", native_reply={"payload": native},
+                department_effect_basis=proof)
+    live = dict(name="live", sha256="s2", date="2215.01.02", gamestate='date="2215.01.02"',
+                index=WorldStateIndex(fixture(agenda="agenda_new")))
+    def check(record):
+        return a.read_effect(a.SELECT, target, 0, live, record)["verified"]
+
+    assert check(post) is True
+    for changed in (dict(submitted=False), dict(correlated_post=False), dict(observation_source="save"),
+                    dict(game_date="2214.12.30"), dict(native_reply={"payload": dict(native, country_id=7)})):
+        assert check({**post, **changed}) is None

@@ -161,6 +161,8 @@ def candidates(action,saved,*,limit=16,target=None,lots=1,definition_key=None,wh
                 truncated=True
                 break
             rows.append({"parameters":selected,"evidence":{
+                **({"setting":"Grand Archive specimen purchase"} if action==BUY else
+                   {"setting":"Space fauna auto-culling by ship category"} if action==CULL else {}),
                 "before":current,"eligibility":"requires_current_native_validation",
                 "one_time_cost_status":"unknown","time_status":"unknown"}})
     return {"schema":"saved_department_candidates.v1","action_type":action,
@@ -207,7 +209,7 @@ def read_effect(action,target,owner,save,posted):
     target=_target(action,target)
     proof=posted.get("department_effect_basis") or {}
     before=proof.get("before")
-    after=_state(action,target,owner,WorldStateIndex(save["gamestate"]))
+    after=_state(action,target,owner,save.get("index") or WorldStateIndex(save["gamestate"]))
     dates=game_date_parts(posted["game_date"]),game_date_parts(save["date"])
     verified=None
     if (before is not None and after is not None and proof.get("owner")==owner and proof.get("target")==target

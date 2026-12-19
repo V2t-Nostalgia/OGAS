@@ -83,6 +83,22 @@ def test_topbar_has_no_actor_selector(menu, bar):
     assert not menu.requests
 
 
+@pytest.mark.parametrize("initially_paused", [True, False])
+def test_running_topbar_takes_the_native_observation_date(menu, bar, initially_paused):
+    menu.frame["paused"] = initially_paused
+    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=1, live_topbar=True)
+    def live(request):
+        parts = request.decode().strip().split("\t")
+        assert parts[-1] == "live"
+        menu.frame["paused"] = False
+        menu.frame["game_date"] += 1
+        response = json.dumps(dict(bar=bar.payload, date="2230.01.02"))
+        return "\t".join([*parts[:3], "confirmed", WINDOWS_462, "1", response, "player_topbar_current"])
+    menu.client._exchange = live
+    result = bar.query()
+    assert result["game_date"] == "2230.01.02" and result["snapshot_id"] is None
+
+
 def test_topbar_frame_cannot_cross_date(menu, bar):
     def crossed(request):
         menu.frame["game_date"] += 1
@@ -145,10 +161,10 @@ def test_managed_menu_requires_controller_binding(menu):
 
 def test_managed_menu_uses_claimed_empire_and_its_contacts(menu):
     menu.session.update(execution_scope={"kind": "managed_empire"}, controller_country_id=2)
-    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=2)
+    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=2, date='2230.01.01')
     assert len(menu.tools()) == 1
     assert menu.query()["country_id"] == 1
-    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=4)
+    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=4, date='2230.01.01')
     with pytest.raises(ValueError):
         menu.query()
     assert len(menu.requests) == 1
@@ -156,7 +172,7 @@ def test_managed_menu_uses_claimed_empire_and_its_contacts(menu):
 
 def test_managed_notifications_reject_controller_icons(menu, bar):
     menu.session.update(execution_scope={"kind": "managed_empire"}, controller_country_id=2)
-    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=2)
+    menu.client.inspect_campaign_identity = lambda: dict(player_country_id=2, date='2230.01.01')
     with pytest.raises(NativeRuntimeError):
         bar.query()
     bar.payload["alerts"] = None
@@ -165,6 +181,22 @@ def test_managed_notifications_reject_controller_icons(menu, bar):
     for note in bar.payload["notifications"]:
         note["widget_attached"] = None
     assert bar.query() == dict(**bar.payload, **menu.observed)
+    bar.payload["alerts"] = ["alert_unlock_tradition", "alert_unspent_leader_trait_points",
+                             "alert_council_agenda_ready_for_activation", "alert_assign_advocate",
+                             "alert_capped_resources", "alert_resource_shortage", "alert_low_stability",
+                             "alert_physics_research", "alert_society_research", "alert_engineering_research",
+                             "alert_unlock_ascension_perk", "alert_unassigned_leader",
+                             "alert_first_contact_stage_done", "alert_available_council_agenda"]
+    assert bar.query()["alerts"] == bar.payload["alerts"]
+    bar.payload["alerts"] = []
+    assert bar.query()["alerts"] == []
+    from iag.stellaris.execution.topbar_alerts import ALERT_DEPARTMENTS
+    bar.payload["alerts"] = list(ALERT_DEPARTMENTS)
+    assert len(bar.payload["alerts"]) == 74
+    assert bar.query()["alerts"] == bar.payload["alerts"]
+    bar.payload["alerts"] = ["alert_unknown"]
+    with pytest.raises(NativeRuntimeError):
+        bar.query()
 
 
 def test_no_communication_preserves_reason(menu):

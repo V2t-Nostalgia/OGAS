@@ -7,7 +7,7 @@
 
 入口：[首页](../README.zh-CN.md)、[贡献规则](../CONTRIBUTING.zh-CN.md)、
 [架构](ARCHITECTURE.md)、[文件索引](code-map/FILE_INDEX.md)。
-当前版本为 `v0.6.0.01`，npm 使用 `0.6.0+hotfix.01`。
+本指南对应 `v0.6.1.00`，npm 使用 `0.6.1`。
 
 ## 环境与入口
 

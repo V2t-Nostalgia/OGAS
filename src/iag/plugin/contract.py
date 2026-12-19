@@ -16,6 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
+from .plugin import Caller
+
 EMPTY = {"type": "object", "properties": {}}
 
 
@@ -39,7 +43,7 @@ class PluginRegister:
         func.__ogas__ = ("state", {})
         return func
 
-    def tool(self, name: str | None = None, description: str = "", parameters: dict | None = None):
+    def tool(self, name: str | None = None, description: str = "", parameters: dict | Callable[[Caller], dict] | None = None):
         """Method ``(self, arguments, caller) -> result``: a tool the ministers can call.
         What it returns, or the exception it raises, is what the minister reads."""
         def mark(func):

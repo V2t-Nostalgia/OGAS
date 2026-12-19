@@ -139,7 +139,7 @@ def read_effect(action, target, owner, save, posted):
     from .save_reconciliation import _evidence
     proof = posted.get("department_effect_basis") or {}
     before = proof.get("before")
-    after = measure(WorldStateIndex(save["gamestate"]), owner, target)
+    after = measure(save.get("index") or WorldStateIndex(save["gamestate"]), owner, target)
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     verified = None
     if (proof.get("owner") == owner and proof.get("target") == target and before is not None

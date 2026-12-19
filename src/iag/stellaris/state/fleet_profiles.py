@@ -27,7 +27,7 @@ from statistics import fmean, median
 from typing import TYPE_CHECKING, Any
 
 from iag.stellaris.game_knowledge import parse_clausewitz
-from iag.stellaris.state.extract_game_state import construction_queues, resource_values
+from iag.stellaris.state.extract_game_state import construction_queues, construction_items, construction_item_profile, resource_values
 from iag.stellaris.state.planet_profiles import (
     STRUCTURAL_TOKEN_RE,
     find_braced_section,
@@ -90,6 +90,13 @@ CONSTRUCTION_AUTOMATION_OPTIONS = frozenset(
 
 
 def optional_section(text: str, name: str) -> str:
+    # Share immutable fragments across incremental readings. Never retain whole saves.
+    if len(text) <= 4096:
+        return _small_section(text, name)
+    return _section(text, name)
+
+
+def _section(text: str, name: str) -> str:
     try:
         return find_braced_section(text, name, allow_indent=True)
     except ValueError:
@@ -119,6 +126,9 @@ def optional_section(text: str, name: str) -> str:
                 if depth == 0:
                     return text[open_brace + 1 : index]
         return ""
+
+
+_small_section = lru_cache(maxsize=16384)(_section)
 
 
 def integer_scalar(block: str, key: str) -> int | None:
@@ -279,7 +289,9 @@ def owned_fleet_ids(country_block: str) -> list[int]:
     return list(_owned_fleet_ids(country_block))
 
 
-@lru_cache(maxsize=8)
+# A complete ownership pass visits every country, including enclaves. Key
+# by the actual block so even a same-day transfer gets a new roster.
+@lru_cache(maxsize=128)
 def _owned_fleet_ids(country_block: str) -> tuple[int, ...]:
     manager = optional_section(country_block, "fleets_manager")
     owned = optional_section(manager, "owned_fleets")
@@ -658,13 +670,18 @@ def bitset_contains(mask: int | None, object_id: int) -> bool:
 
 def hyperlane_neighbors(system_block: str) -> list[int]:
     """Return the explicit neighboring system IDs from save hyperlane edges."""
+    return list(_lane_targets(optional_section(system_block, "hyperlane")))
+
+
+@lru_cache(maxsize=4096)
+def _lane_targets(lanes: str) -> tuple[int, ...]:
     neighbors = {
         destination
-        for edge in anonymous_sections(optional_section(system_block, "hyperlane"))
+        for edge in anonymous_sections(lanes)
         if (destination := integer_scalar(edge, "to")) is not None
         and destination != INVALID_OBJECT_ID
     }
-    return sorted(neighbors)
+    return tuple(sorted(neighbors))
 
 
 def fleet_template_profile(template_id: int, block: str) -> dict[str, Any]:
@@ -718,9 +735,33 @@ def actual_design_counts(
     return dict(sorted(counts.items()))
 
 
+def describe_queue_position(item, position, simultaneous):
+    """A slot can be allocated before the first tick of work."""
+    item["queue_position"] = position
+    item["simultaneous"] = simultaneous
+    progress = item.get("progress")
+    if simultaneous is not None and position > simultaneous:
+        item["queue_status"] = "waiting"
+    elif progress is not None and progress > 0:
+        item["queue_status"] = "has_progress"
+    elif progress == 0:
+        item["queue_status"] = "no_progress"
+    else:
+        item["queue_status"] = "unknown"
+
+
+def describe_ship_order(item, ship_designs):
+    design = ship_designs.get(item.get("design_id")) or ""
+    stages = anonymous_sections(optional_section(design, "growth_stages"))
+    stage = item.get("growth_stage") or 0
+    if 0 <= stage < len(stages):
+        item["ship_size"] = quoted_value(stages[stage], "ship_size")
+    item["stage"] = "building" if (item["progress"] or 0) > 0 else "queued"
+
+
 def current_ship_size_evidence(ship_ids, ships, designs):
     """Resolve actual ships through their recorded design and growth stage."""
-    sizes = []
+    sizes, hulls = [], []
     for ship_id in ship_ids:
         implementation = optional_section(ships.get(ship_id) or "", "ship_design_implementation")
         design = designs.get(integer_scalar(implementation, "design")) or ""
@@ -728,7 +769,9 @@ def current_ship_size_evidence(ship_ids, ships, designs):
         stages = anonymous_sections(optional_section(design, "growth_stages"))
         size = quoted_value(stages[stage], "ship_size") if stage is not None and 0 <= stage < len(stages) else None
         sizes.append(size)
-    return {"sizes": sorted({s for s in sizes if s is not None}),
+        hulls.append({"ship_id": ship_id, "design_id": integer_scalar(implementation, "design"),
+                      "growth_stage": stage, "ship_size": size})
+    return {"ships": hulls, "sizes": sorted({s for s in sizes if s is not None}),
             "complete": bool(sizes) and all(s is not None for s in sizes),
             "source": "ships/ship_design_implementation -> ship_design/growth_stages/ship_size"}
 
@@ -1027,6 +1070,31 @@ def _coordinates_match(
         and math.isclose(float(left["x"]), float(right["x"]), abs_tol=0.00002)
         and math.isclose(float(left["y"]), float(right["y"]), abs_tol=0.00002)
     )
+
+
+def sensor_contacts(country, countries, fleets, known, owner):
+    """Current sensor returns, independent of diplomatic hostility and attack eligibility."""
+    owners = fleet_owner_map(countries)
+    relations = country_relation_profiles(country)
+    for fid in sorted(set(integer_values(country, "sensor_range_fleets"))):
+        block = fleets.get(fid)
+        if not block or owners.get(fid) == owner:
+            continue
+        coordinate = _fleet_coordinate(block)
+        if coordinate and coordinate["origin"] in known:
+            identity = owners.get(fid)
+            relation = relations.get(identity) or {}
+            known_owner = relation.get("communications") or relation.get("contact")
+            evidence = {"ownership_status": "unknown"} if identity is None else {}
+            if known_owner:
+                evidence["relation_hostile"] = relation["hostile"]
+                evidence["closed_borders"] = relation["closed_borders"]
+                from .country_type import country_type
+                if country_type(countries[identity]) == "enclave":
+                    evidence["owner_type"] = "enclave"
+            yield {"fleet_id":fid, "system_id":int(coordinate["origin"]), "owner_country_id":identity, **evidence,
+                   "ship_class":direct_bare_scalar(block, "ship_class"),
+                   "military_power":float_scalar(block, "military_power")}
 
 
 def hostile_fleet_targets(
@@ -1561,6 +1629,7 @@ def extract_fleet_profiles(
     owner: int | None = None,
     *,
     state_index: WorldStateIndex | None = None,
+    visible_systems_only: bool = False,
 ) -> dict[str, Any]:
     players = player_countries(text, state_index=state_index)
     if owner is None:
@@ -1618,6 +1687,7 @@ def extract_fleet_profiles(
                     else parse_numeric_map(find_braced_section(text, "colony").strip()))
     starbases = starbase_map(text, state_index=state_index)
     queues = construction_queues(text, state_index=state_index)
+    items = construction_items(text, state_index=state_index)
     council_leaders = council_leader_ids(text, owner)
     relations = country_relation_profiles(country)
     active_war_opponent_ids, active_war_ids = active_war_opponents(
@@ -1672,6 +1742,13 @@ def extract_fleet_profiles(
         system_id = starbase_to_system.get(starbase_index)
         system_block = systems.get(system_id) or ""
         queue_items = integer_values(queue_block, "items")
+        production = []
+        simultaneous = integer_scalar(queue_block, "simultaneous")
+        for position, handle in enumerate(queue_items, 1):
+            item = construction_item_profile(handle, items.get(handle), state_index=state_index)
+            describe_queue_position(item, position, simultaneous)
+            describe_ship_order(item, ship_designs)
+            production.append(item)
         shipyard_output.append(
             {
                 "starbase_index": starbase_index,
@@ -1683,6 +1760,7 @@ def extract_fleet_profiles(
                 "shipyard_count": shipyard_count,
                 "shipyard_build_queue_id": int(queue_id),
                 "queue_item_handles": queue_items,
+                "pending_items": production,
                 "queue_length": len(queue_items),
             }
         )
@@ -1739,7 +1817,9 @@ def extract_fleet_profiles(
         movement = movement_profile(block)
         mia_origin = coordinate_origin(block, "mia_from")
         combat_fleet_ids = integer_values(block, "in_combat_with")
-        has_current_order = bool(optional_section(block, "current_order"))
+        current_order = optional_section(block, "current_order")
+        has_current_order = bool(current_order)
+        order_kind = re.match(r"\s*(\w+)\s*=", current_order) if current_order else None
         durability_summary = ship_durability_summary(ship_ids, ships)
         leader_ids = fleet_leader_ids(ship_ids, ships)
         has_council_leader = any(
@@ -1814,6 +1894,9 @@ def extract_fleet_profiles(
                 "fleet_template_id": fleet_template_id,
                 "fleet_composition": composition,
                 "ship_size_evidence": current_ship_size_evidence(ship_ids, ships, ship_designs),
+                "disabled_ship_ids": [i for i in ship_ids if any(
+                    direct_bare_scalar(ships.get(i) or "", k) == "yes"
+                    for k in ("disabled", "disabled_by_event"))],
                 "reinforcement_queue_item_handles": (
                     list(template["queued_item_handles"])
                     if template is not None
@@ -1881,6 +1964,7 @@ def extract_fleet_profiles(
                 "mia_from_system_id": mia_origin,
                 "in_combat_with": combat_fleet_ids,
                 "has_current_order": has_current_order,
+                "current_order_kind": order_kind.group(1) if order_kind else None,
                 "availability": availability,
                 "availability_reasons": availability_reasons,
                 **military_callability,
@@ -1934,6 +2018,8 @@ def extract_fleet_profiles(
             index for index in owned_starbase_indices.intersection(starbase_indices)
             if starbase_to_system.get(index) == system_id
         )
+        if visible_systems_only and owner not in discovery and not owned_colonies and not owned_starbases:
+            continue
         primary_stellar_planet_id = next(
             (
                 planet_id
@@ -1987,7 +2073,9 @@ def extract_fleet_profiles(
                 "owned_by_owner": True if ownership_evidence else False if other_starbases_proven else None,
                 "ownership_status": "owned" if ownership_evidence else "other" if other_starbases_proven else "unknown",
                 "owner_country_id": owner if ownership_evidence else next(iter(other_owners)) if len(other_owners) == 1 else None,
-                "owned_colony_ids": owned_colonies,  # Existing field contains Planet IDs.
+                "owned_planet_ids": owned_colonies,
+                "owned_colony_ids": [cid for pid in owned_colonies
+                                     if (cid := _direct_reference(planets[pid], "colony")) is not None],
                 "owned_starbase_indices": owned_starbases,
                 "ownership_evidence": ownership_evidence,
                 "move_destination": system_destination(block, planets, starbases),
@@ -2029,6 +2117,7 @@ def extract_fleet_profiles(
             }
         )
 
+    contacts = list(sensor_contacts(country, countries, fleets, strategic_known_system_ids, owner))
     resolved_hostile_targets = hostile_fleet_targets(
         owner=owner,
         country_block=country,
@@ -2082,6 +2171,7 @@ def extract_fleet_profiles(
             }
             for index in sorted(owned_starbase_indices)
         ],
+        "sensor_contacts": contacts,
         "hostile_targets": hostile_targets,
         "blocked_hostile_targets": blocked_hostile_targets,
         "attack_target_summary": {

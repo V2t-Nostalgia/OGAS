@@ -80,6 +80,7 @@ class NativeDomainProvider:
         self.client = client
         self.store = store
         self.operator = operator
+        self.binding_catalog = None
         self.state_reader = state_reader or (operator.status if operator is not None else None)
         if self.state_reader is None:
             raise ValueError("Research provider needs an operator or state reader")
@@ -93,6 +94,7 @@ class NativeDomainProvider:
         self.effect_timeout_seconds = max(0.0, min(float(effect_timeout_seconds), 10.0))
         self.native_suspended = False
         self.windows_save_basis = None
+        self.live_research_source = None
 
     def manifest(self, compiled):
         return self.store.manifest(compiled)
@@ -220,6 +222,8 @@ class NativeDomainProvider:
         catalog = getattr(self.operator, 'catalog', None)
         if isinstance(catalog, NativeRecoveredCommandCatalog):
             return catalog
+        if self.binding_catalog is not None:
+            return self.binding_catalog
         return self.client.describe_recovered_commands(request_id='domain-page-'+uuid.uuid4().hex)
 
     def validate_movement_target(self, *, country_id, target, request_id=None):
@@ -343,7 +347,8 @@ class NativeDomainProvider:
                 'country_id':country_id, 'candidate_index':index, 'candidate_source':'native_domain'})
             try:
                 result = self.client.validate_recovered_command(request_id=request_id, command_name=command,
-                    country_id=country_id, candidate_index=index, candidate_source="native_domain")
+                    country_id=country_id, candidate_index=index, candidate_source="native_domain",
+                    **({"bound_catalog": catalog} if getattr(catalog, "native_domain_identity", False) else {}))
             except Exception as error:
                 self.native_suspended = True
                 write_new(directory/'uncertain.json', {'error':type(error).__name__, 'detail':str(error),
@@ -650,6 +655,8 @@ class NativeDomainProvider:
                 or actor.get("controller_country_id") != state["country_id"]
                 or any(actor.get(key) != state.get(key) for key in
                     ("world_identity", "instance_id", "post_invocations"))
+                or (state.get("paused") and not state.get("world_generation") and
+                    (actor.get("game_date"), actor.get("paused")) != (state.get("game_date"), True))
                 or not player_session(actor) or actor.get("authorized") is not True
                 or actor.get("submitted") is not False
                 or guard.get("schema") != "ogas.multiplayer_guard.v1"
@@ -921,6 +928,50 @@ class NativeDomainProvider:
                 'effect_observation_source': 'subsequent_frozen_native_save'})
         return result | {'evidence': evidence}
 
+    def _command_state(self, candidate):
+        country = candidate.actor_country_id
+        if candidate.scope == "research_state":
+            return self.research_frame(country)
+        return self._state(country)
+
+    def research_frame(self, country):
+        """Read the actor's queue for both exact offers and command validation."""
+        state = self._state(country)
+        if state.get("research_state") is not None or self.live_research_source is None:
+            return state
+        # The native summary cannot represent every mixed project/technology queue.
+        # Read the same actor's serialized CCountry from the running session.
+        world = self.live_research_source(country, fresh="start_research").snapshot
+        if (world is None or world.country_id != country or world.world_identity != state["world_identity"]
+                or world.native_game_date < state["game_date"]
+                or world.domain_timestamps["research"]["status"] != "read"):
+            return state
+        if world.native_game_date > state["game_date"]:
+            # The daily tick ran while the country read waited. Bind the queue to its
+            # own frame after verifying continuity across the read.
+            end = self._state(country)
+            if (world.native_game_date > end["game_date"] or any(
+                    state.get(k) != end.get(k) for k in
+                    ("world_identity", "instance_id", "country_id", "controller_country_id"))):
+                return state
+            if end.get("research_state") is not None:
+                return end
+            state = {**state, "game_date": world.native_game_date}
+        fields = world.research_profile(owner=country, game_root=None)["fields"]
+        rows = []
+        for area, name in enumerate(("physics", "society", "engineering")):
+            field = fields[name]
+            if field["queue"] is None or (field["queue_observation"] == "unparsed" and not field["queue"]):
+                return state
+            for item in field["queue"]:
+                technology = item.get("technology_id")
+                project = item.get("special_project_id")
+                if (technology is None) == (project is None):
+                    return state
+                rows.append({"area": area, "technology": technology} if technology else
+                            {"area": area, "special_project_id": project})
+        return {**state, "research_state": rows, "research_state_source": "live_country_tech_status"}
+
     def _require_live_fixture(self, state: dict, candidate: NativeCapability) -> None:
         if (candidate.scope == 'research_state' and
                 self._research_rows(state, str(candidate.target['technology_id'])) is None):
@@ -958,7 +1009,7 @@ class NativeDomainProvider:
         submission_started = False
         window = None
         try:
-            before = self._state(country_id)
+            before = self._command_state(candidate)
             before["actor_country_id"] = country_id
             self._require_live_fixture(before, candidate)
             validation_request = request_id + "-v"
@@ -990,13 +1041,15 @@ class NativeDomainProvider:
                                          'reason': reason or None,
                                          'reason_source': 'native_predicate' if reason else 'not_supplied'}})
             self.store.validated(candidate, current, request_id=request_id)
-            after_validation = self._state(country_id)
+            after_validation = self._command_state(candidate)
             if not self._same_semantic_state(before, after_validation):
                 return self.store.reject_before_post(request_id, candidate,
                     "Research state changed during native validation")
             before_effect = self._effect_snapshot(candidate, after_validation)
             save_basis = self.windows_save_basis(candidate) if self.windows_save_basis else {}
             window = self._capture_window(before["world_identity"])
+            from .native_capabilities import BEFORE_POST
+            BEFORE_POST.get()()
             submission_started = True
             submission = self.client.submit_native_domain_candidate(request_id=request_id,
                 country_id=country_id, command_name=candidate.command_name,
@@ -1017,13 +1070,13 @@ class NativeDomainProvider:
                 "Runtime did not transfer the validated command")
 
         deadline = time.monotonic() + self.effect_timeout_seconds
-        after = self._state(country_id)
+        after = self._command_state(candidate)
         after["actor_country_id"] = country_id
         after_effect = self._effect_snapshot(candidate, after)
         effect = self.effect_checker(candidate, before_effect, after_effect)
         while effect is False and time.monotonic() < deadline:
             time.sleep(0.05)
-            after = self._state(country_id)
+            after = self._command_state(candidate)
             after["actor_country_id"] = country_id
             after_effect = self._effect_snapshot(candidate, after)
             effect = self.effect_checker(candidate, before_effect, after_effect)
@@ -1051,7 +1104,7 @@ class NativeDomainProvider:
             # Session dispatch may occur after the first immediate post-call read.
             # Observe the installed owning order only after the capture establishes it.
             try:
-                after = self._state(country_id)
+                after = self._command_state(candidate)
                 after['actor_country_id'] = country_id
                 self._require_live_fixture(after, candidate)
                 after_effect = self._effect_snapshot(candidate, after)

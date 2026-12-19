@@ -187,7 +187,7 @@ def read_effect(action, target, owner, save, posted):
              and proof.get('action_type') == action and proof.get('target') == selected
              and proof.get('snapshot_id') and proof.get('game_date') == posted['game_date']
              and post_date and save_date and save_date >= post_date)
-    after = measure(action, owner, WorldStateIndex(save['gamestate']), selected) if valid else None
+    after = measure(action, owner, save.get("index") or WorldStateIndex(save["gamestate"]), selected) if valid else None
     verified, reason = None, 'ship_design_effect_evidence_incomplete'
     if valid and _eligible(action, selected, before) and after is not None:
         if action == 'delete_ship_design':

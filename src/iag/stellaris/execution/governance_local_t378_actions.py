@@ -296,15 +296,15 @@ def declared_match(action, target, before, after):
 
 
 def read_effect(action, target, owner, save, posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
     target = target_data(action, target)
     proof = posted.get("department_effect_basis") or {}
     before, after, verdict = proof.get("before"), None, None
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     bound = (proof.get("action") == action and proof.get("owner") == owner and proof.get("target") == target
-             and proof.get("before_game_date") == posted["game_date"] and eligible(action, target, before))
+             and baseline_date_matches(proof, posted, owner) and eligible(action, target, before))
     if bound and all(dates) and dates[1] >= dates[0]:
-        after = measure(action, target, owner, WorldStateIndex(save["gamestate"]))
+        after = measure(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]))
         verdict = declared_match(action, target, before, after)
     return _evidence(save, posted, target, {"before": before, "after": after, "exact_target_binding": bound},
                      verdict, "local_governance_declared_effect_observed" if verdict else "local_governance_unconfirmed")

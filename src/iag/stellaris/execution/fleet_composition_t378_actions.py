@@ -248,7 +248,7 @@ def read_effect(action,target,owner,save,posted):
     valid=(p.get('schema')==BASIS_SCHEMA and p.get('action_type')==action and p.get('target')==t
            and p.get('owner')==owner and p.get('snapshot_id') and p.get('game_date')==posted['game_date']
            and post_date and save_date and save_date>=post_date)
-    after=measure(owner,WorldStateIndex(save['gamestate'])) if valid else None
+    after=measure(owner,save.get("index") or WorldStateIndex(save["gamestate"])) if valid else None
     matched=transition(action,t,before,after) if valid and eligible(action,t,before) else None
     verified=True if matched is True else None
     return _evidence(save,posted,t,{'before':before,'after':after},verified,

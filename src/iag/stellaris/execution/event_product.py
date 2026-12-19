@@ -36,11 +36,28 @@ CATEGORIES = {category.key: category for category in EVENT_CATEGORIES}
 
 def classify_event(event_key, event_type=None):
     namespace = event_key.partition(".")[0]
+    if namespace == "deficit":
+        # Keep the player's existing story grant, route the decision to the treasury.
+        from dataclasses import replace
+        return replace(CATEGORIES["narrative"], department="economy")
     for category in EVENT_CATEGORIES:
         if any(namespace == prefix or namespace.startswith(prefix + "_") for prefix in category.namespaces):
             return category
     return next((category for category in EVENT_CATEGORIES if event_type in category.types),
                 CATEGORIES["narrative"])
+
+
+def event_departments(categories):
+    roles = {CATEGORIES[key].department for key in categories}
+    if "narrative" in categories:
+        roles.add("economy")
+    return roles
+
+
+def choice_department(proof):
+    if proof.get("event_key", "").startswith("deficit."):
+        return "economy"
+    return CATEGORIES[proof["category"]].department
 
 
 def category_grants(granted, locale, risk):

@@ -527,6 +527,11 @@ starbase_mgr=
 
 
 class ExtractFleetProfilesTests(unittest.TestCase):
+    def test_order_projection_matches_filtered_full_profile(self):
+        full = extract_fleet_profiles(FIXTURE)
+        visible = [s for s in full["systems"] if s["discovered_by_owner"] or s["owned_by_owner"]]
+        self.assertEqual(extract_fleet_profiles(FIXTURE, visible_systems_only=True), {**full, "systems": visible})
+
     def test_sensor_visible_enemy_military_fleet_becomes_attack_target(self) -> None:
         country_block = """
             sensor_range_fleets={ 99 }
@@ -757,7 +762,7 @@ class ExtractFleetProfilesTests(unittest.TestCase):
             ["owned_starbase"],
         )
         self.assertTrue(systems[486]["owned_by_owner"])
-        self.assertEqual(systems[486]["owned_colony_ids"], [3])
+        self.assertEqual(systems[486]["owned_planet_ids"], [3])
         fleets = {item["fleet_id"]: item for item in result["fleets"]}
         self.assertEqual(fleets[3]["military_power"], 417.25)
         self.assertEqual(fleets[3]["name_key"], "%SEQ%")

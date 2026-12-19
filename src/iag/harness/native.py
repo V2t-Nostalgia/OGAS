@@ -26,6 +26,11 @@ from iag.harness.contracts import (
 from iag.stellaris.execution.department_actions import DEPARTMENT_ACTIONS
 
 
+class TargetNotOffered(ValueError):
+    """No candidate was available to submit for this target."""
+    order_status = "not_offered"
+
+
 class NativeHarnessAdapter:
     """Caller-owned (session, country, Application) services retain all authority."""
 
@@ -40,6 +45,25 @@ class NativeHarnessAdapter:
                 or service.authority.application_id != self.application_id):
             raise ValueError('Harness/native authority scope differs')
         return service
+
+    def agent_queries(self, *, session_id, country_id):
+        """Only model-facing schemas are stable for the lifetime of this Windows binding."""
+        service = self.service(session_id, country_id)
+        from iag.stellaris.execution.native_play import NativePlayService
+        if not isinstance(service, NativePlayService) or service.provider.context.get("platform") != "windows-x64":
+            return self.catalog(session_id=session_id, country_id=country_id)
+        categories = (frozenset(service.event_categories_source(int(country_id)))
+                      if self.application_id == "event_choices" else None)
+        edition = service.edition_actions() if service.edition_actions else None
+        scope = (service.authority, categories, frozenset(edition) if edition is not None else None)
+        cached = getattr(service, "_agent_queries", None)
+        if cached and cached[0] == scope:
+            return cached[1]
+        rows = self.catalog(session_id=session_id, country_id=country_id)
+        queries = tuple(t for t in rows if t.read_only)
+        if any(t.name == "inspect_native_instances" for t in queries):
+            service._agent_queries = (scope, queries)
+        return queries
 
     def catalog(self, *, session_id, country_id):
         service = self.service(session_id, country_id)
@@ -59,9 +83,9 @@ class NativeHarnessAdapter:
                            *([navigation] if navigation else []))]
         actions = [self._action_definition(tool) for tool in capabilities]
         if self.application_id == 'event_choices':
-            from iag.stellaris.execution.event_product import CATEGORIES
+            from iag.stellaris.execution.event_product import event_departments
             categories = service.event_categories_source(int(country_id))
-            departments = sorted({CATEGORIES[key].department for key in categories})
+            departments = sorted(event_departments(categories))
             queries = [tool.model_copy(update={'tags': [*tool.tags, *('event_department:'+role for role in departments)]})
                        for tool in queries]
             actions = [tool.model_copy(update={'tags': [*tool.tags, *('event_department:'+role for role in departments)]})
@@ -82,9 +106,9 @@ class NativeHarnessAdapter:
             if supported(service):
                 queries.append(ToolDefinition(name="inspect_player_topbar", domain=self.domain,
                     application_id=self.application_id, tags=[self.domain, "observation_detail"], read_only=True,
-                    description="Read notifications addressed to this empire in the paused game. Only the "
-                                "local player has UI alert icons and widget attachment flags. Both fields "
-                                "are null for a managed empire. Widget attachment does not imply visibility.",
+                    description="Read this empire's notifications and alerts. Managed alerts cover traditions, "
+                                "capped resources, leader traits, agenda readiness and advocate vacancies. "
+                                "Widget flags are local only. Null means the runtime lacks that field.",
                     parameters={"type": "object", "additionalProperties": False, "properties": {}}))
                 queries.append(ToolDefinition(name="inspect_diplomatic_menu", domain=self.domain,
                     application_id=self.application_id, tags=[self.domain, "observation_detail"], read_only=True,
@@ -150,17 +174,27 @@ class NativeHarnessAdapter:
             query = instance_query_name(arguments.get('action_type'))
             exact_build = (arguments.get("action_type") == "build_building" and
                            set(arguments.get("target") or {}) == {"building_id","zone_id","colony_id"})
-            if query != 'inspect_native_instances' and not exact_build:
+            colony_build = (arguments.get("action_type") == "build_building" and not arguments.get("target")
+                            and "colony_id" in (arguments.get("filters") or {}))
+            if query != 'inspect_native_instances' and not exact_build and not colony_build:
                 raise ValueError(f'This action uses {query}; paging is unavailable')
             from iag.applications.native_discovery import query_native_actions
-            return query_native_actions(service, **arguments)
+            result = query_native_actions(service, **arguments)
+            from iag.core.tool_timing import batch
+            reads = batch.get()
+            if reads and arguments.get("action_type") == "start_research":
+                # A program often copies the technology and area from the
+                # preceding quote. Keep its immutable offer for this batch only.
+                reads["research_offers"] = (service, reads.get("world"), tuple(
+                    (dict(row["parameters"]), row["instance_id"]) for row in result.get("instances", ())))
+            return result
         if name == 'inspect_market_trade' and set(arguments) == {'direction', 'resource', 'lots'}:
             return service.inspect_market_trade(**arguments)
         if name == 'inspect_fleet_navigation' and set(arguments) in (
                 {'fleet_id', 'destination_system_id'}, {'fleet_ids', 'destination_system_id'}):
             from iag.applications.native_discovery import query_fleet_navigation
             return query_fleet_navigation(service, **arguments)
-        if name == 'search_construction_candidates' and not set(arguments)-{'resource','objective','limit'}:
+        if name == 'search_construction_candidates' and not set(arguments)-{'resource','objective','limit','colony_id'}:
             return service.search_construction_candidates(**arguments)
         if name == 'inspect_native_receipt' and not set(arguments)-{'instance_id', 'request_id'}:
             return receipt_payload(service.inspect_receipt(**arguments))
@@ -194,11 +228,27 @@ class NativeHarnessAdapter:
                 evidence={'outcome_tier': 'rejected_before_post'})
         outcome = (service.execute_instance(handle, request_id=request_id, execution_scope=execution_scope)
                    if execution_scope is not None else service.execute_instance(handle, request_id=request_id))
+        return self._receipt(action, handle, outcome, execution_scope)
+
+    def readback(self, request, receipt, store):
+        """Project the original request again after the serialized Post has returned."""
+        if not store.reconcile_live_request(receipt.run_id):
+            return receipt
+        service = self.service(request.session_id, request.country_id)
+        if service.store is not store:
+            return receipt
+        handle = receipt.evidence['instance_id']
+        action = service._offer_action(handle, receipt.run_id)
+        outcome = service.broker._native_receipt(action, store, None)
+        return self._receipt(action, handle, outcome, None)
+
+    @staticmethod
+    def _receipt(action, handle, outcome, execution_scope):
         tier = outcome.outcome_tier
         if tier == 'indeterminate' and execution_scope is None:
             # The existing Harness marks ambiguous submissions uncertain and
             # never resends them. Native request truth stays in the same Store.
-            raise RuntimeError('Native result indeterminate; inspect '+request_id+' without replay')
+            raise RuntimeError('Native result indeterminate; inspect play-'+handle+' without replay')
         parameters = getattr(action, "target", None)
         if hasattr(parameters, "model_dump"):
             parameters = parameters.model_dump(mode="json")
@@ -253,6 +303,27 @@ class NativeHarnessAdapter:
             return action.model_copy(update={'arguments': {'instance_id': handle}})
         spec = service.broker.registry.get(action.action_type)
         target = spec.validate_target(action.arguments).model_dump(mode='json')
+        from iag.core.tool_timing import batch
+        from iag.stellaris.execution.expansion_contracts import EXPANSION_ACTIONS
+        reads = batch.get()
+        if reads and action.action_type == "start_research" and "research_offers" in reads:
+            owner, world, offers = reads["research_offers"]
+            if owner is service and world is not None and world is reads.get("world"):
+                matches = [handle for parameters, handle in offers if parameters == target]
+                if len(matches) == 1:
+                    current = service._offer_action(matches[0])
+                    if current.action_type != action.action_type or current.target.model_dump(mode='json') != target:
+                        raise ValueError('Research offer differs from requested technology')
+                    return action.model_copy(update={"arguments": {"instance_id": matches[0]}})
+        if (reads and action.action_type in EXPANSION_ACTIONS and set(target) == {"fleet_id", "system_id"}
+                and service.provider.context.get("platform") == "windows-x64"):
+            # A routine can scan dozens of systems against this same observation.
+            # Eliminate impossible pairs before opening a Native decision window.
+            saved = service.department_snapshot_source(int(country_id))
+            if saved and saved.same_version and saved.snapshot is reads.get("world"):
+                reason = saved.expansion_orders.exclusion(action.action_type, target)
+                if reason:
+                    raise TargetNotOffered("Exact action not offered: " + reason)
         if action.action_type in {'market_buy_resource', 'market_sell_resource'}:
             result = service.inspect_market_trade(
                 direction='buy' if action.action_type == 'market_buy_resource' else 'sell',
@@ -262,7 +333,9 @@ class NativeHarnessAdapter:
                 for rejected in result.get('rejected', ()):
                     if rejected.get('target') == target and rejected.get('native_rule_false') is True:
                         raise NativeRuleRejected(rejected['reason'])
-                raise ValueError('Market intent not offered: '+str(result.get('reason', result.get('status'))))
+                if target["resource_key"] == "trade":
+                    raise TargetNotOffered("Trade is the market currency. Buy a commodity to spend it.")
+                raise TargetNotOffered("Market intent not offered: " + str(result.get("reason", result.get("status"))))
             handle = result['instances'][0]['instance_id']
             current = service._offer_action(handle)
             if (current.action_type != action.action_type
@@ -276,10 +349,23 @@ class NativeHarnessAdapter:
 
             for rejected in result.get('rejected', ()):
                 if rejected.get('target') == target and rejected.get('native_rule_false') is True:
-                    raise NativeRuleRejected(rejected["reason"])
-            raise ValueError('Exact action not offered: '+str(result.get('reason', result.get('status'))))
-        handle = result['instances'][0]['instance_id']
+                    reason = rejected["reason"]
+                    if rejected.get("observation"):
+                        reason = f"{reason} {rejected['observation']}"
+                    raise NativeRuleRejected(reason)
+                if action.action_type == "move_fleet" and rejected.get("target") == target:
+                    raise ValueError(rejected["reason"])
+            if result.get("alternative_actions"):
+                raise ValueError(f"{result['reason']} ({result['ship_class']}). Use {', '.join(result['alternative_actions'])}")
+            raise TargetNotOffered('Exact action not offered: '+str(result.get('reason', result.get('status'))))
+        offer = result['instances'][0]
+        handle = offer['instance_id']
         current = service._offer_action(handle)
+        # A unique existing order adds its ID to the exact resource/direction quote.
+        if action.action_type == "set_monthly_trade" and "trade_id" not in target:
+            quoted = offer["parameters"]
+            if "trade_id" in quoted and quoted == {**target, "trade_id": quoted["trade_id"]}:
+                target = quoted
         if current.action_type != action.action_type or current.target.model_dump(mode='json') != target:
             raise ValueError('Exact offer differs from requested semantic target')
         return action.model_copy(update={'arguments': {'instance_id': handle}})

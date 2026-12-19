@@ -121,6 +121,17 @@ class WorldSnapshot:
             ),
         )
 
+    def fleet_orders(self, owner: int) -> dict[str, Any]:
+        """Project only the systems eligible for the department view."""
+        with self._lock:
+            full = self._values.get(("fleet_profile", owner))
+        if full is not None:
+            profile = full.result()
+            return {**profile, "systems": [r for r in profile["systems"]
+                                          if r["discovered_by_owner"] or r["owned_by_owner"]]}
+        return self._memo(("fleet_orders", owner), lambda: extract_fleet_profiles(
+            self.text, owner=owner, state_index=self.index, visible_systems_only=True))
+
     def research_profile(
         self,
         *,

@@ -10,6 +10,14 @@ from pathlib import Path
 from typing import Any
 
 
+def verification_tier(result):
+    native = (result.get("evidence") or {}).get("native_result") or {}
+    backend = (native.get("evidence") or {}).get("backend_evidence") or {}
+    if backend.get("raw_state") == "confirmed_by_live_read":
+        return "live_read"
+    return backend.get("verification_tier")
+
+
 class PlatformStore:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -28,6 +36,9 @@ class PlatformStore:
             CREATE TABLE IF NOT EXISTS executions (
               request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, country_id INTEGER NOT NULL,
               payload TEXT NOT NULL, result TEXT, state TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS agent_receipt_state
+              ON executions(session_id,country_id,state,created_at)
+              WHERE state IN ('provisional_pending_save','confirmed_by_save','failed');
             CREATE TABLE IF NOT EXISTS events (
               id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, country_id INTEGER,
               kind TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -52,28 +63,26 @@ class PlatformStore:
                 "SELECT value FROM settings WHERE namespace=? AND key=?",
                 (namespace, key),
             ).fetchone()
-            return json.loads(row[0]) if row else default
+        return json.loads(row[0]) if row else default
 
     def put(self, namespace: str, key: str, value: Any) -> None:
         self.put_many(((namespace, key, value),))
 
     def put_many(self, entries) -> None:
+        values = [(namespace, key, json.dumps(value, ensure_ascii=False, allow_nan=False))
+                  for namespace, key, value in entries]
         with self._lock, self.db:
             self.db.executemany(
                 "INSERT INTO settings VALUES(?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
-                ((namespace, key, json.dumps(value, ensure_ascii=False, allow_nan=False))
-                 for namespace, key, value in entries),
+                values,
             )
 
     def items(self, namespace: str) -> dict[str, Any]:
         with self._lock:
-            return {
-                r["key"]: json.loads(r["value"])
-                for r in self.db.execute(
-                    "SELECT key,value FROM settings WHERE namespace=? ORDER BY key",
-                    (namespace,),
-                )
-            }
+            rows = self.db.execute(
+                "SELECT key,value FROM settings WHERE namespace=? ORDER BY key", (namespace,)
+            ).fetchall()
+        return {r["key"]: json.loads(r["value"]) for r in rows}
 
     def message(
         self, session_id: str, country_id: int, role: str, speaker: str, text: str
@@ -109,13 +118,13 @@ class PlatformStore:
         with self._lock:
             return [dict(r) for r in reversed(self.db.execute(query, args).fetchall())]
 
-    def record_agent_receipt(self, session, country, role, request, result):
+    def record_agent_receipt(self, session, country, role, request, result, *, timeline=None):
         """Index a Native receipt once, including orders issued inside a Python routine."""
         run = result["run_id"]
         key = f"agent-{session}-{country}-{run}"
         payload = dict(origin="agent", role=role, action_type=request.action_type,
                        arguments=request.arguments, application_id=request.application_id,
-                       plan_id=request.plan_id, node_id=request.node_id)
+                       plan_id=request.plan_id, node_id=request.node_id, timeline=timeline)
         state = ("confirmed_by_packet" if result["verified"] else
                  "provisional_pending_save" if result["accepted"] else
                  result["evidence"]["outcome_tier"])
@@ -127,14 +136,76 @@ class PlatformStore:
             ).rowcount
         if inserted:
             self.event(session, country, "execution_finished",
-                       dict(request_id=key, state=state, action_type=request.action_type, error=result.get("error")))
+                       dict(request_id=key, state=state, action_type=request.action_type,
+                            verification_tier=verification_tier(result), error=result.get("error")))
+
+    def agent_orders(self, session, country, timeline, role, *, pending=False):
+        states = "('provisional_pending_save')" if pending else "('confirmed_by_save','failed')"
+        with self._lock:
+            rows = self.db.execute(f"""
+                SELECT coalesce(json_extract(result,'$.evidence.save_state'), state) AS order_state,
+                       json_extract(payload,'$.action_type') AS action,
+                       json_extract(result,'$.run_id') AS run,
+                       json_extract(result,'$.evidence.offered_parameters') AS target
+                FROM executions WHERE session_id=? AND country_id=?
+                AND state IN ('provisional_pending_save','confirmed_by_save','failed')
+                AND order_state IN {states} AND json_extract(payload,'$.timeline')=?
+                AND json_extract(payload,'$.role')=? AND json_extract(payload,'$.origin')='agent'
+                ORDER BY created_at DESC LIMIT ?""", (session, country, timeline, role, -1 if pending else 5)).fetchall()
+        return [dict(action=r["action"], target=json.loads(r["target"]) if r["target"] else {},
+                     state=r["order_state"], run_id=r["run"]) for r in rows]
+
+    def retire_idle_order(self, key, timeline, date):
+        """Retain the original Post evidence. A later idle fleet no longer reserves a target."""
+        with self._lock, self.db:
+            return self.db.execute(
+                "UPDATE executions SET state='superseded', result=json_set(result,'$.evidence.idle_observed',?) "
+                "WHERE request_id=? AND state='provisional_pending_save' AND json_extract(result,'$.evidence.save_state') IS NULL AND json_extract(payload,'$.timeline')=?",
+                (date, key, timeline)).rowcount == 1
+
+    def settle_agent_save(self, session, country, run, confirmed):
+        key = f"agent-{session}-{country}-{run}"
+        # Keep the submitted receipt intact for the desktop's Native save join.
+        # Agent reservations use the first final observation of this run.
+        with self._lock, self.db:
+            self.db.execute(
+                """UPDATE executions SET result=json_set(result,'$.evidence.save_state',?),
+                       state=CASE WHEN state='superseded' THEN ? ELSE state END
+                   WHERE request_id=? AND state IN ('provisional_pending_save','superseded')
+                     AND json_extract(result,'$.evidence.save_state') IS NULL""",
+                ("confirmed_by_save" if confirmed else "failed", "confirmed_by_save" if confirmed else "failed", key))
+
+    def settle_agent_live(self, session, country, timeline, outcome):
+        """A later inspect_native_receipt can be the first witness of an order."""
+        run = outcome["run_id"]
+        key = f"agent-{session}-{country}-{run}"
+        proof = outcome["evidence"]["backend_evidence"]
+        with self._lock:
+            row = self.execution(key)
+            if not row or row["state"] != "provisional_pending_save":
+                return None
+            order, result = row["payload"], row["result"]
+            evidence = result["evidence"]
+            if (order["timeline"] != timeline or order["application_id"] != outcome["application_id"]
+                    or evidence.get("save_state") or result["run_id"] != run):
+                return None
+            native = proof["native_runtime_result"]
+            if (native["country_id"] != country or native["action"] != order["action_type"]
+                    or native["request_id"] != run or proof["request_id"] != run):
+                return None
+            result.update(verified=True, accepted=True)
+            evidence.update(outcome_tier="effect_verified", native_result=outcome)
+            self.finish_execution(key, result, "confirmed_by_packet")
+            return order, result
 
     def settle_agent_event(self, session, country, run, tier):
         key = f"agent-{session}-{country}-{run}"
         row = self.execution(key)
-        if not row or row["state"] in ("confirmed_by_packet", "rejected_before_post"):
+        if not row or row["state"] in ("confirmed_by_packet", "confirmed_by_save", "failed", "rejected_before_post"):
             return
         result = row["result"]
+        if result["evidence"].get("save_state"):
+            return
         confirmed = tier == "effect_verified"
         result.update(accepted=confirmed, verified=confirmed)
         result["evidence"]["outcome_tier"] = tier
@@ -202,6 +273,7 @@ class PlatformStore:
                     "state": state,
                     "action_type": action.get("action_type"),
                     "error": result.get("error"),
+                    "verification_tier": verification_tier(result),
                 },
             )
 
@@ -248,6 +320,7 @@ class PlatformStore:
     def event(
         self, session_id: str, country_id: int | None, kind: str, payload: dict
     ) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False)
         with self._lock, self.db:
             if kind == "diplomacy_inbound" and self.db.execute(
                 """SELECT 1 FROM events WHERE session_id=? AND country_id=? AND kind=?
@@ -261,7 +334,7 @@ class PlatformStore:
                     session_id,
                     country_id,
                     kind,
-                    json.dumps(payload, ensure_ascii=False),
+                    encoded,
                     datetime.now(UTC).isoformat(),
                 ),
             )

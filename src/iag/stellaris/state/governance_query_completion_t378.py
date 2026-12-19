@@ -157,7 +157,12 @@ def additional_records(index, owner, *, game_date, snapshot_id, source="save"):
     # Do not copy country governance into the Military query workspace.
     from iag.stellaris.state.fleet_profiles import current_ship_size_evidence
     ships, designs = index.optional_numeric_map("ships"), index.optional_numeric_map("ship_design")
-    for ref in sorted(ships):
+    from iag.stellaris.state.fleet_profiles import owned_fleet_ids, integer_values
+    fleets = index.optional_numeric_map("fleet")
+    owned = owned_fleet_ids(index.numeric_map("country")[owner])
+    candidates = {ref for fid in owned if (fleet := fleets.get(fid))
+                  for ref in integer_values(fleet, "ships")}
+    for ref in sorted(candidates.intersection(ships)):
         current = local.ship(index, owner, ref)
         if current is not None and current_ship_size_evidence([ref], ships, designs)["sizes"] == ["colonizer"]:
             add("pending_colony_ship", ref, {"ship_id": ref, **current,

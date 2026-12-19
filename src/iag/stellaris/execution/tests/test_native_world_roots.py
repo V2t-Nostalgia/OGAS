@@ -120,3 +120,27 @@ def test_world_roots_and_typed_objects_share_one_batch_without_identity_aliasing
     with patch.object(client,'_request',side_effect=AssertionError('Old batch runtime queried')):
         with pytest.raises(NativeRuntimeError):
             client.inspect_native_objects(**args,objects=objects)
+
+
+def test_paused_market_and_votes_are_fresh_on_same_date():
+    from types import SimpleNamespace
+    from iag.stellaris.execution.live_world_reader import LiveWorldReader, _ReadMetrics
+
+    calls = []
+    def inspect(*, native_type, **kwargs):
+        calls.append(native_type)
+        return SimpleNamespace(data_hex=str(len(calls)).encode().hex(), elapsed_ns=1, game_date_after=5)
+
+    reader = SimpleNamespace(client=SimpleNamespace(inspect_native_object=inspect),
+                             _galaxy_config=None, slice_budget_us=100)
+    catalog = SimpleNamespace(native_world_root_query_types=("CMarket", "CGalacticCommunity",
+                              "CSlaveMarketManager", "CGalaxyConfig"), native_object_time_budget_us=100,
+                              native_object_query_max_bytes=500, native_object_response_budget=1000)
+    def read():
+        return LiveWorldReader._fetch_world_roots(reader, catalog=catalog, country_id=12,
+            world_identity=1, native_date=5, token="test", metrics=_ReadMetrics())
+
+    before, after = read(), read()
+    assert before["galaxy"] == after["galaxy"]
+    for key in ("market", "galactic_community", "slave_market_manager"):
+        assert before[key] != after[key]

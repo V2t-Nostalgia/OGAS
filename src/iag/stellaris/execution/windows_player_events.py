@@ -11,6 +11,7 @@ from .native_runtime import NativeRuntimeTool, NativeRuntimeOutcome
 from .native_windows import is_windows_session
 from .product_actions import PRODUCT_ACTIONS, WINDOWS_460
 from .department_actions import department_parameters
+from .event_product import choice_department
 from .execution_scope import campaign_actor_matches, is_managed_session, qualify_managed_capabilities
 
 ACTION = "select_event_option"
@@ -19,20 +20,20 @@ SOURCE = "windows_player_event"
 SCOPE = "windows_player_event_exact"
 
 
-def supported(provider):
+def supported(provider, *, control=None):
     if (not is_windows_session(provider.context)
             or provider.store.context.build_id not in PRODUCT_ACTIONS[ACTION].builds):
         return False
     if is_managed_session(provider.context):
-        caps = qualify_managed_capabilities(provider.client.describe_managed_empire_control(),
+        caps = qualify_managed_capabilities(control if control is not None else provider.client.describe_managed_empire_control(),
             build_id=provider.context["build_id"], sdk_fingerprint=provider.context["sdk_fingerprint"])
         control = caps.get("event_control", {})
         return control.get("hook_installed") is True and control.get("shape_verified") is True
     return True
 
 
-def tools(provider):
-    if not supported(provider):
+def tools(provider, *, control=None):
+    if not supported(provider, control=control):
         return ()
     return (NativeRuntimeTool(
         action_type=ACTION, action_version=1, application_id=APPLICATION,
@@ -55,6 +56,18 @@ def _window(service):
 def _context(window, department):
     return {key: window[key] for key in ("rules", "locale", "country", "categories")} | {
         "role": department, "irreversible_granted": window.get("irreversible_granted")}
+
+
+def _check_clock(service, window, selected, proof, native, department):
+    """A paused engine can still advance under headless ticks. Bracket the
+    validation with two identical event bindings and a monotonic game clock."""
+    from iag.platform.player_event_windows import exact_event_choice, EventFrameChanged
+    after = _window(service)
+    if (after["session"] != window["session"]
+            or not window["state"]["game_date"] < native["game_date"] <= after["state"]["game_date"]):
+        raise EventFrameChanged(native)
+    exact_event_choice(after["state"], quoted=(selected, proof), **_context(after, department))
+    return after
 
 
 def _prepared(window, target, diagnostics=None):
@@ -96,7 +109,7 @@ def authorize(service, action, candidate):
         grant = getattr(service, "event_irreversible_source", None)
         if grant is None or grant(candidate.actor_country_id) is not True:
             raise ValueError("Irreversible event grant is absent or revoked")
-    return CATEGORIES[category].department
+    return choice_department(proof)
 
 
 def department_for_offer(service, instance_id):
@@ -104,12 +117,11 @@ def department_for_offer(service, instance_id):
     candidate = service.store.get(action.candidate.candidate_id)
     if action.action_type != ACTION or candidate.construction_source != SOURCE:
         raise ValueError("Expected a server-issued event quote")
-    return CATEGORIES[candidate.construction_evidence["event_choice"]["category"]].department
+    return choice_department(candidate.construction_evidence["event_choice"])
 
 
 def query(service, frame, tool, target, filters, caller_values, limit, result):
     from iag.applications.native_discovery import _matches, _same_frame
-    from iag.platform.player_event_windows import exact_event_choice
 
     window = _window(service)
     live = service.client.inspect_campaign_identity()
@@ -119,7 +131,7 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
     prepared, disabled = _prepared(window, target, rows)
     opened = window["state"]["open_events"]
     total = len(opened["events"])
-    result["event_window"] = {"open": total, "in_department": len(rows),
+    result["event_window"] = {"observed_at": live.get("date"), "open": total, "in_department": len(rows),
         "filtered_by_department": total - len(rows), "events": rows,
         "eligible_options": len(prepared), "truncated": opened.get("truncated", False),
         "valid_while": "Same campaign, event, option and eligibility. Rechecked before Post.",
@@ -133,13 +145,16 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
                and _matches(selected, filters)
                and all(selected.get(k) == v for k, v in caller_values.items())]
     for selected, proof in matched:
-        department = CATEGORIES[proof["category"]].department
-        exact_event_choice(window["state"], **_context(window, department), quoted=(selected, proof))
+        department = choice_department(proof)
         native = service.client.validate_player_event_option(
             request_id="event-quote-" + uuid.uuid4().hex, **window["session"], **selected)
         result["coverage"]["validation_attempts"] += 1
         if window["state"]["paused"] and native["game_date"] != window["state"]["game_date"]:
-            raise ValueError("Paused event window changed. Refresh the current options.")
+            from iag.platform.session_policy import SessionWriteDenied
+            try:
+                _check_clock(service, window, selected, proof, native, department)
+            except SessionWriteDenied as error:
+                raise ValueError(str(error)) from error
         proof = {**proof, "game_date": native["game_date"]}
         if native["native_is_valid"] is not True:
             result["rejected"].append({"target": selected, "native_rule_false": True,
@@ -183,7 +198,7 @@ def query(service, frame, tool, target, filters, caller_values, limit, result):
 
 
 def execute(service, action):
-    from iag.platform.player_event_windows import EventOptionUnavailable, revalidate_prepared_event_choice
+    from iag.platform.player_event_windows import EventFrameChanged, EventOptionUnavailable, revalidate_prepared_event_choice
     from iag.platform.session_policy import SessionWriteDenied
     from .native_runtime import NativeRuntimeError
 
@@ -196,17 +211,28 @@ def execute(service, action):
     try:
         window = _window(service)
         proof = candidate.construction_evidence["event_choice"]
-        department = CATEGORIES[proof["category"]].department
-        fresh = revalidate_prepared_event_choice(
-            service.client, window["session"], window["state"],
-            quote=candidate.validation["event_quote"], **_context(window, department))
-        native = fresh["native_validation"]
+        department = choice_department(proof)
+        def validate(current):
+            return revalidate_prepared_event_choice(
+                service.client, current["session"], current["state"],
+                quote=candidate.validation["event_quote"], **_context(current, department))
+        try:
+            fresh = validate(window)
+            native = fresh["native_validation"]
+        except EventFrameChanged as change:
+            native = change.native
+            window = _check_clock(service, window, candidate.target, proof, native, department)
+            if native["native_is_valid"] is not True:
+                raise EventOptionUnavailable(native.get("reason_code") or "native_event_is_valid_false",
+                                             native["native_reason"] or None)
         if any(native.get(k) != candidate.validation["event_quote"]["native_validation"].get(k)
-               for k in ("event_key", "option_key")):
+               for k in ("event_key", "option_key", "human", "sdk_fingerprint")):
             raise ValueError("Native event or option key changed after quotation")
         basis = service.windows_save_basis(candidate)
         if "department_effect_basis" not in basis:
             raise ValueError("Event pre-Post save basis unavailable")
+        from .native_capabilities import BEFORE_POST
+        BEFORE_POST.get()()
     except EventOptionUnavailable as error:
         return service.store.reject_before_post(action.request_id, candidate, str(error), {
             "event_option_unavailable": {"reason_code": error.reason_code, "reason_text": error.reason_text}})
@@ -221,7 +247,8 @@ def execute(service, action):
         return service.store.finish(action.request_id, candidate,
                                     {"submitted": False, "uncertainty": str(error), **basis})
     if reply.outcome in {NativeRuntimeOutcome.REJECTED, NativeRuntimeOutcome.CONFLICT}:
-        reason = reply.detail
+        reason = ("event_post_blocked_before_submission" if reply.detail == "single_player_confirmed"
+                  else reply.detail)
         evidence = {"native_runtime_result": reply.model_dump(mode="json")}
         if reason == "player_event_option_not_allowed_by_game" and reply.target_echo.startswith("{"):
             try:

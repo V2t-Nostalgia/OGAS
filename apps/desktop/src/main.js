@@ -388,7 +388,7 @@ function registerIpc() {
   handle("overlay:end-drag", (event) => (fromOverlay(event) ? overlay.endDrag() : overlay.state()));
   handle("app:focus-main", (_event, route) => focusMain(route));
   handle("app:info", () => ({
-    version: app.getVersion().replace("+hotfix.", "."),
+    version: app.isPackaged ? DESKTOP_BUILD.ogasRelease : require("./release").desktopRelease(app.getVersion()),
     buildId: BUILD_ID,
     acceptanceCandidate: app.isPackaged && DESKTOP_BUILD.ogasAcceptanceCandidate === true,
     channel: CHANNEL.id,

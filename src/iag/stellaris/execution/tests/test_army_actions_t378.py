@@ -158,3 +158,27 @@ def test_retained_real462_full_effect_reader_is_not_satisfied_by_existing_item(r
     proof=actions.basis(actions.RECRUIT,target,16777219,state)
     posted={'game_date':real_save['date'],'department_effect_basis':proof}
     assert actions.read_effect(actions.RECRUIT,target,16777219,real_save,posted)['verified'] is None
+
+
+def test_recruit_across_game_days_requires_bound_transfer_and_new_matching_order():
+    basis = actions.basis(actions.RECRUIT, TARGET, 0, saved(fixture(items=(900,))))
+    native = dict(country_id=0, status="post_invoked", post_invoked=True, ownership_transferred=True,
+                  native_is_valid=True, game_date_before=123, game_date_after=123)
+    posted = dict(game_date="2215.02.01", department_effect_basis=basis, observation_source="running_game",
+                  submitted=True, correlated_post=True, native_reply={"payload": native})
+
+    def check(data, **changes):
+        state = dict(name="next", sha256="test", date="2215.03.01", index=actions.BlockerSaveIndex(data))
+        return actions.read_effect(actions.RECRUIT, TARGET, 0, state, {**posted, **changes})["verified"]
+
+    after = fixture(items=(900, 901))
+    assert check(after) is True
+    assert check(fixture(items=(900,))) is None
+    assert check(fixture(items=(901,), payer=7)) is None
+    assert check(after, observation_source="save") is None
+    assert check(after, game_date="2214.12.01") is None
+    assert check(after, correlated_post=False) is None
+    assert check(after, department_effect_basis={**basis, "snapshot_id": None}) is None
+    for change in (dict(country_id=12), dict(post_invoked=False), dict(game_date_after=124),
+                   dict(ownership_transferred=False), dict(native_is_valid=False)):
+        assert check(after, native_reply={"payload": {**native, **change}}) is None

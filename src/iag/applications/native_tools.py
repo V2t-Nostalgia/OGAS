@@ -40,15 +40,17 @@ MARKET = _schema('inspect_market_trade',
      'lots': {'type': 'integer', 'minimum': 1, 'maximum': 0x7fffffff}},
     ('direction', 'resource', 'lots'))
 CONSTRUCTION = _schema('search_construction_candidates',
-    'Find current legal building offers for a resource and objective in one bounded backend search. '
+    'Find legal building offers for a resource. For one colony pass colony_id to rank its own sites. '
     'No paging. Unknown effects remain incomparable; partial coverage is not global optimality. '
     'Choose a current priority from inherited strategy and observed constraints before searching. '
     'Objectives reorder the same evidence, not new resource facts: do not scan a resource-by-objective grid. '
     'Change focus only when an observed shortfall or a decision-relevant evidence gap justifies it. '
+    'If a search returns native_shortfalls, check the missing stock before scanning more colonies. '
     'Each offer may carry target_colony_queue: items already queued on that colony and how many are the same building, '
     'from the synchronized save at its observed_game_date. '
     'Copy the returned instance_id into a build_building plan.',
     {'resource':{'type':'string','description':'A current game resource key; an unknown key returns the available resource domain.'},
+     'colony_id':{'type':'integer','minimum':0,'maximum':4294967294},
      'objective':{'type':'string','enum':['max_output','balanced','min_input'],'default':'balanced'},
      'limit':{'type':'integer','minimum':1,'maximum':16,'default':DEFAULT_OFFER_LIMIT}}, ('resource',))
 INSTANCES = _schema('inspect_native_instances',
@@ -104,7 +106,7 @@ def native_instance_schema(capabilities):
             'the backend locates the current native selector without history or paging. '
             'Qualified direct-target Runtime versions construct ordinary navigation to the requested system; '
             'older indexed producers cover adjacent hyperlanes only. Native automatic navigation may use '
-            'eligible gateways, wormholes, L-gates or relays; inspect_fleet_navigation reports the actual route. '
+            'eligible gateways, wormholes, L-gates or relays; use inspect_fleet_navigation for route details when supported. '
             'Ordinary move_fleet does not initiate jump drives or catapults. A domain gap is not proof of unreachable space; '
             'do not substitute a destination or movement mode.')
     if 'native_queue_fleet_order_command' in action_types:
@@ -210,7 +212,9 @@ class NativeApplicationToolbox:
             result = {'capabilities': self.service.capabilities()}
         elif name == 'inspect_native_instances':
             query = instance_query_name(arguments.get('action_type'))
-            if query != 'inspect_native_instances':
+            colony_build = (arguments.get("action_type") == "build_building" and not arguments.get("target")
+                            and "colony_id" in (arguments.get("filters") or {}))
+            if query != 'inspect_native_instances' and not colony_build:
                 raise ValueError(f'This action uses {query}; paging is unavailable')
             if set(arguments) - {'action_type', 'target', 'filters', 'order_by', 'limit', 'caller_values'}:
                 raise ValueError('Unexpected instance-query arguments')
@@ -226,8 +230,8 @@ class NativeApplicationToolbox:
             from .native_discovery import query_fleet_navigation
             result = query_fleet_navigation(self.service, **arguments)
         elif name == 'search_construction_candidates':
-            if set(arguments) - {'resource','objective','limit'}:
-                raise ValueError('Construction search accepts resource, objective and limit only')
+            if set(arguments) - {'resource','objective','limit','colony_id'}:
+                raise ValueError('Construction search accepts resource, colony_id, objective and limit')
             result = self.service.search_construction_candidates(**arguments)
         elif name == 'execute_native_instance':
             if not self.allow_execute or not self.service.authority.execution_authorized:

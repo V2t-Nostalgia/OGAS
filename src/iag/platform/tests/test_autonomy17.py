@@ -179,6 +179,7 @@ def test_inbound_human_and_llm_reconcile_by_reply(tmp_path):
                  _diplomacy_participant=lambda c: True, async_runtime=NS(run=asyncio.run),
                  session_id="s", agent_history=NS(scope="s"), store=store)
     agent = PlatformAgents.__new__(PlatformAgents)
+    agent._published_work = {}
     agent.service, agent._routers, agent._work_lock = service, {}, threading.RLock()
     for _ in range(2):
         store.event("s", 0, "diplomacy_inbound", {"mail_id": "2"})
@@ -206,6 +207,25 @@ def test_inbound_human_and_llm_reconcile_by_reply(tmp_path):
     gm.notes[-1]["received_event_id"] = "$3"
     agent.mail_work(0, "2201.08.21")
     assert not router.buckets["diplomacy"].bucket
+    gm.outbox["4"] = note("4", "a", "b")
+    gm.notes.append(dict(mail=gm.outbox["4"]["mail"], received_event_id="$4"))
+    gm.triggers["mail:4:15"] = {"status": "pending"}
+    async def archive(*args):
+        gm.triggers["mail:4:15"]["status"] = "complete"
+    gm.finish_trigger = AsyncMock(side_effect=archive)
+    agent.mail_work(15, "2201.08.22")
+    store.put("mail_reports/s", "15", {"4": {"archive": False, "decision": "Filed"}})
+    for _ in range(2):
+        agent.mail_work(15, "2201.08.22")
+    leader = agent._router(15).buckets["supreme_leader"]
+    assert [e.event_id for e in leader.bucket] == ["report/mail/4"]
+    store.put("mail_reports/s", "15", {"4": {"archive": True, "decision": "Filed"}})
+    for _ in range(2):
+        proof = agent.mail_work(15, "2201.08.22")
+        assert proof["4"] == {"archived": True}
+        assert not any(e.event_id == "mail/4" for e in agent._router(15).buckets["diplomacy"].bucket)
+    assert not leader.bucket
+    gm.finish_trigger.assert_awaited_once_with("mail:4:15", "15", [])
     store.db.close()
 
 
@@ -240,6 +260,7 @@ def test_raw_order_does_not_project_the_galaxy():
 
 def test_verified_choice_only_closes_matching_identity():
     agent = PlatformAgents.__new__(PlatformAgents)
+    agent._published_work = {}
     agent.service = NS(session_id="s", agent_history=NS(scope="s"), store=Mock())
     agent._routers, agent._work_lock = {}, threading.RLock()
     agent.service.store.get.return_value = {}

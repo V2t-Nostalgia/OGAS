@@ -528,7 +528,9 @@ class ExecutionBrokerTests(unittest.TestCase):
             candidate_validator=lambda _action: None,
         )
 
-        result = broker.execute(action)
+        with patch.object(client, "describe_tools", wraps=client.describe_tools) as describe:
+            result = broker.execute(action)
+            self.assertEqual(describe.call_count, 1)
 
         self.assertEqual(result.status, "confirmed_by_packet")
         self.assertEqual(result.evidence["backend_id"], "native_runtime")

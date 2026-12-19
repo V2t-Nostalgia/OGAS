@@ -26,8 +26,9 @@ class LLmBulletinBoard(Plugin):
         return self.data_dir / f"board-{caller.campaign}-{caller.country_id}.json"
 
     def _notices(self, caller):
-        path = self._path(caller)
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        with self._lock:
+            path = self._path(caller)
+            return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
 
     @ogas.prompt
     def prompt(self, caller):
@@ -92,21 +93,25 @@ class LLmBulletinBoard(Plugin):
                 step = self.step(notice, role)
                 if step == "signed":
                     continue
-                detail = f"#{notice['id']} ({step}) {notice['text']}"
+                detail = f"#{notice['id']} {notice['game_date']} ({step}) {notice['text']}"
+                if step.startswith("await "):
+                    detail += " No signature due. Review the target's current state before following up."
+                if step == "read":
+                    detail += " Use read_board() to acknowledge this news."
                 if role == notice["from"] and step == "confirm":
-                    detail += " " + " ".join(f"{who}: {r['result']}" for who,r in notice["reports"].items())
+                    detail += " " + " ".join(f"{who} {r.get('date', '')}: {r['result']}" for who,r in notice["reports"].items())
                 yield role, key, "review_notice" if old else "board_notice", detail
 
-    @ogas.tool("post_notice", "Post a notice on the government's bulletin board.", {
+    @ogas.tool("post_notice", "Send a notice to another department or all. Return your own routine's findings in its result.", lambda caller: {
         "type": "object",
-        "properties": {"to": {"type": "string", "enum": [*ROLES, "all"]},
+        "properties": {"to": {"type": "string", "enum": [role for role in (*ROLES, "all") if role != caller.role]},
                        "text": {"type": "string"},
                        "kind": {"enum": ["task", "news"], "description": "Tasks need a result. News closes on reading."},
                        "urgent": {"type": "boolean", "description": "Wake the addressee at once."}},
         "required": ["to", "text"], "additionalProperties": False})
     def post_notice(self, arguments, caller):
         if arguments["to"] not in (*ROLES, "all") or arguments["to"] == caller.role:
-            raise ValueError("Choose another department or all")
+            raise ValueError(f"post_notice is for another office or all. Use result = text for your own {caller.role} review.")
         with self._lock:
             notices = self._notices(caller)
             for item in reversed(notices):
@@ -123,7 +128,7 @@ class LLmBulletinBoard(Plugin):
         for role in self.parties(notice) - {caller.role}:
             self.host.emit(caller.country_id, role, EventMessage(
                 source=self.name, event_name="board_notice", event_id=f"board/{notice['id']}/0/0",
-                detail=f"#{notice['id']} {notice['text']}", emergency_level_float=1, game_date=caller.game_date,
+                detail=f"#{notice['id']} {caller.game_date} ({self.step(notice, role)}) {notice['text']}", emergency_level_float=1, game_date=caller.game_date,
                 IsEmergency=bool(arguments.get("urgent"))))
         return {"posted": notice["id"], "to": notice["to"]}
 
@@ -141,7 +146,7 @@ class LLmBulletinBoard(Plugin):
             self._save(caller, notices)
             return {"notices": [dict(n, next_step=self.step(n, caller.role)) for n in shown]}
 
-    @ogas.tool("settle_notice", "Assignee: confirm with result to report and sign. Author: confirm after checking all reports. Reopen disputed work.", {
+    @ogas.tool("settle_notice", "Tasks only. Assignee confirms with result. Author confirms after all reports arrive. Use read_board() for news and pending reports.", {
         "type": "object", "properties": {"id": {"type": "integer"}, "result": {"type": "string"},
             "operation": {"type": "string", "enum": ["report", "confirm", "reopen"]}},
         "required": ["id", "operation"], "additionalProperties": False})
@@ -150,8 +155,10 @@ class LLmBulletinBoard(Plugin):
             notices = self._notices(caller)
             role = caller.role
             n = next((n for n in notices if n["id"] == arguments["id"] and role in self.parties(n)), None)
-            if not n or n.get("closed"):
-                raise ValueError("No active notice for this department")
+            if not n:
+                raise ValueError("Check read_board for notices assigned to your department")
+            if n.get("closed"):
+                return n
             reports = n.setdefault("reports", {})
             parties = self.parties(n)
             op = arguments["operation"]
@@ -170,7 +177,7 @@ class LLmBulletinBoard(Plugin):
                     raise ValueError("The author confirms a report from the assignee")
                 if op == "confirm":
                     if role == n["from"] and reports.keys() != parties - {role}:
-                        raise ValueError(self.step(n, role))
+                        raise ValueError(f"#{n['id']} {self.step(n, role)}. Read reports with read_board() before signing.")
                     n["confirmed"] = sorted(set(n.get("confirmed", ())) | {role})
                     if parties == set(n["confirmed"]):
                         n.update(closed=True, closed_on=caller.game_date)

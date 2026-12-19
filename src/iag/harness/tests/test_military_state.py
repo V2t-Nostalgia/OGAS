@@ -699,12 +699,18 @@ def test_real_map_and_assets_without_station_records(tmp_path):
         if set(repeated_integer(block or "", "planet")) & set(colony_planets.values())}
     starbase_systems = {s["system_id"] for s in full["systems"] if s["owned_starbase_indices"]}
     actual_systems = {row[0] for row in result["systems"]["rows"]}
-    # Preserve the entire authorized map, not the former Colony-as-Planet leaks.
-    assert actual_systems == discovered | colony_systems | starbase_systems
+    from iag.stellaris.state.fleet_profiles import known_system_ids
+    known = known_system_ids(index.numeric_map("country")[0], owner=0, systems=systems)
+    assert actual_systems == discovered | colony_systems | starbase_systems | (known & systems.keys())
+    for row in domain["systems"]:
+        if row["system_id"] not in discovered | colony_systems | starbase_systems:
+            assert row["survey_status"] == "unknown"
+            assert not {"planet_ids", "surveyed_planet_ids", "owner_country_id"} & row.keys()
     aliases = {120: {129: 5530}, 309: {185: 16783212}, 316: {46: 880, 48: 1826},
                495: {177: 33560448}, 534: {87: 330, 90: 1590}}
     for sid, references in aliases.items():
-        assert sid not in discovered | colony_systems | starbase_systems | actual_systems
+        assert sid not in discovered | colony_systems | starbase_systems
+        assert (sid in actual_systems) == (sid in known)
         for colony, actual_planet in references.items():
             assert colony in repeated_integer(systems[sid], "planet")
             assert colony_planets[colony] == actual_planet

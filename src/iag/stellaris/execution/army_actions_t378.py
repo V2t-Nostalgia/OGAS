@@ -181,16 +181,16 @@ def basis(action, target, owner, saved, **proof):
 
 
 def read_effect(action, target, owner, save, posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
 
     target = _target(action, target)
     proof = posted.get("department_effect_basis") or {}
     before, after, read_error = proof.get("before"), None, None
     bound = (before is not None and proof.get("target") == target and proof.get("owner") == owner
-             and proof.get("before_game_date") == posted["game_date"])
+             and baseline_date_matches(proof, posted, owner))
     if bound:
         try:
-            after = measure(action, target, owner, BlockerSaveIndex(save["gamestate"]))
+            after = measure(action, target, owner, save.get("index") or BlockerSaveIndex(save["gamestate"]))
         except ValueError as error:
             read_error = str(error)
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])

@@ -449,17 +449,17 @@ def transition(action, target, before, after):
 
 
 def read_effect(action, target, owner, save, posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
     target = target_for(action, target)
     proof = posted.get("department_effect_basis") or {}
     before = proof.get("before")
     bound = (before is not None and proof.get("target") == target and proof.get("owner") == owner
-             and proof.get("before_game_date") == posted["game_date"])
+             and baseline_date_matches(proof, posted, owner))
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     after, error, verified = None, None, None
     if bound and all(dates) and dates[1] >= dates[0]:
         try:
-            after = measure(action, target, owner, WorldStateIndex(save["gamestate"]), proof.get("declared", ()))
+            after = measure(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]), proof.get("declared", ()))
         except ValueError as exc:
             error = str(exc)
         if after is not None:

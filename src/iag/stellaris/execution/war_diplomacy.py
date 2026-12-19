@@ -122,7 +122,7 @@ def read_effect(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if (basis.get("action"), basis.get("target"), basis.get("owner")) == (
         action, target, owner) else None
-    index = WorldStateIndex(save["gamestate"])
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
     current = wars(index)
     stage, observed = "war_effect_unconfirmed", {}
     if before:

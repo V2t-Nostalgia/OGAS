@@ -7,7 +7,7 @@
 
 See the [overview](../README.md), [contribution rules](../CONTRIBUTING.md),
 [architecture](ARCHITECTURE.md) and [file index](code-map/FILE_INDEX.md).
-The current release is `v0.6.0.01`. npm uses `0.6.0+hotfix.01`.
+This guide covers `v0.6.1.00`. npm uses `0.6.1`.
 
 ## Environment and Entry Points
 

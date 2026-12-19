@@ -168,6 +168,13 @@ def systems(index, military, owner):
     for fleet in military.get("fleets", []):
         fleets[fleet.get("movement", {}).get("current_system_id")].append(fleet["fleet_id"])
     navigation = military["player_action_observations"]["navigation"]
+    from .expansion_order_facts import station_occupancy
+    occupied = station_occupancy(index, owner)
+    pending = defaultdict(list)
+    for fleet in navigation["fleets"]:
+        for order in fleet["orders"]:
+            if order.get("station_class"):
+                pending[order["references"].get("planet")].append({"fleet_id": fleet["fleet_id"], **order})
     bypasses = {x["bypass_id"]: x for x in navigation["bypasses"]}
     megas = defaultdict(list)
     for mid, raw in index.optional_numeric_map("megastructures").items():
@@ -183,10 +190,26 @@ def systems(index, military, owner):
             pid = int(location["id"])
             if pid in surveyed and site.get("killed") != "yes":
                 sites[pid].append({"id": sid, **select(site, "type index clues difficulty days_left")})
+    contacts = defaultdict(list)
+    for contact in military.get("sensor_contacts", ()):
+        contacts[contact["system_id"]].append(contact)
+    from .fleet_profiles import integer_values
+    from iag.stellaris.execution.system_claims import claim_level
+    from iag.stellaris.execution.terraforming_actions_t378 import _state as terraform
+    restricted = set(refs(fields(index.numeric_map("country")[owner]).get("restricted_systems")))
+    objects = index.numeric_map("galactic_object")
     for system in military.get("systems", []):
         sid = system["system_id"]
-        data = select(system, "system_id display_name star_class galactic_position hyperlane_neighbors survey_status owned_by_owner discovered_by_owner map_features")
+        data = select(system, "system_id display_name star_class galactic_position hyperlane_neighbors survey_status owned_planet_ids owned_colony_ids owned_by_owner discovered_by_owner map_features owner_country_id")
+        status = system.get("ownership_status", "unknown")
+        if (status == "unknown" and system.get("fully_surveyed_by_owner")
+                and integer_values(objects.get(sid) or "", "starbases") == [0xFFFFFFFF]):
+            status = "unclaimed"
+        data["ownership_status"] = status
+        data["restricted"] = sid in restricted
+        data["claim_level"] = claim_level(index, sid, owner)
         data["fleet_ids"] = fleets[sid]
+        data["sensor_contacts"] = contacts[sid]
         data["owned_megastructures"] = megas[sid]
         if "planet_ids" in system:
             data["bodies"] = []
@@ -194,7 +217,20 @@ def systems(index, military, owner):
                 planet = fields(index.planets().get(pid))
                 if pid not in surveyed and str(planet.get("owner")) != str(owner):
                     continue
-                data["bodies"].append({"planet_id": pid, **select(planet, "planet_class planet_size"),
+                ruler = planet.get("owner")
+                identity = {}
+                if str(ruler).isdecimal() and int(ruler) != 0xFFFFFFFF:
+                    if int(ruler) == owner:
+                        identity["owner_country_id"] = owner
+                    elif fields(index.numeric_map("country").get(int(ruler))).get("type") == "primitive":
+                        identity.update(owner_country_id=int(ruler), owner_type="primitive")
+                if (("terraform_process" in planet or "scripted_terraform_process" in planet)
+                        and (system.get("owned_by_owner") or ruler == str(owner))):
+                    state = terraform(index, owner, pid)
+                    if state:
+                        identity["terraforming"] = state["process"]
+                data["bodies"].append({"planet_id": pid, **identity, **select(planet, "planet_class planet_size anomaly"),
+                                       "stations": occupied.get(pid, {}), "station_orders": pending[pid],
                                        "deposits": list(deposits(index, planet)), "sites": sites[pid]})
             obj = fields(index.numeric_map("galactic_object").get(sid))
             data["bypasses"] = [bypasses[i] for i in refs(obj.get("bypasses")) if i in bypasses]
@@ -212,6 +248,9 @@ def records(query, snapshot, view, root):
     planets = {c["colony_id"]: c for c in economy.get("planets", [])}
     key = query.key
     kinds = query.kinds.split()
+    if key in {"government", "edicts"}:
+        from .department_action_facts import country_actions
+        yield "policies", owner, country_actions(index.numeric_map("country")[owner])["policies"]
     if key in {"government", "leader_assignments"}:
         yield "council", owner, {"ethics": members(dict(country.get("ethos") or []).get("ethics")),
                                  **select(country, "ruler government_date next_election"),
@@ -222,10 +261,27 @@ def records(query, snapshot, view, root):
                     for item in items:
                         yield group, next(iter(item.values())), item
     if key == "situation_log":
+        if country.get("last_completed_special_project"):
+            yield "last_completed_special_project", owner, {"key": country["last_completed_special_project"]}
+        from .player_events import owned_first_contacts
+        from .fleet_profiles import named_sections
+        for identity, row in owned_first_contacts(index, owner):
+            yield "first_contact", identity, select(row, "stage status clues difficulty last_roll days_left leader date location tracked pinned")
+        for raw in named_sections(index.numeric_map("country")[owner], "event_chain"):
+            row = fields(raw)
+            if row.get("event_chain"):
+                yield "event_chain", row["event_chain"], select(row, "counter tracked pinned is_tracked is_pinned")
+        variables = dict(country.get("variables") or [])
+        clues = [key for key, _ in country.get("flags") or [] if key.startswith("lcluster_clue_")]
+        if "num_lcluster_clues" in variables or clues:
+            yield "lcluster", owner, {"insights": variables.get("num_lcluster_clues"), "clue_flags": clues}
         for identity, raw in nested(index, "situations", "situations").items():
             row = fields(raw)
             if row.get("country") == str(owner) and row.get("killed") != "yes":
-                yield "situation", identity, select(row, "type stage progress last_month_progress approach stage_durations")
+                target = select(dict(row.get("target") or []), "type id")
+                if target.get("type") == "planet" and str(target.get("id")).isdecimal():
+                    target["colony_id"] = fields(index.planets().get(int(target["id"]))).get("colony")
+                yield "situation", identity, {"target": target, **select(row, "type stage progress last_month_progress approach stage_durations tracked pinned")}
     if key == "traditions":
         yield "ascension", owner, {"perks": members(country.get("ascension_perks")),
                                    **select(country, "ascension_perk_slots last_picked_tradition")}
@@ -283,11 +339,61 @@ def records(query, snapshot, view, root):
             for item in army["planet_army_settings"]:
                 yield "deployment", item["colony_id"], item
     if key == "construction_queues":
+        from .department_action_facts import owned_queue_items
+        from .fleet_profiles import describe_ship_order, integer_scalar, starbase_map
+        bases = starbase_map(index.text, state_index=index)
+        yards = {yard["shipyard_build_queue_id"]: yard for yard in military.get("shipyards", ())}
+        by_planet = {p["planet_id"]: cid for cid,p in planets.items()}
+        for qid, raw in index.construction_queues().items():
+            if not raw or integer_scalar(raw, "owner") != owner:
+                continue
+            queue = fields(raw)
+            if queue.get("type") == "army":
+                location = dict(queue.get("location") or ())
+                if location.get("type") == "2" and str(location.get("id")).isdigit():
+                    pid = int(location["id"])
+                    if pid in by_planet:
+                        yield "army_queue", qid, {"planet_id": pid, "colony_id": by_planet[pid],
+                                                  "pending_items": owned_queue_items(index, owner, qid)}
+        for sid, info in index.starbase_identities().items():
+            if info.get("owner_country_id") != owner:
+                continue
+            for kind in ("shipyard_build_queue", "build_queue"):
+                qid = integer_scalar(bases.get(sid) or "", kind)
+                if qid not in (None, 0xFFFFFFFF):
+                    items = yards[qid]["pending_items"] if qid in yards else owned_queue_items(index, owner, qid)
+                    if kind == "shipyard_build_queue" and qid not in yards:
+                        for item in items or ():
+                            describe_ship_order(item, index.optional_numeric_map("ship_design"))
+                    yield kind, qid, {"starbase_index": sid, "system_id": info.get("system_id"),
+                                      "pending_items": items}
         for colony in planets.values():
             yield "construction", colony["colony_id"], select(colony, "planet_id build_queue_id construction")
+        for row in getattr(snapshot, "shipyard_departures", ()):
+            yield "shipyard_departure", row["item_id"], row
     if key == "fleet_orders":
+        hulls = {fleet["fleet_id"]: fleet.get("ship_size_evidence", {}).get("ships", [])
+                 for fleet in military.get("fleets", ())}
+        upgrading = {item["ship_id"]: item for yard in military.get("shipyards", ())
+                     for item in yard.get("pending_items", ()) if item.get("kind") == "ship_upgrade"}
+        if not military.get("fleets"):
+            from .fleet_profiles import current_ship_size_evidence, describe_ship_order, integer_values
+            from .department_action_facts import owned_queue_items
+            saved = index.optional_numeric_map("fleet")
+            for row in family["navigation"]["fleets"]:
+                fid = row["fleet_id"]
+                hulls[fid] = current_ship_size_evidence(integer_values(saved[fid], "ships"),
+                    index.optional_numeric_map("ships"), index.optional_numeric_map("ship_design"))["ships"]
+            for qid, queue in index.construction_queues().items():
+                if queue and "items" in queue:
+                    for item in owned_queue_items(index, owner, qid) or ():
+                        if item.get("kind") == "ship_upgrade":
+                            describe_ship_order(item, index.optional_numeric_map("ship_design"))
+                            upgrading[item["ship_id"]] = item
         for fleet in family["navigation"]["fleets"]:
-            yield "fleet_order", fleet["fleet_id"], fleet
+            ships = [{**ship, "upgrade": upgrading[ship["ship_id"]]} if ship["ship_id"] in upgrading else ship
+                     for ship in hulls.get(fleet["fleet_id"], ())]
+            yield "fleet_order", fleet["fleet_id"], {**fleet, "ships": ships}
         yield "automation", owner, {"defaults": family["navigation"]["default_fleet_automation"]}
     if key == "planetary_features":
         rules = definitions(root, "deposits")
@@ -303,6 +409,15 @@ def records(query, snapshot, view, root):
         for order in monthly_orders(market, owner):
             yield "monthly_trade", order.get("id"), order
     if key == "discoveries":
+        from iag.stellaris.execution.science_actions_t378 import _archive, _setting, BUY
+        from iag.stellaris.execution.science_next_actions_t378 import inventory
+        archive = _archive(country)
+        if archive is not None:
+            cull = dict(archive.get("auto_culling_settings") or [])
+            yield "grand_archive", owner, {"specimen_auto_buy": _setting(BUY, {}, index, owner),
+                                            "auto_culling_ship_categories": members(cull.get("active_auto_culling_ship_categories"))}
+            for identity, item in (inventory(index, owner) or {}).items():
+                yield "exhibit", identity, {**item, "locked": item["state"] == "locked"}
         yield "discoveries", owner, {"relics": members(country.get("relics")),
                                      **select(country, "active_relic last_activated_relic astral_actions_usage_states_array artifact_actions")}
     if key == "ship_designs":

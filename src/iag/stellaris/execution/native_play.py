@@ -36,7 +36,8 @@ from .native_process import write_new
 def _serialized(method):
     @wraps(method)
     def call(self, *args, **kwargs):
-        with self._lock:
+        from iag.core.tool_timing import acquire
+        with acquire(self._lock, "native_service_wait"):
             return method(self, *args, **kwargs)
     return call
 
@@ -111,7 +112,9 @@ class NativePlayProvider(PhaseTwoCapabilityProvider):
         from .windows_department import tools
         from .windows_player_events import tools as event_tools
         from .managed_pending_product import tools as pending_tools
-        department_tools = tools(self) + event_tools(self) + pending_tools(self)
+        from .execution_scope import is_managed_session
+        control = self.client.describe_managed_empire_control() if is_managed_session(self.context) else None
+        department_tools = tools(self) + event_tools(self, control=control) + pending_tools(self, control=control)
         department_actions = {tool.action_type for tool in department_tools}
         manifest = manifest.model_copy(update={'tools': tuple(
             tool for tool in manifest.tools if tool.action_type not in department_actions) + department_tools})
@@ -180,8 +183,10 @@ class NativePlayService:
             native_state_sha256=hashlib.sha256(canonical(identity).encode()).hexdigest(),
             world_identity=context.world_identity, runtime_instance_id=context.instance_id)
 
-    def _validate_snapshot(self, snapshot):
+    def _validate_snapshot(self, snapshot, *, fixed_date=False):
         current = self._snapshot(self._frame())
+        if fixed_date and current.game_date != snapshot.game_date:
+            raise ValueError('Construction reference belongs to another snapshot')
         if snapshot.model_dump(exclude={'revision', 'game_date'}) != current.model_dump(exclude={'revision', 'game_date'}):
             raise ValueError('Native invocation snapshot is stale or belongs to another session')
 
@@ -429,11 +434,11 @@ class NativePlayService:
         return public
 
     @_serialized
-    def search_construction_candidates(self, *, resource, objective='balanced', limit=DEFAULT_OFFER_LIMIT):
+    def search_construction_candidates(self, *, resource, objective='balanced', limit=DEFAULT_OFFER_LIMIT, colony_id=None):
         from .construction_search import (
             present_search,
             search_candidates,
-            validate_selected_positions,
+            validate_building_batch,
         )
 
         if 'build_building' not in {r['action_type'] for r in self.capabilities()}:
@@ -458,24 +463,59 @@ class NativePlayService:
                             'instances':[], 'coverage':{'search_complete':False, 'ranking_complete':False,
                                                        'validation_attempts':0}}
                 frame = self._frame()
+                # A script can inspect one empire-wide ranking once for each
+                # colony. Keep that page with its read batch, never across a Post.
+                from copy import deepcopy
+                from iag.core.tool_timing import batch
+                reads = batch.get()
+                pages = None
+                prior, fresh = {}, {}
+                if (reads and reads.get("world") is not None and frame.get("world_generation")
+                        and frame.get("post_invocations") is not None
+                        and self.provider.context.get("platform") == "windows-x64"):
+                    pages = reads.setdefault("construction_pages", {})
+                    origin = (id(self), id(reads["world"]), frame["world_generation"], frame["post_invocations"])
+                    prior = reads.setdefault("construction_misses", {}).setdefault(origin, {})
+                    page_key = (*origin, json.dumps([resource, objective, limit, colony_id]))
+                    if page_key in pages:
+                        return deepcopy(pages[page_key])
                 world = self.provider.world
                 world.invalidate_observations()
                 resources = set(world.definitions('CStrategicResource'))
                 positions = world.construction_positions(self.authority.actor_country_id)
+                # Keep native indices. Capping the empire-wide results before filtering
+                # can hide every valid offer on the requested colony.
+                from .construction_search import colony_positions
+                selected_positions = colony_positions(positions, colony_id)
+                queues = self.construction_queue_source(self.authority.actor_country_id) if self.construction_queue_source else None
+                occupied = (queues or {}).get("occupied", {})
+                if occupied:
+                    selected_positions = [row for row in selected_positions if row["colony"] not in occupied]
                 unavailable = None
                 if getattr(self.client, "construction_slot_batch", 0):
                     def unavailable(indices):
                         return self.client.unavailable_construction_slots(self.authority.actor_country_id, indices)
                 result = search_candidates(resource=resource, objective=objective, limit=limit,
-                    resources=resources, positions=positions, rules=rules,
+                    resources=resources, positions=selected_positions, rules=rules,
                     validate=None, recorded_binding=self.construction_binding,
-                    validate_many=lambda selected:validate_selected_positions(selected, self.available_instances, unavailable=unavailable))
+                    validate_many=lambda selected: validate_building_batch(
+                        selected, self.available_instances, unavailable, prior, fresh, frame["game_date"]))
+                reused = [row["page"]["observed_at"] for row in result.get("audit", ())
+                          if "observed_at" in row["page"]]
+                if reused:
+                    result["coverage"].update(reused_rejections=len(reused), oldest_rejection_date=min(reused))
                 self._validate_snapshot(self._snapshot(frame))
+                if colony_id is not None:
+                    result["coverage"]["colony_id"] = colony_id
                 if world.construction_positions(self.authority.actor_country_id) != positions:
                     raise ValueError('Construction search crossed a state boundary; no result offered')
                 if self.construction_queue_source is not None:
                     from .construction_search import annotate_queue_context
-                    annotate_queue_context(result, self.construction_queue_source(self.authority.actor_country_id))
+                    annotate_queue_context(result, queues)
+                if occupied and (colony_id is None or colony_id in occupied):
+                    result["occupied_colonies"] = [v for k, v in occupied.items() if colony_id in (None, k)]
+                    if colony_id in occupied:
+                        result["reason"] = "colony_occupied"
                 if getattr(self, "department_snapshot_source", None) is not None:
                     from .construction_cost import annotate_construction_cost, cost_context
 
@@ -486,7 +526,8 @@ class NativePlayService:
                             saved.snapshot.index, actor, saved.visible, rules.load_plan))
                 scope = {'snapshot':self._snapshot(frame).model_dump(mode='json'),
                          'authority':self.authority.model_dump(mode='json'), 'campaign':self.campaign_id}
-                record = {'scope':scope, 'result':result}
+                from .construction_search import search_record
+                record = search_record(scope, result)
                 while True:
                     # Random query namespace, not a hash or a counter reused by another session.
                     sequence = secrets.token_urlsafe(12)
@@ -495,7 +536,12 @@ class NativePlayService:
                         break
                     except FileExistsError:
                         continue
-                return present_search(result, sequence)
+                page = present_search(result, sequence)
+                page["native_game_date"] = frame["game_date"]
+                if pages is not None and page["status"] == "observed":
+                    prior.update(fresh)
+                    pages[page_key] = deepcopy(page)
+                return page
         finally:
             if owns:
                 op.close()
@@ -522,7 +568,10 @@ class NativePlayService:
             self.provider.sdk,self.provider.output/('construction-reference-'+uuid.uuid4().hex))
         try:
             with self.provider.using_operator(op) if owns else nullcontext(self.provider):
-                self._validate_snapshot(SourceSnapshot.model_validate(scope['snapshot']))
+                # Frozen fixture references address one date. The Windows path
+                # revalidates the live building and slot at submission.
+                self._validate_snapshot(SourceSnapshot.model_validate(scope['snapshot']),
+                                        fixed_date=self.provider.context.get("platform") != "windows-x64")
         finally:
             if owns:
                 op.close()
@@ -691,8 +740,10 @@ class NativePlayService:
     def _instance_result(self, action_type, result):
         from .capability_gaps import CapabilityGapLedger
         from .native_sdk import catalog_fingerprint
-        path = self.store.path.with_name(self.store.path.stem+'.gaps-'+catalog_fingerprint(self.provider.sdk)+'.sqlite')
-        ledger = CapabilityGapLedger(path, self.provider.sdk)
+        if not hasattr(self, "_gap_ledger"):
+            path = self.store.path.with_name(self.store.path.stem+'.gaps-'+catalog_fingerprint(self.provider.sdk)+'.sqlite')
+            self._gap_ledger = CapabilityGapLedger(path, self.provider.sdk)
+        ledger = self._gap_ledger
         assessment = {'origin': 'play_root', 'status': result['status'],
             'reason': result.get('reason', ''), 'actor_country_id': self.authority.actor_country_id,
             'world_identity': self.store.context.world_identity,
@@ -700,12 +751,15 @@ class NativePlayService:
             'application_id': self.authority.application_id, 'assigned': True,
             'current_native_valid_instances': len(result.get('instances', ())),
             'action_type': action_type}
-        for _, prototype in self.store.contracts():
-            if prototype.tool.action_type == action_type:
-                ledger.observe(prototype.command_name, assessment, provenance={
+        contracts = self.store.contracts()
+        changed = {prototype.command_name for _, prototype in contracts if prototype.tool.action_type == action_type}
+        if changed:
+            digest = hashlib.sha256(canonical(result).encode()).hexdigest()
+            for name in changed:
+                ledger.observe(name, assessment, provenance={
                     'source': 'play-root/'+self.campaign_id+'/'+action_type,
-                    'sha256': hashlib.sha256(canonical(result).encode()).hexdigest()})
-        ledger.refresh(contracts=self.store.contracts(), quarantines=self.store.command_quarantines())
+                    'sha256': digest})
+        ledger.refresh(contracts=contracts, quarantines=self.store.command_quarantines(contracts=contracts), changed=changed)
         if self.evidence_enricher is None:
             return result
         return self.evidence_enricher(result)
@@ -746,7 +800,7 @@ class NativePlayService:
         descriptions = department_actions()
         from .product_actions import PRODUCT_ACTIONS
         description = PRODUCT_ACTIONS.get(action)
-        if saved is None and self.department_snapshot_source and (action in DEPARTMENT_ACTIONS or
+        if saved is None and self.department_snapshot_source and (action == "start_research" or action in DEPARTMENT_ACTIONS or
                 description and description.route in {"windows_managed_pending", "native_domain"}):
             saved = self.department_snapshot_source(candidate.actor_country_id)
         if saved:
@@ -755,6 +809,11 @@ class NativePlayService:
             basis["observation_source"] = "running_game" if live else "save"
             if not live and (not date or saved.visible.get("game_date") != date):
                 return basis
+        if action == "start_research" and saved and saved.same_version:
+            research = saved.snapshot.research_profile(owner=candidate.actor_country_id, game_root=None)
+            technology = candidate.target["technology_id"]
+            basis["known_level_before"] = research["known_technology_levels"].get(technology, 0)
+            return basis
         if description and description.route in {"windows_managed_pending", "native_domain"}:
             if saved and saved.same_version:
                 basis["department_effect_basis"] = hook(description.effect_basis)(
@@ -783,6 +842,9 @@ class NativePlayService:
                 if action in descriptions:
                     basis["department_effect_basis"] = hook(descriptions[action].effect_basis)(
                         action, candidate.target, candidate.actor_country_id, saved, **proof)
+                    effect = basis["department_effect_basis"]
+                    if live and effect and effect.get("before_game_date"):
+                        effect.setdefault("snapshot_id", saved.visible["snapshot_id"])
                 else:
                     basis["department_effect_basis"] = capture_department_effect_basis(
                         action, candidate.target, candidate.actor_country_id, saved.snapshot.index, **proof)
@@ -882,8 +944,11 @@ class NativePlayService:
         try:
             with manager:
                 self.provider.world.invalidate_observations()
-                frame = self._frame()
+                fixture = self.provider.context.get("platform") != "windows-x64"
+                if fixture:
+                    frame = self._frame()
                 try:
+                    # The broker reads the live frame through _validate_snapshot.
                     self.broker._validate_action(action)
                 except (ValueError, ExecutionBrokerError) as error:
                     return self.broker._result(action, 'rejected', error=str(error),
@@ -894,7 +959,10 @@ class NativePlayService:
                     except ValueError as error:
                         return self.broker._result(action, "rejected", error=str(error),
                             evidence={"outcome_tier": "rejected_before_post"})
-                if self.provider.context.get("platform") != "windows-x64" and str(frame["game_date"]) != action.source_snapshot.game_date:
+                if fixture and not frame["paused"]:
+                    if not op.pause() or not (frame := self._frame())["paused"]:
+                        raise ValueError("No owned pause for native candidate preparation")
+                if fixture and str(frame["game_date"]) != action.source_snapshot.game_date:
                     self.provider.world.context['game_date'] = self._frame()['game_date']
                     try:
                         self.provider.prepare(action_type=action.action_type,
@@ -943,6 +1011,14 @@ def build_native_play_service(config, application_id, permissions):
     # definitions do. Linux keeps its evidence-based mapping.
     provider.enable_native_domain(**({'area_for': lambda technology, *_: platform['world'].technology_area(technology)}
                                      if windows else {}))
+    if windows:
+        # Descriptors are immutable for this binding. Live operators and command
+        # validation still obtain their own transport identity.
+        catalog = client.describe_recovered_commands(request_id="win-binding-" + uuid.uuid4().hex)
+        if (catalog.process_id, catalog.instance_id, catalog.sdk_fingerprint, catalog.build_id) != (
+                context["pid"], context["instance_id"], context["sdk_fingerprint"], context["build_id"]):
+            raise RuntimeError("Command catalog belongs to another Windows binding")
+        provider.native_domain_provider.binding_catalog = catalog
     tools = provider.manifest(client.describe_tools()).tools
     granted = permissions.get('action_types', ())
     actions = tuple(tool.action_type for tool in tools if tool.application_id == application_id

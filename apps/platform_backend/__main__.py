@@ -237,6 +237,8 @@ def make_server(service: PlatformService, *, port: int = 0, token: str | None = 
             if route == "bridge" and method == "GET" and len(parts) > 1:
                 if parts[1] == "overview":
                     return bridge.overview(query.get("locale", [None])[0])
+                if parts[1] == "diagnostics":
+                    return bridge.diagnostics()
                 if parts[1] == "galaxy":
                     return bridge.galaxy(query.get("since", [None])[0])
                 if parts[1] == "executions":

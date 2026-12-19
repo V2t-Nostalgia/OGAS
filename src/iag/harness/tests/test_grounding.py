@@ -29,7 +29,7 @@ def fixture():
         }},
         "diplomacy": {"contacts": [{"country_id": 9, "contact": True}, {"country_id": 10, "research_agreement": True}]},
         "military": {
-            "systems": [{"system_id": 11, "owned_by_owner": True, "hyperlane_neighbors": [90], "owned_colony_ids": [3]},
+            "systems": [{"system_id": 11, "owned_by_owner": True, "hyperlane_neighbors": [90], "owned_planet_ids": [3]},
                         {"system_id": 90, "owner_country_id": 10, "hyperlane_neighbors": [11]},
                         {"system_id": 99, "hyperlane_neighbors": []}],
             "fleets": [{"fleet_id": 3, "movement": {"current_system_id": 11}, "player_controllable": True}],

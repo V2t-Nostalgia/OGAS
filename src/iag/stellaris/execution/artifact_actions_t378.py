@@ -233,7 +233,7 @@ def read_effect(action,target,owner,save,posted):
     before=proof.get("before");after=None;verified=None
     dates=game_date_parts(posted["game_date"]),game_date_parts(save["date"])
     if declared is not None and proof.get("owner")==owner and proof.get("target")==target:
-        after=_state(WorldStateIndex(save["gamestate"]),owner,target,declared)
+        after=_state(save.get("index") or WorldStateIndex(save["gamestate"]),owner,target,declared)
         if before is not None and after is not None and all(dates) and dates[1]>=dates[0]:
             if declared["kind"]=="accord_activation_date":
                 old,new=before["date"],after["date"]

@@ -334,7 +334,7 @@ def read_empire_effect(action, target, owner, save, posted):
     """effect_reader hook following the reviewed save_evidence protocol."""
     basis = dict(posted.get("department_effect_basis") or {})
     before = basis.get("before")
-    after = measure_empire_effect(action, target, owner, WorldStateIndex(save["gamestate"]), basis) \
+    after = measure_empire_effect(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]), basis) \
         if before is not None else None
     expected = dict(target)
     observed = {"before": before, "after": after}

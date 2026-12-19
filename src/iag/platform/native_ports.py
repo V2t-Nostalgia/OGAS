@@ -53,6 +53,13 @@ class NativePorts:
             self.controlled[key] = service
         return {key[1]: dict(value) for key, value in self.control_states.items() if key[0] == str(session_id)}
 
+    @serialized
+    def forget_extinct(self, session_id, country_id):
+        """A confirmed absent generation has no living AI to pause or hand back."""
+        key = (str(session_id), str(country_id))
+        self.controlled.pop(key, None)
+        self.control_states.pop(key, None)
+
     def _retire(self, key, observations):
         state = self.controlled[key].retire_native_ai(self.control_states[key], replacements=observations)
         if state is None:
@@ -84,13 +91,16 @@ class NativePorts:
         for key in keys:
             self._retire(key, observations)
 
-    def catalog(self, session_id, country_id):
+    def catalog(self, session_id, country_id, *, queries_only=False):
         """Each actor reads capabilities under its own lock. Submission rechecks the grant."""
         actions = self._edition_actions(int(country_id)) if self._edition_actions is not None else None
         result = []
         for app, adapter in self.adapters.items():
             try:
-                tools = adapter.catalog(session_id=session_id, country_id=country_id)
+                from iag.harness.native import NativeHarnessAdapter
+                discover = (adapter.agent_queries if queries_only and isinstance(adapter, NativeHarnessAdapter)
+                            else adapter.catalog)
+                tools = discover(session_id=session_id, country_id=country_id)
             except KeyError:
                 continue
             for tool in tools:
@@ -119,7 +129,8 @@ class NativePorts:
                 service = adapter.service(session_id, country_id)
             except KeyError:
                 return None
-            if any(tool["action_type"] == action_type for tool in service.capabilities()):
+            from iag.applications.native_discovery import discovery_tools
+            if any(tool["action_type"] == action_type for tool in discovery_tools(service)):
                 return entry.application
             return None
         owners = {row["application_id"] for row in self.catalog(session_id, country_id)

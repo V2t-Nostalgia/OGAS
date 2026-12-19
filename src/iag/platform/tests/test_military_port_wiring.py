@@ -95,11 +95,28 @@ def order(**extra):
     }
 
 
+def create_legacy(service, *, player_directed=True, plan_only=False):
+    # Existing ArmyGroup operations still have a movement port. New desktop plans use Fronts.
+    args = order(player_directed=player_directed)
+    args.pop("operation")
+    return service.military().create(
+        service.session_id, 0, args, service._military_world(0),
+        authority=service.military_authority(0),
+        executor=None if plan_only else service.executor.submit_prepared,
+        movement_port=service._military_movement_port(0))
+
+
+def test_desktop_imports_legacy_operations_as_drafts_only(wired):
+    with pytest.raises(ValueError, match="导入为草案"):
+        wired.service.military_action(0, order())
+    assert not wired.native.posts
+
+
 def test_trusted_page_flagship_uses_current_grant_and_same_offer(wired):
     service = wired.service
     grant = service.military_authority(0)
     assert grant.execution_authorized and grant.granted_action_types == ("move_fleet",)
-    result = service.military_action(0, order())
+    result = create_legacy(service)
     assert result["plan"]["player_directed"] is True
     assert wired.native.posts == []
     tick = service._tick_military(0)
@@ -109,18 +126,22 @@ def test_trusted_page_flagship_uses_current_grant_and_same_offer(wired):
     assert len(wired.native.posts) == 1
 
 
-def test_autonomous_create_cannot_take_player_directed_from_payload(wired):
-    result = wired.service.military_action(
-        0, order(player_directed=True), player_directed=False, plan_only=True
+def test_autonomous_create_cannot_take_player_directed_from_payload(wired, tmp_path):
+    from iag.platform.tests.test_autonomy18 import rig
+    service = wired.service
+    service.fronts, _, _ = rig(tmp_path)
+    result = service.military_action(
+        0, dict(operation="front", op="save", kind="guard", fleet_ids=[3],
+                waypoints=[1], player_directed=True), player_directed=False, plan_only=True
     )
-    assert result["plan"]["player_directed"] is False
+    assert result["controller"] == "military" and result["state"] == "draft"
     assert not wired.native.posts
 
 
 @pytest.mark.parametrize("revoke", ["config", "native", "window", "readonly"])
 def test_revoked_or_closed_context_never_posts_a_movement(wired, revoke):
     service = wired.service
-    service.military_action(0, order())
+    create_legacy(service)
     if revoke == "config":
         wired.config.update(execution_authorized=False, allowed_actions=[])
     elif revoke == "native":
@@ -138,8 +159,8 @@ def test_revoked_or_closed_context_never_posts_a_movement(wired, revoke):
 def test_status_projects_current_authorized_fleet_metadata(wired):
     service = wired.service
     service.observations.snapshot = S(identity=S(sha256=wired.raw["snapshot_id"]))
-    service.observations.galaxy_map = lambda _: {"systems": [], "edges": []}
-    service.observations.ship_names = lambda _: {}
+    service.observations.galaxy_map = lambda _, *, snapshot=None: {"systems": [], "edges": []}
+    service.observations.ship_names = lambda _, *, snapshot=None: {}
     result = service.military_status(0)
     assert len(result["fleets"]) == 1
     fleet = result["fleets"][0]

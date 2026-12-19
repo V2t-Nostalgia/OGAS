@@ -38,7 +38,13 @@ def war_details(world, country, wars):
 
 def theatre(world, country):
     view = world.fleet_profile(owner=country)
-    systems = {s["system_id"]: s for s in view["systems"] if s["discovered_by_owner"] or s["owned_by_owner"]}
+    systems = {}
+    for s in view["systems"]:
+        if s["discovered_by_owner"] or s["owned_by_owner"]:
+            systems[s["system_id"]] = s
+        elif s.get("map_known"):
+            systems[s["system_id"]] = {"system_id":s["system_id"], "owned_by_owner":False,
+                                       "hyperlane_neighbors":s["hyperlane_neighbors"]}
     bases = {b["starbase_index"] for b in view.get("owned_starbases", ())
              if b.get("level") and b["level"] != "starbase_outpost"}
     for sid, system in systems.items():
@@ -58,6 +64,19 @@ def position(f):
     return f["movement"]["current_system_id"]
 
 
+def assigned_fleets(plan):
+    if plan["state"] == "cancelled":
+        return ()
+    if plan["state"] == "active" or (plan["controller"] == "player" and plan.get("fault")):
+        return plan["fleet_ids"]
+    return plan.get("locks", ())
+
+
+def lanes_for(systems, allowed=None):
+    return {k: [v for v in s["hyperlane_neighbors"] if v in systems and
+                (allowed is None or allowed(systems[v]))] for k, s in systems.items()}
+
+
 def project(plan, facts):
     systems, fleets, wars, opponents = facts
     enemies = opponents.get(plan.get("war_id"), ())
@@ -73,17 +92,27 @@ def project(plan, facts):
     if kind == "relief" and len(set(ids) - set(plan.get("locks", ()))) < 2:
         raise ValueError("再选一支替班舰队")
     points = plan["waypoints"]
+    if not points and kind == "guard" and plan.get("rally") is not None:
+        points = [plan["rally"]]
     if kind == "escort":
         target = plan.get("escort_target")
         if target not in fleets or target in ids:
             raise ValueError("选择要护航的另一支舰队")
+        if position(fleets[target]) is None:
+            return {"route":[], "front_edges":[], "anchors":[], "blocked":"",
+                    "legs":0, "uncovered":[], "bases":[]}
         points = [position(fleets[target])]
     if not points or any(p not in systems for p in points):
         raise ValueError("在星图上点选已知星系")
-    graph = {k:[v for v in s["hyperlane_neighbors"] if v in systems] for k,s in systems.items()}
-    lanes = graph
-    if kind == "front":
-        lanes = {k:[v for v in near if systems[v]["owned_by_owner"]] for k,near in graph.items()}
+    graph = lanes_for(systems)
+    lanes = lanes_for(systems, lambda s: s["owned_by_owner"]) if kind == "front" else graph
+    if kind in ("guard", "relief", "escort"):
+        points = points[-1:]
+    if kind == "advance" and enemies:
+        lanes = lanes_for(systems, lambda s: s["owned_by_owner"] or s.get("owner_country_id") in enemies)
+        # Keep a draft visible even when no route is legal in the selected war.
+        if any(not systems[x]["owned_by_owner"] and systems[x].get("owner_country_id") not in enemies for x in points):
+            lanes = graph
     if kind == "patrol":
         points = [plan["origin"], *points]
         if plan.get("loop") or points[0] == points[-1]:
@@ -116,18 +145,36 @@ def project(plan, facts):
     if plan.get("rally") is not None and plan["rally"] not in systems:
         raise ValueError("重新选择集结点")
     bases = [sid for sid,s in systems.items() if s.get("upgraded_base")]
+    if kind in ("guard", "relief", "escort"):
+        origin = position(fleets[ids[0]])
+        if origin in systems:
+            route = path(graph, origin, points[-1])
+            if not route:
+                raise ValueError(f"舰队 #{ids[0]} 无已知航道通往 #{points[-1]}，请改选目标")
     return {"route":route, "front_edges":edges, "anchors":anchors, "blocked":block,
             "legs":len(route)-1, "uncovered":anchors[len(set(ids) - set(plan.get("locks", ())) - set(plan.get("reserve", ()))):] if kind == "front" else [],
             "bases":bases}
 
 
 def orders(plan, facts):
-    _, fleets, _, _ = facts
+    systems, fleets, _, opponents = facts
     kind, route, ids = plan["kind"], plan["route"], plan["fleet_ids"]
+    if kind == "escort" and not route:
+        for fid in ids:
+            track = plan["progress"].setdefault(str(fid), {"step":0})
+            if track.get("state") not in ("manual", "moving", "failed"):
+                track.update(state="rendezvous", route=[])
+        return
     main = [i for i in ids if i not in plan.get("reserve",[]) and i not in plan.get("locks",[])]
     rally = plan.get("rally")
     if rally is None:
-        rally = route[0]
+        rally = route[-1] if kind in ("guard", "relief", "escort") else route[0]
+    enemies = opponents.get(plan.get("war_id"), ())
+    allowed = None
+    if kind == "advance":
+        def allowed(s):
+            return s["owned_by_owner"] or s.get("owner_country_id") in enemies
+    graph = lanes_for(systems, allowed)
     gathered = all(position(fleets[i]) == rally for i in main)
     if kind == "advance":
         strength = sum(fleets[i]["military_power"] or 0 for i in main)
@@ -143,10 +190,20 @@ def orders(plan, facts):
         pos = position(fleet)
         if track.get("state") in ("manual", "failed") or pos is None or fleet["in_combat_with"]:
             continue
+        if pos not in systems:
+            raise ValueError(f"舰队 #{fid} 的位置不在已知航道中")
         pending = track.get("dest")
         active = fleet["movement"].get("target_system_id")
+        if kind == "guard" and fleet.get("current_order_kind") in (
+                "repair_fleet_order", "upgrade_design_at_orbitable_fleet_order"):
+            track.update(state="waiting", dest=None)
+            track.pop("sent_on", None)
+            continue
         if fleet["has_current_order"] or active is not None:
             if track.get("state") == "repair":
+                continue
+            if track.get("state") in (None, "ready", "waiting"):
+                track.update(state="waiting")
                 continue
             if pending is None or (active is not None and active != pending and
                                    pending not in fleet["movement"].get("route_system_ids",())):
@@ -188,15 +245,45 @@ def orders(plan, facts):
         else:
             dest = route[-1]
         if dest == pos:
-            track.update(state="holding")
+            waiting = kind == "advance" and fid in main and not plan.get("formed")
+            track.update(state="gathering" if waiting else "holding", route=[pos])
             continue
+        if dest is not None:
+            leg = path(graph, pos, dest)
+            if not leg:
+                raise ValueError(f"舰队 #{fid} 无已知航道从 #{pos} 前往 #{dest}，请改选目标")
+            track["route"] = leg
+            dest = leg[1]
         yield fid, action, dest
+
+
+def record_arrival(plan, track, fleet, date):
+    """An observed outcome belongs to the leg, independently of its submission receipt."""
+    target = track.get("dest")
+    here = position(fleet)
+    if track.get("state") == "repair":
+        if fleet["needs_repair"] or here is None:
+            return
+        outcome = "repaired"
+    elif track.get("state") == "moving" and target is not None and here == target:
+        outcome = "arrived"
+    else:
+        return
+    receipt = track.get("receipt", {})
+    if not receipt.get("run_id") or "observed" in receipt:
+        return
+    observed = {"outcome":outcome, "system_id":here, "date":date}
+    receipt["observed"] = observed
+    for entry in reversed(plan["history"]):
+        if entry.get("run_id") == receipt["run_id"]:
+            entry["observed"] = observed
+            break
 
 
 class Fronts:
     def __init__(self, service):
         self.service = service
-        self.lock = RLock()
+        self._locks = {}
 
     def namespace(self, country):
         s = self.service
@@ -240,11 +327,11 @@ class Fronts:
         session = s.session_id
         s.require_scope(session,country)
         op = args["op"]
-        with self.lock:
+        if op == "list":
+            return self.status(country)
+        with self._locks.setdefault(int(country), RLock()):
             ns = self.namespace(country)
             plans = self.status(country)
-            if op == "list":
-                return plans
             pid = args.get("id") or uuid4().hex
             old = plans.get(pid)
             if not old and args.get("id"):
@@ -269,7 +356,10 @@ class Fronts:
                         raise ValueError("重新选择在场的本国舰队")
                     p["origin"] = position(flagship)
                 p.update(project(p,facts))
-                changed = old and any(old.get(k) != p.get(k) for k in ("kind","route","fleet_ids","rally","war_id","reserve"))
+                if p.get("fault") and op not in ("start", "preview"):
+                    p["blocked"] = old["blocked"]
+                changed = old and any(old.get(k) != p.get(k) for k in
+                                      ("kind","waypoints","fleet_ids","rally","war_id","reserve","escort_target","loop"))
                 if changed:
                     p.pop("formed", None)
                     p.pop("cycle_days", None)
@@ -277,6 +367,11 @@ class Fronts:
                     for track in p["progress"].values():
                         track.update(step=0, circuits=0)
                         track.pop("departed", None)
+                if op in ("preview", "start"):
+                    for track in p["progress"].values():
+                        if track.get("state") == "failed" or actor == "player" and track.get("state") == "manual":
+                            track.update(state="ready", dest=None)
+                            track.pop("receipt", None)
                 if op == "preview":
                     p["next"] = [] if p["blocked"] else list(orders(p,facts))
                     p["navigation"] = self.navigation(country, p["next"]) if p["next"] else {}
@@ -293,11 +388,12 @@ class Fronts:
                     if p["blocked"]:
                         raise ValueError(p["blocked"])
                     p["state"] = "active"
-                assigned = p["fleet_ids"] if p["state"] == "active" else p.get("locks", [])
+                    p.pop("fault", None)
+                assigned = assigned_fleets(p)
                 for other in plans.values():
                     if other["id"] == pid or other["state"] == "cancelled":
                         continue
-                    reserved = other["fleet_ids"] if other["state"] == "active" else other.get("locks", [])
+                    reserved = assigned_fleets(other)
                     shared = sorted(set(assigned).intersection(reserved))
                     if not shared:
                         continue
@@ -321,11 +417,6 @@ class Fronts:
                                                  revision=other["revision"], target=pid, fleet_ids=shared))
                     p["history"].append(dict(op="receive", actor=actor, date=s.observations.game_date,
                                              source=other["id"], fleet_ids=shared))
-                for track in p["progress"].values():
-                    if track.get("state") == "failed":
-                        track.update(state="ready", dest=None)
-                    elif actor == "player" and op == "start" and track.get("state") == "manual":
-                        track.update(state="ready", dest=None)
             elif not old:
                 raise ValueError("选择已有计划")
             elif op == "handover" and actor == "player" and args["controller"] in ("player","military"):
@@ -335,6 +426,8 @@ class Fronts:
                         track.update(state="ready", dest=None)
             elif op in ("pause","cancel"):
                 p["state"] = "paused" if op == "pause" else "cancelled"
+                p.pop("fault", None)
+                p["blocked"] = ""
             elif op == "archive" and p["state"] in ("draft","cancelled"):
                 plans.pop(pid)
             else:
@@ -350,7 +443,7 @@ class Fronts:
 
     def tick(self, country):
         s = self.service
-        with self.lock:
+        with self._locks.setdefault(int(country), RLock()):
             plans = self.status(country)
             if not any(p["state"]=="active" for p in plans.values()):
                 return
@@ -358,15 +451,17 @@ class Fronts:
             world = s.observations.world(country)
             facts = theatre(world,country)
             speeds = s.store.get(ns, "fleet_days", {})
+            before = deepcopy(plans)
             for p in plans.values():
                 if p["state"] != "active":
                     continue
+                attempt = {}
                 try:
                     p.update(project(p,facts))
                     if p["blocked"]:
-                        p["state"] = "paused"
-                        continue
+                        raise ValueError(p["blocked"])
                     for key, track in p["progress"].items():
+                        record_arrival(p, track, facts[1][int(key)], world.game_date)
                         if (track.get("sent_on") and track.get("dest") is not None and track["state"] == "moving"
                                 and position(facts[1][int(key)]) == track["dest"]):
                             days = GameDate.parse(world.game_date).ordinal - GameDate.parse(track.pop("sent_on")).ordinal
@@ -387,17 +482,45 @@ class Fronts:
                         call = ToolCall(s.session_id,p["id"],token,action,lambda:self.namespace(country)!=ns)
                         if s.session_id != call.session_id or self.namespace(country) != ns:
                             return
+                        attempt = dict(fleet_id=fid, action=action, target=dest, request=token)
                         result = s.agents._act(country,"military",action,args,call)
+                        if call.interrupted():
+                            return
                         receipt = {k:result.get(k) for k in ("run_id","accepted","verified","error")}
-                        track.update({"state":("repair" if dest is None else "moving") if result.get("accepted") else "failed",
+                        if not receipt["accepted"]:
+                            attempt.update(receipt)
+                            raise ValueError(receipt["error"] or "命令未受理")
+                        track.update({"state":"repair" if dest is None else "moving",
                                       "from":position(facts[1][fid]),"dest":dest,"receipt":receipt})
-                        if dest is not None and result.get("accepted"):
+                        if dest is not None:
                             track["sent_on"] = world.game_date
                             if str(fid) in speeds and dest in facts[0][track["from"]]["hyperlane_neighbors"]:
                                 track["arrival"] = str(GameDate.parse(world.game_date).add_days(speeds[str(fid)]))
-                        p["history"].append({"date":world.game_date,"fleet_id":fid,"action":action,
-                                             "target":dest,"request":token,**receipt})
+                        p["history"].append({"date":world.game_date, **attempt, **receipt})
+                        attempt = {}
                         s.store.put(ns,"plans",plans)
-                except (KeyError, ValueError, RuntimeError, OSError, PermissionError) as error:
-                    p.update(state="paused",blocked=str(error))
-            s.store.put(ns,"plans",plans)
+                        before[p["id"]] = deepcopy(p)
+                except (KeyError, ValueError, RuntimeError, OSError) as error:
+                    if self.namespace(country) != ns:
+                        return
+                    reason = str(error)
+                    detail = {
+                        "fleet_destination_no_longer_adjacent": "下一跳没有直连航道，请重新规划",
+                        "fleet_origin_changed_since_review": "舰队位置已变化，请按当前位置重新开始",
+                        "fleet_no_longer_idle": "舰队正在执行其他命令，空闲后可重新开始",
+                        "fleet_move_validation_incomplete": "未能确认航段可通行，请检查舰队和航道",
+                    }.get(reason.removeprefix("Exact action not offered: "), reason)
+                    if attempt:
+                        fid = attempt["fleet_id"]
+                        detail = f"舰队 #{fid} · {detail}"
+                        p["progress"][str(fid)].update(state="failed", dest=None, receipt=attempt)
+                    failure = {**attempt, "op":"blocked", "date":world.game_date,
+                               "revision":p["revision"], "error":reason}
+                    for fid, track in p["progress"].items():
+                        if int(fid) not in facts[1] or track.get("state") == "holding":
+                            track.update(state="failed", dest=None, route=[])
+                    p.update(state="paused", blocked=detail, fault=True, next=[])
+                    p["history"].append(failure)
+                    s.store.event(s.session_id,country,"military_plan",{"id":p["id"], **failure})
+            if plans != before and self.namespace(country) == ns:
+                s.store.put(ns,"plans",plans)

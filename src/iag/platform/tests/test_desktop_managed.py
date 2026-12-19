@@ -42,6 +42,22 @@ def request(view, operation, country=1):
         "country_id": country, "claim_sequence": row["claim_sequence"], "operation": operation}
 
 
+def test_extinct_row_is_read_only_and_scoped_to_the_current_branch(ordinary):
+    f = ordinary
+    service = f.service
+    namespace = "managed_empires/" + service.session_id
+    row = dict(state="extinct", desired=False, desktop_selected=True,
+               galaxy_uuid=service._observed_galaxy_uuid(), ended_branch=service.observations.timeline,
+               ended_at="2284.02.01")
+    for key, value in [("1", row), ("991", row), ("992", dict(row, ended_branch="other")),
+                       ("993", dict(row, galaxy_uuid="other"))]:
+        service.store.put(namespace, key, value)
+    empires = f.call(ROUTE)["empires"]
+    ended, = [e for e in empires if e["state"] == "extinct"]
+    assert ended["country_id"] == 991 and ended["operations"] == [] and not ended["selected"]
+    assert ended["ended_at"] == row["ended_at"]
+
+
 def test_game_date_reviews_both_governments_and_managed_order(ordinary, monkeypatch):
     from apps.desktop.tests.acceptance.simulation import SimulatedApplication
     from iag.platform.agents import ROLE_OF
@@ -351,6 +367,32 @@ def test_desktop_preference_allows_only_persisted_read_without_private_writes(or
     f.call(route, status=403)
 
 
+def test_only_confirmed_decisions_reach_stack_and_script_deadlines(ordinary):
+    from iag.agent.tools import ToolCall
+    from iag.platform.office_tasks import scope
+    f = ordinary
+    f.call("empires/0/config", {"roles": {"economy": {"model": {
+        "model": "minister", "base_url": "http://127.0.0.1:1"}}}})
+    agents = f.service.agents
+    router = agents._router(0)
+    def popup(ident, count):
+        detail = {"expire_date": "2233.01.01"}
+        if count is not None:
+            detail["quotation"] = {"choices": [{"option": i} for i in range(count)]}
+        return ("economy", f"event/{ident}/story", "select_event_option", json.dumps(detail))
+    router.observe("game/events", [popup(59, None), popup(60, 1), popup(61, 2), popup(62, 2)],
+                   "2232.12.01", notify=False)
+    f.service.store.put(scope(f.service, 0, "event_orders"), "62", {"manual": True})
+    tools = {t.name: t.handler for t in agents._tools(0, "economy")}
+    def invoke(name, **args):
+        return tools[name](args, ToolCall(agents.key(0, "economy"), "turn", name, name, lambda: False))
+    assert [e["event_id"] for e in invoke("work_stack")["items"]] == ["event/61/story"]
+    result = invoke("run_python", code="result = 42")
+    assert result["event_update"]["decide_first"] == [{"id": "event/61/story", "expires": "2233.01.01"}]
+    router.resolve("economy", "event/61/story")
+    assert "event_update" not in invoke("run_python", code="result = 43")
+
+
 def test_foreign_office_closes_mail_on_received_reply(ordinary, monkeypatch):
     from uuid import uuid4
     from iag.agent.tools import ToolCall
@@ -379,7 +421,12 @@ def test_foreign_office_closes_mail_on_received_reply(ordinary, monkeypatch):
     key = first["mail_id"]
     report = invoke(0, "work_stack", event_id="mail/" + key, result="Request permission to confirm.")
     assert report["external_reply_sent"] is False
-    invoke(0, "work_stack", role="supreme_leader", event_id=report["awaiting_confirmation"], result="Approved")
+    undecided = invoke(0, "work_stack", role="supreme_leader", event_id=report["awaiting_confirmation"],
+                       result="Archived")
+    assert undecided["status"] == "open" and "mail_disposition" in undecided["next"]
+    assert key not in service.store.get("mail_reports/" + agents.history.scope, "0", {})
+    invoke(0, "work_stack", role="supreme_leader", event_id=report["awaiting_confirmation"], result="Approved",
+           mail_disposition="reply")
     bucket = agents._router(0).buckets["diplomacy"]
     assert [e.event_id for e in bucket.bucket if "Approved" in e.detail] == ["mail/" + key]
     assert "mail/" + key not in bucket.delivered
@@ -397,6 +444,16 @@ def test_foreign_office_closes_mail_on_received_reply(ordinary, monkeypatch):
     pending = service.async_runtime.run(service.diplomacy().pending_triggers(1))
     assert any(t["id"] == f"mail:{reply['mail_id']}:1" for t in pending)
     assert not service.async_runtime.run(service.diplomacy().model_invocations(1))
+    before = len(gm.notes)
+    note = "mail/" + reply["mail_id"]
+    reported = invoke(1, "work_stack", event_id=note, result="Receipt acknowledged.")
+    invoke(1, "work_stack", role="supreme_leader", event_id=reported["awaiting_confirmation"],
+           result="File this acknowledgment.", mail_disposition="archive")
+    agents.mail_work(1, service.observations.game_date)
+    assert not any(e.event_id == note for e in agents._router(1).buckets["diplomacy"].bucket)
+    assert len(gm.notes) == before
+    assert not any(t["id"] == f"mail:{reply['mail_id']}:1"
+                   for t in service.async_runtime.run(service.diplomacy().pending_triggers(1)))
     assert gm.identities["0"].control == "human"
 
 

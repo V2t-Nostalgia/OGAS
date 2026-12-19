@@ -11,7 +11,7 @@ from dataclasses import dataclass
 def write_new(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as stream:
-        json.dump(value, stream, ensure_ascii=True, indent=2)
+        stream.write(json.dumps(value, ensure_ascii=True, separators=(",", ":")))
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())

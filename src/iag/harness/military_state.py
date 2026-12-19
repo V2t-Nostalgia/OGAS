@@ -249,7 +249,7 @@ def military_tables(domain, country_id, feedback=None):
                 else None,
                 "relation": r.get("relation"),
                 "passage": r.get("passage"),
-                "owned_planet_ids": deepcopy(r.get("owned_colony_ids", [])),
+                "owned_planet_ids": deepcopy(r.get("owned_planet_ids", [])),
                 "geography": "known_hyperlane_articulation"
                 if key in articulation
                 else None,

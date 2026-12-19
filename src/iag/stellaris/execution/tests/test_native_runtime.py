@@ -142,6 +142,19 @@ class NativeRuntimeClientTests(unittest.TestCase):
             result = client.validate_recovered_command(**args)
         self.assertEqual(events,["before","validate","after"])
         self.assertEqual((result.sdk_fingerprint,result.instance_id),("a"*64,6))
+        bound = catalog.model_copy(update={"native_domain_identity": True})
+        signed = dict(payload, sdk_fingerprint="a"*64, instance_id=6,
+                      transport_process_id=5, transport_probe_revision=21)
+        with patch.object(client, "describe_recovered_commands") as describe_live, patch.object(client, "_request") as query:
+            query.return_value = response.model_copy(update={"target_echo":json.dumps(signed)})
+            actual = client.validate_recovered_command(**args, bound_catalog=bound)
+            self.assertEqual(actual.instance_id, 6)
+            describe_live.assert_not_called()
+            for field in ("transport_process_id", "transport_probe_revision", "instance_id", "sdk_fingerprint"):
+                wrong = dict(signed, **{field: "b"*64 if field == "sdk_fingerprint" else 13})
+                query.return_value = response.model_copy(update={"target_echo":json.dumps(wrong)})
+                with self.assertRaisesRegex(NativeRuntimeError, "transport identity"):
+                    client.validate_recovered_command(**args, bound_catalog=bound)
         self.assertFalse(result.submitted)
         self.assertIsNone(result.quote_unavailable_reason)
         unavailable = NativeCommandValidation.model_validate_json(json.dumps(

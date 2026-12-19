@@ -33,8 +33,15 @@ def script(node):
     return prefix + (f'"{node.value}"' if node.quoted else node.value or "")
 
 
-def _labels(node):
-    return [key for child in node if (key := child.value or child.scalar("text"))]
+def _labels(nodes):
+    def texts(node):
+        for child in node.children or ():
+            if child.key == "text" and child.value:
+                yield child.value
+            elif child.key in {"trigger", "if", "else_if", "else"}:
+                yield from texts(child)
+    return list(dict.fromkeys(key for node in nodes
+                             for key in ([node.value] if node.value else texts(node))))
 
 
 def summarize_effects(nodes, path=(), guards=()):
@@ -52,7 +59,9 @@ def summarize_effects(nodes, path=(), guards=()):
 
 def _option(option, ordinal):
     effects = list(summarize_effects(option.children or ()))
-    return {"definition_ordinal": ordinal, "text_keys": _labels(option.all("name")),
+    names = list(option.all("name"))
+    return {"definition_ordinal": ordinal, "text_keys": _labels(names),
+            "conditional_label": bool(names) and all(n.children and list(n.all("trigger")) for n in names),
             "scripted_default": option.scalar("default"),
             "conditions": [script(child) for child in option.children or () if child.key in CONDITIONS],
             "effects": effects[:24], "effect_summary_truncated": len(effects) > 24,

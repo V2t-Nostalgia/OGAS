@@ -25,6 +25,7 @@ WINDOWS_462_BATCH02 = "windows_462_batch02"
 WINDOWS_462_RELEASE = "windows_462_v060"
 # Pin the 160 actions, game identity, runtime hashes and original evidence levels together.
 WINDOWS_462_RELEASE_SHA256 = "e498791540e3c2eaff064945383ede264636628f30d86f39a9bb81b173607df2"
+WINDOWS_462_COUNTRY_ALERTS_SHA256 = "e3b4e1ceb3de44f07b8ae2757fc69e53a02719b70d12cec3d96decd94cae62cd"
 WINDOWS_462_BATCH02_ACTIONS = frozenset("""
     start_research build_building move_fleet build_district set_starbase_building enable_edict
     disable_edict set_empire_policy activate_ascension_perk build_zone set_starbase_module
@@ -121,7 +122,7 @@ def supported_actions(record: dict) -> tuple[str, ...]:
     release = record.get("desktop_acceptance") == WINDOWS_462_RELEASE
     if release:
         payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
-        if hashlib.sha256(payload).hexdigest() != WINDOWS_462_RELEASE_SHA256:
+        if hashlib.sha256(payload).hexdigest() not in (WINDOWS_462_RELEASE_SHA256, WINDOWS_462_COUNTRY_ALERTS_SHA256):
             raise ValueError("The Stellaris 4.6.2 release manifest differs from v0.6.0")
     actions = []
     evidence = {row["id"] for row in record["evidence"]}

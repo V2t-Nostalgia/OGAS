@@ -13,7 +13,7 @@ from iag.stellaris.game_knowledge import parse_clausewitz
 from iag.stellaris.state.state_index import WorldStateIndex
 from iag.stellaris.state.department_action_facts import owned_department_fleet, marked_killed, record_id
 from iag.stellaris.state.expansion_order_facts import (
-    staffed_science_fleet, surveyed_by, surveyed_planet_ids,
+    active_station_order_targets, staffed_science_fleet, surveyed_by, surveyed_planet_ids,
     system_bodies,
 )
 from iag.stellaris.state.fleet_profiles import (
@@ -97,27 +97,6 @@ def _occupied(index, planet, station_class, owner=None):
                            and integer_scalar(ships[s], "fleet") == identity for s in members):
             result.append({"fleet_id": identity, "ship_ids": sorted(members)})
     return sorted(result, key=lambda r: r["fleet_id"])
-
-
-def active_station_order_targets(index, owner):
-    """Retained T375 current/sub-order reservation rule, in this additive module."""
-    result = set()
-
-    def visit(rows):
-        for key, value in rows:
-            if not isinstance(value, list):
-                continue
-            if key == "build_orbital_station_order":
-                holder = dict(dict(value).get("deposit_holder", ()))
-                identity = holder.get("id")
-                if holder.get("type") == "0" and (identity := record_id(identity)) is not None:
-                    result.add(identity)
-            visit(value)
-    for fleet in owned_fleet_ids(index.numeric_map("country").get(owner) or ""):
-        raw = owned_department_fleet(index, owner, fleet)
-        if raw:
-            visit(parse_clausewitz(optional_section(raw, "current_order")))
-    return result
 
 
 def point_evidence(action, saved, target):

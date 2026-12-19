@@ -190,7 +190,7 @@ def read_effect(action, target, owner, save, posted):
              and post_date and save_date and save_date >= post_date and isinstance(before, dict))
     after = None
     if valid and _eligible(action, selected, before):
-        index = WorldStateIndex(save["gamestate"])
+        index = save.get("index") or WorldStateIndex(save["gamestate"])
         state = catalog_state(index, owner)
         if state is not None and state["design_ids"] is not None:
             after = {"design_ids": state["design_ids"], "entries": {}}

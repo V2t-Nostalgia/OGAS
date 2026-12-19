@@ -512,6 +512,24 @@ kbd { font-family: var(--font-mono); font-size: .7rem; padding: .05rem .35rem; b
 .tl-tool.running { border-color: color-mix(in srgb, var(--signal) 45%, transparent); }
 .tl-tool.failed { border-color: color-mix(in srgb, var(--alert) 55%, transparent); }
 .tl-tool.failed summary .tool-name { color: var(--alert); }
+.tl-tool, .tl-tool .tool-name { min-width: 0; overflow-wrap: anywhere; }
+.obs-report { border: 1px solid var(--edge); background: color-mix(in srgb, var(--void) 45%, transparent); }
+.obs-report header, .obs-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: .2rem .7rem; padding: .48rem .65rem; }
+.obs-report header { color: var(--signal); background: color-mix(in srgb, var(--signal) 8%, transparent); }
+.obs-report header strong, .obs-row b { flex: 1 1 auto; }
+.dept-work { margin: .3rem 0; }
+.dept-work summary { padding: .5rem .7rem; cursor: pointer; color: var(--signal-2); }
+.dept-work summary:hover { background: var(--edge); }
+.dept-work .dept-scroll { max-height: min(26vh, 19rem); overflow: auto; }
+.dept-work .obs-list { max-height: none; overflow: visible; }
+.obs-list { max-height: min(40vh, 23rem); overflow: auto; }
+.obs-row { border-top: 1px solid var(--edge); line-height: 1.5; overflow-wrap: anywhere; }
+.obs-row span, .tl-tool .obs-raw summary { color: var(--signal-2); }
+.obs-row small { flex-basis: 100%; color: var(--ink-2); font-size: .8rem; white-space: pre-wrap; }
+.obs-row.danger { border-inline-start: 3px solid var(--alert); }
+.obs-row.danger span { color: var(--alert); }
+.tl-tool .obs-raw summary::before { content: '▸'; }
+.tl-tool .obs-raw[open] summary::before { content: '▾'; }
 .tl-tool .tool-detail { display: flex; flex-direction: column; gap: .3rem; padding-top: .35rem; }
 .tl-tool .tool-error { color: var(--alert); }
 .tl-tool .json { max-height: 16rem; overflow: auto; margin: 0; }

@@ -1,4 +1,4 @@
-"""Prepared UNRUN. Nonempty records below are synthetic Writer-shaped fixtures."""
+"""Monthly trade semantics, native layout and role coverage."""
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,7 +74,7 @@ def test_effect_declares_order_configuration_only(monkeypatch):
 
 def test_factory_owned_population_layout_requires_exact_overlay():
     from iag.stellaris.execution.monthly_trade_t378_layout import population_complete
-    out=Path(__file__).resolve().parents[5]/"../../../.ogas-team/theaters/actions/S-12/W6-thrift-monthly"
+    out=Path(__file__).resolve().parents[5]/".ogas-team/theaters/actions/S-12/W6-thrift-monthly"
     row=json.loads((out/"SDK_OVERLAY.json").read_text())["commands"][0]
     assert population_complete(row,"windows-x64")
     changed={**row,"fields":[{**f,"definition_type":"CCountry"} if f["name"]=="resource" else f for f in row["fields"]]}
@@ -88,7 +88,7 @@ def test_descriptor_admits_three_commands_and_loads_complete_tool_table():
     from iag.stellaris.execution.native_runtime import NativeRuntimeTool
     from iag.stellaris.execution.windows_department import scope_for
     row = PRODUCT_ACTIONS["set_monthly_trade"]
-    assert row.default_enabled is False and row.managed_migrated is False and row.presets == ()
+    assert row.default_enabled is False and row.managed_migrated is True and row.presets == ()
     assert set(row.native_commands) == {"add_monthly_trade_command",
         "update_monthly_trade_command", "remove_monthly_trade_command"}
     registry = builtin_action_registry()

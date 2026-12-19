@@ -1,5 +1,8 @@
 """Player network ownership, scoped targets, and operation save receipts."""
-from iag.stellaris.state.fleet_profiles import integer_scalar, optional_section
+from iag.stellaris.state.country_type import country_type
+from iag.stellaris.state.fleet_profiles import (
+    direct_bare_scalar, integer_scalar, optional_section, owned_fleet_ids,
+)
 from iag.stellaris.state.leader_actions import location, scalar, scoped_leaders
 from iag.stellaris.state.planet_profiles import parse_numeric_map
 from iag.stellaris.state.state_index import WorldStateIndex
@@ -33,13 +36,62 @@ def _networks(index, owner):
             (other := integer_scalar(raw, "target")) != owner and countries.get(other)}
 
 
+def _observing(index, actor, other):
+    from iag.stellaris.state.department_action_facts import marked_killed
+    fleets = index.optional_numeric_map("fleet")
+    for fleet_id in owned_fleet_ids(actor):
+        raw = fleets.get(fleet_id)
+        if not raw or marked_killed(raw) or direct_bare_scalar(raw, "ship_class") != "shipclass_observation_station":
+            continue
+        orbit = optional_section(optional_section(raw, "movement_manager"), "orbit")
+        planet = integer_scalar(optional_section(orbit, "orbitable"), "planet")
+        if planet is not None and integer_scalar(index.planets().get(planet) or "", "owner") == other:
+            return True
+    return False
+
+
+def network_exclusion(index, owner, other):
+    """action_build_spy_network potential and pre-FTL interference rule."""
+    countries = index.optional_numeric_map("country")
+    actor, target = countries.get(owner) or "", countries.get(other) or ""
+    if country_type(actor) != "default":
+        return "spy_network_requires_default_actor"
+    kind = country_type(target)
+    flags = optional_section(target, "flags")
+    if "fotd_seperatist_country" in flags:
+        return "separatist_network_unavailable"
+    if kind in ("default", "exiled"):
+        return None
+    if kind == "primitive":
+        from iag.stellaris.game_knowledge import parse_clausewitz
+        policies = optional_section(actor, "policy_flags")
+        if not policies and "policy_flags" in actor:
+            policies = [value for _, value in dict(parse_clausewitz(actor)).get("policy_flags", ())]
+        if "solarpunk_country" in flags or "interference_not_allowed" in policies:
+            return "pre_ftl_interference_forbidden"
+        if not _observing(index, actor, other):
+            return "pre_ftl_requires_owned_observation_station"
+        return None
+    if "fallen_empire_hive_control" in flags:
+        from iag.stellaris.state.fleet_profiles import integer_values
+        community = index.optional_section("galactic_community")
+        if integer_scalar(community, "emperor") == other and owner in integer_values(community, "members"):
+            return None
+    return "country_type_not_eligible_for_spy_network"
+
+
 def _targets(action, index, owner):
-    envoys = [n for n, raw in scoped_leaders(index, owner).items()
-              if scalar(raw, "class") == "envoy"] if action == ASSIGN else []
+    envoys = {n: location(raw) for n, raw in scoped_leaders(index, owner).items()
+              if scalar(raw, "class") == "envoy"} if action == ASSIGN else {}
     operations = _operations(index)
     for identity, (other, leader) in _networks(index, owner).items():
         if action == ASSIGN and leader is None:
-            for envoy in envoys:
+            if network_exclusion(index, owner, other):
+                continue
+            if any(post and post["type"] == "spy_network" and post["id"] == identity
+                   for post in envoys.values()):
+                continue
+            for envoy, post in envoys.items():
                 yield {"spy_network_id": identity, "leader_id": envoy}, other
         elif action == START and leader is not None and not any(
                 item[0] == identity for item in operations.values()):
@@ -106,7 +158,7 @@ def effect_basis(action, target, owner, saved, **proof):
 
 
 def read_effect(action, target, owner, save, posted):
-    index = WorldStateIndex(save["gamestate"])
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if (basis.get("action"), basis.get("owner"), basis.get("target")) == (
         action, owner, target) else None

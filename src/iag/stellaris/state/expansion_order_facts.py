@@ -1,4 +1,6 @@
 """Save joins for system orders, orbital occupation and survey progress."""
+from functools import lru_cache
+
 from iag.stellaris.game_knowledge import parse_clausewitz
 
 from .department_action_facts import marked_killed, owned_department_fleet, record_id, saved_stockpile
@@ -24,17 +26,39 @@ def surveyed_planet_ids(index, owner):
 
 
 def country_surveyed_planet_ids(country):
-    holders = optional_section(country, "surveyed_deposit_holders")
+    return set(_surveyed_ids(optional_section(country, "surveyed_deposit_holders")))
+
+
+@lru_cache(maxsize=16)
+def _surveyed_ids(holders):
     return {planet for key, fields in parse_clausewitz(holders, preserve_anonymous=True)
             if key == "__block__" and isinstance(fields, list)
             and (holder := dict(fields)).get("type") == "0"
             and (planet := record_id(holder.get("id"))) is not None}
 
 
+def disabled_ships(index, ship_ids):
+    ships = index.optional_numeric_map("ships")
+    result = {}
+    for sid in ship_ids:
+        raw = ships.get(sid)
+        if raw and direct_bare_scalar(raw, "disabled_by_event") == "yes":
+            result[sid] = "disabled_by_event"
+        elif raw and direct_bare_scalar(raw, "disabled") == "yes":
+            result[sid] = "disabled"
+    return result
+
+
+def fleet_unavailable(index, raw):
+    ships = integer_values(raw, "ships")
+    return bool(ships and (integer_scalar(raw, "cached_disabled_ships") == len(ships)
+                           or len(disabled_ships(index, ships)) == len(ships)))
+
+
 def expansion_fleet_ready(index, owner, fleet):
     row = owned_department_fleet(index, owner, fleet["fleet_id"])
     movement = fleet.get("movement", {})
-    return bool(row and fleet.get("ship_ids") and fleet.get("mobile") is not False
+    return bool(row and not fleet_unavailable(index, row) and fleet.get("ship_ids") and fleet.get("mobile") is not False
                 and fleet.get("mia_from_system_id") is None and not fleet.get("in_combat_with")
                 and movement.get("current_system_id") is not None
                 and movement.get("state") in {"move_idle", "move_orbit", "move_formation"}
@@ -133,7 +157,9 @@ def active_station_order_targets(index, owner):
     for fleet_id in owned_fleet_ids(country):
         raw = owned_department_fleet(index, owner, fleet_id)
         if raw:
-            visit(parse_clausewitz(optional_section(raw, 'current_order')))
+            for key, value in parse_clausewitz(raw):
+                if key in ("current_order", "order", "orders") and isinstance(value, list):
+                    visit(value)
     return reserved
 
 
@@ -182,6 +208,9 @@ def station_effect_facts(target, owner, index, descriptor):
     facts["existing_owned_fleet_ids"] = sorted(owned)
     facts["existing_owned_ship_ids"] = sorted({ship for fleet in owned
         for ship in integer_values(fleets.get(fleet) or "", "ships")})
+    facts["actor_starbases"] = sorted([row["starbase_index"], row["station_ship_id"]]
+        for row in index.starbase_identities().values() if row.get("system_id") == target["system_id"]
+        and row.get("owner_country_id") == owner and row.get("ownership_status") == "resolved")
     facts["system_owner_country_ids"] = sorted({row["owner_country_id"]
         for row in index.starbase_identities().values() if row.get("system_id") == target["system_id"]
         and row.get("owner_country_id") is not None})

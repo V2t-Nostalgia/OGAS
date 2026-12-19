@@ -155,7 +155,17 @@ def _view(service):
                "operations": operations, "claim_sequence": sequence}
         if not revoked and state == "active" and service.empire_enabled(ident):
             row["execution"] = _execution_controls(service.desktop_execution(ident))
+        if managed and ident in getattr(service.observations, "failed_countries", {}):
+            row["observation_failed"] = True
         rows.append(row)
+    if not revoked:
+        present = {row["country_id"] for row in rows}
+        for key, local in saved.items():
+            if (local.get("state") == "extinct" and local.get("desktop_selected")
+                    and local.get("galaxy_uuid") == galaxy and local["ended_branch"] == service.observations.timeline
+                    and int(key) not in present):
+                rows.append({"country_id": int(key), "name": local.get("name") or "", "state": "extinct",
+                             "ended_at": local["ended_at"], "selected": False, "operations": [], "claim_sequence": None})
     if revoked and not rows:
         raise SessionWriteDenied("multiplayer_locked")
     return {"session_id": service.session_id, "player_country_id": player, "scope": scope,

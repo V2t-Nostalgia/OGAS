@@ -132,7 +132,22 @@ class LiveReceiptReader:
             from .live_world_reader import LiveWorldSnapshot
             actor = candidate.actor_country_id
             try:
-                current = self.world_source(actor, PRODUCT_ACTIONS[candidate.tool.action_type].application)
+                action = candidate.tool.action_type
+                from .leader_actions import ROSTER_ACTIONS
+                if action == "propose_diplomatic_action":
+                    current = self.world_source(actor, action, recipient=candidate.target["target_country_id"])
+                elif action in ROSTER_ACTIONS:
+                    current = self.world_source(actor, action, leader=candidate.target)
+                elif action in {"build_ship", "build_colony_ship"}:
+                    current = self.world_source(actor, action, yard=candidate.target["shipyard_starbase_id"])
+                elif action in {"recruit_army", "cancel_army_recruitment"}:
+                    current = self.world_source(actor, action, colony=candidate.target["source_colony_id"])
+                elif action == "build_building" and receipt.get("construction_baseline"):
+                    current = self.world_source(actor, action, colony=candidate.target["colony_id"])
+                elif action in {"survey_system", "build_mining_station", "build_research_station"}:
+                    current = self.world_source(actor, action, station_order=candidate.target)
+                else:
+                    current = self.world_source(actor, action)
             except (NativeRuntimeError, OSError, ValueError):
                 return None
             world = current.snapshot if current else None

@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software or its documented method, please cite it using this metadata."
 title: "OGAS"
 type: software
-version: 0.6.0.01
+version: 0.6.1.00
 repository-code: "https://github.com/V2t-Nostalgia/OGAS"
 authors:
   - name: "Nostalgia"

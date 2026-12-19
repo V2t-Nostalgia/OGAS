@@ -40,6 +40,7 @@ from iag.stellaris.execution.save_reconciliation import _evidence
 from iag.stellaris.state.fleet_profiles import (
     INVALID_OBJECT_ID,
     anonymous_sections,
+    direct_bare_scalar,
     integer_scalar,
     integer_values,
     movement_profile,
@@ -64,8 +65,9 @@ def validate_science_target(action, target):
 
 def _science_fleet(index, owner, fleet_id):
     """An owned science ship staffed by an owned scientist leader."""
+    from iag.stellaris.state.expansion_order_facts import fleet_unavailable
     block = _owned_fleet(index, owner, fleet_id)
-    if block is None or _ship_class(block) != SCIENCE_SHIP_CLASS:
+    if block is None or fleet_unavailable(index, block) or _ship_class(block) != SCIENCE_SHIP_CLASS:
         return None
     ship_ids = integer_values(block, "ships")
     if not ship_ids:
@@ -131,22 +133,38 @@ def _project_rows(index, owner):
         if project_id is None:
             continue
         scope = optional_section(row, "scope")
-        scope_type = None
-        scope_id = None
-        if scope:
-            depth_zero = scope
-            type_match = re.search(r"(?m)^\s*type=(\w+)\s*$", depth_zero)
-            id_match = re.search(r"(?m)^\s*id=(\d+)\s*$", depth_zero)
-            scope_type = type_match.group(1) if type_match else None
-            scope_id = int(id_match.group(1)) if id_match else None
+        scope_type = direct_bare_scalar(scope, "type")
+        identity = direct_bare_scalar(scope, "id")
+        scope_id = int(identity) if identity and identity.isdecimal() else None
         projects[project_id] = {
+            "status": direct_bare_scalar(row, "status"),
             "id": project_id,
             "type": quoted_value(row, "special_project"),
             "days_left": integer_scalar(row, "days_left"),
             "scope_type": scope_type,
             "scope_id": scope_id,
         }
+        if scope_type == "ship":
+            origin = optional_section(scope, "from")
+            if direct_bare_scalar(origin, "type") == "planet":
+                projects[project_id]["origin_planet_id"] = integer_scalar(origin, "id")
     return projects
+
+
+def project_fleet(index, owner, project):
+    """Resolve an owned ship event without publishing another country's scope."""
+    if project["scope_type"] != "ship" or project["scope_id"] is None:
+        return {}
+    from iag.stellaris.state.expansion_order_facts import disabled_ships
+    fleets = index.optional_numeric_map("fleet")
+    ship = project["scope_id"]
+    for fid in owned_fleet_ids(index.numeric_map("country")[owner]):
+        raw = fleets.get(fid)
+        if raw and ship in integer_values(raw, "ships"):
+            return {"fleet_id": fid, "ship_id": ship, "disabled": ship in disabled_ships(index, [ship]),
+                    "origin_planet_id": project.get("origin_planet_id"),
+                    "system_id": movement_profile(raw).get("current_system_id")}
+    return {}
 
 
 def _project_research_positions(index, owner):
@@ -206,6 +224,11 @@ def measure(action, target, owner, index):
     return base
 
 
+def project_rules(saved, project):
+    rules = getattr(saved, "rules", None)
+    return getattr(rules, "project_requirements", {}).get(project["type"], {})
+
+
 def candidates(action, saved, *, limit=16, target=None, lots=1):
     """saved_department_candidates.v1 hook for the science follow-up family."""
     if action not in SCIENCE_ACTIONS or type(limit) is not int or not 1 <= limit <= 16 \
@@ -236,6 +259,12 @@ def candidates(action, saved, *, limit=16, target=None, lots=1):
             project = projects[project_id]
             candidate_target = {"special_project_id": int(project_id)}
             if wanted is not None and candidate_target != wanted:
+                continue
+            rule = project_rules(saved, project)
+            if project.get("status") == "completed":
+                continue
+            if rule.get("event_scope") == "ship_event" or any(
+                    key.startswith("shipclass_") for key in rule.get("requirements", {})):
                 continue
             if project["type"] is None:
                 continue
@@ -405,10 +434,9 @@ def _anomaly_transition(target, before, after):
                 if row["fields"].get("planet", "").isdecimal() and int(row["fields"]["planet"]) == planet_id]
     if matching:
         return True, "order_recorded", {"new_order_ids": [row["order_id"] for row in matching]}
+    # The target may have been researched by another fleet.
     if before.get("anomaly_key") and not after.get("anomaly_key"):
-        return True, "anomaly_completed", {
-            "completion_evidence": "anomaly_key_removed_provisional_not_click_verified",
-            "anomaly_key": before["anomaly_key"]}
+        return None, "target_resolved", {"anomaly_key": before["anomaly_key"]}
     return None, None, {}
 
 
@@ -465,7 +493,7 @@ def read_effect(action, target, owner, save, posted):
     """effect_reader hook: new assigned orders distinguished from completed work."""
     validated = validate_science_target(action, target)
     before = (posted.get("department_effect_basis") or {}).get("before")
-    after = measure(action, validated, owner, WorldStateIndex(save["gamestate"])) if before is not None else None
+    after = measure(action, validated, owner, save.get("index") or WorldStateIndex(save["gamestate"])) if before is not None else None
     post_date, save_date = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     verdict, stage, detail = None, None, {}
     if before is not None and after is not None and post_date and save_date and save_date >= post_date:

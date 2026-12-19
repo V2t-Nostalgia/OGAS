@@ -18,19 +18,29 @@ def scope(value):
 
 def repeated_top_level_records(index, name):
     """Parse repeated top-level records without collapsing duplicate keys."""
+    if not index.text:
+        return []
+    return index._memo(("repeated_records", name), lambda: _records_named(index.text, name))
+
+
+def _records_named(text, name):
     records = []
-    for start in re.finditer(r"(?m)^" + re.escape(name) + r"\s*=\s*\{", index.text):
+    header = re.compile(re.escape(name) + r"\s*=\s*\{")
+    # Searching the literal first skips megabytes of unrelated object tables.
+    for start in header.finditer(text):
+        if start.start() and text[start.start() - 1] != "\n":
+            continue
         depth = 1
-        for token in STRUCTURAL_TOKEN_RE.finditer(index.text, start.end()):
+        for token in STRUCTURAL_TOKEN_RE.finditer(text, start.end()):
             depth += (token[0] == "{") - (token[0] == "}")
             if depth == 0:
-                records.append(dict(parse_clausewitz(index.text[start.end():token.start()], preserve_anonymous=True)))
+                records.append(dict(parse_clausewitz(text[start.end():token.start()], preserve_anonymous=True)))
                 break
     return records
 
 
 def player_event_records(index):
-    return index._memo(("player_event_records",), lambda: repeated_top_level_records(index, "player_event"))
+    return repeated_top_level_records(index, "player_event")
 
 
 def selection_history(index):
@@ -69,7 +79,7 @@ def first_contact_records(index, owner):
 
 
 def project_player_events(index, owner, date, *, limit=16):
-    country = dict(parse_clausewitz(index.numeric_map("country").get(owner) or "", preserve_anonymous=True))
+    country = dict(index.country_entries(owner))
     modules = fields(country.get("modules"))
     recorded = []
     for raw in player_event_records(index):

@@ -31,7 +31,7 @@ def _catalog(version=1):
         semantic_validation_sources=('native_domain',), semantic_validation_batch_limit=16,
         native_candidate_limit=lambda _c: 16384 * 4096,
         native_movement_target_version=0, native_fleet_order_target_version=0,
-        native_building_target_version=version)
+        native_domain_identity=None, native_building_target_version=version)
 
 
 def _validation(**overrides):

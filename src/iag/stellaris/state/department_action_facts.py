@@ -4,7 +4,7 @@ from decimal import Decimal
 from iag.stellaris.game_knowledge import NUMERIC_RE, parse_clausewitz
 from iag.stellaris.state.extract_game_state import construction_item_profile
 from iag.stellaris.state.fleet_profiles import (
-    anonymous_sections, direct_bare_scalar, integer_scalar, integer_values, optional_section, owned_fleet_ids,
+    anonymous_sections, describe_queue_position, direct_bare_scalar, integer_scalar, integer_values, optional_section, owned_fleet_ids,
 )
 from iag.stellaris.state.planet_profiles import find_braced_section, planet_active_modifiers
 
@@ -13,8 +13,8 @@ def record_id(value):
     return int(value) if isinstance(value, str) and value.isdecimal() and int(value) < 0xFFFFFFFF else None
 
 
-def country_actions(raw):
-    data = dict(parse_clausewitz(raw, preserve_anonymous=True))
+def country_actions(raw, *, entries=None):
+    data = dict(entries if entries is not None else parse_clausewitz(raw, preserve_anonymous=True))
     policies = {}
     for kind, row in data.get("active_policies", []):
         if kind != "__block__":
@@ -44,12 +44,15 @@ def owned_queue_items(index, owner, queue_id):
     item_ids = integer_values(queue, "items")
     records = index.construction_items()
     result = []
-    for item_id in item_ids:
+    simultaneous = integer_scalar(queue, "simultaneous")
+    for position, item_id in enumerate(item_ids, 1):
         item = records.get(item_id)
         if not item:
             return None
         if integer_scalar(item, "paying_country") == owner and integer_scalar(item, "queue") == queue_id:
-            result.append(construction_item_profile(item_id, item, state_index=index))
+            profile = construction_item_profile(item_id, item, state_index=index)
+            describe_queue_position(profile, position, simultaneous)
+            result.append(profile)
     return result
 
 

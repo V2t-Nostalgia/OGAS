@@ -35,7 +35,9 @@ def desktop_backend(install, tmp_path, monkeypatch):
         "schema": "ogas.pause_control.v1", "paused": runtime.paused, "open_events": None,
     }
     completion = Model()
-    monkeypatch.setattr(platform_module, "sys", SimpleNamespace(platform="win32"))
+    import sys
+    monkeypatch.setattr(platform_module, "sys", SimpleNamespace(platform="win32",
+        getswitchinterval=sys.getswitchinterval, setswitchinterval=sys.setswitchinterval))
     monkeypatch.setattr(launch_host, "wait_for_pipe", lambda _pipe: True)
     monkeypatch.setattr(native_runtime, "NativeRuntimeClient", lambda *_args, **_kw: runtime)
     def simulated_application(*args):

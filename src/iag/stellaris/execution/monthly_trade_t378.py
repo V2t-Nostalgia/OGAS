@@ -163,7 +163,7 @@ def basis(action,target,owner,saved,**proof):
 def read_effect(action,target,owner,save,posted):
     from .save_reconciliation import _evidence
     t=target_data(target);proof=posted.get("department_effect_basis") or {}
-    after=read_orders(WorldStateIndex(save["gamestate"]),owner)
+    after=read_orders(save.get("index") or WorldStateIndex(save["gamestate"]),owner)
     before=proof.get("before");verified=None
     dates=game_date_parts(posted["game_date"]),game_date_parts(save["date"])
     if (proof.get("schema")=="ogas.monthly_trade.t378.v1" and proof.get("owner")==owner

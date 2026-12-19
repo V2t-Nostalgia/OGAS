@@ -603,40 +603,9 @@ def _queue_item_profile(
     item_handle: int,
     block: str | None,
 ) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "item_handle": item_handle,
-        "kind": "unknown",
-    }
-    if not block:
-        return result
-    buildable = optional_section(block, "buildable_ship")
-    if not buildable:
-        return result
-    implementation = optional_section(buildable, "ship_design_implementation")
-    orbitable = optional_section(buildable, "orbitable")
-    result.update(
-        {
-            "kind": "ship",
-            "queue_id": integer_scalar(block, "queue"),
-            "paying_country": integer_scalar(block, "paying_country"),
-            "progress": _number_scalar(block, "progress"),
-            "progress_needed": _number_scalar(block, "progress_needed"),
-            "resources": resource_values(optional_section(block, "resources")),
-            "design_id": integer_scalar(implementation, "design"),
-            "upgrade_id": integer_scalar(implementation, "upgrade"),
-            "growth_stage": integer_scalar(implementation, "growth_stage"),
-            "starbase_index": integer_scalar(orbitable, "starbase"),
-        }
-    )
-    return result
-
-
-def _number_scalar(block: str, key: str) -> float | None:
-    match = re.search(
-        rf"(?m)^\s*{re.escape(key)}=(-?\d+(?:\.\d+)?)\s*$",
-        block,
-    )
-    return float(match.group(1)) if match else None
+    from .extract_game_state import construction_item_profile
+    item = construction_item_profile(item_handle, block)
+    return {**item, "item_handle": item_handle, "starbase_index": item.get("destination_starbase_object")}
 
 
 def _system_index(

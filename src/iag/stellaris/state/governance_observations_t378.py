@@ -11,7 +11,7 @@ from iag.stellaris.state.saved_names import leader_name
 from iag.stellaris.state.leader_actions import owned_leaders, scoped_leaders
 from iag.stellaris.execution.governance_local_t378_actions import owned_sectors, colony
 from iag.stellaris.execution.player_science_actions import (
-    _project_rows, _project_research_positions, _surveyed_by_owner,
+    project_fleet, _project_rows, _project_research_positions, _surveyed_by_owner,
 )
 from iag.stellaris.execution.player_fleet_actions import _fleet_orders
 from iag.stellaris.execution.empire_governance_t378 import _agenda
@@ -87,9 +87,9 @@ def governance_observations(index, owner, *, game_date, snapshot_id,
     raw = index.numeric_map("country").get(owner)
     if not raw:
         raise ValueError("selected_country_missing")
-    country = parse_clausewitz(raw, preserve_anonymous=True)
+    country = index.country_entries(owner)
     government = block(one(country, "government"))
-    actions = country_actions(raw)
+    actions = country_actions(raw, entries=country)
     saved_agenda = _agenda(index, owner, include_cooldowns=True)
     records = []
 
@@ -204,6 +204,7 @@ def governance_observations(index, owner, *, game_date, snapshot_id,
         # Scope objects may be foreign; publish only selected-country project identity.
         add("situation_log", "special_project", identity, {
             "special_project_id": identity, "project_key": project["type"],
+            "status": project.get("status"), "affected_ship": project_fleet(index, owner, project),
             "timeout_days_left_recorded": project["days_left"],
             "estimated_completion_days": None,
             "research_queue_progress": deepcopy(queue_progress.get(identity, [])),

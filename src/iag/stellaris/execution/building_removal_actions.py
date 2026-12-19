@@ -116,7 +116,7 @@ def read_effect(action, target, owner, save, posted):
     from .save_reconciliation import _evidence
     proof = posted.get("department_effect_basis") or {}
     before = proof.get("before")
-    index = WorldStateIndex(save["gamestate"])
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
     colony = owned_colony_planet(index, owner, target["colony_id"])
     after = _building(index, owner, target) if colony else None
     raw_building = index.optional_numeric_map("buildings").get(target["building_object_id"])

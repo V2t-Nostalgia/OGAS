@@ -29,7 +29,7 @@ class NativePathSelection(FrozenContract):
     @model_validator(mode="after")
     def verify(self):
         if (any(not 4 < token <= 65535 for token in self.path) or self.end <= self.begin
-                or not re.fullmatch(r'(?:[0-9a-f]{2})+', self.data_hex)):
+                or len(self.data_hex) % 2 or not re.fullmatch(r'[0-9a-f]+', self.data_hex)):
             raise ValueError('Invalid native path selection')
         data = bytes.fromhex(self.data_hex)
         if len(data) != self.end-self.begin or hashlib.sha256(data).hexdigest() != self.sha256:
@@ -198,9 +198,14 @@ class NativeObjectState(FrozenContract):
                     or self.previous_observed_bytes is None or self.profile_size_exceeded is None
                     or self.profile_size_exceeded != (self.total_bytes > self.expected_size_ceiling)):
                 raise ValueError('Native object profile size evidence missing')
-            if not re.fullmatch(r"(?:[0-9a-f]{2})*", self.data_hex):
+            # Canonical lowercase hex only. A round trip also rejects whitespace
+            # without allocating a regex backtracking frame for every byte.
+            try:
+                data = bytes.fromhex(self.data_hex)
+            except ValueError as error:
+                raise ValueError("Invalid serialized bytes") from error
+            if data.hex() != self.data_hex:
                 raise ValueError("Invalid serialized bytes")
-            data = bytes.fromhex(self.data_hex)
             if (not re.fullmatch(r"[0-9a-f]{64}", self.sha256 or "")
                     or hashlib.sha256(data).hexdigest() != self.prefix_sha256):
                 raise ValueError("Serialization length, truncation or hash mismatch")

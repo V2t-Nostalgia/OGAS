@@ -569,6 +569,7 @@ class NativeRecoveredCommandCatalog(FrozenContract):
     process_id: int = Field(gt=0)
     instance_id: int = Field(gt=0)
     probe_revision: int = Field(default=1, ge=1)
+    native_domain_identity: bool = False
     request_lane_capacity: int = Field(default=1, ge=1, le=64)
     request_pipeline_limit: int = Field(default=1, ge=1, le=8)
     semantic_validation_batch_limit: int = Field(default=0, ge=0, le=16)
@@ -891,6 +892,8 @@ class NativeCommandValidation(FrozenContract):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     schema_version: Literal["iag.native_command_validation.v2"]
+    transport_process_id: int | None = Field(default=None, gt=0, exclude=True)
+    transport_probe_revision: int | None = Field(default=None, gt=0, exclude=True)
     command_name: str
     class_name: str
     build_id: str
@@ -1235,7 +1238,7 @@ class NativeRuntimeClient:
         payload = bytearray()
         with phase("pipe_read"):
             while len(payload) <= maximum:
-                op, status = win.ReadFile(handle, min(65536, maximum + 1 - len(payload)), overlapped=True)
+                op, status = win.ReadFile(handle, min(512 * 1024, maximum + 1 - len(payload)), overlapped=True)
                 if not finish(op, status):
                     break
                 chunk = op.getbuffer()
@@ -1748,6 +1751,7 @@ class NativeRuntimeClient:
         movement_target: tuple[int, int] | None = None,
         fleet_order_target: tuple[str, int, int] | None = None,
         building_target: tuple[int, int, str] | None = None,
+        bound_catalog: NativeRecoveredCommandCatalog | None = None,
     ) -> NativeCommandValidation:
         """One automatically selected, typed candidate on the existing game-thread lane.
 
@@ -1795,9 +1799,10 @@ class NativeRuntimeClient:
             raise NativeRuntimeError('Invalid exact native building target.')
         attestation_id = hashlib.sha256(request_id.encode("ascii")).hexdigest()
         if candidate_source == "native_domain":
-            # This older protocol has no SDK/instance fields in its payload.
-            # Bracket it with fresh transport identities, never historical inputs.
-            catalog = self.describe_recovered_commands(request_id="domain-before-" + attestation_id)
+            # New runtimes attest the validating process in the result itself.
+            # Older runtimes still require an identity check on both sides.
+            catalog = (bound_catalog if bound_catalog and bound_catalog.native_domain_identity else
+                       self.describe_recovered_commands(request_id="domain-before-" + attestation_id))
             if not re.fullmatch(r"[0-9a-f]{64}", catalog.sdk_fingerprint) or command_name not in catalog.commands:
                 raise NativeRuntimeError("Native-domain catalog identity is incomplete.")
             if candidate_index >= catalog.native_candidate_limit(command_name):
@@ -1864,7 +1869,12 @@ class NativeRuntimeClient:
                 f'native_building.{building_target[0]}.{building_target[1]}.{building_target[2]};')
         ):
             raise NativeRuntimeError('Native building target correlation failed.')
-        if catalog is not None:
+        if catalog is not None and catalog.native_domain_identity:
+            if (result.build_id, result.sdk_fingerprint, result.instance_id, result.transport_process_id,
+                    result.transport_probe_revision) != (catalog.build_id, catalog.sdk_fingerprint, catalog.instance_id,
+                                                         catalog.process_id, catalog.probe_revision):
+                raise NativeRuntimeError("Native-domain transport identity changed during validation.")
+        elif catalog is not None:
             current = self.describe_recovered_commands(request_id="domain-after-" + attestation_id)
             keys = ("build_id", "sdk_fingerprint", "instance_id", "process_id", "probe_revision")
             if (any(getattr(current, key) != getattr(catalog, key) for key in keys)

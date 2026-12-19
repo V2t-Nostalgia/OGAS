@@ -240,8 +240,8 @@ class DiplomacyAdapter:
                     return service._identity_by_mxid(next(iter(senders))).country_id
         raise ValueError("Choose a received letter with one sender from work_stack.")
 
-    async def mail_work(self, country_id, *, planned=None):
-        """Only a received reply from this office to the original sender closes a letter."""
+    async def mail_work(self, country_id, *, planned=None, archived=()):
+        """Keep a no-reply decision separate from proof of an external reply."""
         service = self._ensure_service()
         country = str(country_id)
         if country not in service.identities:
@@ -261,6 +261,8 @@ class DiplomacyAdapter:
             trigger = service.triggers.get(trigger_id)
             evidence = next((replies[key, sender] for sender in senders if (key, sender) in replies), None)
             pending = trigger is not None and trigger["status"] == "pending"
+            if not evidence and key in archived:
+                evidence = {"archived": True}
             if pending and evidence:
                 await service.finish_trigger(trigger_id, country, [])
             elif pending and trigger_id == planned and not trigger.get("planned"):

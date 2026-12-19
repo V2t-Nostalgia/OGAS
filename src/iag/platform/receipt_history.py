@@ -5,6 +5,24 @@ from pathlib import Path
 NAMESPACE = "native_receipt_history.v1"
 
 
+def eligible_receipts(service, country):
+    from datetime import datetime
+    timeline, limits = service.agent_history.receipt_cut()
+
+    def eligible(run):
+        if not run.startswith("play-"):
+            return True
+        row = service.store.execution(f"agent-{service.session_id}-{country}-{run}")
+        if row is None:
+            return False
+        source = row["payload"].get("timeline", 0)
+        if source == timeline:
+            return True
+        cutoff = limits.get(source)
+        return cutoff is not None and datetime.fromisoformat(row["created_at"]).timestamp() * 1e9 <= cutoff
+    return eligible
+
+
 def receipt_stores(service, current):
     """Register live ledgers; reopen same-campaign historical ledgers for reads only.
 

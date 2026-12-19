@@ -1,4 +1,5 @@
 // Query evidence is independent of the PlanBook. A read may yield no plan.
+import { recordDetails } from './observation-panel.js';
 import { h } from '../core/dom.js';
 import { detailToggle } from './ui.js';
 
@@ -34,10 +35,11 @@ export function departmentObservations(t, records) {
   }
 
   function topbar(r) {
-    const attached = r.notifications.filter(n => n.widget_attached).length;
-    return [note(label('counts', { attached, total: r.notifications.length, alerts: r.alerts.length })),
-      ...r.notifications.map(n => row(n.type_key, note(label(n.widget_attached ? 'attached' : 'unattached')))),
-      ...r.alerts.map(key => row(key, note(label('alert'))))];
+    const attached = r.notifications.some(n => n.widget_attached == null)
+      ? label('unknown') : r.notifications.filter(n => n.widget_attached).length;
+    return [note(label('counts', { attached, total: r.notifications.length, alerts: r.alerts?.length ?? label('unknown') })),
+      ...r.notifications.map(n => row(n.type_key, note(label(n.widget_attached == null ? 'unknown' : n.widget_attached ? 'attached' : 'unattached')))),
+      ...(r.alerts || []).map(key => row(t(`obs.${key}`, {default:label('alert')}), note(key)))];
   }
 
   function saved(r) {
@@ -53,6 +55,7 @@ export function departmentObservations(t, records) {
         const display = engine && typeof engine === 'object'
           ? label(Object.values(engine).some(v => v != null) ? 'see_detail' : 'unknown') : text(engine);
         return row(h('b', null, [kind, fields.identity ?? d.fleet_id ?? fields.fleet_id].filter(x => x != null).join(' · ')),
+          recordDetails(t, fields),
           'mission_status' in d && note(label('mission', { key: text(mission ? d.mission_key : null) })),
           'timeout_days_left_recorded' in d && note(label('timeout', { days: text(d.timeout_days_left_recorded) })),
           note(label('source', { source: source(provenance) })),

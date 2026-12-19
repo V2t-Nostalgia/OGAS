@@ -27,6 +27,32 @@ EXTRA
     return WorldStateIndex(text.replace("{", "\n{\n").replace("}", "\n}\n"))
 
 
+def test_navigation_scope_follows_snapshot_country_and_target_kind(monkeypatch):
+    index = world()
+    scans = []
+    planets = index.planets
+
+    def read_planets():
+        scans.append(1)
+        return planets()
+
+    monkeypatch.setattr(index, "planets", read_planets)
+    target = {"fleet_id": 100663299, "target_fleet_id": 117440516, "queue": "replace"}
+    assert nav.measure("follow_fleet", target, 0, index)
+    assert not scans
+    limited = nav.visible_targets(index, 0, planet_limit=0)
+    assert limited["bypasses"] == {201}
+    assert not limited["planets"]
+    assert nav.visible_targets(index, 0)["planets"] == {150994950}
+    assert nav.visible_targets(index, 0)["colonies"] == {167772167}
+    assert len(scans) == 1
+    assert not nav.visible_targets(index, 1)["planets"]
+    changed = WorldStateIndex(index.text.replace("150994950", "150994951"))
+    assert nav.visible_targets(changed, 0)["planets"] == {150994951}
+    nav.observe(index, 0)["bypasses"][0]["linked_destination_ids"].clear()
+    assert nav.observe(index, 0)["bypasses"][0]["linked_destination_ids"] == [202]
+
+
 def test_full_refs_strict_and_public_coordinates():
     for bad in (True, "100663299", -1, 0xFFFFFFFF):
         with pytest.raises(ValidationError):

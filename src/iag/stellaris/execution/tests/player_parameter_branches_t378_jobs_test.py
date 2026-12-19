@@ -11,7 +11,7 @@ from iag.stellaris.execution import player_parameter_branches_t378_jobs as jobs
 from iag.stellaris.execution.native_runtime import NativeRuntimeTool
 
 TASK = Path(os.environ.get("OGAS_T378_BRANCH_ARTIFACTS",
-    Path(__file__).resolve().parents[5] / "../../../.ogas-team/theaters/actions/S-12/W6-player-parameter-branches"))
+    Path(__file__).resolve().parents[5] / ".ogas-team/theaters/actions/S-12/W6-player-parameter-branches"))
 
 
 class ActualFavoriteIndex:

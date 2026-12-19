@@ -194,7 +194,7 @@ class CapabilityGapLedger:
         finally:
             db.close()
 
-    def refresh(self, *, contracts=(), assessments=None, quarantines=None, provenance=None):
+    def refresh(self, *, contracts=(), assessments=None, quarantines=None, provenance=None, changed=None):
         assessments, quarantines = assessments or {}, quarantines or {}
         grouped = defaultdict(list)
         for value in contracts:
@@ -204,7 +204,11 @@ class CapabilityGapLedger:
                 continue
             grouped[candidate['command_name']].append((grade, candidate))
         with self._db() as db:
-            for name, command in self.commands.items():
+            names = self.commands
+            if changed is not None and db.execute("SELECT count(*) FROM gaps").fetchone()[0] == len(self.commands):
+                names = changed
+            for name in names:
+                command = self.commands[name]
                 old = db.execute('SELECT body FROM gaps WHERE command=?', (name,)).fetchone()
                 previous = json.loads(old[0]) if old else {}
                 entries = grouped.get(name, ())
@@ -243,7 +247,8 @@ class CapabilityGapLedger:
                     db.execute('INSERT INTO observations(command,body,utc_ns) VALUES(?,?,?)', (name, body, time.time_ns()))
                     db.execute('INSERT INTO gaps VALUES(?,?) ON CONFLICT(command) DO UPDATE SET body=excluded.body',
                                (name, body))
-        return self.snapshot()
+        if changed is None:
+            return self.snapshot()
 
     def snapshot(self):
         with self._db() as db:

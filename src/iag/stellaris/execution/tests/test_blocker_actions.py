@@ -293,3 +293,17 @@ def test_bindings_reject_foreign_or_absent_deposits():
 
 
 
+
+
+def test_changing_country_records_do_not_displace_small_objects_or_retain_old_epochs():
+    def country(day):
+        return f"day={day} ledger={{" + " income=1" * 1000 + "}"
+
+    deposit = actions._parse("type=minerals")
+    first = actions._parse(country(0))
+    assert actions._parse(country(0)) is first
+    for day in range(1, 12):
+        assert actions._parse(country(day)).one("day") == str(day)
+    assert actions._parse("type=minerals") is deposit
+    assert actions._parse(country(0)) is not first
+    assert first.one("day") == "0"

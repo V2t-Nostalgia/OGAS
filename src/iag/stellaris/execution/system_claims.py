@@ -56,7 +56,7 @@ def read_effect(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if (basis.get("action"), basis.get("target"), basis.get("owner")) == (
         action, target, owner) else None
-    after = claim_level(WorldStateIndex(save["gamestate"]), target["system_id"], owner)
+    after = claim_level(save.get("index") or WorldStateIndex(save["gamestate"]), target["system_id"], owner)
     expected = before + (target["claim_count"] if action == ADD else -target["claim_count"]) if before is not None else None
     passed = before is not None and after == expected
     return _evidence(save, posted, target, {"claim_level_before": before, "claim_level_after": after},

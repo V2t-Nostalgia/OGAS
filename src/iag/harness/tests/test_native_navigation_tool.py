@@ -80,6 +80,18 @@ def test_one_native_query_no_selector_or_post(service):
     )
 
 
+def test_unavailable_route_preserves_target_for_exact_movement_check(service):
+    service.provider.native_domain_provider._candidate_catalog = lambda: SimpleNamespace(
+        native_navigation_query_version=0)
+    result = query(service)
+    assert result["status"] == "capability_gap"
+    assert result["movement_checks"] == [{
+        "tool": "fleet_operations__inspect_native_instances",
+        "arguments": {"action_type": "move_fleet",
+                      "target": {"fleet_id": 16777217, "destination_system_id": 16777218}}}]
+    service.client.inspect_native_navigation.assert_not_called()
+
+
 def test_unauthorized_query_never_contacts_native(service):
     service.capabilities.return_value = [{"action_type": "build_building"}]
     with pytest.raises(ValueError, match="authority"):

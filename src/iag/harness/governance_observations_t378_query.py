@@ -4,18 +4,22 @@ from copy import deepcopy
 
 def install_governance(provider, variable_type):
     source = (provider.raw or {}).get("governance_observations")
-    valid = (isinstance(source, dict)
-             and source.get("schema") == "ogas.governance_observations.v1"
-             and source.get("snapshot_id") == provider.observation.snapshot_id
-             and source.get("country_id") == provider.observation.country_id)
-    # These rows come from a save and carry that save's date. The observation's own date is
-    # the running game's, which moves on; the two are different facts and are not compared.
-    # Rows of another save or another country are left out; nothing here stops a department.
-    records = [row for row in source.get("records") or [] if isinstance(row, dict)
-               and row.get("country_id") == provider.observation.country_id
-               and row.get("provenance", {}).get("snapshot_id") == provider.observation.snapshot_id
-               ] if valid else None
-    provider.governance_complete = valid and isinstance(records, list)
+    records = None
+    if source is not None:
+        # The live clock can advance while the save is being projected. Every
+        # record still belongs to one country, one snapshot and one save date.
+        obs = provider.observation
+        if (source.get("schema") != "ogas.governance_observations.v1"
+                or source.get("snapshot_id") != obs.snapshot_id or source.get("country_id") != obs.country_id
+                or not source.get("game_date") or source["game_date"] > obs.game_date):
+            raise ValueError("governance_source_mismatch")
+        records = source.get("records")
+        for row in records or ():
+            provenance = row["provenance"]
+            if row.get("country_id") != obs.country_id or any(
+                    provenance.get(k) != source[k] for k in ("snapshot_id", "country_id", "game_date")):
+                raise ValueError("governance_record_mismatch")
+    provider.governance_complete = isinstance(records, list)
     provider.rows["governance"] = [
         (deepcopy(row), f"/domains/economy/governance_observations/records/{i}")
         for i, row in enumerate(records or [])]

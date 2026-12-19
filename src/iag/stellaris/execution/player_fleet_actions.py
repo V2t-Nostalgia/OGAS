@@ -469,9 +469,10 @@ def candidates(action, saved, *, limit=16, target=None, lots=1):
             shipyard = _shipyard_starbase(index, owner, starbase_index)
             if shipyard:
                 shipyards.append(shipyard)
+    from iag.stellaris.state.expansion_order_facts import fleet_unavailable
     for fleet_id in sorted(owned):
         fleet_block = _owned_fleet(index, owner, fleet_id)
-        if fleet_block is None:
+        if fleet_block is None or fleet_unavailable(index, fleet_block):
             continue
         ship_ids = integer_values(fleet_block, "ships")
         if not ship_ids:
@@ -576,6 +577,11 @@ def bindings(action, target, owner, index, catalog=None):
     catalog supplies the ordinary click's queue mode.
     """
     validated = validate_fleet_target(action, target)
+    if "fleet_id" in validated:
+        from iag.stellaris.state.expansion_order_facts import fleet_unavailable
+        fleet = _owned_fleet(index, owner, validated["fleet_id"])
+        if fleet and fleet_unavailable(index, fleet):
+            raise ValueError("Fleet disabled by event")
     if action == "upgrade_fleet":
         fleet_id = int(validated["fleet_id"])
         if _owned_fleet(index, owner, fleet_id) is None:
@@ -808,7 +814,7 @@ def read_effect(action, target, owner, save, posted):
     """effect_reader hook: distinguish recorded orders from completed effects."""
     validated = validate_fleet_target(action, target)
     before = (posted.get("department_effect_basis") or {}).get("before")
-    after = measure(action, validated, owner, WorldStateIndex(save["gamestate"])) if before is not None else None
+    after = measure(action, validated, owner, save.get("index") or WorldStateIndex(save["gamestate"])) if before is not None else None
     post_date, save_date = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     verdict, stage, detail = None, None, {}
     if before is not None and after is not None and post_date and save_date and save_date >= post_date:

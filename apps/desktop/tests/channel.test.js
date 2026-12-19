@@ -46,8 +46,9 @@ test("installer identity is derived from package.json version", () => {
   assert.equal(builder.appId, channel.appId);
   assert.equal(builder.productName, channel.productName);
   assert.equal(builder.nsis.shortcutName, channel.productName);
-  assert.equal(builder.nsis.uninstallDisplayName, `${channel.productName} ${manifest.version.replace("+hotfix.", ".")}`);
-  if (manifest.version.includes("+hotfix.")) {
+  assert.equal(builder.nsis.uninstallDisplayName, `${channel.productName} ${builder.extraMetadata.ogasRelease}`);
+  if (builder.extraMetadata.ogasRelease !== manifest.version) {
+    assert.equal(builder.buildVersion, builder.extraMetadata.ogasRelease);
     const packager = { appInfo: { version: manifest.version } };
     builder.afterPack({ packager });
     assert.equal(packager.appInfo.version, builder.buildVersion);
@@ -130,8 +131,9 @@ test("the main process takes userData and the AppUserModelID from the channel", 
 test("desktop version is the npm form of the single release version iag.__version__", () => {
   const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8"));
   const python = /^__version__ = "([^"]+)"$/m.exec(fs.readFileSync(path.join(root, "../../src/iag/__init__.py"), "utf8"))[1];
-  const [, core, label, number] = /^(\d+\.\d+\.\d+(?:\+hotfix\.\d+)?)(?:(a|b|rc)(\d+))?$/.exec(python.replace(/^(\d+\.\d+\.\d+)\.(\d+)$/, "$1+hotfix.$2"));
+  const [, core, label, number] = /^(\d+\.\d+\.\d+(?:\+hotfix\.\d+)?)(?:(a|b|rc)(\d+))?$/.exec(python.replace(/^(\d+\.\d+\.\d+)\.(\d+)$/, (_, base, n) => Number(n) ? base + "+hotfix." + n : base));
   const expected = label ? `${core}-${{ a: "alpha", b: "beta", rc: "rc" }[label]}.${number}` : core;
+  assert.equal(require("../electron-builder.config.cjs").extraMetadata.ogasRelease, label ? expected : python);
   assert.equal(manifest.version, expected);
   assert.equal(lock.version, expected);
   assert.equal(lock.packages[""].version, expected);

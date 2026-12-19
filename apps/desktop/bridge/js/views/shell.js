@@ -355,7 +355,8 @@ export function createShell(ctx) {
   function eventDetail(ev, pause) {
     const refs = ev.refs || {};
     const exec = refs.request_id ? ((store.get('executions').data && store.get('executions').data.executions) || []).find((x) => x.request_id === refs.request_id) : null;
-    const cls = ev.phase ? classifyExecution({ phase: ev.phase, verification_tier: ev.verification_tier }) : exec ? classifyExecution(exec) : null;
+    const ledger = exec && classifyExecution(exec);
+    const cls = ledger?.terminal || !ev.phase ? ledger : classifyExecution(ev);
     const go = eventRoute(ev);
     return h('div', { class: 'ev-detail' },
       pause ? h('div', { class: 'small wrap' }, automaticPauseDetail(t, pause))
@@ -378,7 +379,9 @@ export function createShell(ctx) {
     const { shown, expired } = ctx.toasts.tick(now);
     for (const tst of shown) showToast(tst);
     for (const tst of expired) retractToast(tst.id);
-    for (const v of ctx.toasts.visible()) {
+    const visible = ctx.toasts.visible();
+    for (const id of toastEls.keys()) if (!visible.some(v => v.id === id)) retractToast(id);
+    for (const v of visible) {
       const el = toastEls.get(v.id);
       if (el && !v.persistent) el.bar.style.transform = `scaleX(${ctx.toasts.progress(v.id, now)})`;
     }

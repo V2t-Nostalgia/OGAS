@@ -27,7 +27,7 @@ from iag.stellaris.state.fleet_profiles import (
 from iag.stellaris.state.ship_profiles import _design_profile
 from .inline_facts import expand_definition
 from .economic_discovery import PRODUCTION, shortage_resources
-from .saved_expansion import SavedExpansionCandidates, orbital_deposit_production
+from .saved_expansion import SavedExpansionCandidates, orbital_deposit_production, resource_prerequisites
 from iag.stellaris.state.expansion_order_facts import system_bodies
 
 
@@ -108,8 +108,126 @@ class SavedDepartmentRules:
         return SavedDepartmentCandidates(self, snapshot, visible, game_root, version)
 
     @cached_property
+    def agenda_ethics(self):
+        ethics = {"is_" + key: key for key in ("egalitarian", "authoritarian", "materialist", "spiritualist",
+                                               "pacifist", "militarist", "xenophobe", "xenophile")}
+        result = {}
+        for source, node in self.index.effective_roots("council_agendas"):
+            if (not source.relative_path.startswith("common/council_agendas/") or node.children is None
+                    or not node.key or node.key == "inline_script" or node.key.startswith("@")):
+                continue
+            # Only mandatory tests, never infer requirements from OR, NOT or AI weights.
+            result[node.key] = {ethics[test.key] for allow in node.all("allow")
+                                for block in (allow, *allow.all("custom_tooltip"))
+                                for test in block.children or () if test.key in ethics and test.value == "yes"}
+        return result
+
+    @cached_property
+    def agenda_conditions(self):
+        return {node.key: tuple(test for block in node.children or ()
+                                if block.key in ("allow", "potential") for test in block.children or ())
+                for _, node in self.index.effective_roots("council_agendas")}
+
+    def agenda_keys_for(self, index, owner):
+        country = dict(parse_clausewitz(index.numeric_map("country")[owner], preserve_anonymous=True))
+        raw = dict(country.get("ethos") or ()).get("ethics")
+        active = {key.removeprefix("ethic_").removeprefix("fanatic_") for _, key in raw or ()}
+        from .constraints import Evaluator, Fact, ObjectRef, Scope, Truth, World
+        actor = ObjectRef("CCountry", owner)
+        government = dict(country.get("government") or ())
+        facts = {field: Fact(frozenset(value for _, value in country.get(field, ())), "country")
+                 for field in ("traditions", "ascension_perks")}
+        if "tech_status" in country:
+            facts["technologies"] = Fact(frozenset(value for field, value in country["tech_status"]
+                                                   if field == "technology"), "tech_status")
+        if "civics" in government:
+            facts["civics"] = Fact(frozenset(value for _, value in government["civics"]), "government")
+        evaluator = Evaluator(World({actor: facts}))
+        scope = Scope(actor, actor)
+        return tuple(key for key, required in self.agenda_ethics.items()
+                     if (raw is None or required <= active)
+                     and evaluator.evaluate(self.agenda_conditions[key], scope).truth != Truth.FALSE)
+
+    @cached_property
+    def situation_ends(self):
+        ends = {}
+        for _, node in self.index.effective_roots("situations"):
+            bounds = [value for stages in node.all("stages") for stage in stages.children or ()
+                      if (value := stage.scalar("end"))]
+            if bounds and bounds[-1].replace(".", "", 1).isdigit():
+                ends[node.key] = float(bounds[-1])
+        return ends
+
+    @cached_property
+    def situation_approaches(self):
+        return {node.key: [key for approach in node.all("approach") if (key := approach.scalar("name"))]
+                for _, node in self.index.effective_roots("situations")}
+
+    @cached_property
+    def revolt_progress(self):
+        """Local thresholds from the active progress script, including literal inline rules."""
+        result = {}
+        for source, definition in self.index.effective_roots("situations"):
+            if "revolt" not in definition.key:
+                continue
+            rows = []
+            for progress in definition.all("monthly_progress"):
+                expanded, origins = expand_definition(self.index, progress, source)
+                for rule in expanded.all("modifier"):
+                    # Only project a single direct target condition, never flatten OR or NOT.
+                    tests = [n for n in rule.children if n.key not in {"desc", "add", "subtract"}]
+                    if len(tests) != 1 or tests[0].key != "target" or len(tests[0].children or ()) != 1:
+                        continue
+                    test = tests[0].children[0]
+                    if test.key not in {"planet_stability", "planet_garrison_strength", "num_unemployed"}:
+                        continue
+                    threshold = test.value
+                    if threshold and threshold.startswith("@"):
+                        file = origins[id(test)][0]
+                        declarations = self.index.variable_declarations(file, threshold)
+                        if len(declarations) == 1:
+                            threshold = declarations[0][1].value
+                    for operation in ("add", "subtract"):
+                        if amount := rule.scalar(operation):
+                            rows.append({"condition": test.key, "operator": test.operator, "threshold": threshold,
+                                         "monthly_progress": operation, "amount": amount})
+            if rows:
+                result[definition.key] = rows
+        return result
+
+    @cached_property
+    def situation_effects(self):
+        """Preserve repeated triggers and conditional upkeep from the loaded rules."""
+        def clause(node):
+            value = node.value if node.children is None else "{" + " ".join(map(clause, node.children)) + "}"
+            return f"{node.key}{node.operator}{value}" if node.key else value
+
+        relevant = {"target_modifier", "triggered_target_modifier", "modifier", "triggered_modifier",
+                    "country_modifier", "triggered_country_modifier", "resources"}
+        return {node.key: {approach.scalar("name"): [clause(item) for item in approach.children or ()
+                           if item.key in relevant] for approach in node.all("approach")}
+                for _, node in self.index.effective_roots("situations")}
+
+    @cached_property
+    def project_requirements(self):
+        result = {}
+        for _, node in self.index.effective_roots("special_projects"):
+            key = node.scalar("key")
+            if not key:
+                continue
+            requirements = {item.key: item.value for block in node.all("requirements")
+                            for item in block.children or () if item.key and item.value}
+            result[key] = {"event_scope": node.scalar("event_scope"), "requirements": requirements,
+                           "days": node.scalar("days_to_research")}
+        return result
+
+    @cached_property
     def orbital_deposits(self):
         return orbital_deposit_production(self.index)
+
+    @cached_property
+    def mining_technologies(self):
+        return resource_prerequisites(self.index)
 
     @cached_property
     def policy_options(self):
@@ -191,9 +309,20 @@ class SavedDepartmentCandidates:
         return self.snapshot.expansion_profile(owner=self.actor, game_root=self.root)
 
     @cached_property
+    def extractable_deposits(self):
+        requirements = self.rules.mining_technologies
+        result = {}
+        for key, (station, yields, source) in self.rules.orbital_deposits.items():
+            available = {resource: value for resource, value in yields.items()
+                         if all(self.known.intersection(group) for group in requirements.get(resource, ()))}
+            if available:
+                result[key] = station, available, source
+        return result
+
+    @cached_property
     def expansion_orders(self):
         return SavedExpansionCandidates(self.snapshot.index, self.actor, {"military": self.order_domain("military")},
-                                        lambda: self.rules.orbital_deposits)
+                                        lambda: self.extractable_deposits)
 
     @property
     def fleets(self):
@@ -212,7 +341,7 @@ class SavedDepartmentCandidates:
                 yield key, node, f"{source.relative_path}:{node.line}"
 
     def _edict(self):
-        preferred = [PRODUCTION[r][0] for r in shortage_resources(self.domains.get("economy", {}))]
+        preferred = [PRODUCTION[r][0] for r in shortage_resources(self.order_domain("economy"))]
         definitions = self._definitions("edicts")
         if preferred:
             priority = {key: i for i, key in enumerate(preferred)}
@@ -279,7 +408,7 @@ class SavedDepartmentCandidates:
         if action in ("market_buy_resource", "market_sell_resource"):
             resource = target["resource_key"]
             definition = self.rules.market_counter_definitions.get(resource)
-            if definition and resource != "trade" and definition["units_per_lot"] == 100:
+            if definition and resource != "trade":
                 return {**definition, "market_currency": "trade", "market_resource_key": resource}
         return {}
 
@@ -297,11 +426,14 @@ class SavedDepartmentCandidates:
         if self.rules.index.parse_errors_for_families("deposits"):
             raise ValueError("station_scope_deposit_rules_incomplete")
         station = EXPANSION_ACTIONS[action].station_class
-        selection = next((facts for candidate, facts in self.expansion_orders.candidates(action)
+        selection = next((facts for candidate, facts in self.expansion_orders.candidates(action, target=target)
                           if candidate == target), None)
         system_id = target["system_id"]
         system = self.expansion_orders.systems.get(system_id, {})
-        if not selection or set(system.get("planet_ids", ())) != set(system_bodies(self.snapshot.index, system_id)):
+        if not selection:
+            reason = self.expansion_orders.exclusion(action, target)
+            raise ValueError(reason or "station_route_not_available")
+        if set(system.get("planet_ids", ())) != set(system_bodies(self.snapshot.index, system_id)):
             raise ValueError("station_scope_current_eligible_set_unavailable")
         ownership = [row for row in self.snapshot.index.starbase_identities().values()
                      if row.get("system_id") == system_id and row.get("owner_country_id") == self.actor]
@@ -372,7 +504,12 @@ class SavedDepartmentCandidates:
         trade = stock.get("trade", Decimal(0))
         if buying and trade <= 0:
             return
-        fluctuations = self.domains.get("economy", {}).get("market", {}).get("internal_fluctuations") or {}
+        if hasattr(self.visible, "order_domain"):
+            from iag.stellaris.state.empire_profiles import market_profile
+            market = market_profile(self.snapshot.index, self.actor)
+        else:
+            market = self.domains.get("economy", {}).get("market", {})
+        fluctuations = market.get("internal_fluctuations") or {}
         action = "market_buy_resource" if buying else "market_sell_resource"
         for key, node, source in self._definitions("strategic_resources"):
             target = {"resource_key": key, "lots": lots}
@@ -425,7 +562,20 @@ class SavedDepartmentCandidates:
         return species
 
     def _build_ship(self, colony, target=None):
-        designs = [design for design in self.ship_build_designs if self._ship_hull_matches(design, colony)]
+        designs = [design for design in self.ship_build_designs
+                   if not design.get("obsolete") and self._ship_hull_matches(design, colony)]
+        if colony:
+            pending = [item["item_id"] for yard in self.ships["shipyards"]
+                       for item in yard.get("queued_items", ()) if item["kind"] == "colony_ship"]
+            available = [fleet["fleet_id"] for fleet in self.fleets
+                         if fleet.get("ship_class") == COLONY_SHIP_CLASS and not fleet.get("has_current_order")
+                         and not fleet.get("disabled_ship_ids")]
+            reserved = self.expansion["active_colonization_target_planet_ids"]
+            vacant = [p["planet_id"] for p in self.expansion["colonizable_planets"]
+                      if p["planet_id"] not in reserved and p.get("meets_habitability_policy")]
+            inventory = {"unassigned_fleet_ids": available, "in_production": pending,
+                         "in_transit_to": reserved, "vacant_habitable_planets": vacant,
+                         "uncovered_count": max(0, len(vacant) - len(pending) - len(available))}
         for yard in self.ships["shipyards"]:
             if not yard["shipyard_module_count"] or yard["queue_disabled_flag"]:
                 continue
@@ -441,6 +591,7 @@ class SavedDepartmentCandidates:
                          "queued_items": yard["queue_length"], "source": "default_design_implementation",
                          "owned_source_ship_fallback": source}
                 if colony:
+                    proof["colonization"] = inventory
                     for species_id, provenance in sorted(self._colony_ship_species(sources).items()):
                         yield {**order, "species_id": species_id}, {**proof, "species_source": provenance}
                 else:
@@ -464,7 +615,8 @@ class SavedDepartmentCandidates:
                 continue
             if (ordered := active_colonization_order(raw)) is not None:
                 busy.add(ordered)
-            if fleet["movement"]["state"] == "move_idle" and not optional_section(raw, "current_order"):
+            from iag.stellaris.state.expansion_order_facts import expansion_fleet_ready
+            if expansion_fleet_ready(index, self.actor, fleet):
                 idle.append(fleet)
         for fleet in idle:
             if len(fleet["ship_ids"]) != 1:

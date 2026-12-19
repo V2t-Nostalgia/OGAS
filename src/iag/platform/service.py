@@ -176,7 +176,7 @@ class PlatformTools:
         from .domain_directory import tools
         return [*view.catalog(), *tools(view.department)]
 
-    def catalog(self, *, session_id, country_id, every_action=False):
+    def catalog(self, *, session_id, country_id, every_action=False, queries_only=False):
         """``every_action`` lists actions whether or not they can run this instant; an agent
         keeps a stable tool set and learns from the call itself why one cannot run now."""
         self.service.require_scope(session_id, country_id)
@@ -289,6 +289,8 @@ class PlatformTools:
         if self.service.read_only_planning:
             return [tool for tool in result if tool["read_only"]]
         if self.service.native_ports.adapters:
+            if queries_only:
+                return result + self.service.native_ports.catalog(session_id, country_id, queries_only=True)
             return result + self.service.native_ports.catalog(session_id, country_id)
         capabilities = self.service.executor.capabilities()
         for tool in capabilities["tools"]:
@@ -319,17 +321,108 @@ class PlatformTools:
     def domains(name, arguments):
         """The domains a query reads from the running game before it answers; None reads nothing."""
         from .domain_directory import DIRECTORY
-        from .observation import APPLICATION_DOMAINS, DOMAINS
+        from .observation import APPLICATION_DOMAINS, DOMAINS, action_domains
 
         if name == "observe_empire":
             domain = str(arguments.get("domain") or "").strip().lower()
-            return DOMAINS & {domain} if domain else DOMAINS
+            return (DOMAINS | {"research"}) & {domain} if domain else DOMAINS
         if name == "military_status":
             return frozenset({"military"})
+        if name == "inspect_domain_situation_log":
+            if arguments.get("action") == "set_situation_approach":
+                return frozenset({"situations"})
+            return frozenset({"economy", "first_contacts", "situations", "own_fleets"})
+        if name == "inspect_domain_fleet_orders":
+            return frozenset({"ships"})
+        if name == "inspect_domain_construction_queues":
+            return frozenset({"economy", "shipyards"})
+        if name == "inspect_domain_system":
+            return frozenset({"military", "economy"})
         if name.startswith("inspect_domain_"):
             entry = DIRECTORY.get(name.removeprefix("inspect_domain_"))
             return frozenset({entry.domain}) if entry else None
-        return APPLICATION_DOMAINS.get(name.partition("__")[0]) if "__" in name else None
+        application, _, query = name.partition("__")
+        if query in ("inspect_player_topbar", "inspect_fleet_navigation"):
+            # The native query reads the current actor and route in its own frame.
+            return frozenset()
+        if query == "inspect_diplomatic_menu":
+            return frozenset({"relations"})
+        if query == "search_construction_candidates":
+            return frozenset({"economy"})
+        if query == "inspect_market_trade":
+            return frozenset({"market"})
+        if query == "inspect_native_instances" and application in APPLICATION_DOMAINS:
+            return action_domains(application, arguments.get("action_type"))
+        return APPLICATION_DOMAINS.get(application) if query else None
+
+    def read_for_query(self, session_id, country_id, domains, *, briefing=False):
+        # Event and voting menus enumerate their own current native windows.
+        if domains == frozenset():
+            return
+        from .observation import covered_domains
+        reads = batch.get()
+        if reads is None or not domains:
+            self.service.read_now(country_id, domains, share=True)
+            return
+        scope = (session_id, country_id, self.service.observations.timeline)
+        if reads.get("briefing") and not briefing:
+            reads.clear()  # A dated report cannot authorize a quote or an order.
+        if reads.get("scope") != scope:
+            reads.clear()
+            reads.update(scope=scope, domains=set(), since=time.monotonic())
+            from .office_tasks import ROUTINE_TICK
+            tick = ROUTINE_TICK.get()
+            if tick:
+                ROUTINE_TICK.set(None)  # Only the first batch, never a readback after dispatch.
+                if tick[:3] == scope and self.service.observations.live_active():
+                    if briefing:
+                        # The scheduler sampled each country separately. Its clock
+                        # can already be ahead by the time the routine starts.
+                        frame = self.service.observations.review_world(country_id)
+                        if frame and frame.country_id == country_id:
+                            reads.update(world=frame, briefing=True)
+                            reads["domains"] = covered_domains(
+                                key for key, stamp in frame.domain_timestamps.items()
+                                if stamp["game_date"] == frame.game_date)
+                            if domains <= reads["domains"]:
+                                return frame
+                            reads.pop("briefing")
+                            reads["domains"].clear()
+                    world = self.service.observations.world(country_id)
+                    if world and world.game_date >= tick[3] and world.country_id == country_id:
+                        reads["world"] = world
+                        reads["domains"] = covered_domains(
+                            key for key, stamp in world.domain_timestamps.items()
+                            if stamp["game_date"] == world.game_date and stamp["status"] == "read")
+        missing = domains - reads["domains"]
+        if missing:
+            source = self.service.observations
+            if missing == {"building_queues"}:
+                if not reads["domains"] and source.live_active():
+                    point = source.building_queues_snapshot(country_id)
+                    if point is not None:
+                        reads.update(world=point, point_domains=set(missing))
+                        reads["domains"].update(missing)
+                        return point
+                domains = {"economy"}
+            if (not reads["domains"] and missing in (
+                    {"research"}, {"government"}, {"situations"}, {"market"}, {"shipyards"})
+                    and source.live_active()):
+                point = (source.shipyards_snapshot(country_id) if "shipyards" in missing
+                         else source.situation_snapshot(country_id) if "situations" in missing
+                         else source.country_snapshot(country_id, market="market" in missing))
+                if point is not None:
+                    reads.update(world=point, point_domains=set(missing))
+                    reads["domains"].update(missing)
+                    return point
+            # A private witness is not present in the shared reader's tables.
+            reads["domains"].difference_update(reads.pop("point_domains", ()))
+            missing = domains - reads["domains"]
+            self.service.read_now(country_id, missing, share=True)
+            source = self.service.observations
+            reads["world"] = source.world(country_id)
+            reads["domains"].update(covered_domains(missing))
+        return reads["world"]
 
     def invoke(self, *, session_id, country_id, name, arguments):
         self.service.require_scope(session_id, country_id)
@@ -354,18 +447,33 @@ class PlatformTools:
         if self.service._in_diplomacy_dialogue(country_id) and name not in dialogue.READ_TOOLS:
             raise PermissionError(dialogue.WRITE_DENIED)
         domains = self.domains(name, arguments)
-        reads = batch.get()
-        if reads is not None and domains and (name == "observe_empire" or name.startswith("inspect_domain_")
-                                               or name.endswith("__inspect_native_instances")):
-            scope = (session_id, country_id, self.service.observations.timeline)
-            if reads.get("scope") != scope:
-                reads.clear()
-                reads.update(scope=scope, domains=set())
-            missing = domains - reads["domains"]
-            if missing:
-                self.service.read_now(country_id, missing)
-                reads["world"] = self.service.observations.world(country_id)
-                reads["domains"].update(missing)
+        if name == "economy_governance__search_construction_candidates" and batch.get() is not None:
+            domains = {"building_queues"}
+        # Only a stand-alone lookup or the first query of a script needs a
+        # point refresh. Bulk searches share a single dated map until Post.
+        if name == "inspect_domain_situation_log" and arguments.get("action") == "set_situation_approach":
+            source = self.service.observations
+            if source.live_active():
+                from .domain_queries import query
+                point = source.situation_snapshot(country_id)
+                if point is None:
+                    raise ValueError("situation_snapshot_changed")
+                return query(self.service, country_id, "situation_log", arguments, point=point)
+        if (name == "inspect_domain_system" and str(arguments.get("search", "")).isdecimal()
+                and not arguments.get("action") and (batch.get() is None or not batch.get())):
+            snapshot = self.service.observations.system_read(country_id, int(arguments["search"]))
+            if snapshot is not None:
+                from .domain_queries import query
+                if batch.get() is not None:
+                    batch.get()["point_read"] = True
+                return query(self.service, country_id, "system", arguments, point=snapshot)
+        if name in ("observe_empire", "military_status") or name.startswith("inspect_domain_") or name.endswith(
+                ("__inspect_native_instances", "__inspect_market_trade", "__search_construction_candidates",
+                 "__inspect_diplomatic_menu", "__inspect_player_topbar", "__inspect_fleet_navigation")):
+            briefing = name in {"military_status", "observe_empire"} or (
+                name in {"inspect_domain_situation_log", "inspect_domain_fleet_orders",
+                         "inspect_domain_construction_queues"} and not arguments.get("action"))
+            self.read_for_query(session_id, country_id, domains, briefing=briefing)
         else:
             self.service.read_now(country_id, domains)
         if name.startswith("inspect_domain_"):
@@ -374,7 +482,8 @@ class PlatformTools:
         if name == "observe_empire":
             domain = str(arguments.get("domain") or "").strip().lower()
             view = (self.service.focused_world(country_id, domain)[0]
-                    if domain in ("economy", "diplomacy") else self.service.visible(country_id))
+                    if domain in ("economy", "diplomacy", "military", "research")
+                    else self.service.visible(country_id))
             if not domain:
                 return view
             if domain in view.get("errors", {}):
@@ -400,7 +509,21 @@ class PlatformTools:
             return self.service.rule_toolbox(country_id).call(name, arguments)
         self.service.require_live_game()
         if "__" in name and self.service.native_ports.adapters:
-            return self.service.native_ports.invoke(session_id, country_id, name, arguments)
+            from iag.applications.native_discovery import ConcurrentPost
+            try:
+                return self.service.native_ports.invoke(session_id, country_id, name, arguments)
+            except ConcurrentPost:
+                if not name.endswith("__inspect_native_instances"):
+                    raise
+                # Discard the whole quote, including any Python batch pinned
+                # before the Post. Only read-only discovery can be repeated.
+                self.service.require_scope(session_id, country_id)
+                if batch.get() is not None:
+                    batch.get().clear()
+                self.read_for_query(session_id, country_id, domains)
+                with acquire(self.service.native_ports.lock, "quote_wait"):
+                    self.service.require_scope(session_id, country_id)
+                    return self.service.native_ports.invoke(session_id, country_id, name, arguments)
         raise ValueError("This tool is not an authorized read-only query.")
 
 
@@ -980,10 +1103,14 @@ class PlatformService:
         return {"selection": self.empire_selection(), "empires": self.empires()}
 
     def execution_config(self, country_id):
+        supported = self._actor_native_actions(country_id) if self._desktop_native else None
+        return self._execution_config_for(country_id, supported)
+
+    def _execution_config_for(self, country_id, supported):
         config = self.empire_config(country_id)
         if self._desktop_native:
-            supported = self._actor_native_actions(country_id) or frozenset()
-            actions = [action for action in self._desktop_grants(country_id) if action in supported]
+            supported = supported or frozenset()
+            actions = [action for action in self._desktop_grants(country_id, supported=supported) if action in supported]
             from .player_event_windows import granted_categories
             if "select_event_option" in supported and granted_categories(self, country_id):
                 actions.append("select_event_option")
@@ -1027,14 +1154,14 @@ class PlatformService:
                 hashlib.sha256(self.session_id.encode()).hexdigest())
 
     def _managed_actor_ready(self, country_id):
+        if self._campaign_binding["state"] != campaign_binding.BOUND or self._windows_native_session is None:
+            return False
         row = self.store.get("managed_empires/" + self.session_id, str(country_id), {})
-        if not row.get("desired"):
+        if not row.get("desired") or country_id in getattr(self.observations, "failed_countries", {}):
             return False
         if not (self._session_launch or {}).get("test_instance") and (
                 not row.get("desktop_selected") or self.gate.status().sticky_locked or self._autonomy_revocation_reason()
                 or row.get("galaxy_uuid") != self._observed_galaxy_uuid()):
-            return False
-        if self._campaign_binding["state"] != campaign_binding.BOUND or self._windows_native_session is None:
             return False
         return int(country_id) in self._managed_controller().active_countries()
 
@@ -1085,7 +1212,7 @@ class PlatformService:
         write_reload_intents(path, rows)
         return {"OGAS_MANAGED_EMPIRE_CLAIMS_FILE": str(path)}
 
-    def _desktop_grants(self, country_id):
+    def _desktop_grants(self, country_id, *, supported=None):
         """The saved choice. Until the player saves one, an empire they govern has every
         action this Edition offers it.
 
@@ -1095,7 +1222,9 @@ class PlatformService:
         if stored is not None:
             return stored
         from .native_composition import DESKTOP_ROLES
-        return sorted(a for a in (self._actor_native_actions(country_id) or ()) if a in DESKTOP_ROLES)
+        if supported is None:
+            supported = self._actor_native_actions(country_id)
+        return sorted(a for a in (supported or ()) if a in DESKTOP_ROLES)
 
     def _desktop_role_names(self, country_id, actions):
         from .native_composition import desktop_roles
@@ -1352,6 +1481,9 @@ class PlatformService:
         empire = self.store.get("empires/" + self.session_id, str(country_id), {})
         selection = self.store.get("selection", self.session_id)
         active = empire.get("enabled", False)
+        if active and self._desktop_native and self.store.get(
+                "managed_empires/" + self.session_id, str(country_id), {}).get("state") == "extinct":
+            return False
         if selection is not None:
             allowed = set(selection["ai_country_ids"])
             if active and self._desktop_native and country_id != selection.get("player_country_id"):
@@ -1799,18 +1931,26 @@ class PlatformService:
     def autonomous_domain_allowed(self, country_id, action_type):
         if not self._current_autonomy_allowed(country_id):
             return False, self._autonomy_denial(country_id)
+        # _current_autonomy_allowed just confirmed this actor's live claim via
+        # _desktop_execution_reason. The broker rechecks the claim at dispatch.
+        if self._desktop_native and not self._desktop_player_matches(country_id):
+            from iag.stellaris.execution.execution_scope import MANAGED_ACTIONS
+            actions = MANAGED_ACTIONS
+        else:
+            actions = self._actor_native_actions(country_id)
         if self._windows_native_bindings() and int(country_id) != self._windows_native_session["country_id"]:
             from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
             descriptor = PRODUCT_ACTIONS.get(action_type)
-            if not descriptor or not descriptor.managed_migrated or not self._managed_actor_ready(country_id):
+            ready = bool(actions) if self._desktop_native else self._managed_actor_ready(country_id)
+            if not descriptor or not descriptor.managed_migrated or not ready:
                 return False, "Managed empire scope is unavailable for this action."
-        actions = self._actor_native_actions(country_id)
         if (actions is not None and action_type not in {"military_create_operation", "diplomacy_action"}
                 and action_type not in actions):
             return False, "edition_action_unavailable: action is outside the selected adapter's support."
         if not self.empire_enabled(int(country_id)):
             return False, "Empire is not enabled for governance."
-        config = self.execution_config(int(country_id))
+        config = (self._execution_config_for(int(country_id), actions) if self._desktop_native
+                  else self.execution_config(int(country_id)))
         granted = set(config.get("allowed_actions", []))
         authorized = bool(config.get("execution_authorized", False)) and (
             "*" in granted or action_type in granted
@@ -1963,11 +2103,14 @@ class PlatformService:
         return current
 
     @timed("read_now")
-    def read_now(self, country_id, domains):
+    def read_now(self, country_id, domains, *, share=False):
         """Read these domains of the running game this instant, for the query or order about to use them."""
         self._sync_live_reader()
         if domains is not None and self.observations.live_active():
-            self.observations.refresh_live(country_id, only=domains)
+            self.observations.refresh_live(country_id, only=domains, share=share)
+            reads = batch.get()
+            if share and reads and reads.get("scope") == (self.session_id, country_id, self.observations.timeline):
+                reads["domains"].update(self.observations.program_domains(country_id, reads["since"]))
 
     def visible(self, country_id):
         return self.visible_world(country_id)[0]
@@ -1975,7 +2118,7 @@ class PlatformService:
     def visible_world(self, country_id):
         return self.focused_world(country_id, None)
 
-    def focused_world(self, country_id, focus):
+    def focused_world(self, country_id, focus, *, snapshot=None):
         """An empire's view and the reading it was made from."""
         self.require_scope(self.session_id, country_id)
         self._sync_live_reader()
@@ -1987,7 +2130,7 @@ class PlatformService:
                   (self.session_id, country_id, self.observations.timeline) else None)
         visible, world = self.observations.visible_snapshot(
             country_id, Path(root) if root else None, presentation=(settings, self._session_playset_order()),
-            snapshot=pinned, focus=focus)
+            snapshot=snapshot or pinned, focus=focus)
         visible["player_language"] = locale
         domains = visible["domains"]
         if self._rules is not None and domains.get("economy", {}).get("ideology", {}).get("willpower"):
@@ -2061,6 +2204,11 @@ class PlatformService:
             return {"accepted": False, "verified": False, "error": dialogue.WRITE_DENIED,
                     "evidence": {"effect_scope": "galaxy_meeting", "native_effect_verified": False}}
         if action not in {"military_create_operation", "diplomacy_action"} and self.native_ports.adapters:
+            from iag.stellaris.execution.native_capabilities import BEFORE_POST, DEFERRED_READS, RECEIPT_READS
+            deferred = {}
+            gate = self._desktop_native and getattr(self, "_windows_native_session", None)
+            if gate:
+                self.automatic_turn.await_write_window()
             with acquire(self.native_ports.lock, "submit_wait"):
                 self.require_scope(raw["session_id"], raw["country_id"])
                 if self._desktop_native:
@@ -2085,8 +2233,41 @@ class PlatformService:
                 if cancelled.get()():
                     raise InterruptedError("Cancelled while waiting for submission")
                 with self.automatic_turn.submission_pause(country):
-                    return (self.native_ports.submit(request, execution_scope=execution_scope)
-                            if execution_scope is not None else self.native_ports.submit(request))
+                    if execution_scope is not None:
+                        return self.native_ports.submit(request, execution_scope=execution_scope)
+                    from iag.harness.native import NativeHarnessAdapter
+                    adapter = self.native_ports.adapters.get(raw["application_id"])
+                    if not isinstance(adapter, NativeHarnessAdapter):
+                        return self.native_ports.submit(request)
+                    token = DEFERRED_READS.set(deferred)
+                    guard = BEFORE_POST.set(self.automatic_turn.await_write_window) if gate else None
+                    try:
+                        receipt = self.native_ports.submit(request)
+                    finally:
+                        if guard:
+                            BEFORE_POST.reset(guard)
+                        DEFERRED_READS.reset(token)
+            # The original ticket is durable. Never hold the cross-empire
+            # submission lock or pause the game while observing its effect.
+            if receipt.accepted and not receipt.verified and receipt.run_id in deferred:
+                from iag.core.tool_timing import phase
+                token = RECEIPT_READS.set(set())
+                try:
+                    since = time.monotonic()
+                    with phase("post_readback"):
+                        settled = adapter.readback(request, receipt, deferred[receipt.run_id])
+                    # A later callback can use the very reading that witnessed the Post.
+                    # Never seed a new batch from a read that started before the Post.
+                    reads = batch.get()
+                    if reads is not None:
+                        domains = self.observations.program_domains(country, since, after_post=True)
+                        if domains:
+                            reads.update(scope=(self.session_id, country, self.observations.timeline),
+                                         domains=domains, since=since, world=self.observations.world(country))
+                    return settled
+                finally:
+                    RECEIPT_READS.reset(token)
+            return receipt
         if action in {"military_create_operation", "diplomacy_action"}:
             def permission():
                 if office_branch is not None:
@@ -2574,7 +2755,8 @@ class PlatformService:
                     return False
                 return self.gate.autonomy_allowed() and permit.open()
             windows_composed = sys.platform == "win32" and getattr(self, "native_composition", None) is not None
-            status = self._platform_native_status() if windows_composed else self.executor.native_status()
+            status = (self._platform_native_status(include_managed=False) if windows_composed
+                      else self.executor.native_status())
             self.gate.observe_native_guard(status.get("multiplayer_guard"))
             if windows_composed and self._windows_native_bindings() and status.get("authorized") is not True:
                 return False
@@ -2788,8 +2970,9 @@ class PlatformService:
     def _windows_native_bindings(self):
         if sys.platform != "win32" or self.native_composition is None:
             return ()
+        session = self.session_id
         return tuple(binding for binding in self.native_composition.bindings.values()
-                     if binding.session_id == self.session_id)
+                     if binding.session_id == session)
 
     def _ensure_windows_native_session(self):
         from iag.stellaris.execution.native_windows import bind_session, is_windows_session
@@ -2845,7 +3028,7 @@ class PlatformService:
                 self.native_composition.close()
                 self._windows_native_session = previous
 
-    def _platform_native_status(self):
+    def _platform_native_status(self, *, include_managed=True):
         self._byoa_game_date = None
         status = self.executor.native_status()
         if not self._windows_native_bindings():
@@ -2872,7 +3055,7 @@ class PlatformService:
         # campaign identity's displayed date for external observations.
         self._byoa_game_date = (self._campaign_runtime_cache[2] or {}).get("date")
         countries = [context["country_id"]]
-        if state.get("single_player") is True:
+        if include_managed and state.get("single_player") is True:
             countries.extend(self.byoa.active_managed_countries())
         return {**state, "multiplayer_guard": guard, "authorized_country_ids": countries}
 
@@ -3581,6 +3764,16 @@ class PlatformService:
         )
         try:
             self._ensure_rule_native_validators(built)
+            if self._desktop_native and game_version == "4.6.2":
+                # Both countries share the installed definitions. Populate the existing
+                # rule caches once before simultaneous first observations.
+                from iag.stellaris.game_knowledge import ship_component_catalog
+                from iag.stellaris.state.governance_observations_t378_catalog import installed_catalog
+                from iag.stellaris.state.species_mega_observations_t378_catalog import installed_catalog as species_catalog
+                ship_component_catalog(game_root)
+                installed_catalog(game_root)
+                species_catalog(game_root)
+                built.warm_construction_facts()
             package = public_value(built.package)
             with self._lock:
                 if generation != self._rules_generation or self._stop.is_set():
@@ -3694,7 +3887,7 @@ class PlatformService:
 
         self._sync_live_reader()
         if self.observations.live_active():
-            live = self.visible(country_id)
+            live = self.focused_world(country_id, "military")[0] if military else self.visible(country_id)
             if live["session_id"] != self.session_id or int(live["country_id"]) != country_id:
                 raise SessionWriteDenied("military_runtime_actor_or_snapshot_mismatch")
             return live
@@ -3804,15 +3997,19 @@ class PlatformService:
                                      "game_date": world["game_date"]}}
         status = self.military().status(self.session_id, country_id, world=world,
             authority=self.military_authority(country_id), movement_port=self._military_movement_port(country_id))
+        reads = batch.get() or {}
+        frame = (reads.get("world") if reads.get("scope") ==
+                 (self.session_id, country_id, self.observations.timeline) else None)
         try:
-            galaxy = self.observations.galaxy_map(country_id)
+            galaxy = self.observations.galaxy_map(country_id, snapshot=frame)
         except (ValueError, RuntimeError):
             galaxy = {"systems": [], "edges": []}
         from iag.military.fronts import war_details
         wars = (world or {}).get("domains",{}).get("military",{}).get("active_war_ids",[])
-        details = war_details(self.observations.world(country_id), country_id, wars) if wars else []
+        details = war_details(frame or self.observations.world(country_id), country_id, wars) if wars else []
         return {**public_value(status), "fronts": self.fronts.status(country_id), "map": galaxy,
-                "wars": wars, "war_details":details, "ship_names": self.observations.ship_names(country_id),
+                "game_date": (world or {}).get("game_date"),
+                "wars": wars, "war_details": details, "ship_names": self.observations.ship_names(country_id, snapshot=frame),
                 "runtime_observation": (world or {}).get("domains", {}).get("military", {}).get("runtime_observation"),
                 "fact_sources": (world or {}).get("domains", {}).get("military", {}).get("fact_sources")}
 
@@ -4252,6 +4449,8 @@ class PlatformService:
         save_changed = False
         if self.observations.live_active():
             live_snap = self.observations.renew_live()
+            if live_snap is not None:
+                self._check_managed_roster(live_snap)
             changed = live_snap is not None and (
                 live_snap.game_date != previous_date or previous_date is None
             )
@@ -4288,8 +4487,43 @@ class PlatformService:
         self._check_saves_since_launch()
         if save_changed and (self._desktop_native or not self._windows_native_bindings()
                              or self._campaign_binding["state"] == campaign_binding.BOUND):
-            self._settle_native_receipts()
+            frames = getattr(self.observations, "receipt_frames", ())
+            if frames:
+                for timeline, identity, signature in frames:
+                    if timeline == self.observations.timeline:
+                        self._settle_native_receipts((identity, signature))
+            else:
+                self._settle_native_receipts()
         return changed
+
+    def _check_managed_roster(self, player):
+        failures = getattr(self.observations, "failed_countries", {})
+        for country, error in list(failures.items()):
+            if error != "absent_from_roster":
+                self.store.event(self.session_id, country, "managed_observation_failed", {"error": error})
+        roster = getattr(player, "country_refs", ())
+        if not self._desktop_native or player.country_id not in roster:
+            return
+        namespace = "managed_empires/" + self.session_id
+        for key, row in self.store.items(namespace).items():
+            country = int(key)
+            if (not row.get("desired") or country in roster or row.get("pending_operation")
+                    or row.get("world_generation") != player.world_generation
+                    or not player.galaxy_uuid or row.get("galaxy_uuid") != player.galaxy_uuid):
+                continue
+            self.store.put(namespace, key, {**row, "state": "extinct", "desired": False,
+                                            "ended_at": player.game_date, "ended_branch": self.observations.timeline})
+            self.native_ports.forget_extinct(self.session_id, country)
+            self.agents.retire_country(country)
+            failures.pop(country, None)
+            self.store.event(self.session_id, country, "managed_empire_extinct",
+                             {"game_date": player.game_date, "generation": player.world_generation})
+            from .managed_empires import write_reload_intents
+            path = self.data_dir / "managed-native" / hashlib.sha256(self.session_id.encode()).hexdigest()
+            try:
+                write_reload_intents(path / "claims.txt", self.store.items(namespace))
+            except OSError as error:
+                self.store.event(self.session_id, country, "claim_persistence_failed", {"error": str(error)})
 
     def sync_agent_history(self):
         if self.agents.active_scope != self.agent_history.scope:
@@ -4314,7 +4548,7 @@ class PlatformService:
             return None
         refusal = None
         if live_active:
-            visible = self.visible(country_id)
+            visible, snapshot = self.focused_world(country_id, "fleet_move")
         elif getattr(self, "_desktop_native", False) and not self.read_only_planning:
             try:
                 visible = self._military_world(country_id)
@@ -4327,7 +4561,8 @@ class PlatformService:
                                             "game_date": visible["game_date"]}}
         else:
             visible = self.visible(country_id)
-        snapshot = self.observations.world(country_id)
+        if not live_active:
+            snapshot = self.observations.world(country_id)
         if snapshot is None:
             return None
         profiles = visible["domains"].get("military")
@@ -4371,7 +4606,12 @@ class PlatformService:
 
         self._sync_live_reader()
         if self.observations.live_active():
-            snap = self.observations.live_world(country_id)
+            reads = batch.get() or {}
+            if (reads.get("scope") == (self.session_id, country_id, self.observations.timeline)
+                    and "building_queues" in reads.get("domains", ())):
+                snap = reads["world"]
+            else:
+                snap = self.observations.live_world(country_id)
             if isinstance(snap, LiveWorldSnapshot):
                 return live_construction_queue_context(
                     snap.index, country_id, game_date=snap.game_date
@@ -4384,13 +4624,37 @@ class PlatformService:
             self._queue_context_key, self._queue_context = key, save_construction_queue_context(save, country_id)
         return self._queue_context
 
-    def _windows_department_snapshot(self, country_id, *, fresh=None, station_order=False):
+    def _windows_department_snapshot(self, country_id, *, fresh=None, station_order=False, yard=None, colony=None, market=False, government=False, leader=None, recipient=None):
         self.require_scope(self.session_id, country_id)
         self._sync_live_reader()
         live_active = self.observations.live_active()
         if fresh and live_active:  # the readback after an order: that department's domains as they are now
             from types import SimpleNamespace
-            world = self.observations.refresh_live(country_id, only=APPLICATION_DOMAINS[fresh])
+            from .observation import AGENDA_ORDERS, RESEARCH_ORDERS, action_domains
+            from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
+            if recipient is not None:
+                return SimpleNamespace(snapshot=self.observations.proposal_snapshot(country_id, recipient))
+            if leader is not None:
+                return SimpleNamespace(snapshot=self.observations.leader_snapshot(country_id, leader))
+            if fresh == "set_situation_approach":
+                return SimpleNamespace(snapshot=self.observations.situation_snapshot(country_id))
+            if colony is not None:
+                return SimpleNamespace(snapshot=self.observations.colony_queue_snapshot(
+                    country_id, colony, army=fresh != "build_building"))
+            if yard is not None:
+                return SimpleNamespace(snapshot=self.observations.shipyard_snapshot(country_id, yard))
+            if fresh == "select_event_option":
+                return SimpleNamespace(snapshot=self.observations.event_snapshot(country_id))
+            if fresh in {"market_buy_resource", "market_sell_resource", "set_monthly_trade"}:
+                return SimpleNamespace(snapshot=self.observations.country_snapshot(country_id, market=True))
+            if fresh in RESEARCH_ORDERS or fresh in AGENDA_ORDERS or fresh == "activate_tradition":
+                return SimpleNamespace(snapshot=self.observations.country_snapshot(country_id, market=False))
+            if station_order:
+                return SimpleNamespace(snapshot=self.observations.station_snapshot(country_id, station_order["system_id"]))
+            domains = action_domains(PRODUCT_ACTIONS[fresh].application, fresh)
+            if fresh in {"move_fleet_to_coordinate", "orbit_planet", "follow_fleet"}:
+                domains = frozenset({"own_fleets"})
+            world = self.observations.refresh_live(country_id, only=domains)
             return SimpleNamespace(snapshot=world)
         if not live_active and self._campaign_binding["state"] != campaign_binding.BOUND:
             return None
@@ -4407,8 +4671,20 @@ class PlatformService:
             reads = batch.get() or {}
             if reads.get("scope") != (self.session_id, country_id, self.observations.timeline):
                 reads = {}
-            if station_order:
-                snapshot = self.observations.refresh_live(country_id, only=APPLICATION_DOMAINS["economy_governance"])
+            if leader is not None:
+                snapshot = self.observations.leader_snapshot(country_id, leader)
+                if snapshot is None:
+                    return None
+            elif market or government:
+                snapshot = self.observations.country_snapshot(country_id, market=market)
+                if snapshot is None:
+                    return None
+            elif yard is not None:
+                snapshot = self.observations.shipyard_snapshot(country_id, yard)
+                if snapshot is None:
+                    return None
+            elif station_order:
+                snapshot = self.observations.station_snapshot(country_id, station_order["system_id"])
                 if snapshot is None:
                     return None
             else:
@@ -4424,12 +4700,12 @@ class PlatformService:
             reads["bound", id(snapshot), country_id] = bound
         return bound
 
-    def _settle_native_receipts(self):
+    def _settle_native_receipts(self, frame=None):
         """A new save is the evidence for native requests without command capture
         (Windows): settle each bound service's pending rows from it, never a final one."""
         from iag.stellaris.execution.save_reconciliation import reconcile_observed_save
 
-        save = self.observations.original
+        save = Path(frame[1][0]) if frame else self.observations.original
         if save is None:
             return
         if getattr(self, "_desktop_native", False):
@@ -4441,19 +4717,28 @@ class PlatformService:
             stores = ((key, service.store, service.provider.output)
                       for key, service in list(self.native_composition.cache.items())) if self.native_composition else ()
         from functools import cache
-        observed = cache(self.observations.receipt_save)
+        observed = cache((lambda: self.observations.receipt_save(frame)) if frame else self.observations.receipt_save)
         for key, store, output in stores:
             try:
                 options = {"observed": observed}
                 if getattr(self, "_desktop_native", False):
-                    options["expected_sha256"] = self.observations._save_snapshot.identity.sha256
+                    from .receipt_history import eligible_receipts
+                    options["eligible"] = eligible_receipts(self, int(key[1]))
+                    options["expected_sha256"] = (frame[0] if frame else self.observations._save_snapshot.identity).sha256
                 settled = reconcile_observed_save(store, save, output / "save-reconciliation.json", **options)
             except Exception as error:  # noqa: BLE001 - recorded per service; observation continues
                 self.store.event(self.session_id, None, "native_receipt_settlement_failed",
                                  {"binding": list(key), "save": str(save), "error": str(error)[:500]})
                 continue
             for response in settled:
+                if response is not None and getattr(response, "evidence", None):
+                    from .minister_work import proposal_witness
+                    proposal_witness(self, int(key[1]), response)
                 if response is not None and response.outcome.value in {"confirmed", "failed"}:
+                    self.store.settle_agent_save(key[0], int(key[1]), response.request_id,
+                                                 response.outcome.value == "confirmed")
+                    if response.outcome.value == "confirmed" and getattr(response, "evidence", None):
+                        self.agents.settle_saved_vote_or_reply(key[0], int(key[1]), response)
                     self.byoa.native_settled(response.request_id, store.path)
                     self.store.event(self.session_id, None, "native_receipt_settled_by_save",
                                      {"binding": list(key), "request_id": response.request_id,
@@ -4609,7 +4894,13 @@ class PlatformService:
             return {"state": "tick_running"}
         try:
             self.automatic_turn.release_submission()
-            changed = self.observe()
+            from iag.core.tool_timing import measure
+            with measure(uuid.uuid4().hex, "observe") as sample:
+                changed = self.observe()
+            if sample.get("observations"):
+                self.last_poll = (self.session_id, self.observations.timeline, sample)
+            if sample.get("observations") and sample["elapsed_ms"] >= 1000:
+                self.store.event(self.session_id, None, "observation_timing", sample)
             if run_models and not self.read_only_planning:
                 self.agents.wake_due()
             if self.read_only_planning:
@@ -4631,7 +4922,7 @@ class PlatformService:
             jobs = []
             for empire in self.empires():
                 country = empire["country_id"]
-                if not self.empire_enabled(country):
+                if not self.empire_enabled(country) or country in getattr(self.observations, "failed_countries", {}):
                     continue
                 if self.byoa.participants.owns_empire(self.session_id, country):
                     continue
@@ -4752,6 +5043,11 @@ class PlatformService:
         }
 
     def start(self):
+        # Each native slice wakes an I/O worker. Long parsing bursts otherwise
+        # cost it a full interpreter quantum per pipe transfer per busy office.
+        if self._desktop_native and sys.platform == "win32":
+            self._previous_quantum = sys.getswitchinterval()
+            sys.setswitchinterval(min(self._previous_quantum, 0.001))
         self.warm_rules()
 
         def loop():
@@ -4774,6 +5070,19 @@ class PlatformService:
                 except Exception:  # noqa: BLE001 - the gate already recorded what it could not confirm
                     pass
 
+        def collect_saves():
+            while not self._stop.wait(1):
+                if self.observations.live_active():
+                    try:
+                        self.observations.capture_writes(self.settings(), self.session_id)
+                    except (OSError, RuntimeError) as error:
+                        self.errors["save_capture"] = str(error)
+                    else:
+                        self.errors.pop("save_capture", None)
+
+        if self._desktop_native and not self.read_only_planning:
+            self._save_collector = threading.Thread(target=collect_saves, name="ogas-saves", daemon=True)
+            self._save_collector.start()
         self._thread = threading.Thread(target=loop, name="ogas-game-date", daemon=True)
         self._thread.start()
         self._heartbeat = threading.Thread(target=heartbeat, name="ogas-session-heartbeat", daemon=True)
@@ -4785,7 +5094,12 @@ class PlatformService:
             self._thread.join()
         if getattr(self, "_heartbeat", None):
             self._heartbeat.join()
+        if getattr(self, "_save_collector", None):
+            self._save_collector.join()
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.agents.close()
+        if hasattr(self, "_previous_quantum"):
+            sys.setswitchinterval(self._previous_quantum)
         self.native_ports.close()
         if self._session_producer:
             self._session_producer.stop()

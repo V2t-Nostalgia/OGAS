@@ -150,13 +150,23 @@ def event_messages(event: dict, payload: dict, original_kind: str) -> dict:
                                   submitted=len(payload.get("submitted") or []), verified=len(payload.get("verified") or []),
                                   corrections=len(payload.get("corrections") or []), errors=[error_message(str(error)) or message("platform.api.job_failed")
                                           for error in (payload.get("errors") or [])[:3]])
+    elif original_kind == "proposal_observed":
+        fields["title"] = message("obs." + event["refs"]["stage"])
+        fields["detail"] = message("obs.proposalTarget", proposal=message("gdip.operation." + payload["target"]["proposal"]),
+                                   id=payload["target"]["target_country_id"])
+    elif original_kind in {"diplomatic_mail_archived", "diplomatic_mail_settled"}:
+        delivered = payload.get("reply_id") and payload.get("received_event_id")
+        fields["title"] = message("obs.replyDelivered" if delivered else "obs." + original_kind)
     elif original_kind == "execution_finished":
         tier = "recorded" if event.get("verification_tier") == "domain_state" else event["phase"]
         action = payload.get("action_type")
         label = message("execution.action." + action) if action in {"start_research", "move_fleet", "build_building"} else (action or message("platform.action"))
-        fields["title"] = message("platform.event.execution", action=label, state=message("tier." + tier))
+        fields["title"] = message("platform.event.execution", action=label, state=message(
+            "execution.receipt.confirmed_by_live_read" if event.get("verification_tier") == "live_read" else "tier." + tier))
         if payload.get("error"):
             fields["detail"] = error_message(str(payload["error"])) or message("tier." + tier)
+        if payload.get("error") == "event_post_blocked_before_submission":
+            fields["detail"] = message("obs.notPosted")
     elif original_kind == "job_failed":
         job = payload.get("job_kind")
         title = message("platform.job." + job) if job in {"governance", "chat"} else message("platform.background")

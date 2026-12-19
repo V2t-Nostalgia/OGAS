@@ -234,3 +234,16 @@ def test_unknown_effect_submits_with_only_category_grant(tmp_path):
     assert "requires_irreversible_authorization" not in proof
     assert r.service.execute_instance(offer["instance_id"]).outcome_tier == "accepted_unverified"
     r.client.select_player_event_option.assert_called_once()
+
+
+def test_advancing_clock_inside_pause_requires_a_matching_later_window(tmp_path):
+    from copy import deepcopy
+    r = rig(tmp_path)
+    offer, = quote(r)["instances"]
+    after = deepcopy(r.window)
+    after["state"]["game_date"] = "2200.01.04"
+    windows = iter((r.window, after))
+    r.service.event_window_source = lambda country: next(windows)
+    r.native["game_date"] = "2200.01.03"
+    r.service.execute_instance(offer["instance_id"])
+    assert r.client.select_player_event_option.call_count == 1

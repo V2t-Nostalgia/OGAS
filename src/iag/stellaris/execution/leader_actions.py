@@ -6,4 +6,6 @@ The runtime and authority/receipt paths remain OGAS\'s.
 """
 from .product_actions import PRODUCT_ACTIONS
 
+ROSTER_ACTIONS = frozenset({"hire_scientist", "hire_commander", "hire_official", "assign_scientist", "assign_council_leader"})
+
 LEADER_ACTIONS = {key: row for key, row in PRODUCT_ACTIONS.items() if row.semantic_family == "leaders"}

@@ -1,7 +1,8 @@
 """Pinned local saves and empire-visible state for every platform consumer."""
 
 from __future__ import annotations
-from iag.core.tool_timing import acquire, timed
+from contextlib import contextmanager
+from iag.core.tool_timing import acquire, phase, timed
 
 from collections.abc import Callable, Mapping
 import copy
@@ -22,7 +23,8 @@ from iag.stellaris.state.empire_profiles import cultural_envoy_ships, ideology_e
 from iag.stellaris.state.decision_evidence import project_decision_evidence
 from iag.stellaris.state.expansion_order_facts import surveyed_by, surveyed_planet_ids
 from iag.stellaris.state.fleet_profiles import float_scalar, hyperlane_neighbors, integer_values, optional_section
-from iag.stellaris.state.planet_profiles import outer_blocks, quoted_scalar
+from iag.stellaris.state.country_type import country_type
+from iag.stellaris.state.planet_profiles import quoted_scalar
 from iag.platform.game_names import game_names, name_sources
 from iag.stellaris.state.saved_names import name_projection, saved_object_name
 from iag.stellaris.state.state_index import WorldStateIndex
@@ -30,7 +32,16 @@ from iag.stellaris.state.world_snapshot import SnapshotIdentity, WorldSnapshot
 
 DATE = re.compile(r'(?m)^date="([^"]+)"')
 MONTHLY_AUTOSAVE = re.compile(r'autosave_(\d{4}\.\d{2}\.01)\.sav', re.IGNORECASE)
-COUNTRY_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|#[^\n]*|[{}=]|[^\s{}=#"]+')
+
+
+def _fleet_view(profile, focus):
+    if focus in ("system", "outliner", "economy", "diplomacy", "military"):
+        # Strip the galaxy-wide pathfinding graph before copying. Only mapped
+        # systems can be projected into any of these views.
+        profile = {**profile, "systems":[s for s in profile.get("systems", ())
+                                        if s.get("discovered_by_owner") or s.get("owned_by_owner")
+                                        or s.get("map_known")]}
+    return copy.deepcopy(profile)
 
 
 def _map_systems(index, systems):
@@ -59,42 +70,6 @@ def _map_survey_status(bodies, surveyed, planets, owner):
     return "surveyed" if count == len(bodies) else "partial"
 
 
-@functools.lru_cache(maxsize=4096)
-def country_type(block: str) -> str | None:
-    """Read only the top-level country type, never a nested government/ship type."""
-    # Preserve the token boundaries of every nested value. Comments have
-    # their own quoting rules and are consumed by COUNTRY_TOKEN below.
-    if "#" not in block and (children := outer_blocks(block)):
-        parts = []
-        start = 0
-        for left, right in children.items():
-            parts.append(block[start:left + 1])
-            start = right
-        block = "".join((*parts, block[start:]))
-    depth = 0
-    key = None
-    expecting_value = False
-    for match in COUNTRY_TOKEN.finditer(block):
-        value = match.group()
-        if value.startswith("#"):
-            continue
-        if value == "{":
-            depth += 1
-            key, expecting_value = None, False
-        elif value == "}":
-            depth -= 1
-        elif depth == 0:
-            if value == "=":
-                expecting_value = True
-            elif expecting_value:
-                if key == "type":
-                    return value.strip('"')
-                key, expecting_value = None, False
-            else:
-                key = value
-    return None
-
-
 # The reader's domains, and the ones each department's native tools and orders work on. The economy
 # department also commands the civilian ships and stations, which are fleets.
 DOMAINS = frozenset({"economy", "military", "diplomacy"})
@@ -104,6 +79,65 @@ APPLICATION_DOMAINS = {
     "etc": frozenset({"diplomacy"}),
     "event_choices": frozenset(),
 }
+
+
+def covered_domains(domains):
+    """A wider live read also covers these narrower queries in the same frame."""
+    covered = set(domains)
+    if "economy" in covered:
+        covered.add("building_queues")
+    if "military" in covered:
+        covered.update(("ships", "own_fleets"))
+    if "ships" in covered:
+        covered.add("shipyards")
+    if "diplomacy" in covered:
+        covered.update(("relations", "leaders", "first_contacts", "situations"))
+    return covered
+
+
+AGENDA_ORDERS = frozenset({"select_council_agenda", "launch_council_agenda", "launch_council_agenda_early"})
+RESEARCH_ORDERS = frozenset({"start_research", "stop_research", "auto_research"})
+
+
+def action_domains(application, action):
+    if action in {"set_fleet_stance", "set_space_fauna_growth_stance", "cancel_fleet_orders",
+                  "set_force_evasive_pathfinding", "activate_cloaking", "deactivate_cloaking"}:
+        return frozenset({"own_fleets"})
+    if action in {"respond_to_diplomatic_action", "vote_on_diplomatic_action", "cast_galactic_vote"}:
+        return frozenset()
+    if action == "set_situation_approach":
+        return frozenset({"situations"})
+    if action in {"pin_first_contact", "track_first_contact"}:
+        return frozenset({"first_contacts"})
+    if action == "assign_diplomatic_leader":
+        return frozenset({"leaders", "first_contacts", "relations"})
+    if action == "select_leader_trait":
+        return frozenset({"leaders"})
+    if action == "propose_diplomatic_action":
+        return frozenset({"relations"})
+    if action in {"recruit_army", "cancel_army_recruitment"}:
+        return frozenset({"economy"})  # Colony, carrier, pops and the planet's army queue.
+    if action == "build_ship":
+        return frozenset({"shipyards"})
+    if action in {"reinforce_selected_fleet", "repair_fleet", "return_fleet_to_base"}:
+        return frozenset({"ships"})
+    if action in {"market_buy_resource", "market_sell_resource", "set_monthly_trade"}:
+        return frozenset({"market"})
+    if action in AGENDA_ORDERS:
+        return frozenset({"government"})
+    if action == "assign_council_leader":
+        return frozenset({"diplomacy"})  # The council register and the country's leaders.
+    if action in RESEARCH_ORDERS:
+        return frozenset({"research"})
+    if action in {"survey_system", "build_outpost", "build_mining_station", "build_research_station",
+                  "colonize_with_existing_ship", "build_colony_ship", "research_anomaly"}:
+        return frozenset({"economy", "ships"})
+    if application == "economy_governance" and action in {
+        "build_building", "build_district", "upgrade_building", "build_zone",
+        "activate_tradition", "clear_blocker",
+    }:
+        return frozenset({"economy"})
+    return APPLICATION_DOMAINS[application]
 
 
 class DepartmentView(Mapping):
@@ -119,9 +153,7 @@ class DepartmentView(Mapping):
         if key not in self._orders:
             owner = self.header["country_id"]
             if key == "military":
-                domain = self.snapshot.fleet_profile(owner=owner)
-                domain = {**domain, "systems": [r for r in domain.get("systems", ())
-                                                if r.get("discovered_by_owner") or r.get("owned_by_owner")]}
+                domain = self.snapshot.fleet_orders(owner)
             elif key == "research":
                 domain = self.snapshot.research_profile(owner=owner, game_root=None)
             else:
@@ -155,6 +187,8 @@ class ObservationSource:
         self.original: Path | None = None
         self.source_signature: tuple | None = None
         self._loaded_save: tuple[Path, int] | None = None
+        self._staged = {}
+        self.receipt_frames = []
         self.revision = 0
         self.game_date: str | None = None
         self.timeline = history.timeline if history else 0
@@ -162,9 +196,15 @@ class ObservationSource:
         self._lock = threading.RLock()
         self._countries_cache = None
         self._visible = {}  # country -> (projection key, projection)
+        self._review_world = {}
         self._live_world = {}  # country -> the reading of the running game everyone shares
         self._reading = threading.RLock()
+        self._country_readers = {}
+        self.failed_countries = {}
+        self._published_at = 0.0
         self._pending_reads = {}
+        self._inflight = {}
+        self._completed = {}
         self._read_at = {}  # (country, domain) -> when its last read from the game began
         self._live_player = None
         self._name_settings = name_settings
@@ -185,28 +225,51 @@ class ObservationSource:
         with self._lock:
             if self._live_reader is not reader:
                 self._live_reader = reader
+                self._country_readers.clear()
+                self.failed_countries.clear()
+                self._live_player = None
                 self._countries_cache = None
                 self._visible.clear()
                 self._live_world.clear()
+                self._review_world.clear()
                 self._read_at.clear()
+                self._completed.clear()
 
     def detach_live_reader(self) -> None:
         """Fall back to save-backed snapshots when disconnected from a running game."""
         with self._lock:
             if self._live_reader is not None:
                 self._live_reader = None
+                self._country_readers.clear()
+                self.failed_countries.clear()
                 self.snapshot = self._save_snapshot
                 self._countries_cache = None
                 self._visible.clear()
                 self._live_world.clear()
+                self._review_world.clear()
                 self._read_at.clear()
+                self._completed.clear()
 
     def live_active(self) -> bool:
         with self._lock:
             return self._live_reader is not None
 
+    @contextmanager
+    def _publishing(self, lock):
+        # Wake joined queries at publication, before another writer takes the lane.
+        with acquire(lock, "reader_wait"):
+            published = threading.Event()
+            with self._lock:
+                self._inflight[lock] = published
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._inflight.pop(lock)
+                    published.set()
+
     @timed("refresh")
-    def refresh_live(self, country_id: int | None = None, *, only: frozenset[str] | None = None, warm: bool = False):
+    def refresh_live(self, country_id: int | None = None, *, only: frozenset[str] | None = None, warm: bool = False, share: bool = False):
         """Read the running game (no pause required) and share the reading.
 
         `only` names the domains a query or an order is about to use: the empire's own objects
@@ -221,49 +284,93 @@ class ObservationSource:
         asked = time.monotonic()
         scoped = country_id is not None and only is not None
         key = (id(reader), country_id)
-        if scoped:
-            with self._lock:
+        with self._lock:
+            timeline = self.timeline
+            if scoped:
                 self._pending_reads.setdefault(key, set()).update(only)
-        with acquire(self._reading, "reader_wait"):
+            # A native reader owns the incremental tables, tokens and lock of one empire.
+            # The controller and its implicit (None) reads share the original reader.
+            lane, lock = reader, self._reading
+            if country_id is not None and self._live_player not in (None, country_id):
+                if country_id not in self._country_readers:
+                    from iag.stellaris.execution.live_world_reader import LiveWorldReader
+                    if isinstance(reader, LiveWorldReader):
+                        lane = LiveWorldReader(reader.client, session_id=reader.session_id,
+                                               slice_budget_us=reader.slice_budget_us)
+                        self._country_readers[country_id] = lane, threading.RLock()
+                lane, lock = self._country_readers.get(country_id, (reader, self._reading))
+            publishing = self._inflight.get(lock) if scoped and share else None
+        if publishing:
+            with phase("reader_wait"):
+                publishing.wait()
             with self._lock:
-                if reader is not self._live_reader:
+                if reader is not self._live_reader or timeline != self.timeline:
+                    self._pending_reads.pop(key, None)
+                    return None
+                if all(self._completed.get((country_id, d), 0) >= asked for d in only | {"country"}):
+                    return self._live_world[country_id]
+        with self._publishing(lock):
+            with self._lock:
+                if reader is not self._live_reader or timeline != self.timeline:
                     self._pending_reads.pop(key, None)
                     return None
                 if scoped:
-                    # Include the domains requested by other departments already in line.
-                    # A request arriving after the read begins still gets its own fresh read.
-                    if all(self._read_at.get((country_id, d), 0) >= asked for d in only | {"country"}):
+                    # A query may join an overlapping refresh. A Post witness must
+                    # begin after submission and never joins a pre-Post observation.
+                    times = self._completed if share else self._read_at
+                    if all(times.get((country_id, d), 0) >= asked for d in only | {"country"}):
+                        pending = self._pending_reads.get(key)
+                        if pending:
+                            pending.difference_update(only)
                         return self._live_world[country_id]
                     only = only | self._pending_reads.pop(key, set())
             started = time.monotonic()
-            live_snap = reader.read_world(country_id, only=only)
+            live_snap = lane.read_world(country_id, only=only)
+            from iag.core.tool_timing import current
+            if (timing := current.get()) is not None:
+                timing.setdefault("observations", []).append({
+                    "country": live_snap.country_id, "domains": sorted(only if only is not None else DOMAINS),
+                    "date": live_snap.game_date, "metrics": getattr(live_snap, "telemetry", {})})
             with self._lock:
-                if self._live_reader is not reader:
+                if self._live_reader is not reader or timeline != self.timeline:
                     return None
-                for domain in (DOMAINS if only is None else only) | {"country"}:
-                    self._read_at[(live_snap.country_id, domain)] = started
                 if country_id is None:
                     self._live_player = live_snap.country_id
                 previous_date = self.game_date
                 world = (getattr(live_snap, "world_identity", None), getattr(live_snap, "world_generation", None))
                 replaced = self._world_key is not None and world != self._world_key
                 self._world_key = world
-                if replaced or (
-                    previous_date
-                    and live_snap.game_date
-                    and tuple(map(int, live_snap.game_date.split(".")))
-                    < tuple(map(int, previous_date.split(".")))
-                ):
+                earlier = (previous_date and live_snap.game_date and
+                           tuple(map(int, live_snap.game_date.split("."))) < tuple(map(int, previous_date.split("."))))
+                overlapping = started < self._published_at
+                if replaced or (earlier and not overlapping):
                     self.timeline += 1
                     if self.agent_history:
                         self.agent_history.unbound(self.timeline)
                     self._live_world.clear()
+                    self._review_world.clear()
+                    self.failed_countries.clear()
                     self._read_at.clear()
+                    self._completed.clear()
+                domains = covered_domains(DOMAINS if only is None else only)
+                completed = time.monotonic()
+                for domain in domains | {"country", "research"}:
+                    self._read_at[(live_snap.country_id, domain)] = started
+                    self._completed[(live_snap.country_id, domain)] = completed
+                pending_key = (id(reader), live_snap.country_id)
+                if pending := self._pending_reads.get(pending_key):
+                    pending.difference_update(domains | {"country", "research"})
+                    if not pending:
+                        self._pending_reads.pop(pending_key)
                 self.revision += 1
                 self._live_world[live_snap.country_id] = live_snap
+                if only is None:
+                    self._review_world[live_snap.country_id] = live_snap
                 if self._live_player in (None, live_snap.country_id):
                     self.snapshot = live_snap  # the player's reading; another empire's is world(country)
-                self.game_date = live_snap.game_date
+                if not (earlier and overlapping and not replaced):
+                    self.game_date = live_snap.game_date
+                self._published_at = time.monotonic()
                 self._willpower_recorded = live_snap.willpower_recorded
                 self._countries_cache = None
         if warm:  # Snapshot-local memoization shares work with concurrent readers.
@@ -273,6 +380,108 @@ class ObservationSource:
                 except (ValueError, KeyError):
                     pass  # visible() reports the domain that cannot be projected
         return live_snap
+
+    def program_domains(self, country_id, since, *, after_post=False):
+        """Domains published while the current read batch was running."""
+        with self._lock:
+            times = self._read_at if after_post else self._completed
+            return {name for (actor, name), stamp in times.items()
+                    if actor == country_id and stamp >= since}
+
+    def system_read(self, country, system):
+        """An exact map lookup refreshes the visible system, its bodies and our orders."""
+        from iag.stellaris.state.fleet_profiles import known_system_ids
+        with self._lock:
+            base = self._live_world.get(country)
+        if base is None or not getattr(base, "tables", None):
+            return None
+        known = known_system_ids(base.tables["country"][country], owner=country, systems=base.tables["galactic_object"])
+        if system not in known:
+            return None
+        return self.station_snapshot(country, system)
+
+    @timed("station_read")
+    def station_snapshot(self, country_id, system_id):
+        return self._point_snapshot(country_id, system_id)
+
+    @timed("event_read")
+    def event_snapshot(self, country_id):
+        return self._point_snapshot(country_id, None)
+
+    @timed("country_read")
+    def country_snapshot(self, country_id, *, market):
+        return self._point_snapshot(country_id, None, market=market)
+
+    @timed("building_queues_read")
+    def building_queues_snapshot(self, country_id):
+        return self._point_snapshot(country_id, None, building_queues=True)
+
+    @timed("situation_read")
+    def situation_snapshot(self, country_id):
+        return self._point_snapshot(country_id, None, situations=True)
+
+    @timed("shipyards_read")
+    def shipyards_snapshot(self, country_id):
+        return self._point_snapshot(country_id, None, shipyards=True)
+
+    @timed("shipyard_read")
+    def shipyard_snapshot(self, country_id, yard, *, design=None):
+        return self._point_snapshot(country_id, None, yard=yard, design=design)
+
+    @timed("colony_queue_read")
+    def proposal_snapshot(self, country_id, recipient):
+        return self._point_snapshot(country_id, None, recipient=recipient)
+
+    def leader_snapshot(self, country_id, target):
+        return self._point_snapshot(country_id, None, leader_post=(
+            target["leader_id"], target.get("fleet_id"), target.get("council_position_id")))
+
+    def colony_queue_snapshot(self, country_id, colony_id, *, army=False):
+        return self._point_snapshot(country_id, None, colony_queue=(colony_id, army))
+
+    def _point_snapshot(self, country_id, system_id, *, market=None, building_queues=False, shipyards=False, yard=None, design=None, situations=False, colony_queue=None, leader_post=None, recipient=None):
+        with self._lock:
+            lane = self._country_readers.get(country_id, (self._live_reader,))[0]
+            base = self._live_world.get(country_id)
+            timeline = self.timeline
+        if not base or not lane:
+            return None
+        if building_queues:
+            result = lane.building_queues_snapshot(base)
+            domain = "building_queues"
+        elif situations:
+            result = lane.situation_snapshot(base)
+            domain = "situations"
+        elif recipient is not None:
+            result = lane.proposal_snapshot(base, recipient)
+            domain = "proposal"
+        elif leader_post is not None:
+            result = lane.leader_snapshot(base, *leader_post)
+            domain = "leader_post"
+        elif colony_queue is not None:
+            result = lane.colony_queue_snapshot(base, *colony_queue)
+            domain = "army_queue" if colony_queue[1] else "colony_queue"
+        elif shipyards:
+            result = lane.shipyards_snapshot(base)
+            domain = "shipyards"
+        elif yard is not None:
+            result = lane.shipyard_snapshot(base, yard, design)
+            domain = "shipyard"
+        elif market is not None:
+            result = lane.country_snapshot(base, market=market)
+            domain = "market" if market else "country"
+        else:
+            result = lane.event_snapshot(base) if system_id is None else lane.station_snapshot(base, system_id)
+            domain = "events" if system_id is None else "system"
+        from iag.core.tool_timing import current
+        if (timing := current.get()) is not None:
+            timing.setdefault("observations", []).append({
+                "country": country_id, "domains": [domain], "system_id": system_id,
+                "date": result.game_date, "metrics": result.telemetry})
+        with self._lock:
+            if timeline != self.timeline or lane is not self._country_readers.get(country_id, (self._live_reader,))[0]:
+                return None
+        return result
 
     def live_world(self, country_id: int | None = None):
         """The shared reading for this empire; the first to ask for an empire takes its first reading."""
@@ -284,19 +493,101 @@ class ObservationSource:
         """The reading this empire's views are made from."""
         return (self.live_world(country_id) if self._live_reader is not None else None) or self.snapshot
 
+    def review_world(self, country):
+        """A narrow tool read must not displace the scheduler's complete frame."""
+        with self._lock:
+            frame = self._review_world.get(country)
+        return frame or self.world(country)
+
     def renew_live(self):
-        """Renew the shared reading of every empire being read, the player's last; returns it."""
-        for country in list(self._live_world):
-            if country != self._live_player:
-                self.refresh_live(country, warm=True)
-        return self.refresh_live(warm=True)
+        """The controller owns world identity. One failed ministry cannot stop its clock."""
+        from iag.stellaris.execution.native_runtime import NativeRuntimeError
+        player = self.refresh_live(warm=True)
+        if player is None:
+            return None
+        with self._lock:
+            countries = set(self._live_world) | self.failed_countries.keys()
+        roster = getattr(player, "country_refs", ())
+        for country in sorted(countries - {player.country_id}):
+            missing = player.country_id in roster and country not in roster
+            if not missing:
+                try:
+                    self.refresh_live(country, warm=True)
+                    with self._lock:
+                        self.failed_countries.pop(country, None)
+                    continue
+                except (NativeRuntimeError, ValueError, OSError) as error:
+                    reason = str(error)
+            with self._lock:
+                self.failed_countries[country] = "absent_from_roster" if missing else reason
+                self._live_world.pop(country, None)
+                self._review_world.pop(country, None)
+                self._country_readers.pop(country, None)
+                for times in (self._read_at, self._completed):
+                    for key in list(times):
+                        if key[0] == country:
+                            del times[key]
+        return player
 
     def follow_loaded_save(self, path: Path):
         """Ignore pre-load files newer than the selected save until the game writes again."""
         with self._lock:
             self._world_key = None
+            self._review_world.clear()
+            self._staged.clear()
             self._loaded_save = (path, max(p.stat().st_mtime_ns for p in path.parent.rglob("*.sav")))
             self.source_signature = None
+
+    def _archive_write(self, source, stat):
+        # One read supplies metadata, digest and archived bytes. A changing autosave is retried.
+        data = source.read_bytes()
+        after = source.stat()
+        if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise RuntimeError(
+                "Autosave is still changing; observation will retry."
+            )
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as save:
+                metadata = save.read("meta").decode("utf-8-sig", errors="replace")
+                save.getinfo("gamestate")
+                if self.agent_history and (bad_member := save.testzip()):
+                    raise zipfile.BadZipFile(f"Invalid member {bad_member}")
+        except (zipfile.BadZipFile, EOFError, KeyError, zlib.error) as error:
+            raise RuntimeError(f"Could not read Stellaris save {source.name}; observation will retry.") from error
+        match = DATE.search(metadata)
+        date = match.group(1) if match else None
+        digest = hashlib.sha256(data).hexdigest()
+        path = self.archive / (digest + ".sav")
+        if not path.exists():
+            tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        return metadata, date, digest, path
+
+    def capture_writes(self, settings, session_id):
+        """Archive completed writes while an empire reading or a model keeps the tick busy."""
+        directory = settings.get("save_directory")
+        epoch = settings.get("observation_epoch", 0)
+        if not directory or settings.get("save_path") or not self.agent_history:
+            return
+        with self._lock:
+            previous = self._history.get(session_id, {})
+            mark = previous.get("written_ns")
+            if (not self._live_reader or not mark or self._loaded_save
+                    or previous.get("observation_epoch") != epoch):
+                return
+        for source in Path(directory).expanduser().rglob("*.sav"):
+            stat = source.stat()
+            if stat.st_mtime_ns <= mark:
+                continue
+            signature = (str(source.resolve()), stat.st_size, stat.st_mtime_ns, session_id, epoch)
+            with self._lock:
+                if signature in self._staged:
+                    continue
+            sample = self._archive_write(source, stat)
+            with self._lock:
+                if self._history.get(session_id) is previous:
+                    self._staged[signature] = sample
 
     def update(self, settings: dict, session_id: str, *, monthly_ready: Callable[[str], bool] | None = None) -> bool:
         source = (
@@ -319,6 +610,7 @@ class ObservationSource:
                 "Configure a Stellaris save file or autosave directory."
             )
         with self._lock:
+            self.receipt_frames.clear()
             previous = self._history.get(session_id, {})
             if self.source_signature is None and not self._loaded_save:
                 pin = self._history.get(session_id, {}).get("loaded")
@@ -339,13 +631,22 @@ class ObservationSource:
                     and source.stat().st_mtime_ns > watermark
                     and previous["observation_epoch"] == settings.get("observation_epoch", 0)):
                 last_write = source.stat().st_mtime_ns
-                writes = sorted((p.stat().st_mtime_ns, p) for p in candidates if p != source)
-                for written, path in writes:
+                epoch = settings.get("observation_epoch", 0)
+                writes = {(p.stat().st_mtime_ns, p): None for p in candidates if p != source}
+                for signature in list(self._staged):
+                    name, size, written, sid, generation = signature
+                    if (sid, generation) != (session_id, epoch) or written <= watermark:
+                        del self._staged[signature]
+                    elif written < last_write:
+                        from types import SimpleNamespace
+                        writes[written, Path(name)] = SimpleNamespace(st_size=size, st_mtime_ns=written)
+                for written, path in sorted(writes):
                     if watermark < written <= last_write:
-                        self._observe_file(path, settings, session_id, monthly_ready)
-            return self._observe_file(source, settings, session_id, monthly_ready)
+                        self._observe_file(path, settings, session_id, monthly_ready, writes[written, path])
+            changed = self._observe_file(source, settings, session_id, monthly_ready)
+            return changed or bool(self.receipt_frames)
 
-    def _observe_file(self, source, settings, session_id, monthly_ready):
+    def _observe_file(self, source, settings, session_id, monthly_ready, stat=None):
         self._settings = settings
         previous = self._history.get(session_id, {})
         observation_epoch = settings.get("observation_epoch", 0)
@@ -360,7 +661,7 @@ class ObservationSource:
             if not self.agent_history:
                 self.timeline = int(previous.get("timeline", 0))
             self.revision = int(previous.get("revision", 0))
-        stat = source.stat()
+        stat = stat or source.stat()
         signature = (
             str(source.resolve()),
             stat.st_size,
@@ -375,29 +676,8 @@ class ObservationSource:
         ) else None
         if monthly and not monthly_ready(monthly[1]):
             return False
-        # One read supplies metadata, digest and archived bytes. A changing autosave is retried.
-        data = source.read_bytes()
-        after = source.stat()
-        if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-            raise RuntimeError(
-                "Autosave is still changing; observation will retry."
-            )
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as save:
-                metadata = save.read("meta").decode("utf-8-sig", errors="replace")
-                save.getinfo("gamestate")
-                if (monthly or self.agent_history) and (bad_member := save.testzip()):
-                    raise zipfile.BadZipFile(f"Invalid member {bad_member}")
-        except (zipfile.BadZipFile, EOFError, KeyError, zlib.error) as error:
-            raise RuntimeError(f"Could not read Stellaris save {source.name}; observation will retry.") from error
-        match = DATE.search(metadata)
-        date = match.group(1) if match else None
-        digest = hashlib.sha256(data).hexdigest()
-        path = self.archive / (digest + ".sav")
-        if not path.exists():
-            tmp = path.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(path)
+        sample = self._staged.pop(signature, None)
+        metadata, date, digest, path = sample or self._archive_write(source, stat)
         explicit_reload = bool(previous) and observation_epoch != previous.get(
             "observation_epoch", 0
         )
@@ -416,7 +696,7 @@ class ObservationSource:
         save_snapshot = WorldSnapshot(
             SnapshotIdentity(
                 path,
-                len(data),
+                stat.st_size,
                 archived_stat.st_mtime_ns,
                 digest,
                 session_id,
@@ -428,6 +708,8 @@ class ObservationSource:
             self.timeline = self.agent_history.confirm(save_snapshot, source, stat.st_mtime_ns,
                 reload=explicit_reload or bool(date_rollback), timeline=self.timeline, world=self._world_key)
         self._save_snapshot = save_snapshot
+        if self._live_reader is not None:
+            self.receipt_frames.append((self.timeline, save_snapshot.identity, signature))
         if self._live_reader is None:
             self.snapshot = save_snapshot
         dlcs = dict(parse_clausewitz(metadata)).get("required_dlcs")
@@ -451,12 +733,12 @@ class ObservationSource:
         history_tmp.replace(self._history_path)
         return True
 
-    def receipt_save(self):
+    def receipt_save(self, frame=None):
         """Use the observed bytes even after the game rotates the original file."""
         from iag.stellaris.execution.save_reconciliation import read_save
         with self._lock:
-            identity = self._save_snapshot.identity
-            original, _, mtime, *_ = self.source_signature
+            identity, signature = frame if frame else (self._save_snapshot.identity, self.source_signature)
+            original, _, mtime, *_ = signature
         evidence = read_save(identity.path)
         if evidence["sha256"] != identity.sha256:
             raise ValueError("Archived save digest mismatch")
@@ -510,9 +792,9 @@ class ObservationSource:
 
         return resolve
 
-    def ship_names(self, country_id):
+    def ship_names(self, country_id, *, snapshot=None):
         """Names of ships in the requested empire's own fleets (live memory when connected)."""
-        snapshot = self.world(country_id)
+        snapshot = snapshot or self.world(country_id)
         with self._lock:
             if snapshot is None:
                 return []
@@ -617,20 +899,55 @@ class ObservationSource:
         from iag.stellaris.state.diplomacy_profiles import diplomacy_profile
         errors = {}
         domains = {}
+        if focus in ("situation_log", "government", "traditions", "civics", "edicts",
+                     "armies", "planet_armies", "discoveries", "construction_queues", "leaders"):
+            from .domain_directory import DIRECTORY
+            domain = DIRECTORY[focus].domain
+            stamp = snapshot.domain_timestamps.get(domain, {})
+            stale = stamp.get("game_date", game_date) != game_date
+            facts = {"stale_domains": [domain] if stale else [],
+                     "read_status": "stale" if stale else stamp.get("status", "read")}
+            if focus == "construction_queues":
+                economy = snapshot.economy_state(owner=country_id)
+                facts["planets"] = economy["planets"]
+                stamps = snapshot.domain_timestamps
+                yard = stamps.get("shipyards") or stamps.get("military", {})
+                if yard.get("game_date") != game_date:
+                    facts["stale_domains"].append("shipyards")
+                    facts["read_status"] = "stale"
+                elif yard.get("status") == "partial":
+                    facts["read_status"] = "partial"
+            elif focus in ("armies", "planet_armies"):
+                from iag.stellaris.state.player_action_observations_t378 import army_observations
+                facts["player_action_observations"] = {"armies": army_observations(snapshot.index, country_id)}
+            elif focus != "discoveries":
+                from iag.stellaris.state.governance_observations_t378 import governance_observations
+                from iag.stellaris.state.governance_observations_t378_catalog import installed_catalog
+                from iag.stellaris.state.governance_query_completion_t378 import complete_governance
+                stamp_args = dict(game_date=game_date, snapshot_id=snapshot.identity.sha256, source=obs_source)
+                gov = governance_observations(snapshot.index, country_id, localization=localization,
+                    catalog=installed_catalog(game_root) if game_root else None, **stamp_args)
+                facts["governance_observations"] = complete_governance(gov, snapshot.index, country_id, **stamp_args)
+            return {"session_id": snapshot.identity.campaign_id, "country_id": country_id,
+                    "game_date": game_date, "game_version": snapshot.game_version, "source": obs_source,
+                    "domains": {domain: facts}, "errors": {}, "domain_timestamps": snapshot.domain_timestamps,
+                    "snapshot_id": snapshot.identity.sha256}, snapshot
         factories = {
             "diplomacy": lambda: diplomacy_profile(snapshot, country_id, localization=localization),
             "economy": lambda: snapshot.economy_state(owner=country_id),
-            "military": lambda: copy.deepcopy(
-                snapshot.fleet_profile(owner=country_id)
-            ),
+            "military": lambda: _fleet_view(snapshot.fleet_profile(owner=country_id), focus),
             "research": lambda: copy.deepcopy(
                 snapshot.research_profile(owner=country_id, game_root=game_root)
             ),
         }
-        if focus == "fleet_orders":
+        if focus == "research":
+            factories = {"research": factories["research"]}
+        elif focus == "fleet_orders":
             factories = {"military": dict}
-        elif focus == "system":
+        elif focus in ("system", "fleet_move"):
             factories = {"military": factories["military"]}
+        elif focus == "military":
+            del factories["diplomacy"]
         elif focus in ("outliner", "economy", "diplomacy"):
             requested = {"military", "economy", focus}
             factories = {key: fn for key, fn in factories.items() if key in requested}
@@ -689,11 +1006,20 @@ class ObservationSource:
             fleet["player_action_observations"] = {"armies": army_observations(snapshot.index, country_id)}
         elif focus in ("system", "fleet_orders"):
             from iag.stellaris.execution.navigation_actions_t378 import observe
-            fleet["player_action_observations"] = {"navigation": observe(snapshot.index, country_id)}
-        if focus in ("system", "fleet_orders", "outliner"):
+            fleet["player_action_observations"] = {"navigation": observe(snapshot.index, country_id, all_fleets=True)}
+        if focus == "research":
+            if "research" in domains:
+                stamp = dict(snapshot.domain_timestamps["research"])
+                research.update(handbook_topic="decision_checks", observed_at=stamp,
+                                read_sources={"research": stamp}, stale_domains=[], read_status=stamp["status"])
+            return {"country_id": country_id, "game_date": game_date, "source": obs_source,
+                    "game_version": game_version, "snapshot_id": snapshot.identity.sha256,
+                    "domains": domains, "errors": errors}, snapshot
+        if focus in ("system", "fleet_orders", "outliner", "fleet_move"):
             stamps = getattr(snapshot, "domain_timestamps", {})
             if "military" in stamps:
-                sources = ({"military", "galaxy_map"} if focus == "system" else
+                sources = ({"military", "economy", "galaxy_map"} if focus == "system" else
+                           {"ships" if "ships" in stamps else "military"} if focus == "fleet_orders" else
                            DOMAINS | {"research", "galaxy_map"})
                 relevant = {k:v for k,v in stamps.items() if k in sources}
                 fleet["stale_domains"] = [k for k,v in relevant.items() if v["game_date"] != game_date]
@@ -702,8 +1028,11 @@ class ObservationSource:
             return {"session_id":snapshot.identity.campaign_id, "country_id":country_id, "domains":domains,
                     "source":obs_source, "game_date":game_date, "game_version":game_version, "errors":errors,
                     "snapshot_id":snapshot.identity.sha256, "domain_timestamps":stamps}, snapshot
-        if game_root and visible_systems and "economy" in domains and focus not in ("outliner", "diplomacy"):
+        if game_root and visible_systems and "economy" in domains and focus not in ("outliner", "diplomacy", "military"):
             from iag.stellaris.state.strategic_view import expansion_targets
+            from iag.stellaris.state.expansion_profiles import colonization_orders
+            economy["colonization_orders"] = list(colonization_orders(
+                snapshot.index, snapshot.index.numeric_map("country")[country_id]))
             economy["expansion_targets"] = list(expansion_targets(snapshot.index, country_id, visible_systems, game_root))
         fleet["wars"] = domains.get("diplomacy", {}).get("wars", [])
         roster = leader_roster(snapshot.index, country_id, localization)
@@ -723,7 +1052,7 @@ class ObservationSource:
                 ideology = correct_pending_summary(ideology, snapshot.index, country_id)
             if ideology is not None:
                 economy["ideology"] = ideology
-        elif "economy" in domains:
+        elif "economy" in domains and focus != "military":
             from iag.stellaris.game_knowledge import normalized_version
             economy["leader_roster"] = roster
             if (normalized_version(str(game_version or "")) or "").startswith("4.6."):
@@ -782,8 +1111,10 @@ class ObservationSource:
                 fleet["galactic_halls"] = ideology["willpower"]["galactic_halls"]
                 fleet["arkship_halls"] = ideology["willpower"]["arkship_halls"]
                 fleet["cultural_envoys"] = ideology["willpower"]["cultural_envoys"]
-        if ideology is not None and "diplomacy" in domains:
-            domains["diplomacy"]["ideology"] = copy.deepcopy(ideology)
+        if "diplomacy" in domains:
+            domains["diplomacy"]["envoys"] = [entry for entry in roster["leaders"] if entry["class"] == "envoy"]
+            if ideology is not None:
+                domains["diplomacy"]["ideology"] = copy.deepcopy(ideology)
         project_decision_evidence(domains)
         from iag.stellaris.game_knowledge import normalized_version
         if normalized_version(game_version or "") == "4.6.2":
@@ -830,13 +1161,18 @@ class ObservationSource:
                     self._visible[country_id] = (projection_key, cached)
         return result, snapshot
 
-    def galaxy_map(self, country_id: int, *, adjacent_to=None, direction=None, feature=None) -> dict:
+    def galaxy_map(self, country_id: int, *, adjacent_to=None, direction=None, feature=None, snapshot=None) -> dict:
         """Default camera orientation. A filtered answer contains only matching systems and their approach."""
-        state, snapshot = self.visible_snapshot(country_id, None, presentation=None, focus="system")
-        visible_by_id = {
-            s["system_id"]: s
-            for s in state["domains"].get("military", {}).get("systems", [])
-        }
+        from iag.core.tool_timing import batch
+        reads = batch.get()
+        view = reads.get("map_view") if reads and snapshot is not None else None
+        if view and view[0] is snapshot and view[1] == country_id:
+            _, _, state, visible_by_id = view
+        else:
+            state, snapshot = self.visible_snapshot(country_id, None, presentation=None, focus="system", snapshot=snapshot)
+            visible_by_id = {s["system_id"]: s for s in state["domains"].get("military", {}).get("systems", [])}
+            if reads is not None and reads.get("world") is snapshot:
+                reads["map_view"] = snapshot, country_id, state, visible_by_id
         raw = snapshot.index.optional_numeric_map("galactic_object")
         if direction and adjacent_to is None:
             raise ValueError("direction requires adjacent_to")

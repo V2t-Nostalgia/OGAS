@@ -139,3 +139,47 @@ def test_slot_batch_excludes_only_native_denials_then_validates_every_survivor()
     assert len(pages)==100 and checked == list(range(0,100,3))
     assert pages[1]["rejected"][0]["reason"] == "native_building_slot_unavailable"
     assert pages[3]["rejected"][0]["reason"] == "price"
+
+
+def test_search_record_stores_one_copy_per_batch_without_changing_offers():
+    from iag.stellaris.execution.construction_search import search_record
+    page = {"instances": [{"instance_id": "a"}, {"instance_id": "b"}]}
+    result = {"instances": page["instances"],
+              "audit": [{"position": i, "page": {"batch_evidence": page, "instances": [offer]}}
+                        for i, offer in enumerate(page["instances"])]}
+    record = search_record({"campaign": "A"}, result)
+    assert record["batches"] == [page]
+    assert [x["page"]["batch_index"] for x in record["result"]["audit"]] == [0, 0]
+    assert record["result"]["instances"] == result["instances"]
+    assert result["audit"][0]["page"]["batch_evidence"] is page
+    assert search_record({}, {"instances": []})["batches"] == []
+
+
+def test_resource_change_reuses_only_proved_misses_for_identical_native_positions():
+    from iag.stellaris.execution.construction_search import validate_building_batch
+    attempts = []
+    def available(action, *, indices, **kwargs):
+        attempts.append(indices)
+        return {"instances": [{"parameter_sources": {"candidate_index": 2}}],
+                "rejected": [{"candidate_index": i, "native_rule_false": i == 1} for i in indices if i != 2]}
+
+    positions = [dict(index=i, colony=76, building=f"b{i}") for i in (1, 2, 3)]
+    prior = {}
+    validate_building_batch(positions, available, None, {}, prior, 52)
+    rows = validate_building_batch(positions, available, None, prior, {}, 56)
+    assert rows[1]["observed_at"] == 52 and rows[2]["instances"]
+    positions[0]["colony"] = 63
+    validate_building_batch(positions, available, None, prior, {}, 56)
+    assert attempts == [(1, 2, 3), (2, 3), (1, 2, 3)]
+
+
+def test_no_building_offer_exposes_actual_shortfalls_without_assuming_one_cause():
+    from iag.stellaris.execution.construction_search import native_shortfalls
+    reasons = ["\x13trigger_no\x13\xa0\x11RLacking\x11! \x11R\x13minerals|1 559 \x13rare_crystals|1 2\x11!",
+               "native_building_slot_unavailable", "缺少 \x13minerals|1 24.5", "\x13energy|1 10"]
+    rows = [{"position": {"colony": 76, "building": f"b{i}"},
+             "page": {"rejected": [{"native_rule_false": True, "reason": r}]}}
+            for i, r in enumerate(reasons)]
+    assert native_shortfalls(rows) == [
+        {"colony": 76, "building": "b0", "missing": {"minerals": 559, "rare_crystals": 2}},
+        {"colony": 76, "building": "b2", "missing": {"minerals": 24.5}}]

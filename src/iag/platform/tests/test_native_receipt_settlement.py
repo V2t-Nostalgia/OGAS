@@ -14,6 +14,7 @@ from iag.stellaris.execution.native_runtime import NativeRuntimeOutcome
 class Events:
     def __init__(self):
         self.rows = []
+        self.settle_agent_save = Mock()
 
     def event(self, session_id, country_id, kind, payload):
         self.rows.append((kind, payload))
@@ -41,6 +42,7 @@ class SettleNativeReceiptsTests(unittest.TestCase):
             PlatformService._settle_native_receipts(platform)
         settle.assert_called_once_with(service.store, Path("x.sav"), service.provider.output / "save-reconciliation.json", observed=unittest.mock.ANY)
         platform.byoa.native_settled.assert_called_once_with("play-1", service.store.path)
+        platform.store.settle_agent_save.assert_called_once_with("s1", 0, "play-1", True)
         self.assertEqual([kind for kind, _ in platform.store.rows], ["native_receipt_settled_by_save"])
         self.assertEqual(platform.store.rows[0][1]["outcome"], "confirmed")
 

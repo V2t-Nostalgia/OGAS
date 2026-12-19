@@ -97,7 +97,6 @@ async function boot() {
     eventsAt: null, eventsError: null,
   };
   let events = createEventCenter();
-  let eventsPrimed = false;
   let convo = null;
   let draft = '';
   const drafts = new Map();
@@ -297,7 +296,6 @@ async function boot() {
     if (!changed) return;
     // Another save or empire: this overlay now speaks for it, starting clean.
     events = createEventCenter();
-    eventsPrimed = false;
     S.openSeq = null; S.plans = null; S.executions = null; S.selection = null; S.health = null;
     if (convo) convo.dispose();
     drafts.clear();
@@ -334,12 +332,11 @@ async function boot() {
     }
     S.eventsError = null; S.eventsAt = Date.now();
     const fresh = events.ingest(r.data);
-    if (eventsPrimed && fresh.some(isMajor)) {
+    if (fresh.some(ev => events.isLive(ev) && isMajor(ev))) {
       S.alertUntil = Date.now() + ALERT_MS;
       clearTimeout(alertTimer);
       alertTimer = setTimeout(renderBeacon, ALERT_MS + 50);
     }
-    eventsPrimed = true;
     renderBeacon();
     if (S.expanded) { renderTabs(); if (S.tab === 'notices') renderNotices(); }
   }

@@ -157,7 +157,7 @@ def read_effect(action, target, owner, save, posted):
              and proof.get('action_type') == action and proof.get('target') == selected
              and proof.get('snapshot_id') and proof.get('game_date') == posted['game_date']
              and post_date and save_date and save_date >= post_date)
-    after = state(WorldStateIndex(save['gamestate']), owner) if valid else None
+    after = state(save.get("index") or WorldStateIndex(save["gamestate"]), owner) if valid else None
     matched = transition(action, selected, before, after) if valid and eligible(action, selected, before) else None
     verified = True if matched is True else None
     return _evidence(save, posted, selected, {'before': before, 'after': after}, verified,

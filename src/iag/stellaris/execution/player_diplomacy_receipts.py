@@ -173,7 +173,7 @@ def read_effect(action, target, owner, save, posted):
     before = basis.get("before") if basis.get("owner") == owner and basis.get("target") == target else None
     previous = posted.get("previous_save_effect") or {}
     prior = (previous.get("observed") or {}).get("after") if previous.get("expected") == target else None
-    after = measure(action, target, owner, WorldStateIndex(save["gamestate"]), prior)
+    after = measure(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]), prior)
     grade, verified = "unconfirmed", None
     if before is not None and after is not None:
         if action == RELATIONSHIP_ACTION:

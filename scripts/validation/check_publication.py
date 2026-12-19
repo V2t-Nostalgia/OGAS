@@ -57,7 +57,9 @@ def staged_version(files: dict[str, bytes]) -> str | None:
 
 def audit(files: dict[str, bytes]) -> dict:
     python_version = staged_version(files)
-    release = semver(python_version).replace("+hotfix.", ".") if python_version else None
+    release = python_version
+    if python_version and not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", python_version):
+        release = semver(python_version)
     tag = f"v{release}" if release else None
     errors, historical, links = [], [], 0
     for name, body in files.items():

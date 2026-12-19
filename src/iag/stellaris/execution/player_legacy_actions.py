@@ -210,7 +210,7 @@ def read_effect(action, target, owner, save, posted):
              and proof.get("snapshot_id") and proof.get("game_date") == posted["game_date"]
              and post_date and save_date and save_date >= post_date and before is not None)
     try:
-        after = measure(action, owner, WorldStateIndex(save["gamestate"]), selected) if valid else None
+        after = measure(action, owner, save.get("index") or WorldStateIndex(save["gamestate"]), selected) if valid else None
     except ValueError as error:
         return _evidence(save, posted, selected, {"before": _visible_state(before), "parse_error": str(error)}, None,
                          "legacy_effect_evidence_incomplete")

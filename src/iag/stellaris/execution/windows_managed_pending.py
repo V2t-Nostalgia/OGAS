@@ -195,6 +195,10 @@ def _linked_request_id(label: str, request_id: str) -> str:
     return f"m{label}-{digest[:60]}"
 
 
+class PendingNotPosted(NativeRuntimeError):
+    """Failure while reading or validating, before the command entered transport."""
+
+
 class PendingRoute:
     """enumerate → quote → submit for one bound pending-decision session.
 
@@ -416,20 +420,25 @@ class PendingRoute:
         unknown outcomes propagate as :class:`NativeRuntimeError` with no
         retry and no repost.
         """
-        request_id = _request_id(request_id)
-        target_id, choice = self._selectors(action, target)
-        state = self.enumerate(
-            action, request_id=_linked_request_id("pre", request_id)
-        )
-        self._require_pending(action, state, target_id, choice)
-        quote = self.quote(
-            action, target, request_id=_linked_request_id("val", request_id)
-        )
-        if quote.native_is_valid is not True:
-            raise NativeRuntimeError(
-                "Native IsValid rejected the managed pending action: "
-                + (quote.native_reason or "native_is_valid_false")
+        from .native_capabilities import BEFORE_POST
+        try:
+            request_id = _request_id(request_id)
+            target_id, choice = self._selectors(action, target)
+            state = self.enumerate(
+                action, request_id=_linked_request_id("pre", request_id)
             )
+            self._require_pending(action, state, target_id, choice)
+            quote = self.quote(
+                action, target, request_id=_linked_request_id("val", request_id)
+            )
+            if quote.native_is_valid is not True:
+                raise NativeRuntimeError(
+                    "Native IsValid rejected the managed pending action: "
+                    + (quote.native_reason or "native_is_valid_false")
+                )
+            BEFORE_POST.get()()
+        except Exception as error:
+            raise PendingNotPosted(str(error)) from error
         response = self._client._request(
             request_id=request_id,
             action=(_SUBMIT_ACTIONS[action].replace("_managed_", "_player_")

@@ -4,7 +4,7 @@ No cursor crosses the model boundary. Exact targets use existing binding/witness
 APIs; unsupported index-only construction is reported, never guessed.
 """
 from __future__ import annotations
-from iag.core.tool_timing import acquire, cancelled, phase
+from iag.core.tool_timing import acquire, batch, cancelled, phase
 
 import uuid
 from contextlib import contextmanager, nullcontext
@@ -45,13 +45,26 @@ def _window(service, *, allow_pause=True):
                 op.close()
 
 
-def _same_frame(service, frame, *, same_date=False):
+class ConcurrentPost(ValueError):
+    """A different command changed the query window in the same session."""
+
+
+def _same_frame(service, frame, *, same_date=False, navigation=False):
     after = service._frame()
-    keys = ('world_identity', 'instance_id', 'country_id', 'post_invocations')
-    if same_date or frame.get("paused") and after.get("paused"):
-        keys += ('game_date',)
+    keys = ('world_identity', 'instance_id', 'country_id', 'world_generation')
+    if navigation:
+        keys += ("paused",)
     if any(after.get(k) != frame.get(k) for k in keys):
         raise ValueError('Action query crossed a session boundary; discard results')
+    # A player pause can surround an advance. Only an owned pause freezes
+    # the query. Live offers are revalidated again before submission.
+    if frame.get("game_date") != after.get("game_date"):
+        frozen = frame.get("paused") and after.get("paused") and (
+            frame.get("pause_owned") or after.get("pause_owned") or not frame.get("world_generation"))
+        if same_date or frozen or int(after["game_date"]) < int(frame["game_date"]):
+            raise ValueError("Action query crossed a date boundary; discard results")
+    if after.get('post_invocations') != frame.get('post_invocations'):
+        raise ConcurrentPost('Another command crossed the action query frame boundary')
 
 
 def query_fleet_navigation(service, *, destination_system_id, fleet_id=None, fleet_ids=None):
@@ -73,7 +86,15 @@ def query_fleet_navigation(service, *, destination_system_id, fleet_id=None, fle
                 return {'status': 'capability_gap', 'reason': 'native_navigation_provider_unavailable'}
             catalog = provider.native_domain_provider._candidate_catalog()
             if catalog.native_navigation_query_version != 1:
-                return {'status': 'capability_gap', 'reason': 'qualified_native_navigation_query_unavailable'}
+                gap = {'status': 'capability_gap', 'reason': 'qualified_native_navigation_query_unavailable'}
+                if "move_fleet" in authorized:
+                    gap["movement_checks"] = [
+                        {"tool": "fleet_operations__inspect_native_instances", "arguments": {
+                            "action_type": "move_fleet", "target": {
+                                "fleet_id": ref, "destination_system_id": destination_system_id}}}
+                        for ref in selected]
+                    gap["scope"] = "Check the exact move for each fleet. Travel time and route are unavailable."
+                return gap
             directory = provider.output / ('navigation-query-' + uuid.uuid4().hex)
             directory.mkdir(exist_ok=False)
             observations = []
@@ -87,7 +108,7 @@ def query_fleet_navigation(service, *, destination_system_id, fleet_id=None, fle
                 if result.reference != selected_id or result.destination_system_id != destination_system_id:
                     raise ValueError('Native navigation result belongs to another fleet or destination')
                 write_new(directory/f'native-result-{selected_id}.json', result.model_dump(mode='json', by_alias=True))
-                _same_frame(service, frame)
+                _same_frame(service, frame, navigation=True)
                 observations.append({**result.decision_summary(), 'movement_options': result.planning_options(
                     authorized, active_adapter_qualified=getattr(catalog, 'native_fleet_order_target_version', 0) == 1)})
             if fleet_ids is None:
@@ -178,6 +199,20 @@ def _rank(rows, order_by):
     return sorted(rows, key=cmp_to_key(compare))
 
 
+def discovery_tools(service):
+    """Reuse the Windows action descriptions within one program, up to the next dispatch."""
+    reads = batch.get()
+    from iag.stellaris.execution.native_play import NativePlayService
+    if (reads is None or not isinstance(service, NativePlayService)
+            or service.provider.context.get("platform") != "windows-x64"):
+        return service.capabilities()
+    edition = service.edition_actions() if service.edition_actions else None
+    key = ("descriptors", service, id(service.authority), frozenset(edition) if edition is not None else None)
+    if key not in reads:
+        reads[key] = service.capabilities()
+    return reads[key]
+
+
 def query_native_actions(service, *, action_type, target=None, filters=None,
                          order_by=None, limit=8, caller_values=None, allow_pause=True):
     """Resolve one target or search a bounded domain inside ONE tool invocation."""
@@ -188,7 +223,7 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
         if cancelled.get()():
             raise InterruptedError("Cancelled before quotation")
         with phase("capabilities"):
-            tools = {t['action_type']: t for t in service.capabilities()}
+            tools = {t['action_type']: t for t in discovery_tools(service)}
         if not isinstance(action_type, str) or action_type not in tools:
             raise ValueError('Action outside Application assignment/risk/authority')
         tool = tools[action_type]
@@ -274,6 +309,9 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
                     from iag.stellaris.execution.windows_fleet import query_moves
 
                     result = query_moves(service, frame, tool, target, filters, caller_values, limit, result)
+                elif (action_type == "build_building" and target is None and "colony_id" in filters
+                      and is_windows_session(provider.context)):
+                    result = _colony_buildings(service, frame, filters, limit, order_by, result)
                 elif target is not None and action_type in {'start_research', 'build_building'} and is_windows_session(provider.context):
                     result = _windows_exact(service, frame, action_type, target, result)
                 elif target is not None:
@@ -291,6 +329,60 @@ def query_native_actions(service, *, action_type, target=None, filters=None,
                 result['coverage']['ranking_complete'] = False
             _same_frame(service, frame)
             return service._instance_result(action_type, result)
+
+
+def _colony_buildings(service, frame, filters, limit, order_by, result):
+    """Restrict the selector to the requested colony before spending validation slots."""
+    actor = service.authority.actor_country_id
+    world = service.provider.world
+    reads = batch.get()
+    key = ("colony_offers", id(service), actor, canonical(frame), canonical(filters), canonical(order_by), limit)
+    if reads is not None and key in reads:
+        return reads[key]
+    context = service.construction_queue_source(actor) if getattr(service, "construction_queue_source", None) else None
+    occupied = (context or {}).get("occupied", {})
+    excluded = [v for cid, v in occupied.items() if _matches({"colony_id": cid}, {"colony_id": filters["colony_id"]})]
+    if excluded:
+        result["occupied_colonies"] = excluded
+        if filters["colony_id"].get("eq") in occupied:
+            result["reason"] = "colony_occupied"
+            return _finish(result, {}, order_by, limit, True)
+    positions = world.construction_positions(actor)
+    direct = {key: value for key, value in filters.items() if key in ("colony_id", "building_id")}
+    indices = [row["index"] for row in positions
+               if row["colony"] not in occupied and
+               _matches({"colony_id": row["colony"], "building_id": row["building"]}, direct)]
+    coverage = result["coverage"]
+    coverage["enumerated"] = len(indices)
+    size = getattr(service.client, "construction_slot_batch", 0)
+    if size:
+        rejected = set()
+        for start in range(0, len(indices), size):
+            rejected.update(service.client.unavailable_construction_slots(actor, tuple(indices[start:start+size])))
+        indices = [i for i in indices if i not in rejected]
+        coverage["unavailable_slots"] = len(rejected)
+    offers = {}
+    selected = indices[:VALIDATION_BUDGET]
+    for start in range(0, len(selected), BATCH_SIZE):
+        group = selected[start:start+BATCH_SIZE]
+        page = service.available_instances("build_building", offset=group[0], budget=len(group),
+                                           limit=len(group), indices=tuple(group))
+        _same_frame(service, frame)
+        coverage["validation_attempts"] += len(group)
+        coverage["validated"] += page.get("evaluated", 0)
+        coverage["gaps"].extend(page.get("variant_gaps", ()))
+        result["rejected"].extend(page.get("rejected", ()))
+        for item in page["instances"]:
+            if _matches(item["parameters"], filters):
+                offers.setdefault(canonical(item["parameters"]), item)
+        if not order_by and len(offers) >= limit:
+            break
+    complete = (coverage["validated"] == len(indices) and not coverage["gaps"]
+                and all(row.get("native_rule_false") for row in result["rejected"]))
+    answer = _finish(result, offers, order_by, limit, complete)
+    if reads is not None and not service.provider.native_suspended:
+        reads[key] = answer
+    return answer
 
 
 def quote_automatic_construction(service, target):
@@ -314,7 +406,11 @@ def _windows_exact(service, frame, action, target, result, *, resolve_zone=False
     """Use Windows' live selectors and expose only the exact validated tuple."""
     if action == 'start_research':
         area = ('physics', 'society', 'engineering').index(target['area'])
+        country = service.authority.actor_country_id
         rows = frame.get('research_state')
+        if rows is None or frame.get('country_id', country) != country:
+            actor = service.provider.native_domain_provider.research_frame(country)
+            rows = actor.get('research_state')
         if not isinstance(rows, (list, tuple)):
             return {**result, 'status': 'capability_gap', 'reason': 'current_research_state_unavailable'}
         current = [row.get('technology') for row in rows if row.get('area') == area]
@@ -608,10 +704,20 @@ def _native_search(service, frame, action, filters, limit, order_by, result):
         remaining = VALIDATION_BUDGET - coverage['validation_attempts']
         if remaining <= 0:
             break
-        page = service.available_instances(action, offset=offset, continuation=cursor,
-            limit=min(16, remaining), budget=min(16, remaining))
+        # The three science areas filter the same validated page. A script's
+        # first write clears its reads. Never share offers across actors or frames.
+        reads = batch.get() if action == "start_research" else None
+        if reads is not None:
+            key = ("research", id(service), offset, canonical(cursor), canonical(frame))
+        if reads is not None and key in reads:
+            page = reads[key]
+        else:
+            page = service.available_instances(action, offset=offset, continuation=cursor,
+                limit=min(16, remaining), budget=min(16, remaining))
+            _same_frame(service, frame)
+            if reads is not None and not service.provider.native_suspended:
+                reads[key] = page
         coverage['validation_attempts'] += min(16, remaining)
-        _same_frame(service, frame)
         if service.provider.native_suspended:
             raise RuntimeError('Native validation isolated; query cannot continue')
         scanned = page.get('evaluated', 0)

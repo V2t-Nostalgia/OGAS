@@ -14,6 +14,7 @@ import { orderDepartments } from '../logic/overview.js';
 import { planCards, scheduleTimeline, lastReplies, cadenceMonths, pendingCorrections, setupErrorsFor, dueInfo, isCurrentPlan, savedResearch } from '../logic/plans.js';
 import { consoleEl, lamp, meter, tierChip, stateBox, errorState, staleNote, roleLabel, tabs, jsonBlock } from './ui.js';
 import { icon } from './icons.js';
+import { departmentWork } from './observation-panel.js';
 import { createMergeDraft, mergeResult } from './merge-draft.js';
 import { renderTimeline, refreshTimelineClocks } from './agent-timeline.js';
 import { departmentObservations, scopedObservations } from './department-observations.js';
@@ -58,12 +59,13 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
   const sendBtn = h('button', { type: 'button', class: 'btn primary', on: { click: () => send() } }, icon('send'), t('chat.send'));
   const sendNote = h('span', { class: 'grow tiny dim' });
   const suggestions = h('div', { class: 'chips suggest' });
-  const merge = createMergeDraft(ctx, message => {
+  function appendDraft(message) {
     draft = draft ? draft + '\n' + message : message;
     area.value = draft;
     area.focus();
     renderComposerState();
-  });
+  }
+  const merge = createMergeDraft(ctx, appendDraft);
   const composer = h('div', { class: 'composer' }, suggestions, merge.el, area, h('div', { class: 'bar' }, sendNote, interruptBtn, counter, sendBtn));
   // Factual session state that affects writes (a revoked harness, a rules/save
   // version split) stays visible next to the conversation. It never gates the
@@ -219,11 +221,15 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
     const session = store.get('status').data?.session;
     const lock = revocationText(t, session?.autonomy_revocation_reason);
     const mismatch = session?.desktop_execution?.saved_rules_version_mismatch;
-    const sig = `${ctx.i18n.locale}|${lock || ''}|${JSON.stringify(mismatch || null)}`;
+    const work = store.get('overview').data?.departments?.find(d => d.role === role)?.work;
+    const sig = JSON.stringify([ctx.i18n.locale, role, lock, mismatch, work]);
     if (sig === noticesSig) return;
     noticesSig = sig;
-    notices.hidden = !lock && !mismatch;
-    mount(notices,
+    const panel = departmentWork(t, work, appendDraft);
+    if (panel) panel.open = notices.querySelector('.dept-work')?.open && notices.dataset.role === role;
+    notices.dataset.role = role;
+    notices.hidden = !lock && !mismatch && !panel;
+    mount(notices, panel,
       lock ? h('div', { class: 'notice-line alert', role: 'status' }, lock) : null,
       mismatch ? h('div', { class: 'notice-line save-rules-mismatch', role: 'status' },
         t('execution.hold.saved_rules_version_mismatch', mismatch)) : null);
@@ -259,7 +265,7 @@ export function createConversationPanel(ctx, { compact = false, onClose = null, 
       renderMessages(); renderComposerState(); renderChips();
       noticeTurnEnds();
     }),
-    store.on('overview', () => { renderChips(); }),
+    store.on('overview', () => { renderChips(); renderNotices(); }),
     // Merge-draft availability follows the write window; fleet choices follow the map.
     store.on('status', () => { renderComposerState(); renderNotices(); }),
     store.on('galaxy', () => { if (role === 'military') renderComposerState(); }),
@@ -393,6 +399,8 @@ export function createCommandPage(ctx) {
         h('span', { class: 'sub' }, [
           t(`dept.state.${d.state}`, { default: d.state }),
           d.model || (d.configured ? null : t('dept.no_model')),
+          d.turn_started_at ? t('command.started', { ago: fmtAgo(d.turn_started_at, Date.now(), t) }) : null,
+          d.last_observation_at ? t('command.observed', { ago: fmtAgo(d.last_observation_at, Date.now(), t) }) : null,
           replies[d.role] ? t('command.replied', { ago: fmtAgo(replies[d.role], Date.now(), t) }) : null,
           cad ? t('command.cadence', { span: spanLabel(t, cad) }) : null,
         ].filter(Boolean).join(' · ')),

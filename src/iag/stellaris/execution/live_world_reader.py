@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+from functools import lru_cache
 from pathlib import Path
 import re
 import secrets
@@ -29,7 +30,7 @@ from iag.stellaris.execution.native_runtime import (
     NativeRuntimeError,
 )
 from iag.stellaris.state.extract_game_state import extract_game_state
-from iag.stellaris.state.fleet_profiles import known_system_ids, optional_section, owned_fleet_ids
+from iag.stellaris.state.fleet_profiles import direct_bare_scalar, known_system_ids, optional_section, owned_fleet_ids
 from iag.stellaris.state.planet_profiles import (
     district_slot_objects,
     integer_list,
@@ -172,6 +173,12 @@ def _scalar_ref(block: str | None, key: str) -> int | None:
     return val
 
 
+@lru_cache(maxsize=8192)
+def _ship_links(raw):
+    designs = _valid_ints(int(m) for m in _SHIP_DESIGN_BLOCK_RE.findall(raw) + _DESIGN_FIELD_RE.findall(raw))
+    return tuple(designs), _scalar_ref(raw, "fleet")
+
+
 def _all_refs(block: str | None, key: str) -> list[int]:
     if not block:
         return []
@@ -185,6 +192,86 @@ def _all_refs(block: str | None, key: str) -> list[int]:
 
 def _valid_ints(values: Iterable[int | None]) -> list[int]:
     return [v for v in values if isinstance(v, int) and 0 <= v < INVALID_REF]
+
+
+def _read_owned_shipyards(tables, actor, fetch):
+    """Follow the current roster to every yard and source hull in this country."""
+    from iag.stellaris.state.fleet_profiles import _fleet_coordinate, integer_values
+
+    fetch([("CCountry", actor)])
+    country = tables["country"][actor]
+    known = known_system_ids(country, owner=actor, systems=tables["galactic_object"])
+    for name in ("fleet", "ships", "galactic_object", "starbase", "ship_design",
+                 "construction_queues", "construction_items"):
+        tables[name] = {}
+    fetch([("CFleet", ref) for ref in _valid_ints(owned_fleet_ids(country))])
+    # A station is one of our fleet's ships. Use current locations to find
+    # possible bases, then let starbase_identity_profiles prove ownership.
+    fleets = tables["fleet"].values()
+    locations = {(_fleet_coordinate(raw) or {}).get("origin") for raw in fleets}
+    ships = {ref for raw in fleets for ref in integer_values(raw, "ships")}
+    fetch([("CGalacticObject", ref) for ref in sorted(locations & known)]
+          + [("CShip", ref) for ref in sorted(ships)])
+    bases = {ref for raw in tables["galactic_object"].values()
+             for ref in _valid_ints([*integer_values(raw, "starbases"), _scalar_ref(raw, "starbase")])}
+    designs = set(integer_values(optional_section(country, "ship_design_collection"), "ship_design"))
+    designs.update(_scalar_ref(optional_section(raw, "ship_design_implementation"), "design")
+                   for raw in tables["ships"].values())
+    fetch([("CStarbase", ref) for ref in sorted(bases)]
+          + [("CShipDesign", ref) for ref in sorted(_valid_ints(designs))])
+    queues, yards = set(), set()
+    for raw in tables["starbase"].values():
+        if _scalar_ref(raw, "station") not in ships:
+            continue
+        yard = _scalar_ref(raw, "shipyard_build_queue")
+        if yard is not None:
+            yards.add(yard)
+            queues.update(_valid_ints([yard, _scalar_ref(raw, "build_queue")]))
+    fetch([("CConstructionQueue", ref) for ref in sorted(queues)])
+    items = [("CConstructionQueueItem", ref) for q in yards
+             for ref in integer_values(tables["construction_queues"][q], "items")]
+    if items:
+        first, *others = sorted(yards)
+        fetch(items, queue_id=first, related=others)
+
+
+def _linked_queue_rows(rows, queue, *others):
+    from iag.stellaris.state.fleet_profiles import integer_values
+    children = {ref for kind, ref in rows if kind == "CConstructionQueueItem"}
+    linked = set()
+    for ref in (queue, *others):
+        parent = rows.get(("CConstructionQueue", ref))
+        if not parent:
+            raise ValueError(f"Construction queue {ref} disappeared")
+        items = set(integer_values(parent, "items"))
+        if missing := items - children:
+            raise ValueError(f"Queue {ref} changed during observation: {sorted(missing)}")
+        linked.update(items)
+    return {key: value for key, value in rows.items()
+            if key[0] != "CConstructionQueueItem" or key[1] in linked}
+
+
+@lru_cache(maxsize=2048)
+def _fixed_sensor_origin(raw):
+    """Only zero-power civilian installations have a fixed location and class."""
+    from iag.stellaris.state.fleet_profiles import _fleet_coordinate, float_scalar
+    if (direct_bare_scalar(raw, "ship_class") in {"shipclass_mining_station", "shipclass_research_station"}
+            and float_scalar(raw, "military_power") == 0):
+        return (_fleet_coordinate(raw) or {}).get("origin")
+    return None
+
+
+def _situation_planets(situations, actor):
+    from iag.stellaris.state.domain_facts import fields
+    targets = set()
+    for raw in situations.values():
+        row = fields(raw)
+        if row.get("country") != str(actor) or row.get("killed") == "yes":
+            continue
+        target = dict(row.get("target") or ())
+        if target.get("type") == "planet" and str(target.get("id")).isdigit():
+            targets.add(int(target["id"]))
+    return targets
 
 
 def _render_numeric_map(entries: Mapping[int, str | None]) -> str:
@@ -403,6 +490,8 @@ class _CachedObject:
 @dataclass
 class _ReadMetrics:
     slice_elapsed_ms: list[float] = field(default_factory=list)
+    by_type: dict[str, int] = field(default_factory=dict)
+    deferred: dict[str, int] = field(default_factory=dict)
     objects_fetched: int = 0
     objects_from_cache: int = 0
     missing: list[tuple[str, int | None]] = field(default_factory=list)
@@ -430,6 +519,7 @@ class _ReadMetrics:
             "game_thread_p95_slice_ms": round(p95_slice, 3),
             "game_thread_avg_slice_ms": round(avg_slice, 3),
             "objects_fetched": self.objects_fetched,
+            "fetched_by_type": self.by_type, "deferred_by_type": self.deferred,
             "objects_from_cache": self.objects_from_cache,
             "objects_unresolved": len(self.missing),
             "cache_hit_rate": round(self.objects_from_cache / total_objs, 4) if total_objs else 0.0,
@@ -444,7 +534,7 @@ class LiveWorldReader:
     """Incremental, time-sliced live memory reader for running Stellaris 4.6.2+.
 
     No pause is ever required. Keeps game-thread stall per Idle frame bounded
-    by `slice_budget_us` (default 4000 us = 4 ms) and caches semi-static
+    by `slice_budget_us` (default 8000 us = 8 ms) and caches semi-static
     objects (galaxy systems, species, designs, surveyed planets, foreign
     entities) across reads while refreshing owned/dynamic objects as the
     in-game date or tick advances.
@@ -455,7 +545,7 @@ class LiveWorldReader:
         client: NativeRuntimeClient | str | Path,
         *,
         session_id: str | None = None,
-        slice_budget_us: int = 4000,
+        slice_budget_us: int = 8000,
         timeout_seconds: float = 30.0,
     ) -> None:
         self.client = (
@@ -471,19 +561,23 @@ class LiveWorldReader:
         self._tokens: dict[tuple[int, int, int], str] = {}  # one read grant per empire, kept for the world's life
         self._world_key: tuple[int, int] | None = None
         self._cache: dict[tuple[str, int], _CachedObject] = {}
-        self._root_cache: dict[str, tuple[str, int, float]] = {}
+        self._galaxy_config: str | None = None
         self._enum_cache: dict[str, tuple[tuple[int, ...], int, float]] = {}
         self._revision = 0
         self._last: dict[int, LiveWorldSnapshot] = {}  # the last walk for each empire
+        self._surveyed: dict[int, set[int]] = {}
         self._last_month_key: dict[int, str] = {}
+        self._shipyards = {}
 
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
-            self._root_cache.clear()
+            self._galaxy_config = None
             self._enum_cache.clear()
             self._last.clear()
             self._last_month_key.clear()
+            self._shipyards.clear()
+            self._surveyed.clear()
 
     def _ensure_catalog_and_grant(
         self, country_id: int
@@ -581,8 +675,9 @@ class LiveWorldReader:
         requests: Sequence[tuple[str, int]],
         metrics: _ReadMetrics,
         refresh: bool = False,
-        refresh_refs: Iterable[int] = (),
+        refresh_refs: Iterable[int | tuple[str, int]] = (),
         refresh_if_older_than_date: int | None = None,
+        refresh_period_days: int | None = None,
         max_bytes_per_object: int = 512 * 1024,
     ) -> dict[tuple[str, int], str]:
         """Fetch objects in short game-thread slices; serve cached hits locally."""
@@ -590,6 +685,7 @@ class LiveWorldReader:
         results: dict[tuple[str, int], str] = {}
         to_fetch: list[tuple[str, int]] = []
         seen: set[tuple[str, int]] = set()
+        due = []
         for kind, ref in requests:
             if kind not in supported or ref < 0 or ref >= INVALID_REF:
                 continue
@@ -598,12 +694,34 @@ class LiveWorldReader:
                 continue
             seen.add(key)
             cached = self._cache.get(key)
-            if cached is not None and not refresh and ref not in refresh_refs:
-                if refresh_if_older_than_date is None or cached.native_date >= refresh_if_older_than_date:
+            if cached is not None and not refresh and ref not in refresh_refs and key not in refresh_refs:
+                cutoff = refresh_if_older_than_date
+                if refresh_period_days:
+                    # Spread background work across game days, even after a cold
+                    # start when every object has the same read timestamp.
+                    day = native_date // 24
+                    cutoff = (day - (day - ref) % refresh_period_days) * 24
+                if refresh_period_days and cached.native_date < cutoff:
+                    due.append((cached.native_date, key, cached))
+                    continue
+                if cutoff is None or cached.native_date >= cutoff:
                     results[key] = cached.text
                     metrics.objects_from_cache += 1
                     continue
             to_fetch.append(key)
+
+        # Background objects can all age out while the engine advances between
+        # reads. Drain oldest first. New, local and explicitly targeted objects
+        # above never share this budget.
+        if due:
+            due.sort(key=lambda entry: entry[0])
+            for n, (_, key, cached) in enumerate(due):
+                if n < 32:
+                    to_fetch.append(key)
+                else:
+                    results[key] = cached.text
+                    metrics.objects_from_cache += 1
+                    metrics.deferred[key[0]] = metrics.deferred.get(key[0], 0) + 1
 
         if not to_fetch:
             return results
@@ -616,8 +734,9 @@ class LiveWorldReader:
         for chunk_start in range(0, len(to_fetch), chunk_size):
             chunk = to_fetch[chunk_start : chunk_start + chunk_size]
             cursor = 0
+            span = chunk_size
             while cursor < len(chunk):
-                pending = tuple(chunk[cursor:])
+                pending = tuple(chunk[cursor:cursor + span])
                 try:
                     batch = self.client.inspect_native_objects(
                         request_id=_rid("live-obj"),
@@ -634,44 +753,18 @@ class LiveWorldReader:
                         response_budget=catalog.native_object_response_budget,
                         time_budget_us=slice_budget,
                     )
-                except NativeRuntimeError:
+                except NativeRuntimeError as error:
+                    if "identity_changed" in str(error):
+                        raise
                     # Isolate a stale/deleted reference in this slice without failing the read.
                     if len(pending) == 1:
                         self._cache.pop(pending[0], None)
                         metrics.missing.append(pending[0])
                         cursor += 1
+                        span = chunk_size
                         continue
-                    # Split pending chunk in half and fetch individually on failure.
-                    for item in pending:
-                        try:
-                            one = self.client.inspect_native_object(
-                                request_id=_rid("live-one"),
-                                country_id=country_id,
-                                catalog=catalog,
-                                expected_world=world_identity,
-                                expected_date=native_date,
-                                token=token,
-                                native_type=item[0],
-                                reference=item[1],
-                                operation="serialize",
-                                max_bytes=effective_max,
-                                output_mode="text",
-                                frozen=False,
-                                authorization="read_only",
-                                response_budget=catalog.native_object_response_budget,
-                                time_budget_us=slice_budget,
-                            )
-                            metrics.slice_elapsed_ms.append(one.elapsed_ns / 1e6)
-                            if not getattr(one, "resolved", True):
-                                self._cache.pop(item, None)
-                                metrics.missing.append(item)
-                                continue
-                            text = self._store_object(one, native_date, metrics)
-                            results[item] = text
-                        except NativeRuntimeError:
-                            self._cache.pop(item, None)
-                            metrics.missing.append(item)
-                    break
+                    span = len(pending) // 2
+                    continue
 
                 metrics.slice_elapsed_ms.append(batch.elapsed_ns / 1e6)
                 for obj in batch.objects:
@@ -683,8 +776,10 @@ class LiveWorldReader:
                     text = self._store_object(obj, batch.game_date, metrics)
                     results[key] = text
 
+                span = chunk_size
                 if batch.next_index is None:
-                    break
+                    cursor += len(pending)
+                    continue
                 if batch.next_index > 0:
                     cursor += batch.next_index
                 elif batch.completed_count > 0:
@@ -737,6 +832,7 @@ class LiveWorldReader:
         assert obj.reference is not None
         self._cache[(obj.native_type, int(obj.reference))] = entry
         metrics.objects_fetched += 1
+        metrics.by_type[obj.native_type] = metrics.by_type.get(obj.native_type, 0) + 1
         metrics.bytes_fetched += len(raw)
         return text
 
@@ -750,21 +846,21 @@ class LiveWorldReader:
         token: str,
         metrics: _ReadMetrics,
         force: bool = False,
+        sections: frozenset[str] | None = None,
     ) -> dict[str, str]:
         roots: dict[str, str] = {}
         available = set(catalog.native_world_root_query_types)
         slice_budget = min(self.slice_budget_us, catalog.native_object_time_budget_us)
         to_fetch: list[str] = []
         for root_type, section_name in WORLD_ROOT_TO_SECTION.items():
-            if root_type not in available:
+            if root_type not in available or (sections is not None and section_name not in sections):
                 continue
-            cached = self._root_cache.get(root_type)
-            # CGalaxyConfig is static for a campaign; refresh others on date change or force.
-            if cached is not None and not force and not root_type.startswith("COpenPlayer"):
-                if root_type == "CGalaxyConfig" or cached[1] == native_date:
-                    roots[section_name] = cached[0]
-                    metrics.objects_from_cache += 1
-                    continue
+            # Orders, votes and popups can change while the game is paused.
+            # Only the galaxy configuration is immutable for this campaign.
+            if root_type == "CGalaxyConfig" and not force and self._galaxy_config is not None:
+                roots[section_name] = self._galaxy_config
+                metrics.objects_from_cache += 1
+                continue
             to_fetch.append(root_type)
 
         if not to_fetch:
@@ -796,7 +892,8 @@ class LiveWorldReader:
                 text = raw.decode("utf-8", errors="replace")
                 metrics.objects_fetched += 1
                 metrics.bytes_fetched += len(raw)
-                self._root_cache[root_type] = (text, obj.game_date_after, time.monotonic())
+                if root_type == "CGalaxyConfig":
+                    self._galaxy_config = text
                 roots[section_name] = text
             except NativeRuntimeError:
                 metrics.missing.append((root_type, None))
@@ -820,6 +917,243 @@ class LiveWorldReader:
         if default_player is not None and 0 <= default_player < INVALID_REF:
             return (int(default_player),)
         return ()
+
+    def station_snapshot(self, base, system_id):
+        return self._point_snapshot(base, system_id)
+
+    def event_snapshot(self, base):
+        return self._point_snapshot(base, None)
+
+    def country_snapshot(self, base, *, market=False):
+        return self._point_snapshot(base, None, country_roots=frozenset({"market"} if market else ()))
+
+    def building_queues_snapshot(self, base):
+        return self._point_snapshot(base, None, building_queues=True)
+
+    def situation_snapshot(self, base):
+        return self._point_snapshot(base, None, situations=True)
+
+    def shipyards_snapshot(self, base):
+        return self._point_snapshot(base, None, shipyards=True)
+
+    def shipyard_snapshot(self, base, yard, design=None):
+        return self._point_snapshot(base, None, yard=yard, design=design)
+
+    def proposal_snapshot(self, base, recipient):
+        return self._point_snapshot(base, None, recipient=recipient)
+
+    def leader_snapshot(self, base, leader, fleet, position=None):
+        return self._point_snapshot(base, None, leader_post=(leader, fleet, position))
+
+    def colony_queue_snapshot(self, base, colony, army):
+        return self._point_snapshot(base, None, colony_queue=(colony, army))
+
+    def _point_snapshot(self, base, system_id, *, country_roots=None, building_queues=False, shipyards=False, yard=None, design=None, situations=False, colony_queue=None, leader_post=None, recipient=None):
+        """An isolated order witness never publishes over a concurrent galaxy walk."""
+        from iag.stellaris.state.fleet_profiles import integer_values
+        actor = base.country_id
+        catalog = self._catalog
+        token = self._tokens.get((base.world_identity, catalog.instance_id, actor))
+        if not token or self._world_key != (base.world_identity, base.world_generation):
+            raise ValueError("Order witness world changed")
+        # Private scratch tables; never publish a scoped read as a world observation.
+        scratch = LiveWorldReader(self.client, session_id=self.session_id, slice_budget_us=self.slice_budget_us)
+        tables = dict(base.tables)
+        metrics = _ReadMetrics()
+        started = time.monotonic()
+        def fetch(requests, *, queue_id=None, related=()):
+            if queue_id is not None:
+                # A job may finish between following the queue link and reading
+                # its children. Sample the parent with the children in this slice.
+                requests = [*requests, *(("CConstructionQueue", q) for q in (queue_id, *related))]
+            rows = scratch._fetch_objects(
+                catalog=catalog, country_id=actor, world_identity=base.world_identity,
+                native_date=base.native_game_date, token=token, requests=requests, metrics=metrics,
+                refresh=queue_id is not None, max_bytes_per_object=catalog.native_object_query_max_bytes)
+            if queue_id is not None:
+                rows = _linked_queue_rows(rows, queue_id, *related)
+                requests = [key for key in requests if key[0] != "CConstructionQueueItem"]
+                tables["construction_items"] = {}
+            if missing := set(requests) - rows.keys():
+                raise ValueError(f"Order witness reference changed: {sorted(missing)}")
+            for (kind, ref), raw in rows.items():
+                name = NATIVE_TO_TABLE[kind]
+                if tables[name] is base.tables[name]:
+                    tables[name] = dict(tables[name])
+                tables[name][ref] = raw
+
+        roots = base.index._roots
+        if situations:
+            refs = scratch._enumerate(catalog=catalog, country_id=actor, world_identity=base.world_identity,
+                native_date=base.native_game_date, token=token, metrics=metrics, native_type="CSituation", force=True)
+            tables["situations"] = {}
+            fetch([("CCountry", actor), *(("CSituation", ref) for ref in refs)])
+            fetch([("CPlanet", pid) for pid in _situation_planets(tables["situations"], actor)])
+            roots = {}
+        elif recipient is not None:
+            from iag.stellaris.state.fleet_profiles import country_relation_profiles
+            fetch([("CCountry", actor)])
+            contact = country_relation_profiles(tables["country"][actor]).get(recipient)
+            if recipient == actor or not contact or not (contact["contact"] or contact["communications"]):
+                raise ValueError("No diplomatic contact with the recipient")
+            fetch([("CCountry", recipient)])
+            roots = {}
+        elif leader_post is not None:
+            leader, fleet, position = leader_post
+            fetch([("CCountry", actor), ("CLeader", leader)])
+            if position is not None:
+                government = optional_section(tables["country"][actor], "government")
+                if position not in integer_values(government or "", "council_positions"):
+                    raise ValueError("Council seat is no longer owned")
+                fetch([("CCouncilPosition", position)])
+                if _scalar_ref(tables["council_positions"][position], "country") != actor:
+                    raise ValueError("Council seat changed country")
+            if fleet is not None:
+                if fleet not in owned_fleet_ids(tables["country"][actor]):
+                    raise ValueError("Science fleet is no longer owned")
+                fetch([("CFleet", fleet)])
+                fetch([("CShip", ref) for ref in integer_values(tables["fleet"][fleet], "ships")])
+            roots = {}
+        elif building_queues:
+            # The native selector supplies slots and checks each building. The
+            # ranking needs the treasury and outstanding building orders only.
+            fetch([("CCountry", actor)])
+            colonies = _valid_ints(integer_values(tables["country"][actor], "owned_planets"))
+            fetch([("CColony", ref) for ref in colonies])
+            surfaces = {}
+            for ref in colonies:
+                carrier = optional_section(tables["colony"][ref], "carrier")
+                if carrier and direct_bare_scalar(carrier, "type") == "planet":
+                    planet = _scalar_ref(carrier, "reference")
+                    if planet is None:
+                        raise ValueError("Colony carrier changed")
+                    surfaces[planet] = ref
+            fetch([("CPlanet", ref) for ref in surfaces])
+            queues = []
+            for ref, colony in surfaces.items():
+                surface = tables["planets"][ref]
+                if _scalar_ref(surface, "owner") != actor or _scalar_ref(surface, "colony") != colony:
+                    raise ValueError("Colony ownership changed")
+                queue = _scalar_ref(surface, "build_queue")
+                if queue is not None:
+                    queues.append(queue)
+            tables["construction_queues"] = {}
+            tables["construction_items"] = {}
+            fetch([("CConstructionQueue", q) for q in queues])
+            items = [("CConstructionQueueItem", item) for q in queues
+                     for item in integer_values(tables["construction_queues"][q], "items")]
+            if items:
+                fetch(items, queue_id=queues[0], related=queues[1:])
+            roots = {}
+        elif colony_queue is not None:
+            colony, army = colony_queue
+            fetch([("CCountry", actor), ("CColony", colony)])
+            block = tables["colony"][colony]
+            planet = _scalar_ref(optional_section(block, "carrier"), "reference")
+            if planet is None:
+                raise ValueError("Colony carrier changed")
+            fetch([("CPlanet", planet)])
+            surface = tables["planets"][planet]
+            if _scalar_ref(surface, "owner") != actor or _scalar_ref(surface, "colony") != colony:
+                raise ValueError("Colony ownership changed")
+            queue = _scalar_ref(block, "army_build_queue") if army else _scalar_ref(surface, "build_queue")
+            if queue is None:
+                raise ValueError("Colony queue unavailable")
+            tables["construction_queues"] = {}
+            tables["construction_items"] = {}
+            fetch([("CConstructionQueue", queue)])
+            items = integer_values(tables["construction_queues"][queue], "items")
+            if items:
+                fetch([("CConstructionQueueItem", ref) for ref in items], queue_id=queue)
+            roots = {}
+        elif shipyards:
+            _read_owned_shipyards(tables, actor, fetch)
+            roots = {}
+        elif yard is not None:
+            # Follow the full ownership chain and the queue actually attached
+            # to this base. Another yard's orders cannot witness this Post.
+            requests = [("CCountry", actor), ("CStarbase", yard)]
+            if design is not None:
+                requests.append(("CShipDesign", design))
+            fetch(requests)
+            starbase = tables["starbase"][yard]
+            station = _scalar_ref(starbase, "station")
+            queue = _scalar_ref(starbase, "shipyard_build_queue")
+            if station is None or queue is None:
+                raise ValueError("Shipyard no longer available")
+            queues = _valid_ints([queue, _scalar_ref(starbase, "build_queue")])
+            fetch([("CShip", station), *(("CConstructionQueue", ref) for ref in queues)])
+            fleet = _scalar_ref(tables["ships"][station], "fleet")
+            if fleet not in owned_fleet_ids(tables["country"][actor]):
+                raise ValueError("Shipyard ownership changed")
+            items = integer_values(tables["construction_queues"][queue], "items")
+            fetch([("CFleet", fleet), *(("CConstructionQueueItem", ref) for ref in items)], queue_id=queue)
+            roots = {}
+        elif country_roots is not None:
+            fetch([("CCountry", actor)])
+            roots = scratch._fetch_world_roots(
+                catalog=catalog, country_id=actor, world_identity=base.world_identity,
+                native_date=base.native_game_date, token=token, metrics=metrics, sections=country_roots)
+            if metrics.missing or roots.keys() != country_roots:
+                raise ValueError("Incomplete country witness")
+        elif system_id is None:
+            # Selection history and country effects have their own
+            # witness. Never wait for an unrelated full galaxy refresh.
+            fetch([("CCountry", actor)])
+            sections = frozenset({"player_events", "open_player_event_selection_history"})
+            roots = scratch._fetch_world_roots(
+                catalog=catalog, country_id=actor, world_identity=base.world_identity,
+                native_date=base.native_game_date, token=token, metrics=metrics, sections=sections)
+            if metrics.missing or roots.keys() != sections:
+                raise ValueError("Incomplete event history")
+            for kind in ("CFirstContact", "CPopFaction"):
+                if kind in catalog.native_object_query_types and kind in catalog.native_reference_query_types:
+                    refs = scratch._enumerate(catalog=catalog, country_id=actor, world_identity=base.world_identity,
+                        native_date=base.native_game_date, token=token, metrics=metrics, native_type=kind, force=True)
+                    tables[NATIVE_TO_TABLE[kind]] = {}
+                    fetch([(kind, ref) for ref in refs])
+                else:
+                    tables[NATIVE_TO_TABLE[kind]] = {}
+        else:
+            fetch([("CCountry", actor), ("CGalacticObject", system_id)])
+            system = tables["galactic_object"][system_id]
+            planets = _all_refs(system, "planet")
+            bases = _valid_ints(integer_values(system, "starbases"))
+            fleets = owned_fleet_ids(tables["country"][actor])
+            fetch([("CPlanet", p) for p in planets] + [("CStarbase", ref) for ref in bases]
+                  + [("CFleet", f) for f in fleets])
+            stations = [_scalar_ref(tables["starbase"][ref], "station") for ref in bases]
+            fetch([("CDeposit", ref) for p in planets for ref in integer_values(tables["planets"][p], "deposits")]
+                  + [("CShip", ship) for ship in stations if ship is not None])
+        session = self.client.session_identity(request_id=_rid("station"))
+        campaign = self.client.inspect_campaign_identity()
+        if ((session["world_identity"], session.get("world_generation", 0)) != self._world_key
+                or self._world_key != (base.world_identity, base.world_generation)
+                or campaign.get("galaxy_uuid") != base.galaxy_uuid):
+            raise ValueError("Order witness campaign changed")
+        date = campaign["date"]
+        index = LiveWorldStateIndex(tables=tables, roots=roots, player_slots=base.index.player_slots(),
+                                    game_date=date, game_version=base.game_version)
+        from dataclasses import replace
+        digest = hashlib.sha256(f"{base.identity.sha256}:{date}:{system_id}".encode())
+        for item, value in sorted(scratch._cache.items()):
+            digest.update(f"{item}:{value.sha256}".encode())
+        if system_id is None:
+            for key in sorted(roots):
+                digest.update(roots[key].encode())
+        snap = LiveWorldSnapshot(
+            identity=replace(base.identity, sha256=digest.hexdigest(), modified_ns=time.time_ns()),
+            live_index=index, game_date=date, native_game_date=session["game_date"], game_version=base.game_version,
+            paused=session["paused"], world_identity=base.world_identity, world_generation=base.world_generation,
+            country_id=actor, player_country_id=base.player_country_id, galaxy_uuid=base.galaxy_uuid,
+            ironman=base.ironman, domain_timestamps=base.domain_timestamps,
+            telemetry=metrics.summary(1000 * (time.monotonic() - started)))
+        snap.tables = tables
+        if situations or country_roots is not None:
+            domain = "situations" if situations else "market" if country_roots else "research"
+            snap.domain_timestamps[domain] = {"status": "read", "game_date": date,
+                "source": "running_game", "native_game_date": session["game_date"]}
+        return snap
 
     def read_world(
         self,
@@ -854,12 +1188,19 @@ class LiveWorldReader:
             previous = self._last.get(country_id) if only is not None else None
             if previous is None:
                 only = None
+            yards_only = only is not None and "shipyards" in only and not only.intersection({"military", "ships"})
+            ships_only = yards_only or (only is not None and "ships" in only and "military" not in only)
+            if ships_only:
+                only = only | {"military"}
             now = force_refresh or only is not None
             domain_timestamps: dict[str, dict[str, Any]] = dict(previous.domain_timestamps) if previous else {}
             tables: dict[str, dict[int, str | None]] = {name: {} for name in LIVE_TABLE_NAMES}
             if previous:
                 for name in CONSTRUCTION_TABLES:
                     tables[name] = dict(previous.tables[name])
+                if ships_only:
+                    for name in DOMAIN_TABLES["military"]:
+                        tables[name] = dict(previous.tables[name])
                 for domain, names in DOMAIN_TABLES.items():
                     if domain not in only:
                         tables.update({name: previous.tables[name] for name in names})
@@ -920,6 +1261,23 @@ class LiveWorldReader:
             tables["country"][country_id] = own_country_block
 
             other_country_refs = [r for r in country_refs if r != country_id]
+            from iag.stellaris.state.fleet_profiles import country_relation_profiles
+            contacts = {ref for ref, relation in country_relation_profiles(own_country_block).items()
+                        if relation["contact"] or relation["communications"]}
+            # A first contact and a transfer can both occur within one month.
+            # Refresh both sides for bilateral queries and countries in sensor range.
+            sensor_ids = set(integer_list(own_country_block, "sensor_range_fleets"))
+            visible_owners = set()
+            unseen = sensor_ids - set(owned_fleet_ids(own_country_block))
+            if unseen and walk("military") and not ships_only:
+                for ref in other_country_refs:
+                    cached = self._cache.get(("CCountry", ref))
+                    if cached and unseen.intersection(fleets := owned_fleet_ids(cached.text)):
+                        visible_owners.add(ref)
+                        unseen.difference_update(fleets)
+            foreign = contacts if walk("diplomacy") or walk("relations") else set()
+            if walk("military") and not ships_only:
+                foreign = foreign | (set(other_country_refs) if unseen else visible_owners)
             other_countries = self._fetch_objects(
                 catalog=catalog,
                 country_id=country_id,
@@ -929,11 +1287,28 @@ class LiveWorldReader:
                 requests=[("CCountry", r) for r in other_country_refs],
                 metrics=metrics,
                 refresh=force_refresh or refresh_foreign,
+                refresh_refs=foreign,
+                # Hidden countries are refreshed on contact or first sensor evidence.
+                refresh_period_days=360 if only is None else None,
                 max_bytes_per_object=catalog.native_object_query_max_bytes,
             )
             for ref in other_country_refs:
                 if ("CCountry", ref) in other_countries:
                     tables["country"][ref] = other_countries[("CCountry", ref)]
+            # A fleet may have transferred since its previous owner was read.
+            # If that roster dropped the handle, resolve its new owner this turn.
+            if walk("military") and visible_owners and not unseen:
+                remaining = sensor_ids - set(owned_fleet_ids(own_country_block))
+                for ref in foreign:
+                    if block := tables["country"].get(ref):
+                        remaining.difference_update(owned_fleet_ids(block))
+                if remaining:
+                    missing = self._fetch_objects(
+                        catalog=catalog, country_id=country_id, world_identity=world_identity,
+                        native_date=native_date, token=token, metrics=metrics,
+                        requests=[("CCountry", ref) for ref in other_country_refs if ref not in foreign],
+                        refresh=True, max_bytes_per_object=catalog.native_object_query_max_bytes)
+                    tables["country"].update({ref: block for (_, ref), block in missing.items()})
             mark_domain("research", t_dom, f_before, s_before)
 
             # -----------------------------------------------------------------
@@ -941,7 +1316,9 @@ class LiveWorldReader:
             # -----------------------------------------------------------------
             t_dom = time.perf_counter()
             f_before, s_before = metrics.objects_fetched, len(metrics.slice_elapsed_ms)
-            if previous and not (month_changed or force_refresh or refresh_foreign):
+            fixed_in_system = {}
+            if previous and not (walk("military") or (month_changed and walk("economy"))
+                                 or force_refresh or refresh_foreign):
                 tables["galactic_object"] = previous.tables["galactic_object"]
                 known_systems = known_system_ids(
                     own_country_block, owner=country_id, systems=tables["galactic_object"]
@@ -978,7 +1355,14 @@ class LiveWorldReader:
                 known_systems = known_system_ids(
                     own_country_block, owner=country_id, systems=tables["galactic_object"]
                 )
-                if known_systems and (month_changed or refresh_foreign) and not force_refresh:
+                if known_systems and (month_changed or refresh_foreign or walk("military")) and not force_refresh:
+                    # Sensor changes and local claims must never await the map sweep.
+                    local_planets = set(integer_list(own_country_block, "controlled_planets"))
+                    local_systems = {sid for sid in known_systems
+                                     if (blk := tables["galactic_object"].get(sid)) and (
+                                         _scalar_ref(blk, "owner") == country_id or
+                                         sensor_ids.intersection(integer_list(blk, "fleet_presence")) or
+                                         local_planets.intersection(_all_refs(blk, "planet")))}
                     refreshed_known = self._fetch_objects(
                         catalog=catalog,
                         country_id=country_id,
@@ -987,13 +1371,18 @@ class LiveWorldReader:
                         token=token,
                         requests=[("CGalacticObject", r) for r in sorted(known_systems)],
                         metrics=metrics,
-                        refresh=False,
-                        refresh_if_older_than_date=native_date,
+                        refresh=refresh_foreign,
+                        refresh_refs=local_systems,
+                        refresh_period_days=30,
                         max_bytes_per_object=256 * 1024,
                     )
                     for ref in known_systems:
                         if ("CGalacticObject", ref) in refreshed_known:
-                            tables["galactic_object"][ref] = refreshed_known[("CGalacticObject", ref)]
+                            block = refreshed_known[("CGalacticObject", ref)]
+                            tables["galactic_object"][ref] = block
+                            if ref in local_systems and walk("military") and not ships_only:
+                                for fid in integer_list(block, "fleet_presence"):
+                                    fixed_in_system[fid] = ref
                     known_systems = known_system_ids(
                         own_country_block, owner=country_id, systems=tables["galactic_object"]
                     )
@@ -1041,6 +1430,7 @@ class LiveWorldReader:
                     requests=[("CColony", r) for r in other_colony_refs],
                     metrics=metrics,
                     refresh=force_refresh or refresh_foreign,
+                    refresh_period_days=30,
                     max_bytes_per_object=256 * 1024,
                 )
                 for ref in colony_refs:
@@ -1049,8 +1439,11 @@ class LiveWorldReader:
                         tables["colony"][ref] = blk
 
                 # Gather planets: owned colony planets + surveyed + known-system planets (cached).
-                colony_planets = {cid: _scalar_ref(optional_section(block, "carrier"), "reference")
-                                  for cid, block in tables["colony"].items() if block}
+                colony_planets = {}
+                for cid, block in tables["colony"].items():
+                    carrier = optional_section(block, "carrier") if block else None
+                    if carrier and direct_bare_scalar(carrier, "type") == "planet":
+                        colony_planets[cid] = _scalar_ref(carrier, "reference")
                 owned_planet_ids = {pid for cid, pid in colony_planets.items() if cid in owned_colony_ids and pid is not None}
                 colonized_planet_ids = set(_valid_ints(colony_planets.values()))
 
@@ -1062,7 +1455,7 @@ class LiveWorldReader:
                     if sblk:
                         known_system_planet_ids.update(_all_refs(sblk, "planet"))
 
-                # Refresh owned planets when unpaused or date advanced; cache secondary planets.
+                new_surveys = surveyed_planet_ids - self._surveyed.get(country_id, set())
                 own_planets_data = self._fetch_objects(
                     catalog=catalog,
                     country_id=country_id,
@@ -1078,6 +1471,9 @@ class LiveWorldReader:
                 secondary_planet_ids = sorted(
                     (surveyed_planet_ids | known_system_planet_ids | colonized_planet_ids) - owned_planet_ids
                 )
+                active_anomalies = {ref for ref in surveyed_planet_ids
+                                    if (cached := self._cache.get(("CPlanet", ref)))
+                                    and "anomaly=" in cached.text}
                 sec_planets_data = self._fetch_objects(
                     catalog=catalog,
                     country_id=country_id,
@@ -1085,8 +1481,10 @@ class LiveWorldReader:
                     native_date=native_date,
                     token=token,
                     requests=[("CPlanet", r) for r in secondary_planet_ids],
+                    refresh_refs=new_surveys | active_anomalies,
                     metrics=metrics,
                     refresh=force_refresh or refresh_foreign,
+                    refresh_period_days=30,
                     max_bytes_per_object=256 * 1024,
                 )
                 for (kind, pid), blk in own_planets_data.items():
@@ -1213,7 +1611,8 @@ class LiveWorldReader:
                     for (kind, ref), blk in eb_data.items():
                         tables[NATIVE_TO_TABLE[kind]][ref] = blk
 
-                # Surveyed/known deposits are cached once fetched.
+                revealed = {ref for pid in new_surveys | active_anomalies
+                            for ref in integer_list(tables["planets"].get(pid) or "", "deposits")}
                 other_dep_list = sorted(other_deposit_ids - own_deposit_ids)
                 if other_dep_list:
                     od_data = self._fetch_objects(
@@ -1224,33 +1623,42 @@ class LiveWorldReader:
                         token=token,
                         requests=[("CDeposit", r) for r in other_dep_list],
                         metrics=metrics,
-                        refresh=force_refresh,
+                        refresh=force_refresh or refresh_foreign,
+                        refresh_refs=revealed,
+                        refresh_period_days=30,
                         max_bytes_per_object=32 * 1024,
                     )
                     for (_, ref), blk in od_data.items():
                         tables["deposit"][ref] = blk
 
+                self._surveyed[country_id] = set(surveyed_planet_ids).intersection(tables["planets"])
                 mark_domain("economy", t_dom, f_before, s_before)
 
             # -----------------------------------------------------------------
             # 4. Military: Starbases, Fleets, Ships, Designs, Templates,
             #    Armies, Construction Queues & Items
             # -----------------------------------------------------------------
+            if walk("own_fleets") and not walk("military"):
+                # A stance or order receipt needs the actor's current roster and
+                # fleet records. No designs, shipyard queues or foreign sensors.
+                t_dom = time.perf_counter()
+                f_before, s_before = metrics.objects_fetched, len(metrics.slice_elapsed_ms)
+                ids = sorted(_valid_ints(owned_fleet_ids(own_country_block)))
+                fleets = self._fetch_objects(
+                    catalog=catalog, country_id=country_id, world_identity=world_identity,
+                    native_date=native_date, token=token, requests=[("CFleet", ref) for ref in ids],
+                    metrics=metrics, refresh=True, max_bytes_per_object=256 * 1024)
+                tables["fleet"] = dict(tables["fleet"])
+                for ref in ids:
+                    tables["fleet"][ref] = fleets.get(("CFleet", ref))
+                mark_domain("own_fleets", t_dom, f_before, s_before)
+            colony_queues = queue_ids.copy()
             if walk("military"):
                 t_dom = time.perf_counter()
                 f_before, s_before = metrics.objects_fetched, len(metrics.slice_elapsed_ms)
 
-                starbase_refs = self._enumerate(
-                    catalog=catalog,
-                    country_id=country_id,
-                    world_identity=world_identity,
-                    native_date=native_date,
-                    token=token,
-                    native_type="CStarbase",
-                    metrics=metrics,
-                    cache_same_date=True,
-                    force=force_refresh,
-                )
+                # Follow the map's references. Walking every hidden base here also
+                # pulls its ship, fleet, queues and designs into every empire's read.
                 owned_starbase_ids: set[int] = set()
                 for sid in known_systems:
                     sblk = tables["galactic_object"].get(sid)
@@ -1260,35 +1668,38 @@ class LiveWorldReader:
                         if sb is not None:
                             owned_starbase_ids.add(sb)
 
+                # Starbases and owned fleets are independent roots of a shipyard
+                # observation. Fetch both on the same main-thread visit.
+                own_fleet_ids = set(_valid_ints(owned_fleet_ids(own_country_block)))
+                roots = [("CStarbase", r) for r in sorted(owned_starbase_ids)]
+                if ships_only:
+                    roots.extend(("CFleet", r) for r in sorted(own_fleet_ids))
+                    tables["starbase"].clear()
+                    for ref in own_fleet_ids:
+                        tables["fleet"].pop(ref, None)
                 sb_fresh = self._fetch_objects(
                     catalog=catalog,
                     country_id=country_id,
                     world_identity=world_identity,
                     native_date=native_date,
                     token=token,
-                    requests=[("CStarbase", r) for r in sorted(owned_starbase_ids)],
-                    metrics=metrics,
-                    refresh=now or month_changed,
-                    max_bytes_per_object=64 * 1024,
-                )
-                other_sb_refs = [r for r in starbase_refs if r not in owned_starbase_ids]
-                sb_cached = self._fetch_objects(
-                    catalog=catalog,
-                    country_id=country_id,
-                    world_identity=world_identity,
-                    native_date=native_date,
-                    token=token,
-                    requests=[("CStarbase", r) for r in other_sb_refs],
+                    requests=roots,
                     metrics=metrics,
                     refresh=force_refresh or refresh_foreign,
-                    max_bytes_per_object=64 * 1024,
+                    refresh_refs={("CFleet", ref) for ref in own_fleet_ids} |
+                                 {ref for ref in owned_starbase_ids
+                                  if (cached := self._cache.get(("CStarbase", ref)))
+                                  and (ship := self._cache.get(("CShip", _scalar_ref(cached.text, "station"))))
+                                  and _scalar_ref(ship.text, "fleet") in own_fleet_ids},
+                    refresh_period_days=30,
+                    max_bytes_per_object=(256 if ships_only else 64) * 1024,
                 )
                 station_ship_ids: set[int] = set()
                 known_stations: set[int] = set()
                 starbase_queues_by_station: dict[int, list[int]] = {}
                 design_ids: set[int] = set()
-                for ref in starbase_refs:
-                    blk = sb_fresh.get(("CStarbase", ref)) or sb_cached.get(("CStarbase", ref))
+                for ref in sorted(owned_starbase_ids):
+                    blk = sb_fresh.get(("CStarbase", ref))
                     if blk is not None:
                         tables["starbase"][ref] = blk
                         design_ids.update(_valid_ints(int(m) for m in _DESIGN_FIELD_RE.findall(blk)))
@@ -1306,13 +1717,15 @@ class LiveWorldReader:
                                 starbase_queues_by_station[st_ship] = sb_qs
 
                 # Fleets: own fleets always fresh when unpaused; visible fleets refreshed on date change.
-                own_fleet_ids = set(_valid_ints(owned_fleet_ids(own_country_block)))
-                visible_fleet_ids: set[int] = set()
-                for sid in known_systems:
-                    sblk = tables["galactic_object"].get(sid)
-                    if sblk:
-                        visible_fleet_ids.update(_valid_ints(integer_list(sblk, "fleet_presence")))
-                own_fleet_data = self._fetch_objects(
+                visible_fleet_ids = set()
+                if not ships_only:
+                    visible_fleet_ids.update(_valid_ints(integer_list(own_country_block, "sensor_range_fleets")))
+                    for sid in known_systems:
+                        sblk = tables["galactic_object"].get(sid)
+                        if sblk:
+                            visible_fleet_ids.update(_valid_ints(integer_list(sblk, "fleet_presence")))
+                own_fleet_data = ({k: v for k, v in sb_fresh.items() if k[0] == "CFleet"}
+                                  if ships_only else self._fetch_objects(
                     catalog=catalog,
                     country_id=country_id,
                     world_identity=world_identity,
@@ -1323,51 +1736,29 @@ class LiveWorldReader:
                     refresh=now or (not paused),
                     refresh_if_older_than_date=native_date,
                     max_bytes_per_object=256 * 1024,
-                )
+                ))
                 other_visible_fleets = sorted(visible_fleet_ids - own_fleet_ids)
-                # Refresh actively moving visible fleets when unpaused so live fleet tracking stays current.
-                active_vis_fleets: list[int] = []
-                static_vis_fleets: list[int] = []
-                for fid in other_visible_fleets:
-                    cached_f = self._cache.get(("CFleet", fid))
-                    if cached_f is not None and (
-                        "state=move_idle" not in cached_f.text
-                        or "movement_manager=" in cached_f.text and "target=" in cached_f.text
-                    ):
-                        active_vis_fleets.append(fid)
-                    else:
-                        static_vis_fleets.append(fid)
+                # The fresh sensor list, owner roster and current system must all
+                # still contain the full reference. A missing link forces a new read.
+                roster = {fid for ref in foreign if (block := tables["country"].get(ref))
+                          for fid in owned_fleet_ids(block)}
+                stationary = {fid for fid in sensor_ids.intersection(fixed_in_system, roster)
+                              if (cached := self._cache.get(("CFleet", fid)))
+                              and _fixed_sensor_origin(cached.text) == fixed_in_system[fid]}
                 vis_fleet_data = self._fetch_objects(
-                    catalog=catalog,
-                    country_id=country_id,
-                    world_identity=world_identity,
-                    native_date=native_date,
-                    token=token,
-                    requests=[("CFleet", r) for r in static_vis_fleets],
-                    metrics=metrics,
+                    catalog=catalog, country_id=country_id, world_identity=world_identity,
+                    native_date=native_date, token=token, metrics=metrics,
+                    requests=[("CFleet", r) for r in other_visible_fleets],
                     refresh=force_refresh or refresh_foreign,
+                    refresh_refs=sensor_ids - stationary,
+                    refresh_period_days=30,
                     max_bytes_per_object=256 * 1024,
                 )
-                if active_vis_fleets:
-                    active_vis_data = self._fetch_objects(
-                        catalog=catalog,
-                        country_id=country_id,
-                        world_identity=world_identity,
-                        native_date=native_date,
-                        token=token,
-                        requests=[("CFleet", r) for r in active_vis_fleets],
-                        metrics=metrics,
-                        refresh=force_refresh or (not paused),
-                        refresh_if_older_than_date=native_date,
-                        max_bytes_per_object=256 * 1024,
-                    )
-                    vis_fleet_data.update(active_vis_data)
-                ship_ids: set[int] = set(station_ship_ids)
                 for (_, fid), fblk in (*own_fleet_data.items(), *vis_fleet_data.items()):
                     tables["fleet"][fid] = fblk
-                    ship_ids.update(_valid_ints(integer_list(fblk, "ships")))
 
-                # Read ships for all fetched fleets and starbases.
+                # Sensors report a foreign fleet's location, class and power
+                # directly. Only owned hulls and station ownership need CShip.
                 own_ship_ids: set[int] = set()
                 for fid in own_fleet_ids:
                     fblk = tables["fleet"].get(fid)
@@ -1381,11 +1772,11 @@ class LiveWorldReader:
                     token=token,
                     requests=[("CShip", r) for r in sorted(own_ship_ids)],
                     metrics=metrics,
-                    refresh=force_refresh,
+                    refresh=now,
                     refresh_if_older_than_date=native_date,
                     max_bytes_per_object=128 * 1024,
                 )
-                other_ship_ids = sorted(ship_ids - own_ship_ids)
+                other_ship_ids = sorted(station_ship_ids - own_ship_ids)
                 ship_other = self._fetch_objects(
                     catalog=catalog,
                     country_id=country_id,
@@ -1393,8 +1784,11 @@ class LiveWorldReader:
                     native_date=native_date,
                     token=token,
                     requests=[("CShip", r) for r in other_ship_ids],
+                    refresh_refs={r for (_, fid), blk in vis_fleet_data.items() if fid in sensor_ids
+                                  for r in integer_list(blk, "ships")},
                     metrics=metrics,
                     refresh=force_refresh or refresh_foreign,
+                    refresh_period_days=30,
                     max_bytes_per_object=128 * 1024,
                 )
                 # Also catch station fleet IDs & starbase queues referenced by starbase station ships!
@@ -1402,9 +1796,8 @@ class LiveWorldReader:
                 known_station_fleets: set[int] = set()
                 for (_, shid), shblk in (*ship_fresh.items(), *ship_other.items()):
                     tables["ships"][shid] = shblk
-                    design_ids.update(_valid_ints(int(m) for m in _SHIP_DESIGN_BLOCK_RE.findall(shblk)))
-                    design_ids.update(_valid_ints(int(m) for m in _DESIGN_FIELD_RE.findall(shblk)))
-                    sfid = _scalar_ref(shblk, "fleet")
+                    designs, sfid = _ship_links(shblk)
+                    design_ids.update(designs)
                     if sfid is not None:
                         if sfid not in tables["fleet"]:
                             extra_station_fleets.add(sfid)
@@ -1422,8 +1815,9 @@ class LiveWorldReader:
                         token=token,
                         requests=[("CFleet", r) for r in sorted(extra_station_fleets)],
                         metrics=metrics,
-                        refresh=force_refresh or refresh_foreign or month_changed,
-                        refresh_refs=known_station_fleets if now else (),
+                        refresh=force_refresh or refresh_foreign,
+                        refresh_refs=known_station_fleets & sensor_ids,
+                        refresh_period_days=30,
                         max_bytes_per_object=128 * 1024,
                     )
                     for (_, fid), fblk in sf_data.items():
@@ -1443,7 +1837,7 @@ class LiveWorldReader:
                         token=token,
                         requests=[("CFleetTemplate", r) for r in sorted(template_ids)],
                         metrics=metrics,
-                        refresh=force_refresh,
+                        refresh=now,
                         refresh_if_older_than_date=native_date,
                         max_bytes_per_object=64 * 1024,
                     )
@@ -1451,7 +1845,7 @@ class LiveWorldReader:
                         tables["fleet_template"][tid] = tblk
                         design_ids.update(_valid_ints(int(m) for m in _DESIGN_FIELD_RE.findall(tblk)))
 
-                # Ship designs from country catalog + ships + templates (cached once fetched).
+                # Ship designs from country catalog, ships and templates.
                 design_ids.update(_valid_ints(integer_list(own_country_block, "ship_design")))
                 design_ids.update(_valid_ints(integer_list(own_country_block, "designs")))
                 design_ids.update(_valid_ints(integer_list(own_country_block, "custom_designs")))
@@ -1463,6 +1857,7 @@ class LiveWorldReader:
                         native_date=native_date,
                         token=token,
                         requests=[("CShipDesign", r) for r in sorted(design_ids)],
+                        refresh_period_days=30,
                         metrics=metrics,
                         refresh=force_refresh,
                         max_bytes_per_object=128 * 1024,
@@ -1470,8 +1865,11 @@ class LiveWorldReader:
                     for (_, did), dblk in sd_data.items():
                         tables["ship_design"][did] = dblk
 
-                # Armies (enumerate — usually small; refresh fresh on date change).
-                army_refs = self._enumerate(
+                # Shipyard and civilian orders don't need to enumerate every garrison.
+                # Preserve the previous military timestamp until a full military read.
+                if ships_only:
+                    tables["army"] = previous.tables["army"]
+                army_refs = () if ships_only else self._enumerate(
                     catalog=catalog,
                     country_id=country_id,
                     world_identity=world_identity,
@@ -1483,15 +1881,10 @@ class LiveWorldReader:
                     force=force_refresh,
                 )
                 if army_refs:
-                    # Civilian ship orders need our forces. A military read also refreshes
-                    # foreign garrisons. New references always go to the game.
-                    civilian = only == {"economy", "military"} and not (month_changed or force_refresh or refresh_foreign)
-                    own_armies = set()
-                    if civilian:
-                        for ref in army_refs:
-                            prior = self._cache.get(("CArmy", ref))
-                            if prior and _scalar_ref(prior.text, "owner") in (None, country_id):
-                                own_armies.add(ref)
+                    own_armies = {ref for ref in army_refs
+                                  if (prior := self._cache.get(("CArmy", ref)))
+                                  and _scalar_ref(prior.text, "owner") == country_id}
+                    own_armies.update(_valid_ints(integer_list(own_country_block, "owned_armies")))
                     army_data = self._fetch_objects(
                         catalog=catalog,
                         country_id=country_id,
@@ -1500,7 +1893,7 @@ class LiveWorldReader:
                         token=token,
                         requests=[("CArmy", r) for r in army_refs],
                         metrics=metrics,
-                        refresh=(now or month_changed or refresh_foreign) and not civilian,
+                        refresh=force_refresh or refresh_foreign,
                         refresh_refs=own_armies,
                         max_bytes_per_object=64 * 1024,
                     )
@@ -1523,9 +1916,9 @@ class LiveWorldReader:
                             if ("CFleet", afid) in extra:
                                 tables["fleet"][afid] = extra[("CFleet", afid)]
 
-                # Map markers must also be present on military-only reads.
+                # A shipyard quote uses the bases, not the galaxy's map markers.
                 map_requests = []
-                for kind in ("CMegaStructure", "CBypass"):
+                for kind in (() if yards_only else ("CMegaStructure", "CBypass")):
                     refs = self._enumerate(
                         catalog=catalog, country_id=country_id, world_identity=world_identity,
                         native_date=native_date, token=token, native_type=kind, metrics=metrics,
@@ -1552,13 +1945,20 @@ class LiveWorldReader:
                             if mq is not None:
                                 queue_ids.add(mq)
 
-                mark_domain("military", t_dom, f_before, s_before)
+                if not ships_only:
+                    domain_timestamps.pop("ships", None)
+                if not yards_only:
+                    domain_timestamps.pop("shipyards", None)
+                mark_domain("shipyards" if yards_only else "ships" if ships_only else "military",
+                            t_dom, f_before, s_before)
 
             # Construction queues & items of the domains just walked. An item its queue no longer
             # lists is gone.
+            item_queues = {}
             for qid in queue_ids:
                 for iid in _valid_ints(integer_list(tables["construction_queues"].get(qid) or "", "items")):
                     tables["construction_items"].pop(iid, None)
+                tables["construction_queues"].pop(qid, None)
             item_ids: set[int] = set()
             if queue_ids:
                 q_data = self._fetch_objects(
@@ -1575,7 +1975,9 @@ class LiveWorldReader:
                 )
                 for (_, qid), qblk in q_data.items():
                     tables["construction_queues"][qid] = qblk
-                    item_ids.update(_valid_ints(integer_list(qblk, "items")))
+                    for item in _valid_ints(integer_list(qblk, "items")):
+                        item_queues[item] = qid
+                        item_ids.add(item)
             if item_ids:
                 qi_data = self._fetch_objects(
                     catalog=catalog,
@@ -1591,16 +1993,39 @@ class LiveWorldReader:
                 )
                 for (_, iid), iblk in qi_data.items():
                     tables["construction_items"][iid] = iblk
+            # Queue reads follow both owner walks. Attribute gaps to their source,
+            # never to the next domain (usually diplomacy).
+            for kind, ref in metrics.missing[recorded:]:
+                qid = ref if kind == "CConstructionQueue" else item_queues[ref]
+                domain = ("economy" if qid in colony_queues else
+                          "shipyards" if yards_only else "ships" if ships_only else "military")
+                stamp = domain_timestamps[domain]
+                stamp["status"] = "partial"
+                stamp["unresolved"].append({"type": kind, "id": ref})
+            recorded = len(metrics.missing)
 
             # -----------------------------------------------------------------
             # 5. Governance, Leaders, Species, Diplomacy (Wars, Federations,
             #    Truces, Agreements, Resolutions, Ideologies, World Roots)
             # -----------------------------------------------------------------
+            if walk("leaders") and not walk("diplomacy"):
+                t_dom = time.perf_counter()
+                f_before, s_before = metrics.objects_fetched, len(metrics.slice_elapsed_ms)
+                tables["leaders"] = dict(previous.tables["leaders"])
+                refs = _valid_ints(integer_list(own_country_block, "owned_leaders"))
+                leaders = self._fetch_objects(
+                    catalog=catalog, country_id=country_id, world_identity=world_identity,
+                    native_date=native_date, token=token, requests=[("CLeader", r) for r in refs],
+                    metrics=metrics, refresh=True, max_bytes_per_object=64 * 1024)
+                for ref in refs:
+                    tables["leaders"][ref] = leaders.get(("CLeader", ref))
+                mark_domain("leaders", t_dom, f_before, s_before)
+
             if walk("diplomacy"):
                 t_dom = time.perf_counter()
                 f_before, s_before = metrics.objects_fetched, len(metrics.slice_elapsed_ms)
 
-                # Leaders: read all (refresh owned/pool fresh on date change, cache foreign).
+                # Leaders owned by this country and its recruitment pool.
                 leader_refs = self._enumerate(
                     catalog=catalog,
                     country_id=country_id,
@@ -1617,7 +2042,14 @@ class LiveWorldReader:
                     ruler_id = _scalar_ref(own_country_block, "ruler")
                     if ruler_id is not None:
                         own_leader_ids.add(ruler_id)
-                    # Refresh owned leaders & any uncached leaders; refresh pool leaders on date change.
+                    # Refresh transfers in both directions, and known foreign rulers.
+                    for ref in contacts:
+                        ruler = _scalar_ref(tables["country"].get(ref) or "", "ruler")
+                        if ruler is not None:
+                            own_leader_ids.add(ruler)
+                    own_leader_ids.update(r for r in leader_refs
+                                          if (prior := self._cache.get(("CLeader", r)))
+                                          and _scalar_ref(prior.text, "country") == country_id)
                     lead_reqs_own = [("CLeader", r) for r in leader_refs if r in own_leader_ids]
                     lead_reqs_other = [("CLeader", r) for r in leader_refs if r not in own_leader_ids]
                     lo_data = self._fetch_objects(
@@ -1640,14 +2072,13 @@ class LiveWorldReader:
                         token=token,
                         requests=lead_reqs_other,
                         metrics=metrics,
-                        refresh=now or refresh_foreign,
-                        refresh_if_older_than_date=native_date,
+                        refresh=force_refresh or refresh_foreign,
                         max_bytes_per_object=64 * 1024,
                     )
                     for (_, lid), lblk in (*lo_data.items(), *lother_data.items()):
                         tables["leaders"][lid] = lblk
 
-                # Species (mostly static — fetch all into cache; refresh only on forced refresh).
+                # Species references are enumerated independently of the monthly refresh.
                 species_refs = self._enumerate(
                     catalog=catalog,
                     country_id=country_id,
@@ -1669,14 +2100,23 @@ class LiveWorldReader:
                         requests=[("CSpecies", r) for r in species_refs],
                         metrics=metrics,
                         refresh=force_refresh or refresh_foreign,
+                        refresh_period_days=30,
                         max_bytes_per_object=64 * 1024,
                     )
                     for (_, spid), spblk in sp_data.items():
                         tables["species_db"][spid] = spblk
 
-                # All small governance & diplomacy databases in one batched pass.
+            scoped_types = {"first_contacts": "CFirstContact", "situations": "CSituation"}
+            if walk("diplomacy") or any(walk(domain) for domain in scoped_types):
+                types = SMALL_ENUM_TYPES
+                if not walk("diplomacy"):
+                    t_dom = time.perf_counter()
+                    f_before, s_before = metrics.objects_fetched, len(metrics.slice_elapsed_ms)
+                    types = [kind for domain, kind in scoped_types.items() if walk(domain)]
+                    for kind in types:
+                        tables[NATIVE_TO_TABLE[kind]] = {}
                 small_reqs: list[tuple[str, int]] = []
-                for ntype in SMALL_ENUM_TYPES:
+                for ntype in types:
                     if ntype in {"CMegaStructure", "CBypass"}:
                         continue  # Already fetched above.
                     refs = self._enumerate(
@@ -1693,6 +2133,11 @@ class LiveWorldReader:
                     for ref in refs:
                         small_reqs.append((ntype, ref))
                 if small_reqs:
+                    scoped = {"CSpyNetwork": "owner", "CPatronRelation": "owner",
+                              "CFirstContact": "owner", "CCouncilPosition": "country"}
+                    active = {(kind, ref) for kind, ref in small_reqs if kind not in scoped
+                              or not (cached := self._cache.get((kind, ref)))
+                              or _scalar_ref(cached.text, scoped[kind]) == country_id}
                     sm_data = self._fetch_objects(
                         catalog=catalog,
                         country_id=country_id,
@@ -1700,23 +2145,44 @@ class LiveWorldReader:
                         native_date=native_date,
                         token=token,
                         requests=small_reqs,
-                        metrics=metrics,
-                        refresh=force_refresh,
-                        refresh_if_older_than_date=native_date,
+                        metrics=metrics, refresh_refs=active,
+                        refresh=force_refresh or refresh_foreign,
                         max_bytes_per_object=128 * 1024,
                     )
                     for (kind, ref), blk in sm_data.items():
                         tables[NATIVE_TO_TABLE[kind]][ref] = blk
 
-                mark_domain("diplomacy", t_dom, f_before, s_before)
+                if walk("situations") and not walk("economy"):
+                    targets = _situation_planets(tables["situations"], country_id)
+                    planets = self._fetch_objects(catalog=catalog, country_id=country_id,
+                        world_identity=world_identity, native_date=native_date, token=token, metrics=metrics,
+                        requests=[("CPlanet", pid) for pid in targets], refresh=True)
+                    tables["planets"] = dict(tables["planets"])
+                    for pid in targets:
+                        tables["planets"][pid] = planets.get(("CPlanet", pid))
+                if walk("diplomacy"):
+                    for domain in scoped_types:
+                        domain_timestamps.pop(domain, None)
+                    mark_domain("diplomacy", t_dom, f_before, s_before)
+                else:
+                    mark_domain("situations" if walk("situations") else "first_contacts", t_dom, f_before, s_before)
 
             # -----------------------------------------------------------------
             # 6. World Roots & Open Player Events
             # -----------------------------------------------------------------
             t_dom = time.perf_counter()
             f_before, s_before = metrics.objects_fetched, len(metrics.slice_elapsed_ms)
+            sections = None
+            if previous and not (force_refresh or refresh_foreign or walk("events")):
+                sections = set()
+                if walk("economy") or walk("market"):
+                    sections.add("market")
+                if walk("economy"):
+                    sections.add("slave_market_manager")
+                if walk("diplomacy"):
+                    sections.add("galactic_community")
             roots = self._fetch_world_roots(
-                catalog=catalog,
+                sections=sections, catalog=catalog,
                 country_id=country_id,
                 world_identity=world_identity,
                 native_date=native_date,
@@ -1724,7 +2190,12 @@ class LiveWorldReader:
                 metrics=metrics,
                 force=force_refresh,
             )
-            mark_domain("events", t_dom, f_before, s_before)
+            if sections is None:
+                mark_domain("events", t_dom, f_before, s_before)
+            else:
+                roots = {**previous.index._roots, **roots}
+                if metrics.missing[recorded:]:
+                    mark_domain("world_roots", t_dom, f_before, s_before)
 
             # -----------------------------------------------------------------
             # 7. Assemble LiveWorldStateIndex & LiveWorldSnapshot
@@ -1740,6 +2211,8 @@ class LiveWorldReader:
             )
             wall_ms = (time.perf_counter() - t_start) * 1000.0
             telemetry = metrics.summary(wall_ms)
+            telemetry["sensor_count"] = len(sensor_ids)
+            telemetry["fixed_contacts"] = len(stationary) if walk("military") else 0
             snap_digest = hashlib.sha256(
                 f"live:{world_identity}:{world_generation}:{native_date}:{country_id}:{self._revision}".encode("ascii")
             ).hexdigest()
@@ -1774,11 +2247,19 @@ class LiveWorldReader:
                 telemetry=telemetry,
                 willpower_recorded=willpower_recorded,
             )
+            snapshot.country_refs = frozenset(country_refs)
             snapshot.tables = tables
+            history = self._shipyards.get(country_id)
+            if walk("military"):
+                from iag.stellaris.state.shipyard_history import observe_shipyards
+                history = observe_shipyards(live_index, country_id, game_date, own_ship_ids, history)
+                self._shipyards[country_id] = history
+            snapshot.shipyard_departures = history.departures if history else ()
             if previous:  # the costly projection of a domain not read now is still the one made for it
                 kept = {kind for domain, kind in DOMAIN_PROJECTION.items() if domain not in only}
                 snapshot._values.update({key: made for key, made in previous._values.items()
                                          if key[0] in kept and made.done()})
-            self._last_month_key[country_id] = month_key
+            if walk("economy") or walk("military"):
+                self._last_month_key[country_id] = month_key
             self._last[country_id] = snapshot
             return snapshot

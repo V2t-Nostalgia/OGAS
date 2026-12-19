@@ -332,6 +332,7 @@ def extract_profiles(
                     building_profiles.append(
                         {
                             "object_id": building_id,
+                            "enabled": not bool(re.search(r"\bdisabled=yes\b", building_block)) if building_block else None,
                             "type": (
                                 quoted_scalar(building_block, "type")
                                 if building_block

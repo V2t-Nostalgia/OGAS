@@ -104,6 +104,17 @@ def query_moves(service, frame, tool, exact, filters, caller_values, limit, resu
     targets = []
     for fleet in profiles["fleets"]:
         if fleet.get("ship_class") not in (MILITARY_SHIP_CLASS, TRANSPORT_SHIP_CLASS):
+            if exact is not None and fleet["fleet_id"] == exact["fleet_id"]:
+                kind = fleet.get("ship_class")
+                alternatives = {
+                    "shipclass_science_ship": ["survey_system", "move_fleet_to_coordinate"],
+                    "shipclass_constructor": ["build_outpost", "move_fleet_to_coordinate"],
+                    "shipclass_colonizer": ["colonize_with_existing_ship", "move_fleet_to_coordinate"],
+                }
+                actions = service.edition_actions() if service.edition_actions is not None else None
+                return {**result, "status":"rule_not_satisfied", "reason":"move_fleet_unsupported_ship_class",
+                        "ship_class":kind, "requested_target":exact,
+                        "alternative_actions":[a for a in alternatives.get(kind, []) if actions is None or a in actions]}
             continue
         if exact is not None and fleet["fleet_id"] != exact["fleet_id"]:
             continue

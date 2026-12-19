@@ -164,7 +164,7 @@ def test_observe_empire_under_planning_returns_pinned_batch_observation_only():
     reads = []
     service = SimpleNamespace(require_scope=lambda *args: None,
                               _in_diplomacy_dialogue=lambda country: False,
-                              read_now=lambda country, domains: reads.append((country, domains)),
+                              read_now=lambda country, domains, *, share=False: reads.append((country, domains)),
                               visible=explode_visible)
     tools = PlatformTools(service)
     handle = PLANNING.set(view)

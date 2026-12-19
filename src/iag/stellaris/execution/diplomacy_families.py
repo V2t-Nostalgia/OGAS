@@ -153,7 +153,7 @@ def effect_basis(action, target, owner, saved, **proof):
 def read_effect(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if basis.get("owner") == owner and basis.get("target") == target else None
-    index = WorldStateIndex(save["gamestate"])
+    index = save.get("index") or WorldStateIndex(save["gamestate"])
     if action == "leave_federation":
         from iag.stellaris.state.fleet_profiles import integer_scalar
 

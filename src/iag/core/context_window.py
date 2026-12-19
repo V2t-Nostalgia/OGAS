@@ -25,10 +25,9 @@ def estimate_text_tokens(value: Any) -> int:
     text = str(value or "")
     if not text:
         return 0
-    cjk = len(CJK_RE.findall(text))
-    remainder = CJK_RE.sub("", text)
-    non_space = sum(1 for char in remainder if not char.isspace())
-    whitespace = len(remainder) - non_space
+    cjk = 0 if text.isascii() else len(CJK_RE.findall(text))
+    whitespace = len(text) - len("".join(text.split()))
+    non_space = len(text) - cjk - whitespace
     return max(1, cjk + math.ceil(non_space / 3.5) + math.ceil(whitespace / 12))
 
 

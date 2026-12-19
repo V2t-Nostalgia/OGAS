@@ -138,7 +138,7 @@ def effect_basis(action, target, owner, saved, **proof):
 def read_effect(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if (basis.get("owner"), basis.get("target")) == (owner, target) else None
-    after = facts(WorldStateIndex(save["gamestate"]), owner, target)
+    after = facts(save.get("index") or WorldStateIndex(save["gamestate"]), owner, target)
     stage = "unconfirmed"
     if action == PROPOSE and _matches(before) and after:
         if after["current_overlord"] == after["overlord"] and set(after["agreements"]) - set(before["agreements"]):

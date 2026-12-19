@@ -57,7 +57,8 @@ def test_real_layout_joins_colony_refs_to_owned_planets(indexed):
     for country, system_id, planet_id in ((0, 23, 3), (1, 0, 33)):
         profile = extract_fleet_profiles(SAVE, owner=country, state_index=index)
         owned = [s for s in profile["systems"] if s["owned_by_owner"]]
-        assert [(s["system_id"], s["owned_colony_ids"]) for s in owned] == [(system_id, [planet_id])]
+        assert owned[0]["owned_colony_ids"] == [country]
+        assert [(s["system_id"], s["owned_planet_ids"]) for s in owned] == [(system_id, [planet_id])]
 
 
 @pytest.mark.parametrize("fault", ["foreign_owner", "missing_owner", "missing_colony", "duplicate_link"])
@@ -103,7 +104,7 @@ def test_missing_colony_section_preserves_legacy_planet_layout(indexed):
     text = text.replace(" colony=0", "").replace(" colony=1", "")
     text += "\nstarbase_mgr={ starbases={ } }\n"
     profile = extract_fleet_profiles(text, owner=1, state_index=WorldStateIndex(text) if indexed else None)
-    assert [(s["system_id"], s["owned_colony_ids"]) for s in profile["systems"] if s["owned_by_owner"]] == [(0, [33])]
+    assert [(s["system_id"], s["owned_planet_ids"]) for s in profile["systems"] if s["owned_by_owner"]] == [(0, [33])]
 
 
 def test_colony_reverse_ref_does_not_create_a_missing_planet():
@@ -126,7 +127,7 @@ def test_visible_map_and_model_runtime_do_not_promote_colony_id_collision(tmp_pa
         fleet_profile=lambda owner: extract_fleet_profiles(text, owner=owner, state_index=index))
     visible = source.visible(1)["domains"]["military"]
     systems = {s["system_id"]: s for s in visible["systems"]}
-    assert systems[0]["owned_colony_ids"] == [33]
+    assert systems[0]["owned_planet_ids"] == [33]
     assert (23 in systems) is discovered
     if discovered:
         assert not systems[23]["owned_by_owner"]
@@ -147,7 +148,7 @@ def test_real_two_empire_save_uses_economy_planet_identity(tmp_path):
     for country in (0, 1):
         visible = source.visible(country)
         expected = {p["planet_id"] for p in visible["domains"]["economy"]["planets"]}
-        actual = {p for s in visible["domains"]["military"]["systems"] for p in s["owned_colony_ids"]}
+        actual = {p for s in visible["domains"]["military"]["systems"] for p in s["owned_planet_ids"]}
         assert actual == expected
         owners[country] = actual
     assert owners[0] and owners[1] and owners[0].isdisjoint(owners[1])

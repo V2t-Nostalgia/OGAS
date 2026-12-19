@@ -202,6 +202,18 @@ class RuleService:
 
         return classify
 
+    def warm_construction_facts(self):
+        """Share static operands across empires. Live prices and slots stay per request."""
+        after = None
+        for family in ("buildings", "pop_jobs"):
+            while True:
+                page = self._index.catalog(family=family, after=after, limit=100)
+                for key in page["keys"]:
+                    self._definition_facts(key, family, recorded_package=None, recorded_game_version=None)
+                after = page["next"]
+                if after is None:
+                    break
+
     def construction_definition(self, key, resources, binding):
         """Shared definition-only evidence. Search must copy any rows it publishes."""
         binding = binding or {}

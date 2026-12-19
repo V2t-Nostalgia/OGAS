@@ -240,7 +240,12 @@ def match_runtime_choices(raw, *, country_id, rules, locale=None, categories=(),
             names = indexed["text_keys"] if indexed else ()
             text_key = next((key for key in names if option.option_key in (
                 key, f"{event.event_key}.option.{key}")), None)
-            same = text_key is not None
+            # A conditional name has no scalar key in the running event. Only a unique
+            # conditional slot with the same ordinal can identify that placeholder.
+            conditional = (option.option_key == f"{event.event_key}.option." and names
+                           and indexed.get("conditional_label")
+                           and sum(bool(r.get("conditional_label")) for r in rule_options.values()) == 1)
+            same = text_key is not None or bool(conditional)
             facts = presentation["options"].get(option.option_index) if same and presentation else None
             option_holds = list(facts["hold_reasons"]) if facts else ["rule_option_mismatch", "unknown_effect"]
             disclosure = quote_effect_disclosure(facts, indexed if same else None, locale)
@@ -283,9 +288,13 @@ def match_runtime_choices(raw, *, country_id, rules, locale=None, categories=(),
             if irreversible_granted is not None and DISCLOSED_ONLY_HOLDS.intersection(reasons):
                 messages = hold_text([r for r in reasons if r not in DISCLOSED_ONLY_HOLDS], locale)
                 messages.append("效果未知。" if locale == "zh-CN" else "Some effects are unknown.")
+            label = text_key or option.option_key
+            if conditional:
+                label = " / ".join(dict.fromkeys(rules.event_text(key, locale) or key for key in names))
+            elif rules:
+                label = rules.event_text(label, locale) or label
             choice = {**option.model_dump(),
-                      "label": ((rules.event_text(text_key or option.option_key, locale) or text_key or option.option_key)
-                                if rules else option.option_key),
+                      "label": label,
                       "availability_source": "current_runtime_game_predicate",
                       "eligible_for_quote": option.available and not blocking and role == category.department,
                       "hold_reasons": reasons, "hold_messages": messages,

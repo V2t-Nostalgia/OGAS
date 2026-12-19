@@ -339,6 +339,25 @@ class PendingRouteTests(unittest.TestCase):
         self.assertEqual(
             response.detail, "native_posted_awaiting_save_verification")
 
+    def test_saving_after_quote_blocks_post_and_keeps_the_pending_request(self):
+        from iag.stellaris.execution.native_capabilities import BEFORE_POST
+        from iag.stellaris.execution.windows_managed_pending import PendingNotPosted
+        runtime = self._scripted_diplo_runtime()
+        client = NativeRuntimeClient("ignored")
+
+        def saving():
+            raise RuntimeError("save_in_progress")
+
+        guard = BEFORE_POST.set(saving)
+        try:
+            with _wire(runtime, client), self.assertRaisesRegex(PendingNotPosted, "save_in_progress"):
+                _route(client).respond_diplomatic_action(
+                    pending_action_id=DIPLO_PENDING_ID, accept=False, request_id="block-save")
+        finally:
+            BEFORE_POST.reset(guard)
+        self.assertEqual(runtime.actions(), ["inspect_pending_diplomatic_actions",
+                                             "validate_managed_diplomatic_action"])
+
     def test_submit_rejects_expired_target_without_post(self):
         runtime = self._scripted_diplo_runtime(
             state_payload=_diplo_state(entries=[]))

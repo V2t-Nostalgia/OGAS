@@ -216,15 +216,15 @@ def declared_match(action,target,after):
 
 
 def read_effect(action,target,owner,save,posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
     target=target_data(action,target)
     proof=posted.get("department_effect_basis") or {}
     bound=(proof.get("action")==action and proof.get("owner")==owner and proof.get("target")==target
-           and proof.get("before_game_date")==posted["game_date"] and proof.get("before") is not None)
+           and baseline_date_matches(proof, posted, owner) and proof.get("before") is not None)
     after,verdict=None,None
     dates=game_date_parts(posted["game_date"]),game_date_parts(save["date"])
     if bound and all(dates) and dates[1]>=dates[0]:
-        after=measure(action,target,owner,WorldStateIndex(save["gamestate"]))
+        after=measure(action,target,owner,save.get("index") or WorldStateIndex(save["gamestate"]))
         verdict=declared_match(action,target,after)
     return _evidence(save,posted,target,{"after":after,"exact_target_binding":bound},verdict,
                      "identity_declared_literal_name_observed" if verdict else "identity_name_unconfirmed")

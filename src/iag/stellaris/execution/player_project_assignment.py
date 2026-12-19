@@ -9,41 +9,9 @@ factory default ``0xffffffff`` selects a single local project (R-13), so
 that field stays unbound. The click reference uses the system menu with one
 eligible project; full save deltas qualify its resulting assignment.
 
-Real-save evidence used (read-only inspection, no edits):
-
-- ``r730-evidence/project/before.sav`` (2215.07): fleet 462, an AI-owned
-  (country 16777220) ``shipclass_science_ship`` fleet, carries a CURRENT
-  ``collect_data_fleet_order`` serialized as::
-
-      collect_data_fleet_order={
-        special_project=3
-        sub_order={ move_to_system_point_order={ coordinate={...} can_reach=yes commissioner=4294967295 } }
-        can_reach=yes
-        order_id=20
-        commissioner=4294967295
-      }
-
-  That country's project instance ``id=3`` is a debris-shaped row (no type key,
-  ``carrier``/``coordinate`` sections) while the PLAYER country 0 in the same
-  save carries its own local-id rows — the same number under two countries
-  denotes different projects, so identity is always
-  country + local id + type + scope, never the bare id.
-- The player click pair assignproject/{before,after}.sav (2260.01.26)
-  assigns constructor fleet2 to CARAVAN_HULK_PROJECT id12 through Sol's
-  Research Projects menu, where this is the only eligible project. The new
-  current collect_data_fleet_order has special_project=12 and order_id=97,
-  replacing movement order96. Completion and event choices are not covered.
-
-Vanilla definition facts (offline inspection of shared/game-data-4.5.4
-``common/special_projects``, frozen 4.5.x reference only — the 4.6.0 runtime
-has no definition index wired into this module): ship requirements vary per
-project (``requirements = { shipclass_science_ship = 1 leader = scientist }``
-for most science projects; ``triggered_requirement`` with ``is_ship_class =
-shipclass_constructor OR is_arkship_fleet`` for CARAVAN_HULK_PROJECT; military
-and transport classes for others). Because no runtime resolver exists, the
-per-project ship requirement is reported as unresolved instead of guessed, no
-project keys are hardcoded, and final feasibility stays with the current
-Native ``IsValid`` quote filtering.
+Ship classes and counts come from the installed project rules. The count is
+a presence requirement, not a number of duplicate assignments. The engine
+checks arrival in orbit and staffing when the fleet is assigned.
 """
 from __future__ import annotations
 
@@ -66,7 +34,7 @@ from iag.stellaris.state.fleet_profiles import (
 from iag.stellaris.state.state_index import WorldStateIndex
 from .action_registry import builtin_action_registry
 from .player_fleet_actions import _fleet_orders, _owned_fleet, _ship_class
-from .player_science_actions import _project_research_positions, _project_rows
+from .player_science_actions import _project_research_positions, _project_rows, project_fleet, project_rules
 
 ASSIGNMENT_ACTION = "assign_special_project"
 ASSIGNMENT_ORDER_TOKEN = "collect_data_fleet_order"
@@ -115,8 +83,9 @@ def _is_station(fleet_block):
 
 def _assignment_fleet(index, owner, fleet_id):
     """An owned fleet with its assignment-relevant facts; any ship class."""
+    from iag.stellaris.state.expansion_order_facts import fleet_unavailable
     block = _owned_fleet(index, owner, fleet_id)
-    if block is None:
+    if block is None or fleet_unavailable(index, block):
         return None
     return {
         "fleet_id": int(fleet_id),
@@ -212,7 +181,7 @@ def candidates(action, saved, *, limit=16, target=None, lots=1):
     projects = _project_rows(index, owner)
     queue_positions = _project_research_positions(index, owner)
 
-    assigned_projects = set()
+    assigned_projects = {}
     fleets = []
     for fleet_id in sorted(owned_fleet_ids(country)):
         fleet = _assignment_fleet(index, owner, fleet_id)
@@ -220,7 +189,7 @@ def candidates(action, saved, *, limit=16, target=None, lots=1):
             continue
         for order in fleet["orders"]:
             if order["token"] == ASSIGNMENT_ORDER_TOKEN and order["fields"].get("special_project", "").isdecimal():
-                assigned_projects.add(int(order["fields"]["special_project"]))
+                assigned_projects.setdefault(int(order["fields"]["special_project"]), set()).add(fleet_id)
         if fleet["station"]:
             continue  # Station object in the fleet map, not a mobile fleet.
         if fleet["ship_class"] == "shipclass_science_ship" and not fleet["scientist_crewed"]:
@@ -236,7 +205,15 @@ def candidates(action, saved, *, limit=16, target=None, lots=1):
             continue  # One project assignment per fleet at a time.
         for project_id in sorted(projects):
             project = projects[project_id]
-            if project_id in assigned_projects:
+            rule = project_rules(saved, project)
+            classes = {key: int(value) for key, value in rule.get("requirements", {}).items()
+                       if key.startswith("shipclass_") and value.isdecimal()}
+            if classes and fleet["ship_class"] not in classes:
+                continue
+            if not classes and rule.get("event_scope") == "country_event":
+                continue
+            assigned = assigned_projects.get(project_id, set())
+            if assigned or project.get("status") == "completed":
                 continue
             if queue_positions.get(project_id):
                 continue  # Country-research queue project: wrong command family.
@@ -249,7 +226,9 @@ def candidates(action, saved, *, limit=16, target=None, lots=1):
                 "scope_id": project["scope_id"],
                 "fleet_ship_class": fleet["ship_class"],
                 "scientist_crewed": fleet["scientist_crewed"],
-                "ship_requirement_classification": "unresolved_no_runtime_definition_index",
+                "ship_requirement_classification": "installed_rule" if rule else "unknown",
+                "affected_ship": project_fleet(index, owner, project),
+                "project_rule": rule, "assigned_fleet_ids": sorted(assigned),
                 "availability_basis": "absent_from_owned_assignment_orders_and_research_queues",
                 "eligibility": "owned_save_target_requires_current_native_validation",
             }
@@ -340,7 +319,7 @@ def read_effect(action, target, owner, save, posted):
     """effect_reader hook: a new exact assignment order, nothing looser."""
     validated = validate_assignment_target(action, target)
     before = (posted.get("department_effect_basis") or {}).get("before")
-    after = measure(action, validated, owner, WorldStateIndex(save["gamestate"])) if before is not None else None
+    after = measure(action, validated, owner, save.get("index") or WorldStateIndex(save["gamestate"])) if before is not None else None
     post_date, save_date = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     verdict, stage, detail = None, None, {}
     if before is not None and after is not None and post_date and save_date and save_date >= post_date:

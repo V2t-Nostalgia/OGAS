@@ -44,8 +44,7 @@ class _Scope:
         return values[0] if values else None
 
 
-@functools.lru_cache(maxsize=1 << 16)  # an object read again unchanged is the same text: parse it once
-def _parse(text):
+def _parse_record(text):
     """Strict T-329 lexical semantics, retaining raw text for indexed records."""
     tokens = []
     cursor = 0
@@ -92,7 +91,23 @@ def _parse(text):
             raise ValueError("Unbalanced opening save brace")
         return _Scope(text[start:], entries), pos
 
-    return scope(0, 0, False)[0]
+    result = scope(0, 0, False)[0]
+    scope = None  # Break the recursive closure and release its token stream.
+    return result
+
+
+# Country records change every tick and contain thousands of nested scopes.
+# Keep recent reads separate from the reusable colony, job and deposit records.
+_parse_small = functools.lru_cache(maxsize=4096)(_parse_record)
+_parse_large = functools.lru_cache(maxsize=8)(_parse_record)
+
+
+def _parse(text):
+    if len(text) <= 8192:
+        return _parse_small(text)
+    if len(text) <= 1024 * 1024:
+        return _parse_large(text)
+    return _parse_record(text)
 
 
 def _string(raw):
@@ -360,13 +375,13 @@ def basis(action, target, owner, saved, **proof):
 
 
 def read_effect(action, target, owner, save, posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
 
     target = _target(action, target)
     proof = posted.get("department_effect_basis") or {}
     before, after, read_error = proof.get("before"), None, None
     bound = (before is not None and proof.get("target") == target and proof.get("owner") == owner
-             and proof.get("before_game_date") == posted["game_date"])
+             and baseline_date_matches(proof, posted, owner))
     if bound:
         try:
             after = measure(action, target, owner, BlockerSaveIndex(save["gamestate"]))

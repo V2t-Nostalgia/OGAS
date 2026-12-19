@@ -676,6 +676,10 @@ export function createSettingsPage(ctx) {
       h('div', { class: 'dev-banner' }, t('set.dev_banner')),
       inspectManaged(),
       block(t('dev.tools'), null, h('div', { class: 'row wrap-row' },
+        h('button', { type: 'button', class: 'btn small', on: { click: async () => {
+          const r = await ctx.api.get('bridge/diagnostics');
+          show(t('dev.diagnostics'), r.ok ? r.data : r.error);
+        } } }, t('dev.diagnostics')),
         h('button', { type: 'button', class: 'btn small', on: { click: async () => { const r = await ctx.api.get('capabilities'); show(t('dev.capabilities'), r.ok ? r.data : r.error); } } }, t('dev.capabilities')),
         h('button', { type: 'button', class: 'btn small', on: { click: async () => { const r = await ctx.api.get(`execution?country_id=${countryId}`); show(t('dev.ledger'), r.ok ? r.data : r.error); } } }, t('dev.ledger')),
         h('button', { type: 'button', class: 'btn small', on: { click: async () => show(t('dev.logs'), desktop && desktop.backend ? await desktop.backend.logs() : []) } }, t('dev.logs')),

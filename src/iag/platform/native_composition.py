@@ -24,8 +24,8 @@ DESKTOP_ACTION_TYPES = frozenset(action for _, _, actions in DESKTOP_APPLICATION
 def desktop_roles(actions, categories=()):
     roles = {DESKTOP_ROLES[action] for action in actions if action in DESKTOP_ROLES}
     if "select_event_option" in actions:
-        from iag.stellaris.execution.event_product import CATEGORIES
-        roles.update(CATEGORIES[key].department for key in categories)
+        from iag.stellaris.execution.event_product import event_departments
+        roles.update(event_departments(categories))
     return roles
 
 
@@ -156,13 +156,14 @@ class ConfiguredNativeServices(Mapping):
                                         else self.edition_actions)
                 play.department_snapshot_source = self.department_snapshot_source
                 play.store.live_receipts.world_source = (
-                    lambda actor, application: self.department_snapshot_source(actor, fresh=application))
+                    lambda actor, action, **scope: self.department_snapshot_source(actor, fresh=action, **scope))
                 self.cache[key].event_window_source = self.event_window_source
                 self.cache[key].event_categories_source = self.event_categories_source
                 self.cache[key].event_irreversible_source = self.event_irreversible_source
                 if self.windows_desktop:
                     service = self.cache[key]
                     service.provider.native_domain_provider.windows_save_basis = service.windows_save_basis
+                    service.provider.native_domain_provider.live_research_source = self.department_snapshot_source
             return self.cache[key]
 
     def extend(self, config):

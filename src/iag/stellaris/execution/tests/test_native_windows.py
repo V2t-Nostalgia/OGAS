@@ -20,6 +20,28 @@ BUILD = "sha256:" + "1" * 64
 FINGERPRINT = "f" * 64
 
 
+def test_managed_status_is_one_consistent_generation_and_claim():
+    from unittest.mock import Mock
+    import pytest
+    from iag.stellaris.execution.native_windows import current_session_status
+
+    scope = dict(kind="managed_empire", world_generation=4, claim_sequence=2)
+    session = dict(pid=15, world_identity=9, instance_id=8, token="token", country_id=12,
+                   controller_country_id=0, execution_scope=scope)
+    identity = dict(process_id=15, country_id=0, world_identity=9, game_date=1)
+    client = Mock(spec=["research_session"])
+    reply = client.research_session.return_value
+    reply.outcome.value = "confirmed"
+    valid = dict(country_id=12, instance_id=8, world_identity=9, world_generation=4, claim_sequence=2)
+    reply.target_echo = json.dumps(valid)
+    assert current_session_status(client, session, identity=identity) == valid
+    client.research_session.assert_called_once()
+    for field in ("claim_sequence", "world_generation"):
+        reply.target_echo = json.dumps({**valid, field: valid[field]+1})
+        with pytest.raises(RuntimeError, match="generation changed"):
+            current_session_status(client, session, identity=identity)
+
+
 class Outcome:
     def __init__(self, value):
         self.value = value

@@ -1,11 +1,11 @@
 """Save-backed navigation observations, ordinary Native bindings and receipts."""
 from __future__ import annotations
-from itertools import product
+from .native_candidates import relation_unknown_fallback
 from iag.core.campaign_strategy import game_date_parts
 from iag.stellaris.game_knowledge import parse_clausewitz
 from iag.stellaris.state.state_index import WorldStateIndex
 from iag.stellaris.state.fleet_profiles import (
-    owned_fleet_ids, named_sections, coordinate_profile, known_system_ids, integer_values,
+    owned_fleet_ids, named_sections, optional_section, coordinate_profile, known_system_ids, integer_values,
 )
 from iag.stellaris.state.department_action_facts import owned_department_fleet, marked_killed
 from .native_runtime import NativeProbeBinding, NativeRuntimeParameter
@@ -65,13 +65,20 @@ def record(index, section, identity):
     return raw if raw and not marked_killed(raw) else None
 
 
-def visible_targets(index, owner):
+def visible_targets(index, owner, *, planet_limit=None):
     """Use existing authorized saved map/sensor visibility, not global host data."""
+    return index._memo(
+        ("navigation_targets", owner, planet_limit),
+        lambda: _visible_targets(index, owner, planet_limit),
+    )
+
+
+def _visible_targets(index, owner, planet_limit):
     country = index.numeric_map("country").get(owner, "")
     systems = index.optional_numeric_map("galactic_object")
     known = known_system_ids(country, owner=owner, systems=systems)
     planets, colonies, bypasses = set(), set(), set()
-    for identity, raw in index.planets().items():
+    for identity, raw in (() if planet_limit == 0 else index.planets().items()):
         if not raw or marked_killed(raw):
             continue
         row = fields(raw)
@@ -80,6 +87,8 @@ def visible_targets(index, owner):
             colony = ref(one(row, "colony"))
             if colony is not None:
                 colonies.add(colony)
+            if planet_limit is not None and len(planets) > planet_limit:
+                break
     for identity in known:
         row = fields(systems.get(identity))
         for key in ("bypasses", "natural_wormholes"):
@@ -111,24 +120,39 @@ def automation(index, owner, group):
     return None if not isinstance(keys, list) else sorted(v for k, v in keys if k == "__value__")
 
 
-def observe(index, owner, selected=None, limit=64):
+def observe(index, owner, selected=None, limit=64, *, all_fleets=False):
     """Bounded saved facts; project named fields, never raw save ASTs."""
     ids = fleets(index, owner)
     if selected is not None:
         ids = [f for f in ids if f == selected]
+    from iag.stellaris.state.expansion_order_facts import disabled_ships
     rows = []
-    for identity in ids[:limit]:
+    for identity in (ids if all_fleets else ids[:limit]):
         raw = index.optional_numeric_map("fleet")[identity]
         body = fields(raw)
         projected_orders = []
         for order in orders(raw):
             body_fields = order["fields"]
             point = one(body_fields, "coordinate", [])
+            holder = one(body_fields, "deposit_holder", [])
+            refs = {key: ident for key in (
+                "fleet", "target_fleet", "bypass", "destination", "colony", "target_planet",
+                "planet", "archaeological_site", "special_project", "starbase", "system")
+                if (ident := ref(one(body_fields, key))) is not None}
+            if one(holder, "type") == "0":
+                refs["planet"] = ref(one(holder, "id"))
+            if "planet" in refs:
+                planet = index.planets().get(refs["planet"])
+                if planet:
+                    refs["system"] = ref(one(one(fields(planet), "coordinate", []), "origin"))
             projected_orders.append({
                 **{key: order[key] for key in ("location", "token", "order_id")},
-                "references": {key: ref(value) for key in (
-                    "fleet", "target_fleet", "bypass", "destination", "colony", "target_planet")
-                    if (value := one(body_fields, key)) is not None},
+                "references": refs,
+                "station_class": one(body_fields, "class"),
+                "progress": one(body_fields, "progress"),
+                "can_reach": one(body_fields, "can_reach"),
+                "in_progress": one(body_fields, "in_progress"),
+                "resources": dict(one(body_fields, "resources", [])),
                 "orbit_planet_id": ref(one(one(body_fields, "orbitable", []), "planet")),
                 "coordinate": {"x": one(point, "x"), "y": one(point, "y"),
                                "system_id": ref(one(point, "origin"))} if point else None,
@@ -136,9 +160,19 @@ def observe(index, owner, selected=None, limit=64):
             })
         properties = one(body, "properties", [])
         mission = one(body, "mission")
+        ships = integer_values(raw, "ships")
+        disabled = disabled_ships(index, ships)
+        offline = bool(ships and (len(disabled) == len(ships)
+                                  or ref(one(body, "cached_disabled_ships")) == len(ships)))
+        missing = one(properties, "mia") == "yes"
+        movement = optional_section(raw, "movement_manager") or raw
         rows.append({
-            "fleet_id": identity, "coordinate": coordinate_profile(raw, "coordinate"),
+            "fleet_id": identity, "coordinate": None if missing else coordinate_profile(movement, "coordinate"),
+            "mia": missing,
             "ship_class": one(body, "ship_class"), "orders": projected_orders,
+            "disabled_ships": disabled, "disabled": offline,
+            "idle": not missing and not offline and not projected_orders and
+                    one(one(body, "movement_manager", []), "state") in {"move_idle", "move_orbit", "move_formation"},
             "fleet_stance": one(body, "fleet_stance"),
             "space_fauna_growth_stance": one(body, "space_fauna_growth_stance"),
             "mission_key": mission_key(mission),
@@ -147,24 +181,31 @@ def observe(index, owner, selected=None, limit=64):
             "force_evasive_pathfinding": one(properties, "force_evasive_pathfinding"),
             "mia_from": coordinate_profile(raw, "mia_from"), "return_date": one(body, "return_date"),
         })
-    visible = visible_targets(index, owner)
+    visible = visible_targets(index, owner, planet_limit=limit)
+    bypass_ids = [i for i in sorted(visible["bypasses"]) if record(index, "bypasses", i)]
+    planet_rows = [(i, raw) for i, raw in index.planets().items() if i in visible["planets"]]
     bypasses = [{"bypass_id": i, "type": one(fields(record(index, "bypasses", i)), "type"),
-                "linked_destination_ids": visible["bypass_destinations"].get(i, [])}
-               for i in sorted(visible["bypasses"]) if record(index, "bypasses", i)]
+                "linked_destination_ids": list(visible["bypass_destinations"].get(i, []))}
+               for i in bypass_ids[:limit]]
     planets = [{"planet_id": i, "colony_id": ref(one(fields(raw), "colony")),
                 "coordinate": coordinate_profile(raw, "coordinate")}
-               for i, raw in index.planets().items() if i in visible["planets"]]
-    defaults = one(fields(index.numeric_map("country").get(owner)), "default_fleet_automation")
+               for i, raw in planet_rows[:limit]]
+    defaults = one(index.country_entries(owner), "default_fleet_automation")
     groups = None if defaults is None else [
         {"automation_group": ref(one(value, "fleet_automation_group")),
          "keys": [v for k, v in one(value, "fleet_automation_keys", []) if k == "__value__"]}
         for key, value in defaults if key == "__block__" and isinstance(value, list)]
     return {"schema": "saved_navigation_observation.v1", "fleets": rows,
-            "bypasses": bypasses[:limit], "planets": planets[:limit],
+            "bypasses": bypasses, "planets": planets,
             "default_fleet_automation": groups,
-            "truncated": len(ids) > limit or len(bypasses) > limit or len(planets) > limit,
+            "truncated": (not all_fleets and len(ids) > limit) or len(bypass_ids) > limit or len(planet_rows) > limit,
             "source": "synchronized_save", "country_id": owner,
             "execution_authorized": False}
+
+
+def _target_scope(index, owner, keys):
+    planets = "planet_id" in keys or "colony_id" in keys
+    return visible_targets(index, owner, planet_limit=None if planets else 0)
 
 
 def measure(action, target, owner, index, *, visibility=None):
@@ -175,7 +216,9 @@ def measure(action, target, owner, index, *, visibility=None):
     raw = owned_department_fleet(index, owner, target["fleet_id"])
     if raw is None:
         return None
-    visible = visibility if visibility is not None else visible_targets(index, owner)
+    visible = visibility
+    if visible is None and target.keys() - {"fleet_id", "stance", "enabled", "order_id"}:
+        visible = _target_scope(index, owner, target.keys())
     for key, scope in (("target_fleet_id", "fleets"), ("planet_id", "planets"),
                        ("colony_id", "colonies"), ("bypass_id", "bypasses"), ("system_id", "systems")):
         if key in target and target[key] not in visible[scope]:
@@ -222,13 +265,14 @@ def candidates(action, saved, **query):
     if set(values) - set(target_models()[action].model_fields):
         raise ValueError("unknown navigation filter")
     domain, scanned = [], 0
+    if saved.same_version:
+        visible = _target_scope(index, owner, target_models()[action].model_fields)
     if exact is not None:
         domain = [exact]
     elif saved.same_version:
         model = target_models()[action]
         properties = model.model_json_schema()["properties"]
         options = {}
-        visible = visible_targets(index, owner)
         domains = {"fleet_id": fleets(index, owner),
                    "target_fleet_id": sorted(visible["fleets"]),
                    "planet_id": sorted(visible["planets"]), "colony_id": sorted(visible["colonies"]),
@@ -247,14 +291,18 @@ def candidates(action, saved, **query):
                 options[key] = [field.default]
             else:
                 options[key] = []  # caller chooses settings, mission and coordinates
-        for vals in product(*options.values()):
-            scanned += 1
-            domain.append(target_data(action, dict(zip(options, vals))))
-            if scanned >= 256:
+        domains = [[(0, (value,)) for value in choices] for choices in options.values()]
+        while scanned < 256:
+            page = relation_unknown_fallback(
+                domains, templated_exhausted=True, assess=lambda bindings: None,
+                candidate_limit=64, search_limit=64, search_offset=scanned,
+            )
+            domain.extend(target_data(action, dict(zip(options, vals))) for _, vals in page["tuples"])
+            scanned += page["examined"]
+            if not page["search_truncated"]:
                 break
     retained = []
     if saved.same_version:
-        visible = visible_targets(index, owner)
         for target in domain:
             before = measure(action, target, owner, index, visibility=visible)
             if before is None:
@@ -398,16 +446,16 @@ def declared_match(action, target, before, after):
 
 
 def read_effect(action, target, owner, save, posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
     target = target_data(action, target)
     proof = posted.get("department_effect_basis") or {}
     bound = (proof.get("action") == action and proof.get("owner") == owner
-             and proof.get("target") == target and proof.get("before_game_date") == posted["game_date"]
+             and proof.get("target") == target and baseline_date_matches(proof, posted, owner)
              and proof.get("before") is not None)
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     after, verdict = None, None
     if bound and all(dates) and dates[1] >= dates[0]:
-        after = measure(action, target, owner, WorldStateIndex(save["gamestate"]))
+        after = measure(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]))
         verdict = declared_match(action, target, proof["before"], after)
     return _evidence(save, posted, target, {"after": after, "exact_target_binding": bound},
                      verdict, "navigation_declared_effect_observed" if verdict else "navigation_effect_unconfirmed")

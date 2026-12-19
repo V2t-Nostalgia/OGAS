@@ -459,23 +459,28 @@ def construction_item_profile(
 
     for section_name, kind in (
         ("buildable_ship", "ship"),
+        ("buildable_ship_upgrade", "ship_upgrade"),
         ("buildable_ship_reinforcement", "ship_reinforcement"),
         ("buildable_colony_ship", "colony_ship"),
     ):
         ship = optional_section(item_block, section_name)
         if not ship:
             continue
+        from .fleet_profiles import integer_scalar
         implementation = optional_section(ship, "ship_design_implementation")
         orbitable = optional_section(ship, "orbitable")
         profile.update(
             {
                 "kind": kind,
-                "design_id": scalar(implementation, "design"),
-                "upgrade_id": scalar(implementation, "upgrade"),
-                "growth_stage": scalar(implementation, "growth_stage"),
-                "destination_starbase_object": scalar(orbitable, "starbase"),
+                "design_id": integer_scalar(implementation, "design"),
+                "upgrade_id": integer_scalar(implementation, "upgrade"),
+                "growth_stage": integer_scalar(implementation, "growth_stage"),
+                "destination_starbase_object": integer_scalar(orbitable, "starbase"),
             }
         )
+        profile["paying_country"] = scalar(item_block, "paying_country")
+        if kind == "ship_upgrade":
+            profile.update(ship_id=scalar(ship, "ship"), design_id=scalar(ship, "ship_design"))
         if kind == "ship_reinforcement":
             profile["fleet_template_id"] = scalar(ship, "fleet_template")
         elif kind == "colony_ship":
@@ -598,8 +603,10 @@ def planet_ownership(
     current_country_id: int,
 ) -> dict[str, int | bool | None]:
     """Return explicit ownership evidence without inferring missing fields."""
-    owner_id = scalar(planet_block, "owner")
-    original_owner_id = scalar(planet_block, "original_owner")
+    from .fleet_profiles import _direct_reference
+    owner_id = _direct_reference(planet_block, "owner")
+    controller = _direct_reference(planet_block, "controller")
+    original_owner_id = _direct_reference(planet_block, "original_owner")
     is_inherited = (
         owner_id == current_country_id
         and original_owner_id is not None
@@ -607,6 +614,8 @@ def planet_ownership(
     )
     return {
         "owner_id": owner_id,
+        "controller_id": controller,
+        "occupied": controller != owner_id if controller is not None and owner_id is not None else None,
         "original_owner_id": original_owner_id,
         "is_inherited_colony": is_inherited,
     }
@@ -709,6 +718,8 @@ def extract_game_state(
                 "planet_id": planet_id,
                 "colony_id": colony_id,
                 "owner_id": ownership["owner_id"],
+                "controller_id": ownership["controller_id"],
+                "occupied": ownership["occupied"],
                 "original_owner_id": ownership["original_owner_id"],
                 "planet_class": planet_class,
                 "planet_size": profile.get("planet_size"),

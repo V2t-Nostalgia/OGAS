@@ -21,6 +21,7 @@ class _Worker:
         self.inputs: queue.Queue[dict[str, Any]] = queue.Queue()
         self.interrupt = threading.Event()
         self.thread: threading.Thread | None = None
+        self.started_at = None
         self.running: dict[str, Any] | None = None
 
 
@@ -33,6 +34,8 @@ class AgentRuntime:
         self._session = session
         self._lock = threading.Lock()
         self._workers: dict[str, _Worker] = {}
+        self._threads: set[threading.Thread] = set()
+        self._closing = False
         with closing(self._connect()) as connection, connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS pending_inputs (position INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -64,6 +67,8 @@ class AgentRuntime:
 
     def _enqueue(self, entry: dict[str, Any]) -> None:
         with self._lock:
+            if self._closing:
+                return  # The persisted input will resume on the next launch.
             worker = self._workers.setdefault(entry["session_id"], _Worker())
             worker.inputs.put(entry)
             if worker.thread is None or not worker.thread.is_alive():
@@ -71,15 +76,27 @@ class AgentRuntime:
                     target=self._run, args=(entry["session_id"], worker), daemon=True,
                     name=f"agent-{entry['session_id'][:24]}")
                 worker.thread.start()
+                self._threads.add(worker.thread)
+
+    def close(self) -> None:
+        """Finish active callbacks before the platform closes their stores."""
+        with self._lock:
+            self._closing = True
+            for worker in self._workers.values():
+                worker.interrupt.set()
+            threads = tuple(self._threads)
+        for thread in threads:
+            thread.join()
 
     def _run(self, session_id: str, worker: _Worker) -> None:
         while True:
             with self._lock:
-                try:
-                    entry = worker.inputs.get_nowait()
-                except queue.Empty:
+                if self._closing or worker.inputs.empty():
                     worker.thread = None
+                    self._threads.remove(threading.current_thread())
                     return
+                entry = worker.inputs.get_nowait()
+                worker.started_at = now_iso()
                 worker.running = entry
                 worker.interrupt.clear()
             try:
@@ -130,6 +147,11 @@ class AgentRuntime:
                 del self._workers[key]
         with closing(self._connect()) as connection, connection:
             connection.execute("DELETE FROM pending_inputs WHERE session_id LIKE ?", ("%" + suffix,))
+
+    def started_at(self, session_id: str) -> str | None:
+        with self._lock:
+            worker = self._workers.get(session_id)
+            return worker.started_at if worker and worker.running else None
 
     def busy(self, session_id: str) -> bool:
         with self._lock:

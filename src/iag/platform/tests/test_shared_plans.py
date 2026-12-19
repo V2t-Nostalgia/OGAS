@@ -189,3 +189,40 @@ def test_consumed_popup_with_unconfirmed_effect_retires_only_after_disappearance
     s.store.put(ns,"11",order)
     settle_consumed(s,0,router,set())
     assert s.store.get(ns,"11")==order
+
+
+@pytest.mark.parametrize("token", ["repair_fleet_order", "upgrade_design_at_orbitable_fleet_order"])
+def test_guard_returns_after_maintenance_without_pause_or_restart(tmp_path, token):
+    f, s, data = rig(tmp_path)
+    fleet = data["fleets"][0]
+    plan = f.change(0, dict(op="start", kind="guard", fleet_ids=[3], waypoints=[1]), "military")
+    f.tick(0)
+    fleet.update(has_current_order=True, current_order_kind=token)
+    fleet["movement"]["current_system_id"] = 2
+    for _ in range(12):
+        f.tick(0)
+    assert not s.agents._act.called
+    fleet.update(has_current_order=False, current_order_kind=None)
+    f.tick(0)
+    fleet["movement"]["current_system_id"] = 1
+    for _ in range(106):
+        f.tick(0)
+    current = f.status(0)[plan["id"]]
+    assert s.agents._act.call_count == 1
+    assert current["state"] == "active" and current["revision"] == plan["revision"]
+    assert current["progress"]["3"]["state"] == "holding"
+
+
+def test_new_guard_preview_returns_executable_arguments(tmp_path):
+    from iag.platform.office_tasks import office_tools
+    fronts, service, data = rig(tmp_path)
+    service.fronts = fronts
+    fronts.navigation = Mock(return_value={})
+    tool = next(t for t in office_tools(NS(service=service), 0, "military") if t.name == "fleet_plan")
+    preview = tool.handler(dict(op="preview", name="Sol", kind="guard", fleet_ids=[3], waypoints=[1]), None)
+    assert "id" not in preview and "revision" not in preview and not fronts.status(0)
+    plan = tool.handler(preview["start_arguments"], None)
+    assert plan["state"] == "active" and plan["revision"] == 1
+    edited = tool.handler(dict(op="preview", id=plan["id"], revision=1, waypoints=[2]), None)
+    assert edited["id"] == plan["id"] and edited["revision"] == 1
+    assert fronts.status(0)[plan["id"]]["waypoints"] == [1]

@@ -147,6 +147,38 @@ for(const blocker of ['link','deleted','changed','invalid power','peace','discon
     await s.click(start);assert.equal(s.posts.length,0);
   });
 }
+test('blocked guard explains the failed leg and keeps player control',async t=>{
+  const s=fixture(t);
+  s.install({state:'paused',fault:true,waypoints:[4],blocked:'舰队 #10 · 下一跳没有直连航道',
+    history:[{op:'blocked',date:'2241.03.10',fleet_id:10,target:2,action:'move_fleet',error:'failed hop'}]});
+  await s.hit('Alpha · 受阻');
+  assert.match(s.page.el.textContent,/舰队已保留/);
+  assert.match(s.page.el.textContent,/下一跳没有直连航道/);
+  assert.match(s.page.el.textContent,/failed hop/);
+  await s.hit('开始');
+  assert.deepEqual(s.sent().waypoints,[4]);
+});
+
+test('message distinguishes command receipt from observed repair and arrival',async t=>{
+  const s=fixture(t);
+  s.install({history:[
+    {date:'2241.04.01',fleet_id:10,action:'repair_fleet',accepted:true,verified:false,
+      observed:{outcome:'repaired',system_id:0,date:'2241.06.01'}},
+    {date:'2241.06.01',fleet_id:10,action:'move_fleet',target:1,accepted:true,verified:true,
+      observed:{outcome:'arrived',system_id:1,date:'2241.07.01'}},
+  ]});
+  await s.hit('Alpha');
+  assert.match(s.page.el.textContent,/2241.06.01 已修复于System 0/);
+  assert.match(s.page.el.textContent,/2241.07.01 已抵达System 1/);
+});
+
+test('guard cannot start across a disconnected map',async t=>{
+  const s=fixture(t);
+  await s.hit('Fleet 10'); await s.hit('驻防'); s.pick(9);
+  assert.equal(s.find('开始').disabled,true);
+  assert.match(s.page.el.textContent,/航道不连通/);
+});
+
 test('quiet polls preserve typed name, focus, power and selected fleets',async t=>{
   const s=fixture(t);await s.select();await s.hit('Fleet 11');
   const [input,power]=s.inspector().querySelectorAll('input');s.input(input,'Gamma');s.input(power,'1500');input.focus();

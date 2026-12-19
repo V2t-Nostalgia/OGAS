@@ -4,6 +4,33 @@ from iag.stellaris.execution import managed_pending_product as pending
 from iag.stellaris.state.state_index import WorldStateIndex
 
 
+@pytest.mark.parametrize("tag", ["action_guarantee_independence", "action_invite_to_federation"])
+def test_directional_guarantee_and_new_shared_federation_require_a_change(tag):
+    from types import SimpleNamespace
+    action = "respond_to_diplomatic_action"
+    target = {"pending_action_id": 88, "accept": True}
+    def world(opened, effect):
+        invitation = tag + '={id=88 actor=8 recipient=0 type=propose federation_type="default_federation"}'
+        inbox = "{{" + invitation + "}}" if opened else "{}"
+        def party(other, flag):
+            return "relations_manager={relation={country=" + str(other) + (" guarantee=yes" if flag else "") + "}}"
+        countries = {0: "incoming_actions=" + inbox + "\n" + party(8, effect == "wrong"),
+                     8: party(0, effect == "right" and tag == "action_guarantee_independence")}
+        fed = {}
+        if tag == "action_invite_to_federation" and effect:
+            kind = "default_federation" if effect == "right" else "trade"
+            fed[9] = 'members={0 8}\nfederation_progression={federation_type="' + kind + '"}'
+        tables = {"country": countries, "federation": fed}
+        return SimpleNamespace(text="", optional_numeric_map=lambda name: tables.get(name, {}))
+
+    for prior, opened, effect, expected in [(None, False, "right", True), (None, True, "right", None),
+                                           (None, False, "wrong", None), ("right", False, "right", None)]:
+        before = pending.measure(action, target, 0, world(True, prior))
+        posted = {"game_date": "2270.01.01", "department_effect_basis": {"before": before}}
+        save = {"index": world(opened, effect), "name": "after", "sha256": "a"*64, "date": "2270.02.01"}
+        assert pending.read_effect(action, target, 0, save, posted)["verified"] is expected
+
+
 def test_responder_rejected_actions_is_a_decline_witness_not_a_future_response_date():
     target={"pending_action_id":1400159338496,"accept":False}
     incoming='{{action_embassy={id=1400159338496 actor=8 recipient=0 type=propose timeout="2262.03.23"}}}'

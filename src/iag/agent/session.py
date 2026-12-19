@@ -9,10 +9,10 @@ import json
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from iag.agent.events import EventLog
+from iag.agent.events import EventLog, TURN_END
 from iag.agent.tools import Tool, ToolCall, run_tool
 from iag.core.context_window import build_context_messages
 from iag.core.conversation_store import ConversationStore
@@ -31,6 +31,16 @@ class ModelBinding:
     endpoint: ModelEndpoint
     request_options: dict[str, Any] = field(default_factory=dict)
     completion_fn: Callable[..., dict[str, Any]] = chat_completion_message
+
+
+def _session_binding(binding, session_id):
+    endpoint = binding.endpoint
+    from iag.infrastructure.llm.model_client import uses_local_prompt_cache
+    if not uses_local_prompt_cache(endpoint):
+        return binding
+    overrides = dict(binding.request_options.get("request_body_overrides") or {})
+    overrides.setdefault("prompt_cache_key", "ogas-" + hashlib.sha256(session_id.encode()).hexdigest()[:32])
+    return replace(binding, request_options={**binding.request_options, "request_body_overrides": overrides})
 
 
 @dataclass
@@ -79,6 +89,56 @@ def _add_usage(total: dict[str, int], message: dict[str, Any]) -> None:
         value = next((usage[name] for name in names if type(usage.get(name)) is int), None)
         if value is not None:
             total[target] = total.get(target, 0) + value
+
+
+def _observation_preview(name: str, result: str) -> dict:
+    """Keep complete observation records when the raw chat preview cuts through JSON."""
+    if len(result) <= RESULT_PREVIEW or not (name.startswith("inspect_domain_") or name == "observe_empire"):
+        return {}
+    try:
+        data = json.loads(result)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    preview = {k: data[k] for k in ("key", "game_date", "country_id", "owner_country_id") if k in data}
+    remaining = RESULT_PREVIEW // 2
+    # Keep priority records ahead of long contact lists. Never split a record.
+    for key in ("colonies", "occupied_colonies", "rows", "shipyards", "envoys", "spy_networks", "federations", "resolutions", "contacts"):
+        if not isinstance(data.get(key), list):
+            continue
+        for row in data[key]:
+            if not isinstance(row, dict):
+                continue
+            if key == "colonies":
+                if not row.get("occupied"):
+                    continue
+                row = {k: row.get(k) for k in ("colony_id", "planet_id", "owner_id", "controller_id", "occupied")}
+            if key == "rows":
+                details = row.get("details")
+                if not isinstance(details, dict):
+                    continue
+                kind = row.get("kind")
+                if kind == "system":
+                    bodies = [b for b in details.get("bodies", ()) if b.get("terraforming")]
+                    if not bodies:
+                        continue
+                    details = {"bodies": bodies}
+                elif kind == "fleet_order":
+                    if not (details.get("orders") or details.get("disabled_ships")):
+                        continue
+                    details = {k: details[k] for k in ("fleet_id", "orders", "disabled_ships") if k in details}
+                elif kind not in ("shipyard_departure", "shipyard_build_queue", "special_project",
+                                  "first_contact", "situation", "set_situation_approach"):
+                    continue
+                row = {**row, "details": {k: v for k, v in details.items() if k != "provenance"}}
+            elif key == "contacts":
+                row = {k: row[k] for k in ("country_id", "name", "closed_to_us", "closed_to_them") if k in row}
+            size = len(json.dumps(row, ensure_ascii=False))
+            if size <= remaining:
+                preview.setdefault(key, []).append(row)
+                remaining -= size
+    return {"observation_preview": preview} if any(isinstance(x, list) for x in preview.values()) else {}
 
 
 def _bounded(result: str, limit: int) -> str:
@@ -162,6 +222,7 @@ class AgentSession:
         model: Callable[[], ModelBinding] | ModelBinding,
         config: dict[str, Any] | None = None,
         turn_context: Callable[[], str] | None = None,
+        yield_review: Callable[[], bool] | None = None,
         max_result_chars: int = 60_000,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -174,6 +235,7 @@ class AgentSession:
         self._tools = tools if callable(tools) else (lambda: tools)
         self._model = model if callable(model) else (lambda: model)
         self._turn_context = turn_context
+        self._yield_review = yield_review
         self._sleep = sleep
 
     def run_turn(self, text: str, *, kind: str = "user", metadata: dict[str, Any] | None = None,
@@ -193,7 +255,7 @@ class AgentSession:
                 metadata={**(metadata or {}), "turn_id": turn.turn_id, "input_kind": kind, "display_text": text})
             emit("item.completed", {"item": {"item_id": f"m{message_id}", "item_type": "user_message",
                                              "message_id": message_id, "kind": kind, "text": text}})
-            self._work(turn, emit, interrupted)
+            self._work(turn, emit, interrupted, kind=kind)
         except Exception as error:  # the turn ends with what went wrong; the session stays usable
             turn.state, turn.error = "failed", f"{type(error).__name__}: {error}"
         outcome = {"rounds": turn.rounds, "tool_calls": turn.tool_calls, "usage": turn.usage}
@@ -202,12 +264,12 @@ class AgentSession:
         emit(f"turn.{turn.state}", outcome)
         return turn
 
-    def _work(self, turn: TurnResult, emit, interrupted) -> None:
+    def _work(self, turn: TurnResult, emit, interrupted, *, kind) -> None:
         while True:  # the agent works until it has nothing more to call; the player can interrupt
             if interrupted():
                 turn.state = "interrupted"
                 return
-            binding = self._model()
+            binding = _session_binding(self._model(), self.session_id)
             tools = {tool.name: tool for tool in self._tools()}
             schemas = [tool.schema() for tool in tools.values()]
 
@@ -219,10 +281,13 @@ class AgentSession:
                 common = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), min(len(before), len(after)))
                 self.store.set_state("request_prefix", after)
                 usage = message.get("usage") or {}
+                cached = usage.get("cached_input_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
                 return {
                     "prompt_tokens": usage.get("prompt_tokens", usage.get("input_tokens")),
-                    "cached_input_tokens": usage.get("cached_input_tokens",
-                        (usage.get("prompt_tokens_details") or {}).get("cached_tokens")),
+                    "cached_input_tokens": cached,
+                    "cache_status": ("unreported" if cached is None else "hit" if cached else
+                                     "initial" if not before else "zero_on_append" if common == len(before)
+                                     else "prefix_changed"),
                     "schema_hash": after[0], "previous_messages": max(0, len(before)-1),
                     "common_messages": max(0, common-1), "messages": len(messages),
                     "change": "initial" if not before else "tools" if not common else
@@ -264,10 +329,16 @@ class AgentSession:
             if message is None:
                 turn.state = "interrupted"
                 return
-            if not message["tool_calls"]:
+            if message["tool_calls"]:
+                self._run_tools(tools, message["tool_calls"], turn, emit, interrupted)
+            else:
                 turn.text = message["content"]
+            # A review can come due while the minister is writing the final report.
+            if kind == "wake" and self._yield_review and not interrupted() and self._yield_review():
+                emit("review.handoff", {"after_round": turn.rounds})
                 return
-            self._run_tools(tools, message["tool_calls"], turn, emit, interrupted)
+            if not message["tool_calls"]:
+                return
 
     def _ask(self, binding: ModelBinding, messages, schemas, turn: TurnResult, emit,
              interrupted) -> dict[str, Any] | None:
@@ -330,16 +401,17 @@ class AgentSession:
                     result, ok = run_tool(tools, ToolCall(self.session_id, turn.turn_id, call["id"], name,
                                                           interrupted), arguments)
                 emit("tool.timing", timing)
+            preview = _observation_preview(name, result) if ok else {}
             result = _bounded(result, self.max_result_chars)
             seconds = round(time.monotonic() - began, 3)
             message_id = self.store.append(
                 "tool", result, tool_call_id=call["id"], tool_name=name, kind="tool_result",
-                metadata={"turn_id": turn.turn_id, "success": ok, "seconds": seconds})
+                metadata={"turn_id": turn.turn_id, "success": ok, "seconds": seconds, **preview})
             turn.tool_calls += 1
             emit("item.completed", {"item": {
                 "item_id": call["id"], "item_type": "tool_call", "message_id": message_id, "name": name,
                 "arguments": arguments, "ok": ok, "seconds": seconds,
-                "result": result[:RESULT_PREVIEW], "result_chars": len(result)}})
+                "result": result[:RESULT_PREVIEW], "result_chars": len(result), **preview}})
 
     def transcript(self, *, limit: int = 600) -> dict[str, Any]:
         """The stored conversation as timeline items, plus whatever is streaming right now."""
@@ -368,6 +440,8 @@ class AgentSession:
                         item.update(ok=bool(result["metadata"].get("success")),
                                     seconds=result["metadata"].get("seconds"),
                                     result=result["content"][:RESULT_PREVIEW], result_chars=len(result["content"]))
+                        if "observation_preview" in result["metadata"]:
+                            item["observation_preview"] = result["metadata"]["observation_preview"]
                     items.append(item)
         return {"session_id": self.session_id, "items": items,
-                "turns": self.events.history(self.session_id), "live": self.events.live(self.session_id)}
+                "turns": self.events.history(self.session_id, (*TURN_END, "review.handoff")), "live": self.events.live(self.session_id)}

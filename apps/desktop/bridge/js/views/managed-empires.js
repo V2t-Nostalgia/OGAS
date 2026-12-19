@@ -169,9 +169,11 @@ export function createManagedEmpires(ctx) {
       if (row.state === 'released') continue;
       // A grant poll updates only the controls. A different claim must invalidate the old click.
       const identity = [row.country_id, row.claim_sequence, row.state, busy];
-      add(['operations', ...identity, row.name, row.operations], () => h('div', { class: 'row wrap-row' },
+      add(['operations', ...identity, row.name, row.operations, row.observation_failed, row.ended_at], () => h('div', { class: 'row wrap-row' },
         h('span', { class: 'grow wrap' }, name(row)),
         h('span', { class: 'badge-s' }, text('state.' + row.state)),
+        row.ended_at ? h('span', { class: 'tiny dim num' }, row.ended_at) : null,
+        row.observation_failed ? h('span', { class: 'small warn', role: 'status' }, text('observation_failed')) : null,
         row.operations.map(op => btn(row, op))));
       if (row.execution && row.state === 'active') {
         add(['permissions', ...identity, row.name, row.execution], () => controls(row));

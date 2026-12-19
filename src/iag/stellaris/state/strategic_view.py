@@ -2,7 +2,7 @@
 from .fleet_profiles import (anonymous_sections, bare_scalar, direct_bare_scalar, integer_scalar,
                              integer_values, optional_section, quoted_value)
 from .extract_game_state import loose_quoted_scalar
-from .expansion_profiles import _repeated_quoted
+from .expansion_profiles import _repeated_quoted, colonization_orders
 from iag.stellaris.game_knowledge import planet_class_rule, species_habitability_rule
 
 
@@ -11,9 +11,12 @@ def expansion_targets(index, owner, systems, root):
     species_id = integer_scalar(country, "founder_species_ref")
     species = index.optional_numeric_map("species_db").get(species_id) or ""
     traits = tuple(_repeated_quoted(optional_section(species, "traits"), "trait"))
+    reserved = {row["planet_id"] for row in colonization_orders(index, country)}
     classes = {}
     for system in systems:
-        for pid in system["surveyed_planet_ids"]:
+        for pid in system.get("surveyed_planet_ids", ()):    # Map-only contacts have no survey.
+            if pid in reserved:
+                continue
             body = index.planets().get(pid) or ""
             kind = quoted_value(body, "planet_class")
             if not kind or any(integer_scalar(body, field) is not None for field in ("owner", "controller", "colony")):

@@ -114,7 +114,7 @@ def read_effect(action, target, owner, save, posted):
     target = _target(action, target)
     proof = posted.get("department_effect_basis") or {}
     before = proof.get("before")
-    after = _state(WorldStateIndex(save["gamestate"]), owner, target["colony_id"])
+    after = _state(save.get("index") or WorldStateIndex(save["gamestate"]), owner, target["colony_id"])
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     verified = (True if before and after and proof.get("owner") == owner and proof.get("target") == target
                 and before.get("designation") != target["designation"]

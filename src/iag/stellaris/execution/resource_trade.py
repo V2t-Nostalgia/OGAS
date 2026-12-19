@@ -105,7 +105,7 @@ def effect_basis(action, target, owner, saved, **proof):
 def read_effect(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if (basis.get("owner"), basis.get("target")) == (owner, target) else {}
-    after = _facts(WorldStateIndex(save["gamestate"]), owner, target)
+    after = _facts(save.get("index") or WorldStateIndex(save["gamestate"]), owner, target)
     stage = "unconfirmed"
     if before and after and _available(before, target):
         if action == "cancel_trade_deal":

@@ -102,17 +102,17 @@ def basis(action, target, owner, saved, **proof):
 
 
 def read_effect(action, target, owner, save, posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
     target = target_for(action, target)
     proof = posted.get("department_effect_basis") or {}
     before, after, error = proof.get("before"), None, None
     bound = (proof.get("target") == target and proof.get("owner") == owner
-             and proof.get("before_game_date") == posted["game_date"]
+             and baseline_date_matches(proof, posted, owner)
              and isinstance(before, dict) and before.get("catalog_contains_target") is True)
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     if bound and all(dates) and dates[1] >= dates[0]:
         try:
-            refs = catalog(WorldStateIndex(save["gamestate"]), owner)
+            refs = catalog(save.get("index") or WorldStateIndex(save["gamestate"]), owner)
             if refs is not None:
                 after = {"catalog_contains_target": target["species_id"] in refs}
         except ValueError as exc:

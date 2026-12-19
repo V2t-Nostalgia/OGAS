@@ -38,7 +38,7 @@ def effect_basis(action, target, owner, saved, **proof):
 def read_effect(action, target, owner, save, posted):
     basis = posted.get('department_effect_basis') or {}
     before = basis.get('before') if (basis.get('owner'), basis.get('action')) == (owner, action) else None
-    after = _member(WorldStateIndex(save['gamestate']), owner)
+    after = _member(save.get("index") or WorldStateIndex(save["gamestate"]), owner)
     verified = before is not None and before != after == (action == JOIN)
     return _evidence(save, posted, target, {'member_before': before, 'member_after': after},
                      True if verified else None,

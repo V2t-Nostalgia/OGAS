@@ -40,19 +40,27 @@ def test_observer_only_validates_in_same_actor_and_date(monkeypatch):
 
         def validate_constraint_candidate(self, **kwargs):
             calls.append(kwargs)
-            return SimpleNamespace(native_is_valid=False, native_reason="insufficient", reason="denied")
+            return SimpleNamespace(native_is_valid=False, native_reason="insufficient", reason="denied", game_date_before=22)
 
     target = {"colony_id": 7, "deposit_id": 4}
     monkeypatch.setattr(observer, "_candidates", lambda *_: ([target], False))
     monkeypatch.setattr(observer, "bindings_for", lambda *args, **kwargs: [])
     rows, partial = observer.observe(Client(), saved, "clear_blocker", {"deposit_id": 4}, 3)
     assert not partial
-    assert rows[0]["details"] == {"target": target, "eligible": False, "reason": "insufficient"}
+    assert rows[0]["details"] == {"target": target, "eligible": False, "reason": "insufficient", "native_game_date": 22}
     assert calls[0]["expected_world"] == "world" and calls[0]["country_id"] == 7
-    frame["paused"] = False
-    with pytest.raises(ValueError):
-        observer.observe(Client(), saved, "clear_blocker", {}, 3)
-    assert len(calls) == 1
+    class Running(Client):
+        def __init__(self, **end):
+            self.frames = iter([frame, {**frame, "paused": False, **end}])
+        def session_identity(self, **kwargs):
+            return next(self.frames)
+
+    rows, _ = observer.observe(Running(game_date=23), saved, "clear_blocker", {}, 3)
+    assert rows[0]["details"]["native_game_date"] == 22
+    for change in (dict(game_date=21), dict(world_generation=2), dict(country_id=0), dict(world_identity="old")):
+        with pytest.raises(ValueError, match="observation_frame_changed"):
+            observer.observe(Running(**change), saved, "clear_blocker", {}, 3)
+    assert len(calls) == 6
 
 
 def test_read_prices_include_nonstandard_lots():

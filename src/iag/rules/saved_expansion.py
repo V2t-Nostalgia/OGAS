@@ -41,6 +41,23 @@ def orbital_deposit_production(index):
     return result
 
 
+def resource_prerequisites(index):
+    """Technology alternatives for orbital resources, from the active playset."""
+    requirements = {}
+    for _, resource in index.effective_roots("strategic_resources"):
+        block = resource.one("prerequisites")
+        if not block:
+            continue
+        groups = []
+        for item in block.children or ():
+            options = (item,) if item.key is None else item.children if item.key == "OR" else ()
+            if options and all(opt.key is None and opt.value for opt in options):
+                groups.append(frozenset(opt.value for opt in options))
+        if groups:
+            requirements[resource.key] = groups
+    return requirements
+
+
 class SavedExpansionCandidates:
     def __init__(self, index, owner, domains, deposits):
         self.index = index
@@ -50,6 +67,7 @@ class SavedExpansionCandidates:
         self.fleets = fleet_domain.get("fleets", ())
         # Geometry is public. A list of bodies to survey needs actual frontier intelligence.
         galactic = index.optional_numeric_map("galactic_object")
+        self.restricted = set(integer_values(index.numeric_map("country")[owner], "restricted_systems"))
         self.known = known_system_ids(index.numeric_map("country")[owner], owner=owner, systems=galactic)
         self.systems = {r["system_id"]: r for r in fleet_domain.get("systems", ())}
         for system_id, raw in galactic.items():
@@ -97,8 +115,18 @@ class SavedExpansionCandidates:
         return (system.get("ownership_status") == "unknown" and system.get("owned_by_owner") is None
                 and integer_values(raw, "starbases") == [0xFFFFFFFF])
 
+    def permits_outpost(self, body):
+        owner = direct_bare_scalar(body, "owner")
+        if owner in {None, "4294967295"}:
+            return True
+        from iag.stellaris.state.domain_facts import fields
+        country = self.index.numeric_map("country").get(int(owner)) if owner.isdecimal() else None
+        return bool(country and fields(country).get("type") == "primitive")
+
     def targets(self, action, station, system):
         system_id = system["system_id"]
+        if system_id in self.restricted:
+            return None
         planets = self.index.planets()
         bodies = system_bodies(self.index, system_id)
         if not bodies or any(not planets.get(planet) for planet in bodies):
@@ -118,7 +146,7 @@ class SavedExpansionCandidates:
                               if self.systems.get(key, {}).get("owned_by_owner") is True)
             if (adjacent and self.saved_unclaimed(system)
                     and all(self.has_surveyed(planet, planets[planet])
-                            and direct_bare_scalar(planets[planet], "owner") in {None, "4294967295"}
+                            and self.permits_outpost(planets[planet])
                             for planet in bodies)):
                 return {"adjacent_owned_system_ids": adjacent,
                         "cost": {"influence": None, "alloys": None}}
@@ -129,6 +157,8 @@ class SavedExpansionCandidates:
         eligible = []
         for planet_id in system.get("planet_ids", ()):
             planet = planets.get(planet_id) or ""
+            if quoted_value(planet, "anomaly") or integer_values(planet, "megastructures"):
+                continue
             orbital = integer_scalar(planet, "shipclass_orbital_station")
             if (not self.has_surveyed(planet_id, planet) or planet_id in self.occupied or planet_id in self.reserved_stations
                     or orbital not in {None, 0xFFFFFFFF}):
@@ -153,7 +183,10 @@ class SavedExpansionCandidates:
             "total_cost_basis": "native_current_station_cost_unavailable"}
 
     def missing_target(self, action, target):
-        """Explain an exact request excluded before Native validation."""
+        return self.exclusion(action, target) or "target_outside_current_route_or_candidate_list"
+
+    def exclusion(self, action, target):
+        """Local exclusion for a whole-system order. Only Native can accept it."""
         fleet, system = target["fleet_id"], target["system_id"]
         station = EXPANSION_ACTIONS[action].station_class
         kind = SCIENCE_SHIP_CLASS if station is None else CONSTRUCTION_SHIP_CLASS
@@ -161,6 +194,8 @@ class SavedExpansionCandidates:
             return "fleet_not_ready_for_order"
         if fleet in self.unstaffed:
             return "science_ship_needs_scientist"
+        if system in self.restricted:
+            return "system_restricted_by_owner"
         row = self.systems.get(system)
         if not row:
             return "system_outside_observation"
@@ -171,7 +206,16 @@ class SavedExpansionCandidates:
                 raw = self.index.numeric_map("galactic_object")[system]
                 if any(ref != 0xFFFFFFFF for ref in integer_values(raw, "starbases")):
                     return "survey_target_has_foreign_starbase"
-        elif action != "build_outpost" and row.get("owned_by_owner") is not True:
+        elif action == "build_outpost":
+            if row.get("owned_by_owner"):
+                return "system_already_owned"
+            if row.get("ownership_status") == "other":
+                return "system_owned_by_other_empire"
+            if not self.saved_unclaimed(row):
+                return "system_ownership_unconfirmed"
+            if not any(self.systems.get(n, {}).get("owned_by_owner") for n in self.graph[system]):
+                return "outpost_requires_adjacent_owned_system"
+        elif row.get("owned_by_owner") is not True:
             return "station_requires_owned_system"
         bodies = system_bodies(self.index, system)
         if not bodies or any(not self.index.planets().get(b) for b in bodies):
@@ -180,11 +224,13 @@ class SavedExpansionCandidates:
             if action == "survey_system":
                 return "survey_already_complete"
             if action == "build_outpost":
-                return "no_adjacent_unclaimed_fully_surveyed_target"
+                return ("outpost_requires_full_survey" if any(
+                    not self.has_surveyed(b, self.index.planets()[b]) for b in bodies)
+                    else "outpost_requires_unowned_bodies")
             return "no_free_surveyed_deposit_for_station"
-        return "target_outside_current_route_or_candidate_list"
+        return None
 
-    def candidates(self, action):
+    def candidates(self, action, *, target=None):
         station = EXPANSION_ACTIONS[action].station_class
         ship_class = SCIENCE_SHIP_CLASS if station is None else CONSTRUCTION_SHIP_CLASS
         # A science ship may cross unexplored space; a construction ship keeps to space that is
@@ -192,10 +238,13 @@ class SavedExpansionCandidates:
         passable = (set(self.systems) if station is None else
                     {key for key, r in self.systems.items()
                      if r.get("owned_by_owner") is True or self.saved_unclaimed(r)})
-        systems = [(key, result) for key in passable
+        selected = passable if target is None else passable.intersection({target["system_id"]})
+        systems = [(key, result) for key in selected
                    if (result := self.targets(action, station, self.systems[key]))]
         rows = []
         for fleet in self.idle:
+            if target is not None and fleet["fleet_id"] != target["fleet_id"]:
+                continue
             if fleet["ship_class"] != ship_class or fleet["fleet_id"] in self.unstaffed:
                 continue
             origin = fleet["movement"]["current_system_id"]

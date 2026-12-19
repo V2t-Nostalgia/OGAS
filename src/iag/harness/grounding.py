@@ -127,7 +127,7 @@ class TurnGrounding:
         for system in self.systems.values():
             self.planets.update(system.get("planet_ids", []))
             # This historical military field contains planet references.
-            self.planets.update(system.get("owned_colony_ids", []))
+            self.planets.update(system.get("owned_planet_ids", []))
         self.zones = {z["zone_id"]: (p, z) for p in planets for z in p.get("zones", [])}
         self.districts = {d["district_id"]: (p, d) for p in planets for d in p.get("districts", [])}
         self.identities = {"colony": self.colonies, "planet": self.planets, "fleet": self.fleets,

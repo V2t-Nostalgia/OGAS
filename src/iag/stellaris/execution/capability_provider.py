@@ -366,6 +366,7 @@ def effect_already_satisfied(candidate, baseline):
 
 class NativeRuleRejected(ValueError):
     """A current tuple reached the native predicate and returned false."""
+    order_status = "rule_not_satisfied"
 
 
 class PhaseTwoCapabilityProvider:

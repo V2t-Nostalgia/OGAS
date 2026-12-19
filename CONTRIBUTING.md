@@ -6,7 +6,7 @@
 **English | [简体中文](CONTRIBUTING.zh-CN.md)**
 
 Start with the [overview](README.md) and [development guide](docs/DEVELOPMENT.md).
-These guidelines accompany `v0.6.0.01`.
+These guidelines accompany `v0.6.1.00`.
 Code, bug reports, independent audits and reverse-engineering research are
 welcome. Negative results and corrections are valuable evidence.
 

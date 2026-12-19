@@ -51,7 +51,8 @@ def event_presentation(rules, key, locale):
     after = event.all("after")
     options = {}
     for ordinal, option in enumerate(event.all("option")):
-        nodes = (*tuple(option.children or ()), *(child for phase in after for child in phase.children or ()))
+        nodes = (*(node for node in option.children or () if node.key != "name"),
+                 *(child for phase in after for child in phase.children or ()))
         options[ordinal] = {**option_facts(nodes, rules, locale),
                             "permanent_effects": permanent_effects(nodes, event.key)}
     for option in options.values():

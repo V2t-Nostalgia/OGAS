@@ -227,7 +227,7 @@ def _resources(index,owner):
 def read_effect(action,target,owner,save,posted):
     from .save_reconciliation import _evidence
     t=target_data(action,target);proof=posted.get('department_effect_basis') or {};before=proof.get('before')
-    index=WorldStateIndex(save['gamestate']);after=state(action,t,owner,index);verified=None
+    index=save.get("index") or WorldStateIndex(save["gamestate"]);after=state(action,t,owner,index);verified=None
     dates=game_date_parts(posted['game_date']),game_date_parts(save['date'])
     valid=before is not None and proof.get('schema')=='ogas.construction_effect_basis.t378.v1' and proof.get('action')==action and proof.get('owner')==owner and proof.get('target')==t and all(dates) and dates[1]>=dates[0]
     if valid:

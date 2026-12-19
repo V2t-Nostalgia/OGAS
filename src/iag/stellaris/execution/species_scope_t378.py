@@ -181,18 +181,18 @@ def basis(action,target,actor,saved,**proof):
 
 
 def read_effect(action,target,actor,save,posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
     target=target_for(action,target)
     proof=posted.get("department_effect_basis") or {}
     before,matched,error=proof.get("before"),[],None
-    bound=(proof.get("target")==target and proof.get("owner")==actor and proof.get("before_game_date")==posted["game_date"]
+    bound=(proof.get("target")==target and proof.get("owner")==actor and baseline_date_matches(proof, posted, actor)
            and isinstance(before,dict) and isinstance(before.get("project_ids"),list) and isinstance(before.get("scope"),dict))
     if bound and action==INLINE:
         bound=isinstance(before.get("configuration"),dict) and isinstance(before.get("template_ids"),list)
     dates=game_date_parts(posted["game_date"]),game_date_parts(save["date"])
     if bound and all(dates) and dates[1]>=dates[0]:
         try:
-            index=WorldStateIndex(save["gamestate"])
+            index=save.get("index") or WorldStateIndex(save["gamestate"])
             conversions={target["template_species_id"]} if action==APPLY else {target["species_id"]}
             if action==INLINE:
                 db=index.optional_numeric_map("species_db")

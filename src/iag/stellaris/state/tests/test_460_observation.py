@@ -182,7 +182,7 @@ def test_zone_and_build_queue_keep_ordinal_selectors(
     assert district["zone_slot_references"] == [0, None, 91]
     assert [(zone["zone_id"], zone["slot_selector"]) for zone in district["zones"]] == [(0, 0), (91, 2)]
     assert district["zones"][0]["buildings"] == [
-        {"object_id": 6, "position": 0, "type": "building_capital"}
+        {"object_id": 6, "position": 0, "type": "building_capital", "enabled": True}
     ]
     assert [zone["zone_id"] for zone in planet["zones"]] == [0, 91]
     queued, = planet["construction"]["pending_items"]

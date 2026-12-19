@@ -60,7 +60,8 @@ def _state(index, owner, planet_id, territory=None):
         territory = _territory(index, owner) if territory is None else territory
         if planet_id not in territory:
             return None
-    process = fields.get("terraform_process")
+    scripted = "scripted_terraform_process" in fields and "terraform_process" not in fields
+    process = fields.get("scripted_terraform_process" if scripted else "terraform_process")
     if process is None:
         active = None
     elif isinstance(process, list):
@@ -72,6 +73,8 @@ def _state(index, owner, planet_id, territory=None):
     else:
         # A malformed or unknown process shape is not proof of cancellation.
         active = {"unparsed": process}
+    if scripted and active is not None:
+        active["scripted"] = True
     return {"planet_id": planet_id, "owner": planet_owner,
             "planet_class": fields.get("planet_class"), "process": active}
 
@@ -119,7 +122,7 @@ def candidates(action, saved, *, native_links=(), limit=16, target=None, lots=1,
             else:
                 process = current["process"]
                 options = [{"planet_id": planet_id, "expected_target_class": process["planet_class"]}] \
-                    if process and process.get("planet_class") and record_id(process.get("who")) == owner else []
+                    if process and not process.get("scripted") and process.get("planet_class") and record_id(process.get("who")) == owner else []
             for selected in options:
                 destination = selected.get("target_class", selected.get("expected_target_class"))
                 if (wanted is not None and selected != wanted) or not matches_where(selected, where) \
@@ -160,7 +163,7 @@ def bindings(action, target, owner, index, catalog=None):
                                         value=target["terraform_link_index"]))
     else:
         process = current["process"]
-        if not process or process.get("planet_class") != target["expected_target_class"] \
+        if not process or process.get("scripted") or process.get("planet_class") != target["expected_target_class"] \
                 or record_id(process.get("who")) != owner:
             raise ValueError("Cancel requires the player's exact active terraform target")
     result.append(NativeProbeBinding(field="who", storage_kind="ref", reference_type="CCountry", value=owner))
@@ -178,19 +181,20 @@ def read_effect(action, target, owner, save, posted):
     target = _target(action, target)
     proof = posted.get("department_effect_basis") or {}
     before = proof.get("before")
-    after = _state(WorldStateIndex(save["gamestate"]), owner, target["planet_id"])
+    after = _state(save.get("index") or WorldStateIndex(save["gamestate"]), owner, target["planet_id"])
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     verified = None
     if (before and after and proof.get("owner") == owner and proof.get("target") == target
             and all(dates) and dates[1] >= dates[0]):
         if action == START:
             process = after["process"]
-            if (before["process"] is None and process
+            if (before["process"] is None and process and not process.get("scripted")
                     and process.get("planet_class") == target["target_class"]
                     and record_id(process.get("who")) == owner
                     and process.get("progress") is not None and process.get("total") is not None):
                 verified = True
-        elif (before["process"] and before["process"].get("planet_class") == target["expected_target_class"]
+        elif (before["process"] and not before["process"].get("scripted")
+              and before["process"].get("planet_class") == target["expected_target_class"]
               and record_id(before["process"].get("who")) == owner and after["process"] is None
               and after["planet_class"] == before["planet_class"]):
             verified = True

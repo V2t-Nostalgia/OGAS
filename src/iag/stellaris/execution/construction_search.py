@@ -262,6 +262,14 @@ def validation_order(related, definitions, resource):
     return ordered
 
 
+def colony_positions(positions, colony_id):
+    if colony_id is None:
+        return positions
+    if type(colony_id) is not int or not 0 <= colony_id < 0xffffffff:
+        raise ValueError("Use a current colony_id from colony_work()")
+    return [row for row in positions if row["colony"] == colony_id]
+
+
 def search_candidates(*, resource, objective, limit, resources, positions, rules,
                       validate, budget=VALIDATION_BUDGET, validate_many=None, recorded_binding=None):
     if objective not in OBJECTIVES or type(limit) is not int or not 1 <= limit <= 16:
@@ -454,10 +462,78 @@ def validate_selected_positions(positions, available_instances, *, unavailable=N
     return pages
 
 
+def validate_building_batch(positions, available_instances, unavailable, prior, fresh, date):
+    """Changing the resource changes ranking, not the native building selector.
+
+    Reuse only definitive misses in the same read batch. Keep the original
+    native date and evidence. Never recycle an offer or an incomplete result.
+    """
+    pages = {}
+    pending = []
+    for position in positions:
+        key = (position["index"], position["colony"], position["building"])
+        if key in prior:
+            pages[position["index"]] = prior[key]
+        else:
+            pending.append(position)
+    if not pending:
+        return pages
+    found = validate_selected_positions(pending, available_instances, unavailable=unavailable)
+    for position in pending:
+        index = position["index"]
+        page = found[index]
+        if not page["instances"] and page["rejected"] and all(
+                r.get("native_rule_false") for r in page["rejected"]):
+            fresh[index, position["colony"], position["building"]] = {**page, "observed_at": date}
+    pages.update(found)
+    return pages
+
+
+def search_record(scope, result):
+    """Each validation page belongs to a batch. Write it once for all its positions."""
+    batches = []
+    indices = {}
+    audit = []
+    for row in result.get("audit", ()):
+        page = row["page"]
+        batch = page.get("batch_evidence")
+        if batch is None:
+            audit.append(row)
+            continue
+        if id(batch) not in indices:
+            indices[id(batch)] = len(batches)
+            batches.append(batch)
+        data = {key: value for key, value in page.items() if key != "batch_evidence"}
+        audit.append({**row, "page": {**data, "batch_index": indices[id(batch)]}})
+    return {"scope": scope, "result": {**result, "audit": audit}, "batches": batches}
+
+
+def native_shortfalls(audit):
+    """Keep each engine-reported shortage with the building it belongs to."""
+    examples = []
+    for entry in audit:
+        position = entry["position"]
+        for refusal in entry["page"].get("rejected", ()):
+            if not refusal.get("native_rule_false"):
+                continue
+            for line in (refusal.get("reason") or "").splitlines():
+                if "Lacking" not in line and "缺少" not in line:
+                    continue
+                missing = {k: float(v) for k, v in re.findall(
+                    r"\x13([a-z][a-z0-9_]*)\|\d+\s+(\d+(?:\.\d+)?)", line)}
+                if missing:
+                    examples.append({"colony": position["colony"], "building": position["building"],
+                                     "missing": missing})
+                    break
+    return examples
+
+
 def present_search(result, query_reference):
     """Compact model projection. The caller durably retains the complete result."""
     public = {k: deepcopy(v) for k, v in result.items() if k not in {'instances', 'audit'}}
     public['schema'] = 'construction_search.v2'
+    if not result.get("instances") and (short := native_shortfalls(result.get("audit", ()))):
+        public["native_shortfalls"] = {"positions": len(short), "examples": short[:3]}
     public['semantics'] = {
         'legality': 'Native slot selection and IsValid passed for this specific country/colony/zone building instance, not merely a definition unlock. Execution revalidates.',
         'costs': 'construction_cost/monthly_upkeep are complete base-definition vectors, not final charges. declared_cost/upkeep preserve individual sourced operands. Null or empty declarations mean missing proof, never zero.',

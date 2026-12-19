@@ -14,11 +14,13 @@ def expand_definition(index, root, source):
         parameters = parameters or {}
 
         def substitute(text):
-            if not isinstance(text, str):
+            if not parameters or not isinstance(text, str) or "$" not in text:
                 return text
             return re.sub(r"\$([A-Za-z0-9_]+)\$", lambda m: parameters.get(m[1], m[0]), text)
 
-        node = replace(node, key=substitute(node.key), value=substitute(node.value))
+        # Each expansion has its own evidence chain, even for literal inline nodes.
+        if chain:
+            node = replace(node, key=substitute(node.key), value=substitute(node.value))
         if node.key == "inline_script" and len(stack) < 8:
             args = node.children or ()
             script = substitute(node.scalar("script")) if args else node.value
@@ -48,8 +50,10 @@ def expand_definition(index, root, source):
                 return [result for child in nodes for result in expand(
                     child, inline_file, tuple(dependencies), values, (*stack, script))]
         if node.children is not None:
-            node = replace(node, children=tuple(result for child in node.children
-                for result in expand(child, file, chain, parameters, stack)))
+            children = tuple(result for child in node.children
+                             for result in expand(child, file, chain, parameters, stack))
+            if len(children) != len(node.children) or any(a is not b for a, b in zip(children, node.children)):
+                node = replace(node, children=children)
         return [remember(node, file, chain)]
 
     def remember(node, file, chain):

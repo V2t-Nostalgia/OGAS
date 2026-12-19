@@ -132,7 +132,7 @@ class EventRouter:
         if not bucket.bucket:
             bucket.attractor = 0.0
 
-    def observe(self, source, items, date, *, complete=True):
+    def observe(self, source, items, date, *, complete=True, notify=True):
         """Replace one complete source observation. Missing reads never call this."""
         for role, bucket in self.buckets.items():
             current = {key: (name, detail) for target, key, name, detail in items if target == role}
@@ -148,7 +148,9 @@ class EventRouter:
                         bucket.bucket[bucket.bucket.index(old)] = old.model_copy(update={"event_name": name, "detail": detail})
             for key, (name, detail) in current.items():
                 bucket.push(EventMessage(event_id=key, source=source, event_name=name, detail=detail,
-                                         emergency_level_float=bucket.config.spike_threshold, game_date=date))
+                                         emergency_level_float=bucket.config.spike_threshold if notify else 0, game_date=date))
+                if not notify:
+                    bucket.delivered.add(key)
 
     def check(self) -> list[str]:
         """Wake every department whose score has reached its threshold."""

@@ -190,3 +190,50 @@ def test_reconciliation_passes_the_recorded_order_to_the_save_reader(monkeypatch
 
     monkeypatch.setitem(EFFECT_READERS, action, reader)
     assert _reconcile(store, save, {"request": {"unix": 1, "game_date": "2205.01.01"}}) == [final]
+
+@pytest.mark.parametrize("owner,kind,base,surveyed,allowed", [
+    (None, None, False, True, True),
+    (8, "primitive", False, True, True),
+    (8, "primitive", True, True, False),
+    (8, "primitive", False, False, False),
+    (8, "default", False, True, False),
+    (8, None, False, True, False),
+])
+def test_planet_owner_and_system_control_are_distinct(scopes, owner, kind, base, surveyed, allowed):
+    _, provider, _ = scopes
+    rows = provider.index
+    if kind:
+        rows.tables["country"][owner] = f'government={{ type="default" }} type="{kind}"'
+    if base:
+        rows.tables["galactic_object"][11] = "starbases={ 4 }\nplanet=111"
+    planets = rows.planets()
+    planets[111] = ("surveyed_by=0" if surveyed else "surveyed_by=1") + (f"\nowner={owner}" if owner else "")
+    rows.planets = lambda: planets
+    assert bool(provider.targets("build_outpost", None, provider.systems[11])) is allowed
+
+@pytest.mark.parametrize("block", ['anomaly="GEN_PLAYGROUND_CAT"', "megastructures={ 1 }"])
+def test_occupied_or_unresolved_orbit_does_not_inflate_station_cost(scopes, block):
+    _, scope, _ = scopes
+    bodies = scope.index.planets()
+    bodies[100] += "\n" + block
+    scope.index.planets = lambda: bodies
+    targets = scope.targets("build_mining_station", "shipclass_mining_station", scope.systems[10])
+    assert [row["planet_id"] for row in targets["eligible_planets"]] == [101]
+
+
+def test_orbital_resources_obey_playset_technology_alternatives():
+    from iag.rules.saved_expansion import resource_prerequisites
+    from iag.rules.saved_department_actions import SavedDepartmentCandidates
+    alternatives = Node("OR", children=(Node(None, value="mine"), Node(None, value="alternate")))
+    resource = Node("gases", children=(Node("prerequisites", children=(alternatives,)),))
+    index = SimpleNamespace(effective_roots=lambda family: [(None, resource)])
+    rules = SimpleNamespace(mining_technologies=resource_prerequisites(index),
+                            orbital_deposits={"gas": ("station", {"gases": 1}, "source"),
+                                              "mix": ("station", {"gases": 1, "energy": 2}, "source")})
+    def deposits(tech):
+        view = {"country_id": 0, "game_version":"4.6.2",
+                "domains":{"research":{"known_technologies":tech}}}
+        return SavedDepartmentCandidates(rules, None, view, None, "4.6.2").extractable_deposits
+    assert "gas" not in deposits([])
+    assert deposits([])["mix"][1] == {"energy": 2}
+    assert deposits(["alternate"]) == deposits(["mine"]) == rules.orbital_deposits

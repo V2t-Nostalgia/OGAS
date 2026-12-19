@@ -127,6 +127,46 @@ class BridgeRouteTests(unittest.TestCase):
         self.assertEqual(job["state"], "completed", job)
         return job["result"]
 
+    def test_player_diagnostics_work_and_live_confirmation(self):
+        from types import SimpleNamespace as NS
+        from iag.platform.office_tasks import scope
+        self.establish()
+        self.call("identity/confirm", {"country_id": 0})
+        service = self.service
+        branch = (service.session_id, service.observations.timeline)
+        service.last_poll = (*branch, {"elapsed_ms": 17, "observations": [
+            {"country": 0, "metrics": {"fetched_by_type": {"planet": 5}}}, {"country": 1}]})
+        service.last_notification_coverage = (*branch, 0, {"unclassified": 2})
+        service.agents.events.emit(service.agents.key(0, "economy"), "tool.timing", {
+            "name": "run_python", "elapsed_ms": 8, "phases": {"save_wait": {"ms": 4}}, "arguments": "private"})
+        data = self.call("bridge/diagnostics")
+        self.assertEqual([r["country"] for r in data["observation_timing"]["observations"]], [0])
+        self.assertEqual(data["notification_coverage"]["unclassified"], 2)
+        sample = data["tool_timing"]["economy"]
+        self.assertEqual(sample["phases"]["save_wait"]["ms"], 4)
+        self.assertNotIn("arguments", sample)
+        service.last_poll = (branch[0], "other", service.last_poll[2])
+        self.assertNotIn("observation_timing", self.call("bridge/diagnostics"))
+        service.store.put(scope(service, 0, "routines"), "economy", {
+            "survey": {"revision": 2, "timeouts": 2, "code": "secret",
+                       "last": {"game_date": "2231.04.01", "orders": [{"run_id": "r1"}]}}})
+        service.agents._published_work[service.agent_history.scope, 0, "economy"] = (
+            NS(event_id="a", event_name="occupied_colony", game_date="2231.04.01", detail="{}"),)
+        depts = service.bridge._departments(0, {}, True)
+        work = next(x for x in depts if x["role"] == "economy")["work"]
+        self.assertEqual([w["name"] for w in work], ["occupied_colony", "paused_routine"])
+        self.assertNotIn("secret", str(work))
+        self.assertIn("r1", str(work))
+        request = NS(action_type="move_fleet", arguments={}, application_id="nav", plan_id=None, node_id=None)
+        result = {"run_id": "r1", "verified": True, "evidence": {"native_result": {"evidence": {
+            "backend_evidence": {"raw_state": "confirmed_by_live_read"}}}}}
+        service.store.record_agent_receipt(branch[0], 0, "economy", request, result, timeline=branch[1])
+        event = next(e for e in service.bridge.events()["events"] if e["kind"] == "execution_finished")
+        entry = service.bridge.executions()["executions"][0]
+        self.assertEqual(event["refs"]["request_id"], entry["request_id"])
+        self.assertEqual(event["verification_tier"], "live_read")
+        self.assertEqual(entry["verification_tier"], "live_read")
+
     def test_switch_waits_for_prior_work_and_resumes_the_same_job(self):
         previous = self.service.session_id
         release = threading.Event()
@@ -444,7 +484,7 @@ class BridgeRouteTests(unittest.TestCase):
                     {"planet_id": i} for i in range(profile_count)
                 ]
                 # Repeated ownership references across systems must not double count.
-                owned_system = next(s for s in view["domains"]["military"]["systems"] if s["owned_colony_ids"])
+                owned_system = next(s for s in view["domains"]["military"]["systems"] if s["owned_planet_ids"])
                 view["domains"]["military"]["systems"].append(copy.deepcopy(owned_system))
                 with patch.object(self.service.observations, "visible", return_value=view):
                     result = self.service.bridge._observed_sections(0)

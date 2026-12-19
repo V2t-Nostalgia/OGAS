@@ -21,7 +21,6 @@ export function createDataService(ctx) {
   const prefsN = ctx.prefs.get().notifications;
   const toasts = createToastQueue({ durations: { ...prefsN.durations, critical: Infinity } });
   const conversation = createConversation({ api, countryId });
-  let eventsPrimed = false;
   let backendPhase = 'ready';
 
   ctx.galaxy = galaxy;
@@ -187,16 +186,14 @@ function deepEqual(a, b) {
     const res = await api.get(q, { timeoutMs: 60000 });
     const prev = store.get('eventsState');
     if (!res.ok) { store.set('eventsState', { ...prev, error: res.error }, { silent: deepEqual(prev.error, res.error) }); return; }
-    const fresh = events.ingest(res.data);
+    const fresh = events.ingest(res.data, seq => toasts.resolve(seq));
+    if (fresh.some(ev => events.isLive(ev) && ev.refs?.request_id && ev.phase === 'verified')) P.executions.now();
     if (currentPage === 'diplomacy' && diplomacyAvailable() &&
-        fresh.some(ev => ev.kind === 'diplomacy_inbound')) P.diplomacy.now();
-    if (eventsPrimed && ctx.prefs.get().notifications.toasts) {
-      for (const ev of fresh) toasts.offer(ev);
-    } else if (!eventsPrimed) {
-      // Unhandled critical events from before this session still deserve a persistent toast.
-      for (const ev of fresh) if (ev.severity === 'critical' && !ev.acknowledged) toasts.offer(ev);
+        fresh.some(ev => events.isLive(ev) && ev.kind === 'diplomacy_inbound')) P.diplomacy.now();
+    const enabled = ctx.prefs.get().notifications.toasts;
+    for (const ev of fresh) {
+      if (events.isLive(ev) ? enabled : ev.severity === 'critical' && !ev.acknowledged) toasts.offer(ev);
     }
-    eventsPrimed = true;
     // Counts change only when events arrive or are acted on; polling an empty
     // feed must not repaint the crown or the event center.
     const counts = events.counts();

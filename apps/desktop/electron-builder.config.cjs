@@ -7,7 +7,7 @@ const { version } = require("./package.json");
 const { channelFor } = require("./src/channel");
 
 const channel = channelFor(version);
-const release = version.replace("+hotfix.", ".");
+const release = require("./src/release").desktopRelease(version);
 const { desktopBuildId } = require("./src/build-id");
 const buildId = desktopBuildId();
 const acceptanceCandidate = Boolean(process.env.OGAS_ACCEPTANCE_CANDIDATE);
@@ -24,7 +24,7 @@ module.exports = {
   // The packaged package name feeds electron-builder's per-name paths: the installer cache
   // (%LOCALAPPDATA%\<name>-updater) and the uninstaller's --delete-app-data target
   // (%APPDATA%\<name>). It must be the channel's own data directory name, never the stable one.
-  extraMetadata: { name: channel.userDataName, ogasChannel: channel.id, ogasAutomaticPause: channel.id === "stable" || acceptanceCandidate,
+  extraMetadata: { ogasRelease: release, name: channel.userDataName, ogasChannel: channel.id, ogasAutomaticPause: channel.id === "stable" || acceptanceCandidate,
     ogasBuildId: buildId, ogasAcceptanceCandidate: acceptanceCandidate,
     // NSIS writes the packaged description to FileDescription in Windows properties.
     description: `${channel.productName} ${release} (${buildId})` },

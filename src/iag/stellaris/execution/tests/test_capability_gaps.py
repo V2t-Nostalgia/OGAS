@@ -24,6 +24,16 @@ class GapLedgerTests(unittest.TestCase):
         self.path = Path(self.temp.name) / 'gaps.sqlite'
         self.ledger = CapabilityGapLedger(self.path, self.sdk)
 
+    def test_incremental_refresh_keeps_other_commands_and_bootstraps_empty_ledger(self):
+        first = {"status": "resolver_gap", "reason": "missing_query:CFleet"}
+        self.ledger.refresh(assessments={"fleet_a": first}, changed={"fleet_a"})
+        before = {row["command_name"]: row for row in self.ledger.snapshot()["commands"]}
+        self.assertEqual(len(before), 4)
+        self.ledger.refresh(assessments={"fleet_b": first}, changed={"fleet_b"})
+        after = {row["command_name"]: row for row in self.ledger.snapshot()["commands"]}
+        self.assertEqual(before["fleet_a"], after["fleet_a"])
+        self.assertNotEqual(before["fleet_b"], after["fleet_b"])
+
     def test_one_gap_per_type_shared_fanout_and_restart(self):
         assessments = {'fleet_a': {'status': 'resolver_gap', 'reason': 'missing_query:CFleet'},
                        'fleet_b': {'status': 'resolver_gap', 'reason': 'missing_query:CFleet'},

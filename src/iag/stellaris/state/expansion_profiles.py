@@ -27,6 +27,7 @@ from iag.stellaris.state.fleet_profiles import (
     COLONY_SHIP_CLASS,
     integer_scalar,
     integer_values,
+    named_sections, owned_fleet_ids,
     name_hint,
     name_key,
     optional_section,
@@ -84,7 +85,17 @@ def _country_stockpile(country_block: str) -> dict[str, float]:
     return resource_values(optional_section(economy, "resources"))
 
 
+def colonization_orders(index, country):
+    fleets = index.optional_numeric_map("fleet")
+    for fleet_id in owned_fleet_ids(country):
+        for order in named_sections(fleets.get(fleet_id) or "", "colonize_planet_order"):
+            planet_id = integer_scalar(order, "planet")
+            if planet_id is not None:
+                yield {"planet_id": planet_id, "fleet_id": fleet_id}
+
+
 def _queue_profile(
+    index,
     queues: dict[int, str | None],
     queue_id: int | None,
     owner: int,
@@ -94,6 +105,7 @@ def _queue_profile(
     block = queues.get(int(queue_id))
     if not block or integer_scalar(block, "owner") != owner:
         return None
+    from .department_action_facts import owned_queue_items
     handles = integer_values(block, "items")
     queue_types = re.findall(
         r"(?m)^\s*type=([A-Za-z0-9_.-]+)\s*$",
@@ -104,6 +116,7 @@ def _queue_profile(
         "queue_type": queue_types[-1] if queue_types else None,
         "queue_item_handles": handles,
         "queue_length": len(handles),
+        "pending_items": owned_queue_items(index, owner, queue_id) if index is not None else None,
     }
 
 
@@ -133,6 +146,7 @@ def _planet_system_index(
 
 
 def _owned_starbase_profiles(
+    index=None,
     *,
     owner: int,
     identities: dict[int, dict[str, Any]],
@@ -149,12 +163,12 @@ def _owned_starbase_profiles(
             continue
         station_object = integer_scalar(block, "station")
         queue = _queue_profile(
-            queues,
+            index, queues,
             integer_scalar(block, "build_queue"),
             owner,
         )
         shipyard_queue = _queue_profile(
-            queues,
+            index, queues,
             integer_scalar(block, "shipyard_build_queue"),
             owner,
         )
@@ -333,9 +347,12 @@ def extract_expansion_profiles(
 
     from iag.stellaris.state.state_index import WorldStateIndex
 
+    index = state_index or WorldStateIndex(text)
+    active_colonization_targets.update(order["planet_id"] for order in colonization_orders(index, country))
+
     starbase_profiles = _owned_starbase_profiles(
-        owner=owner,
-        identities=(state_index or WorldStateIndex(text)).starbase_identities(),
+        index, owner=owner,
+        identities=index.starbase_identities(),
         starbases=starbases,
         systems=systems,
         queues=queues,

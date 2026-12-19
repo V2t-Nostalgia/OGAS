@@ -15,6 +15,14 @@ from iag.stellaris.game_knowledge import normalized_version, SUPPORTED_46_SAVE_R
 from .session_policy import SessionWriteDenied
 
 
+class EventFrameChanged(SessionWriteDenied):
+    """The simulation advanced between the window read and the predicate check."""
+
+    def __init__(self, native):
+        self.native = native
+        super().__init__("Paused event window changed. Refresh the current options.")
+
+
 class EventOptionUnavailable(SessionWriteDenied):
     def __init__(self, reason_code, reason_text):
         self.reason_code = reason_code
@@ -99,11 +107,20 @@ def prepare_event_window(state, *, rules, locale, country, categories, role=None
         truncated=truncated, paused=state["paused"], irreversible_granted=irreversible_granted,
     )
     binding = {"game_date": state.get("game_date"), "event_epoch": state.get("event_epoch")}
+    # A second managed popup can close while this one is being handled.
+    # Freeze all options of this event, independent of its neighbours.
+    digests = {}
     if "managed_event_digest" in state:
-        binding["managed_event_digest"] = state["managed_event_digest"]
-    return {**report, "game_date": binding["game_date"], "paused": state["paused"]}, [
-        (target, {**proof, **binding}) for target, proof in offers
-    ]
+        digests = {row["open_event_id"]: hashlib.sha256(json.dumps(
+            row, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            for row in state["open_events"]["events"]}
+    prepared = []
+    for target, proof in offers:
+        evidence = {**proof, **binding}
+        if digests:
+            evidence["managed_event_digest"] = digests[target["open_event_id"]]
+        prepared.append((target, evidence))
+    return {**report, "game_date": binding["game_date"], "paused": state["paused"]}, prepared
 
 
 def exact_event_choice(state, *, rules, locale, country, categories, role, quoted, irreversible_granted=None):
@@ -128,18 +145,18 @@ def validate_prepared_event_choice(client, session, state, *, rules, locale, cou
     target, proof = exact_event_choice(state, rules=rules, locale=locale, country=country,
                                       categories=categories, role=role, quoted=quoted,
                                       irreversible_granted=irreversible_granted)
-    category = CATEGORIES[proof["category"]]
-    if category.department != role:
+    from iag.stellaris.execution.event_product import choice_department
+    if choice_department(proof) != role:
         raise SessionWriteDenied("The selected event belongs to another department.")
     native = client.validate_player_event_option(
         request_id="event-quote-" + uuid4().hex, **session, **target)
     if state["paused"] and native["game_date"] != state["game_date"]:
-        raise SessionWriteDenied("Paused event window changed. Refresh the current options.")
+        raise EventFrameChanged(native)
     proof = {**proof, "game_date": native["game_date"]}
     if native["native_is_valid"] is not True:
         raise EventOptionUnavailable(native.get("reason_code") or "native_event_is_valid_false",
                                      native["native_reason"] or None)
-    return {"target": target, "proof": proof, "department": category.department,
+    return {"target": target, "proof": proof, "department": role,
             "native_validation": native, "execution_available": False}
 
 

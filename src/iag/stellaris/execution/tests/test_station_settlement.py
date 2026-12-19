@@ -150,3 +150,24 @@ def test_no_current_funding_and_no_same_day_window_stay_unknown():
     result = settle_station_costs(SCOPE, ORDERED, before, after,
         quote_schedule(UNIT, TOTAL, SCOPE["eligible_planets"]), same_game_day=False)
     assert result["status"] == "unknown" and result["pay_now_native_fixed"] == UNIT
+
+def test_previous_day_station_scope_requires_an_explicit_matching_observation():
+    from iag.stellaris.execution.department_save_effects import _station_scope_error
+
+    target = {"fleet_id": 2, "system_id": 472}
+    holder = {"type": 0, "id": 4948}
+    deposit = dict(deposit_id=55, deposit_holder=holder, rule_key="d_minerals_6", station_class=MINING)
+    point = dict(planet_id=4948, deposit_holder=holder, deposits=[deposit], rule_sources=["deposits"])
+    scope = dict(target, schema="station_effect_scope.v1", actor_country_id=0, station_class=MINING,
+                 snapshot_sha256="a", system_ownership=[0], rule_load_fingerprint="rules",
+                 game_date="2219.11.10", eligible_planets=[point])
+    basis = dict(station_scope=scope, save_sha256="a")
+    def error(date):
+        return _station_scope_error("build_mining_station", target, 0, basis, (2219, 11, date))
+    assert error(10) is None
+    assert error(11) == "station_effect_scope_identity_mismatch"
+    basis["station_observed_on"] = "2219.11.10"
+    assert error(11) is None
+    assert error(9) == "station_effect_scope_identity_mismatch"
+    basis["station_observed_on"] = "2219.11.11"
+    assert error(11) == "station_effect_scope_identity_mismatch"

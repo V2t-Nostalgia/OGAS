@@ -4,6 +4,7 @@
 // `roleState.entries`: an item's node is created once and only its text and status
 // update in place while it streams, so nothing flickers or replays.
 
+import { observationPanel } from './observation-panel.js';
 import { messageBody } from './message.js';
 import { h, patchList } from '../core/dom.js';
 import { fmtAgo } from '../core/format.js';
@@ -210,17 +211,28 @@ function toolNode(t, entry, now) {
       running
         ? h('span', { class: 'tiny dim num', 'data-since': at }, t('chat.tool.seconds', { n: 0 }))
         : h('span', { class: 'tiny dim num' }, [item.ok ? t('chat.tool.ok') : t('chat.tool.failed'),
-            Number.isFinite(item.seconds) ? t('chat.tool.seconds', { n: Math.max(0, Math.round(item.seconds)) }) : null].filter(Boolean).join(' · '))),
-    h('div', { class: 'tool-detail' },
+            Number.isFinite(item.seconds) ? t('chat.tool.seconds', { n: Math.max(0, Math.round(item.seconds)) }) : null].filter(Boolean).join(' · '))));
+  // Most tool calls stay folded. Build the report and original JSON on first open.
+  function expand() {
+    if (!details.open) return;
+    details.removeEventListener('toggle', expand);
+    const result = item.ok ? parseJson(item.result) : null;
+    const panel = item.ok && observationPanel(t, item, result);
+    details.appendChild(h('div', { class: 'tool-detail' },
       !running && item.ok === false && item.result ? h('div', { class: 'verbatim small tool-error', role: 'alert' }, failureText(item.result)) : null,
+      panel || null,
       h('div', { class: 'label tiny' }, t('chat.tool.arguments')),
       jsonBlock(parseJson(item.arguments || '{}')),
       item.ok === true && item.result !== undefined ? [
-        h('div', { class: 'label tiny' }, t('chat.tool.result')),
-        jsonBlock(parseJson(item.result)),
+        panel ? h('details', {class:'obs-raw'},
+          h('summary', {class:'label tiny'}, t('obs.raw')), jsonBlock(result)) :
+          [h('div', { class: 'label tiny' }, t('chat.tool.result')), jsonBlock(result)],
         Number.isFinite(item.result_chars) && item.result_chars > String(item.result || '').length
           ? h('div', { class: 'tiny dim' }, t('chat.tool.chars', { n: item.result_chars })) : null,
       ] : null));
+  }
+  if (details.open) expand();
+  else details.addEventListener('toggle', expand);
   return details;
 }
 
@@ -244,6 +256,9 @@ function markRow(t, entry) {
       };
     case 'turn.interrupted':
       return { key: entry.key, create: () => h('div', { class: 'tl-mark turn-end interrupted', role: 'status' }, t('chat.interrupted')) };
+    case 'review.handoff':
+      return { key: entry.key, create: () => h('div', { class: 'tl-wake', role: 'note' },
+        h('span', { class: 'rule' }), h('span', { class: 'tiny dim' }, t('chat.handoff')), h('span', { class: 'rule' })) };
     case 'context.compacted':
       return { key: entry.key, create: () => h('div', { class: 'tl-wake compacted', role: 'note' }, h('span', { class: 'rule' }), h('span', { class: 'tiny dim' }, t('chat.compacted')), h('span', { class: 'rule' })) };
     default:

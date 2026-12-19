@@ -40,6 +40,27 @@ def test_manual_event_evidence_scoped_by_player_run_and_application(evidence, st
     assert "save_evidence" not in wrong and unresolved["phase"] == "uncertain"
 
 
+def test_notifications_distinguish_a_delivered_reply_from_a_filing_decision():
+    from iag.platform.ui_messages import event_messages
+
+    def project(kind, **payload):
+        event = BridgeService(None)._project_event(dict(id=4, country_id=0, created_at="now", kind=kind, payload=payload))
+        return event_messages(event, payload, kind)
+
+    archive = project("diplomatic_mail_archived", mail_id="a", archived=True)
+    incomplete = project("diplomatic_mail_settled", mail_id="b")
+    delivered = project("diplomatic_mail_settled", mail_id="c", reply_id="response", received_event_id="event")
+    assert archive["_messages"]["title"]["key"] == "obs.diplomatic_mail_archived"
+    assert incomplete["_messages"]["title"]["key"] != "obs.replyDelivered"
+    assert delivered["_messages"]["title"]["key"] == "obs.replyDelivered"
+    assert delivered["refs"]["received_event_id"] == "event"
+    for stage in ["sent", "awaiting_reply", "established", "declined", "outcome_unknown", "ended"]:
+        event = project("proposal_observed", run_id="run", submitted="2281.04.02", stage=stage,
+                        target={"target_country_id": 0, "proposal": "embassy"})
+        assert event["_messages"]["title"]["key"] == "obs." + stage
+        assert event["_messages"]["detail"]["params"]["id"] == 0
+
+
 def test_manual_diplomacy_and_local_byoa_share_scoped_save_projection():
     from iag.stellaris.execution.product_actions import PRODUCT_ACTIONS
 

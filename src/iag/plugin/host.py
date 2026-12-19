@@ -66,9 +66,13 @@ class PluginHost:
         return [text for _, method, _ in self._offers("state") if (text := method(caller))]
 
     def tools(self, caller: Caller) -> list[Tool]:
-        return [Tool(spec["name"], spec["description"], spec["parameters"],
-                     lambda arguments, call, method=method: method(arguments, caller))
-                for _, method, spec in self._offers("tool")]
+        result = []
+        for _, method, spec in self._offers("tool"):
+            parameters = spec["parameters"]
+            result.append(Tool(spec["name"], spec["description"],
+                               parameters(caller) if callable(parameters) else parameters,
+                               lambda arguments, call, method=method: method(arguments, caller)))
+        return result
 
     def status(self) -> dict:
         active = {plugin.name for plugin in self.active()}

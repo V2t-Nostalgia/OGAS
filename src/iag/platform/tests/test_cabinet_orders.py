@@ -36,8 +36,10 @@ def test_order_to_busy_office_survives_restart_and_requires_leader_acceptance(tm
     assert invoke(lead, "issue", **task)["id"] == 1
     with pytest.raises(PermissionError):
         invoke(economy, "issue", **task)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"Await economy.*replaces=\[1\]"):
         invoke(lead, "accept", id=1)
+    with pytest.raises(ValueError, match="Await economy"):
+        invoke(lead, "return", id=1, text="New objective")
     for other in (replace(lead, country_id=15), replace(lead, timeline=6),
                   replace(lead, campaign="different"), replace(economy, role="military")):
         assert invoke(other, "list") == []
@@ -91,7 +93,10 @@ def test_partial_failure_wakes_owner_and_replacement_clears_old_work(tmp_path, m
 except Exception:
  pass
 do_action("build_mining_station", {"fleet_id": 515, "system_id": 471})"""
-    routine(dict(name="ships",code=code,days=90),call)
+    saved = routine(dict(name="ships",code=code,days=90),call)
+    with pytest.raises(ValueError, match="fresh interpreter"):
+        routine(dict(name="ships",code="audit",days=90),call)
+    assert routine(dict(name="ships"),call) == saved
     turns = []
     router = EventRouter(("economy",),lambda role,batch: turns.append(batch) or True)
     def tick():
@@ -118,9 +123,14 @@ def test_unknown_frontier_and_unstaffed_ship_have_distinct_observation_reasons()
     saved.unstaffed = [482]
     saved.systems = {168:{"system_id":168}}
     saved.known = set()
+    saved.restricted = set()
     target = {"fleet_id":482,"system_id":168}
     assert saved.missing_target("survey_system", target) == "science_ship_needs_scientist"
     saved.unstaffed.clear()
+    saved.restricted.add(168)
+    assert saved.missing_target("survey_system", target) == "system_restricted_by_owner"
+    assert saved.targets("survey_system", None, saved.systems[168]) is None
+    saved.restricted.clear()
     assert saved.missing_target("survey_system", target) == "survey_target_outside_current_intelligence"
 
 
@@ -134,3 +144,42 @@ def test_idle_and_unrelated_success_do_not_erase_a_failed_survey():
     assert script["problems"]["survey_system"]["target"]["system_id"] == 168
     record_run(script, routine_receipt({"orders":[dict(action="survey_system",status="accepted")]}))
     assert not script["problems"]
+
+
+def test_cabinet_publishes_to_busy_minister_and_leader_between_ticks(tmp_path):
+    from iag.platform.agents import PlatformAgents
+
+    plugin, invoke = cabinet(tmp_path)
+    lead = Caller(0, "supreme_leader", "Earth", "2216.01.01", "s", 5)
+    economy = replace(lead, role="economy")
+    router = EventRouter(("supreme_leader", "economy"), lambda *_: False)
+    agents = object.__new__(PlatformAgents)
+    agents._work_lock = threading.RLock()
+    agents.service = NS(agent_history=NS(scope="branch", timeline=5),
+                        observations=NS(timeline=5), store=NS(put=lambda *_: None))
+    agents.plugins = NS(active=lambda: [plugin])
+    agents._caller = lambda *_: lead
+    agents._router = lambda _: router
+    agents._published_work = {}
+    invoke(lead, "issue", to="economy", text="Inspect shipyard.")
+    agents._publish_cabinet(0, "old")
+    assert not agents._published_work
+    agents._publish_cabinet(0, "branch")
+    agents._publish_cabinet(0, "branch")
+    assert [e.event_id for e in agents._published_work["branch", 0, "economy"]] == ["cabinet/5/1/1"]
+    invoke(economy, "report", id=1, text="One slot busy.")
+    agents._publish_cabinet(0, "branch")
+    assert not agents._published_work["branch", 0, "economy"]
+    assert [e.event_id for e in agents._published_work["branch", 0, "supreme_leader"]] == ["cabinet/5/1/2"]
+
+
+def test_replacement_closes_only_the_named_orders(tmp_path):
+    _, invoke = cabinet(tmp_path)
+    lead = Caller(0, "supreme_leader", "Earth", "2216.01.01", "s", 5)
+    for text in ("guard", "relief", "patrol"):
+        invoke(lead, "issue", to="military", text=text)
+    new = invoke(lead, "issue", to="military", text="regroup", replaces=[1,2])
+    assert new["replaces"] == [1,2]
+    assert invoke(lead, "list", id=1)["replaced_by"] == new["id"]
+    assert invoke(lead, "list", id=2)["state"] == "cancelled"
+    assert invoke(lead, "list", id=3)["state"] == "assigned"

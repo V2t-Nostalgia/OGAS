@@ -228,6 +228,15 @@ class TestCandidates:
         assert result["authority"] == "saved_candidate_requires_current_native_validation"
         assert [row["parameters"] for row in result["candidates"]] == [upgrade_target()]
 
+    def test_disabled_fleet_is_not_a_repair_target(self):
+        index = Index(hull=40.0)
+        for ship in (11, 12):
+            index._maps["ships"][ship] += "\ndisabled=yes"
+        target = {"fleet_id": FLEET}
+        assert not actions.candidates("repair_fleet", saved_fixture(index), target=target)["candidates"]
+        with pytest.raises(ValueError, match="disabled"):
+            actions.bindings("repair_fleet", target, OWNER, index)
+
     def test_repair_requires_observed_damage(self):
         assert actions.candidates("repair_fleet", saved_fixture(Index(hull=100.0)))["candidates"] == []
         assert actions.candidates("repair_fleet", saved_fixture(Index(hull=100.0)),

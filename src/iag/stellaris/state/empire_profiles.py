@@ -320,7 +320,7 @@ def willpower_observation(index: WorldStateIndex, owner: int, stockpile: Mapping
         value = dict(entries).get(key) if isinstance(entries, list) else None
         return value if isinstance(value, list) else None
 
-    country = parse_clausewitz(index.numeric_map("country")[owner] or "", preserve_anonymous=True)
+    country = index.country_entries(owner)
     module = block(block(country, "modules"), "standard_ideology_module")
     module_values = dict(module or [])
     manager = index.optional_section("ideologies")

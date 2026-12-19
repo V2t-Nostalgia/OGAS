@@ -92,6 +92,39 @@ def test_a_turn_runs_tools_until_the_model_answers_and_the_next_turn_inherits_ev
     assert replayed[:4] == model.requests[1]["messages"]
 
 
+def test_review_due_during_final_report_runs_next_without_another_tick(tmp_path):
+    model = Model({"content": "Report filed."}, {"content": "Physics selected."})
+    due = threading.Event()
+    due.set()
+
+    def handoff():
+        if not due.is_set():
+            return False
+        due.clear()
+        runtime.submit("s1", "Physics slot open", kind="wake")
+        return True
+
+    session, events, _ = build(tmp_path, model, yield_review=handoff)
+    runtime = AgentRuntime(events, lambda _: session)
+    try:
+        runtime.submit("s1", "Quarterly review", kind="wake")
+        assert runtime.idle(timeout=5)
+        assert types(events).count("review.handoff") == 1
+        assert types(events).count("turn.completed") == 2
+        assert [m["content"] for m in model.requests[1]["messages"][-2:]] == [
+            "Report filed.", "Physics slot open"]
+    finally:
+        runtime.close()
+
+
+def test_player_and_interrupted_turns_do_not_trigger_review(tmp_path):
+    model = Model({"content": "As requested."})
+    session, events, _ = build(tmp_path, model, yield_review=lambda: True)
+    assert session.run_turn("Report").text == "As requested."
+    assert session.run_turn("Review", kind="wake", interrupted=lambda: True).state == "interrupted"
+    assert "review.handoff" not in types(events)
+
+
 def test_the_conversation_survives_a_restart(tmp_path):
     session, _, _ = build(tmp_path, Model({"content": "Noted: Sirius is the unity world."}))
     session.run_turn("Sirius specialises in unity.")
@@ -157,6 +190,21 @@ def test_a_client_that_joins_mid_reply_gets_the_text_streamed_so_far(tmp_path):
     assert [item["text"] for item in snapshots[0]["items"]] == ["Half a "]
     assert snapshots[0]["turn_id"] and snapshots[0]["cursor"] > 0
     assert session.transcript()["live"]["items"] == [] and session.transcript()["live"]["turn_id"] is None
+
+
+def test_long_observation_preserves_complete_orders_in_chat_only(tmp_path):
+    name = "inspect_domain_fleet_orders"
+    order = {"kind": "fleet_order", "identity": "0",
+             "details": {"fleet_id": 0, "orders": [{"references": {"system": 123}}]}}
+    payload = {"game_date": "2234.08.02", "rows": [
+        {"kind": "fleet_order", "details": {"fleet_id": 5, "orders": [], "info": "x" * 20100}}, order]}
+    model = Model({"tool_calls": [call(name)]}, {"content": "Done"})
+    session, events, _ = build(tmp_path, model, [Tool(name, "", {"type": "object"}, lambda args, c: payload)])
+    session.run_turn("Show orders")
+    item, = [i for i in session.transcript()["items"] if i["item_type"] == "tool_call"]
+    assert item["observation_preview"] == {"game_date": "2234.08.02", "rows": [order]}
+    assert len(item["result"]) == 20000
+    assert json.loads(model.requests[1]["messages"][-1]["content"]) == payload
 
 
 def test_a_failing_tool_is_an_answer_the_model_reads_and_works_around(tmp_path):
@@ -284,6 +332,31 @@ def runtime_for(tmp_path, models, tools=()):
         return sessions[session_id]
 
     return AgentRuntime(events, session), events, session
+
+
+def test_close_interrupts_active_turn_and_preserves_unstarted_inputs(tmp_path):
+    started = threading.Event()
+    finished = threading.Event()
+    events = EventLog(tmp_path / "events.sqlite3")
+
+    class Session:
+        def run_turn(self, text, *, interrupted, **kwargs):
+            assert text == "first"
+            started.set()
+            while not interrupted():
+                time.sleep(0.005)
+            finished.set()
+
+    runtime = AgentRuntime(events, lambda _: Session())
+    runtime.submit("economy", "first")
+    assert started.wait(5)
+    runtime.submit("economy", "second")
+    runtime.close()
+    assert finished.is_set()
+    restored, _, session = runtime_for(tmp_path, {"economy": Model({"content": "OK"})})
+    assert restored.resume() == 1
+    assert restored.idle()
+    assert session("economy").transcript()["items"][0]["text"] == "second"
 
 
 def test_two_sessions_work_at_the_same_time_and_inputs_to_a_busy_session_run_in_order(tmp_path):

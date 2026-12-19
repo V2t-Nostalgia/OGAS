@@ -54,6 +54,22 @@ class History:
     def scope(self):
         return branch(self.session, self.timeline)
 
+    def receipt_cut(self):
+        """Only the save at a fork can pass outstanding orders to a child."""
+        with self.lock:
+            if getattr(self, "_receipt_branch", None) != self.timeline:
+                limits = {}
+                key = self.head.get("checkpoint_id")
+                while key and self.timeline:
+                    point = self.store.get("agent_checkpoint/" + self.session, key)
+                    if not point:
+                        break
+                    if point["timeline"] != self.timeline:
+                        limits.setdefault(point["timeline"], point["written_ns"])
+                    key = point["parent"]
+                self._receipt_branch, self._receipt_limits = self.timeline, limits
+            return self.timeline, self._receipt_limits
+
     def mail_ancestors(self):
         """Last reachable save in each parent branch, oldest first (also for v0.6.0 saves)."""
         with self.lock:
@@ -100,7 +116,7 @@ class History:
     def confirm(self, save, source, written, *, reload, timeline, world):
         """A load follows a known save's parents. Never guess a parent from a game date."""
         digest, date = save.identity.sha256, save.game_date
-        galaxy = read_save_galaxy_uuid(source)
+        galaxy = read_save_galaxy_uuid(save.identity.path)
         file_id = hashlib.sha256(f"{source.resolve()}:{written}:{digest}".encode()).hexdigest()
         checkpoints = "agent_checkpoint/" + self.session
         files = "agent_save/" + self.session

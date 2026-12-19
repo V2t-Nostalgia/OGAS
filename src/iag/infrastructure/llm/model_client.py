@@ -63,6 +63,11 @@ class LLMPartialResponseError(RuntimeError):
     """A streamed request failed after visible output made replay unsafe."""
 
 
+def uses_local_prompt_cache(endpoint):
+    return (endpoint.model == "devin/swe-2" and endpoint.provider == "chat_completions_compatible"
+            and endpoint.base_url.host in {"127.0.0.1", "localhost", "[::1]"})
+
+
 def request_body_overrides(
     request_options: dict[str, Any] | None,
 ) -> dict[str, Any]:
@@ -180,7 +185,7 @@ def chat_completion_body(
 def _with_cache_usage(message: dict[str, Any]) -> dict[str, Any]:
     usage = message.get("usage")
     if isinstance(usage, dict):
-        cached = usage.get("cache_read_input_tokens")
+        cached = usage.get("cache_read_input_tokens", usage.get("prompt_cache_hit_tokens"))
         for field in ("prompt_tokens_details", "input_tokens_details"):
             details = usage.get(field)
             if isinstance(details, dict) and type(details.get("cached_tokens")) is int:

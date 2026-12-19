@@ -10,6 +10,18 @@ from iag.stellaris.execution.native_capabilities import NativeCapabilityStore
 from iag.stellaris.execution.tests.test_native_capabilities import context, validation, manifest
 
 
+def test_zero_post_requires_observed_save_and_same_frame():
+    response = dict(submitted=False, reason="single_player_confirmed", game_date_after=17, world_identity=3)
+    frame = dict(game_date=17, world_identity=3)
+    check = d._save_interrupted
+    assert check(response, lambda: True, lambda: frame)
+    assert not check(response, lambda: False, lambda: frame)
+    assert not check(dict(response, submitted=True), lambda: True, lambda: frame)
+    assert not check(dict(response, reason="actor_changed"), lambda: True, lambda: frame)
+    assert not check(response, lambda: True, lambda: dict(frame, world_identity=4))
+    assert not check(response, lambda: True, lambda: dict(frame, game_date=18))
+
+
 @pytest.mark.parametrize("action", ["set_sector_auto_expand", "rename_fleet", "embark_armies"])
 def test_family_details_on_quote_and_validated_price(action):
     value = S(native_cost=None, native_cost_source=None, build_id=d.WINDOWS_462,

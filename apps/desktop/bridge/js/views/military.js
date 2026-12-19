@@ -6,8 +6,18 @@ import { routeThrough, arrowGeometry } from '../logic/military.js';
 
 const kind = { patrol:'巡逻', guard:'驻防', escort:'护航', relief:'轮换维修', front:'画战线', advance:'作战方向' };
 const state = { draft:'草案', active:'执行中', paused:'已暂停', cancelled:'已撤销', moving:'航行中', holding:'驻守',
-  relief:'等待交接', repair:'维修', manual:'玩家调舰', failed:'命令未执行', arrived:'已到达', ready:'待命' };
+  waiting:'等待现有命令结束', rendezvous:'等待护航目标出航道', gathering:'等待集结或增援', relief:'等待交接', repair:'维修', manual:'玩家调舰', failed:'命令未执行', arrived:'已到达', ready:'待命' };
 const fresh = () => ({ kind:'patrol', fleet_ids:[], waypoints:[], reserve:[], locks:[], controller:'player' });
+function blockedReason(plan) {
+  const message=plan.blocked||'';
+  if(message.endsWith('Autonomous domain action requires an explicit execution grant.')){
+    const action=plan.history?.at(-1)?.action;
+    return message.split('Autonomous domain')[0]+'请在执行授权中开启'+
+      (action==='repair_fleet'?'舰队维修':'舰队移动')+'，再开始计划';
+  }
+  if(message==='Exact action not offered: fleet_move_validation_incomplete')return '上一段移动未通过校验，请预览航线后重新开始';
+  return message;
+}
 
 export function createMilitaryPage(ctx) {
   const {store} = ctx;
@@ -18,6 +28,14 @@ export function createMilitaryPage(ctx) {
   let system=null, lastRender, pendingTransfer;
   const ships = () => (get().fleets || []).filter(f => f.ship_class === 'shipclass_military' && !isStation(f) && f.mobile !== false);
   const visible = () => get().fleets ?? (ctx.galaxy.dynamic?.fleets||[]).filter(f=>f.owner_country_id===ctx.identity.country_id);
+  function progressState(id, progress) {
+    if (progress.state === 'waiting') {
+      const order = ships().find(f => String(f.fleet_id) === id)?.current_order_kind;
+      if (order === 'repair_fleet_order') return ctx.t('obs.repair_fleet_order');
+      if (order === 'upgrade_design_at_orbitable_fleet_order') return ctx.t('obs.upgrade_design_at_orbitable_fleet_order');
+    }
+    return state[progress.state] || '待命';
+  }
   function positionSource(f) {
     const src=get().fact_sources?.[f.fleet_id]?.movement;
     if (src?.source==='native_runtime'||src?.source==='running_game') return '';
@@ -86,7 +104,13 @@ export function createMilitaryPage(ctx) {
     render();
   }
   function route() {
-    const start=draft.origin ?? ships().find(f=>f.fleet_id===draft.fleet_ids[0])?.system_id;
+    const here=ships().find(f=>f.fleet_id===draft.fleet_ids[0])?.system_id;
+    const start=draft.origin ?? here;
+    if(['guard','relief','escort'].includes(draft.kind)){
+      const goal=draft.kind==='escort'?(get().fleets||[]).find(f=>f.fleet_id===draft.escort_target)?.system_id:draft.waypoints.at(-1);
+      if(goal==null)return [];
+      return routeThrough(ctx.galaxy.adjacency,here==null?[goal]:[here,goal]);
+    }
     const points=draft.kind==='patrol' && start!=null ? [start,...draft.waypoints] : draft.waypoints;
     if (draft.kind==='patrol' && draft.loop && points.length) points.push(points[0]);
     return routeThrough(ctx.galaxy.adjacency,points);
@@ -103,9 +127,10 @@ export function createMilitaryPage(ctx) {
     }
     for (const p of Object.values(get().fronts||{})) if (p.id!==draft.id && p.state==='active') line(p.route,colors.ink2,1.5);
     for (const edge of (preview||active())?.front_edges||[]) line(edge,colors.signal2,2);
-    const path=route()||[];
+    const path=preview?.route || route() || [];
     line(path,colors.signal,3);
-    if(draft.kind==='patrol'&&!draft.loop&&path.length>1) {
+    for(const p of Object.values(preview?.progress||{}))if(p.route)line(p.route,colors.signal2,2);
+    if(!preview && draft.kind==='patrol'&&!draft.loop&&path.length>1) {
       c.save(); c.translate(0,5); line([...path].reverse(),colors.signal2,1.8); c.restore();
     }
     draft.waypoints.forEach((id,i)=>{const p=screen(id);if(!p)return;
@@ -169,10 +194,10 @@ export function createMilitaryPage(ctx) {
     const plans=Object.values(get().fronts||{});
     const checks=field=>group.map(f=>btn(fleetName(f),()=>toggle(field,f.fleet_id),draft[field]?.includes(f.fleet_id)));
     mount(left.bodyEl,h('div',{class:'front-pad tab-body'},btn('＋ 新计划',()=>{system=null;select();}),
-      plans.map(p=>btn((p.name||kind[p.kind])+' · '+state[p.state]+' · v'+p.revision,()=>select(p),p.id===draft.id)),
+      plans.map(p=>btn((p.name||kind[p.kind])+' · '+(p.fault?'受阻':state[p.state])+' · v'+p.revision,()=>select(p),p.id===draft.id)),
       system!=null?btn(name(system)+' ×',()=>{system=null;render();}):null,
       h('h3',null,'作战舰队'),h('small',null,'Shift 拖动星图框选舰队'),ships().filter(f=>system==null||f.system_id===system).map(f=>btn(fleetName(f)+' · '+name(f.system_id)+' · '+Math.round(f.power)+(f.needs_repair?' · 受损':'')+
-        plans.filter(p=>p.state==='active'&&p.fleet_ids.includes(f.fleet_id)).map(p=>' · '+(p.name||kind[p.kind])).join('')+(positionSource(f)?' · '+positionSource(f):''),()=>{
+        plans.filter(p=>(p.state==='active'||p.fault&&p.controller==='player')&&p.fleet_ids.includes(f.fleet_id)).map(p=>' · '+(p.name||kind[p.kind])).join('')+(positionSource(f)?' · '+positionSource(f):''),()=>{
         toggle('fleet_ids',f.fleet_id); if(f.system_id!=null)map.focusSystems([f.system_id]);
       },draft.fleet_ids.includes(f.fleet_id))),
       visible().filter(f=>!isStation(f) && (system==null||system===f.system_id) && !ships().includes(f)).map(f=>
@@ -196,7 +221,10 @@ export function createMilitaryPage(ctx) {
     mount(right.bodyEl,h('div',{class:'front-pad'},
       system!=null?[locations(false),locations(true)]:null,
       store.get('military').error?h('p',{role:'status'},store.get('military').error.message):null,
-      h('div',{class:'front-buttons'},Object.entries(kind).map(([id,title])=>btn(title,()=>set({kind:id}),draft.kind===id))),
+      h('div',{class:'front-buttons'},Object.entries(kind).map(([id,title])=>btn(title,()=>{
+        if(id===draft.kind)return;
+        set({kind:id,locked_edges:[],waypoints:id==='escort'?[]:['guard','relief'].includes(id)?draft.waypoints.slice(-1):draft.waypoints});
+      },draft.kind===id))),
       draft.kind==='escort'?h('select',{on:{change:e=>set({escort_target:e.target.value===''?null:Number(e.target.value)})}},
         h('option',{value:''},'选择目标舰队'),(get().fleets||[]).filter(f=>!isStation(f)&&!draft.fleet_ids.includes(f.fleet_id)).map(f=>h('option',{value:f.fleet_id,selected:draft.escort_target===f.fleet_id},fleetName(f)))):null,
       draft.kind==='advance'?h('select',{on:{change:e=>set({war_id:e.target.value===''?null:Number(e.target.value)})}},h('option',{value:''},'选择战争'),
@@ -209,7 +237,8 @@ export function createMilitaryPage(ctx) {
       h('div',{class:'front-buttons'},btn('撤销编辑',()=>{draft=undo.pop();preview=null;pendingTransfer=null;note="";render();},false,!undo.length),
         btn('预览',()=>send('preview'),false,!valid),btn('保存',()=>send('save'),false,!valid),
         btn(current.state==='active'?'暂停':'开始',()=>send(current.state==='active'?'pause':'start'),true,!valid&&current.state!=='active')),
-      note||current.blocked?h('p',{role:'status'},note||current.blocked):null,
+      note||current.blocked?h('p',{role:'status'},note||blockedReason(current)):null,
+      current.fault&&current.controller==='player'?h('small',null,'舰队已保留 · 重新开始、移交或撤销计划'):null,
       pendingTransfer?btn('调入并更新双方计划',pendingTransfer):null,
       Object.entries(preview?.nearby_bases||{}).map(([id,path])=>
         h('small',null,name(Number(id))+' 附近星基 · '+name(path.at(-1))+' · '+(path.length-1)+' 跳')),
@@ -224,11 +253,17 @@ export function createMilitaryPage(ctx) {
         const locks=draft.locked_edges||[];const has=e=>String(e)===String(edge);
         set({locked_edges:locks.some(has)?locks.filter(e=>!has(e)):[...locks,edge]});
       },draft.locked_edges?.some(e=>String(e)===String(edge)))):null,
-      Object.entries(current.progress||{}).map(([id,p])=>h('div',null,'#'+id+' · '+(state[p.state]||'待命'),p.dest!=null?' → '+name(p.dest):'',p.arrival?' · 预计 '+p.arrival:'',p.circuits?' · '+p.circuits+' 圈':'',p.receipt?.error||'')),
+      Object.entries(current.progress||{}).map(([id,p])=>h('div',null,'#'+id+' · '+progressState(id,p),p.dest!=null?' → '+name(p.dest):'',p.arrival?' · 预计 '+p.arrival:'',p.circuits?' · '+p.circuits+' 圈':'',current.blocked?'':p.receipt?.error||'')),
       advancedPanel,
       draft.id?h('div',{class:'front-buttons'},btn('复制',()=>select({...draft,id:null,revision:0,state:'draft',progress:{},history:[]})),
         ['draft','cancelled'].includes(current.state)?btn('归档',()=>send('archive')):btn('撤销计划',()=>send('cancel'))):null,
-      current.history?.length?h('details',null,h('summary',null,'命令与回执'),[...current.history].reverse().map(r=>h('p',null,r.date,' · ',r.actor||'#'+r.fleet_id,' · ',r.op||r.action,' ',r.run_id||'',r.verified?' ✓':''))):null));
+      current.history?.length?h('details',null,h('summary',null,'命令与回执'),[...current.history].reverse().map(r=>{
+        const seen=r.observed;
+        return h('p',null,r.date,' · ',r.actor||(r.fleet_id!=null?'#'+r.fleet_id:'计划'),' · ',
+          r.op==='blocked'?'受阻':r.op||r.action,r.target!=null&&r.action?' → '+name(r.target):'',
+          seen?' · '+seen.date+' '+(seen.outcome==='repaired'?'已修复于':'已抵达')+name(seen.system_id):
+            r.accepted?' · 已受理':'',' ',r.error||r.run_id||'');
+      })):null));
     map.redraw();
   }
   const unsubs=['military','galaxy'].map(k=>store.on(k,refresh));

@@ -9,7 +9,7 @@ from .product_actions import (
 from .execution_scope import is_managed_session, qualify_managed_capabilities
 from .native_capabilities import NativeCapability, canonical
 from .native_runtime import NativeRuntimeTool, NativeRuntimeOutcome, NativeRuntimeError
-from .windows_managed_pending import PendingRoute, _expected_command
+from .windows_managed_pending import PendingNotPosted, PendingRoute, _expected_command
 from .native_windows import is_windows_session
 from .department_actions import department_parameters
 from .player_diplomacy_receipts import PROPOSALS
@@ -41,11 +41,11 @@ def _supported_entry(entry, context, managed):
     return context["build_id"] in entry.builds and (not managed or entry.managed_migrated)
 
 
-def tools(provider):
+def tools(provider, *, control=None):
     if not supported(provider):
         return ()
     managed = is_managed_session(provider.context)
-    caps = (qualify_managed_capabilities(provider.client.describe_managed_empire_control(),
+    caps = (qualify_managed_capabilities(control if control is not None else provider.client.describe_managed_empire_control(),
         build_id=provider.context["build_id"], sdk_fingerprint=provider.context["sdk_fingerprint"])
         if managed else None)
     valid = {candidate.tool.action_type for _, candidate in provider.store.contracts()
@@ -170,15 +170,14 @@ def execute(service, action):
         if "department_effect_basis" not in basis:
             raise ValueError("Managed pending pre-Post save basis unavailable")
         route = PendingRoute(service.client, provider.context, local_player=not is_managed_session(provider.context))
-        route.require_pending(entry.operation, native_target(entry, candidate.target))
-        native = route.quote(entry.operation, native_target(entry, candidate.target))
-        if native.native_is_valid is not True:
-            return store.reject_before_post(action.request_id, candidate, native.native_reason)
+        target = native_target(entry, candidate.target)
     except (ValueError, OSError, NativeRuntimeError) as error:
         return store.reject_before_post(action.request_id, candidate, str(error))
     try:
-        reply = route.submit(entry.operation, native_target(entry, candidate.target),
+        reply = route.submit(entry.operation, target,
             request_id="managed-post-" + hashlib.sha256(action.request_id.encode()).hexdigest())
+    except PendingNotPosted as error:
+        return store.reject_before_post(action.request_id, candidate, str(error))
     except Exception as error:
         return store.finish(action.request_id, candidate, {"submitted": False, "uncertainty": str(error), **basis})
     if reply.outcome in {NativeRuntimeOutcome.REJECTED, NativeRuntimeOutcome.CONFLICT}:
@@ -188,6 +187,21 @@ def execute(service, action):
     return store.finish(action.request_id, candidate,
         {"submitted": submitted, "native_runtime_result": reply.model_dump(mode="json"),
          "native_post": {"request_id": reply.request_id, "count": 1, "known_reply": submitted}, **basis})
+
+def _shared_federations(index, owner, other, origin):
+    from iag.stellaris.game_knowledge import parse_clausewitz
+    from iag.stellaris.state.fleet_profiles import integer_values, optional_section
+    shared = []
+    for identity, raw in index.optional_numeric_map("federation").items():
+        if not raw or not {owner, other}.issubset(integer_values(raw, "members")):
+            continue
+        progression = optional_section(raw, "federation_progression")
+        if origin.get("federation_type") and (
+                dict(parse_clausewitz(progression or "")).get("federation_type") != origin["federation_type"]):
+            continue
+        shared.append(identity)
+    return shared
+
 
 def _pending_measure(target, owner, index, prior=None):
     from iag.stellaris.game_knowledge import parse_clausewitz
@@ -211,6 +225,7 @@ def _pending_measure(target, owner, index, prior=None):
         return None
     other = int(origin["actor"])
     relations = []
+    extra = {}
     for actor, counterpart in ((owner, other), (other, owner)):
         raw = index.optional_numeric_map("country").get(actor)
         if raw is None:
@@ -219,6 +234,8 @@ def _pending_measure(target, owner, index, prior=None):
                   if integer_scalar(block, "country") == counterpart]
         if len(blocks) != 1:
             return None
+        if origin["tag"] == "action_guarantee_independence" and actor == other:
+            extra["guarantee"] = direct_bare_scalar(blocks[0], "guarantee") == "yes"
         relations.append({"owner": actor, "country": counterpart, **{
             flag: direct_bare_scalar(blocks[0], flag) for flag in ACCEPTED_RELATION_FLAGS.values()
         }})
@@ -226,7 +243,9 @@ def _pending_measure(target, owner, index, prior=None):
     from .war_diplomacy import response_war
     from .subject_relationship import response_agreements
     from .subject_terms import response_terms
-    return {"origin": origin, "pending": pending, "relations": relations,
+    if origin["tag"] == "action_invite_to_federation":
+        extra["shared_federations"] = _shared_federations(index, owner, other, origin)
+    return {"origin": origin, "pending": pending, "relations": relations, **extra,
             "subject_agreements": response_agreements(index, origin, owner),
             "subject_terms": response_terms(index, origin, owner),
             "peace_war": response_war(index, origin, owner),
@@ -312,7 +331,7 @@ def read_effect(action, target, owner, save, posted):
     from iag.stellaris.state.state_index import WorldStateIndex
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before")
-    after = measure(action, target, owner, WorldStateIndex(save["gamestate"]), before)
+    after = measure(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]), before)
     verified = None
     new_messages = ([row for row in after.get("messages", ()) if row not in before.get("messages", ())]
                     if before is not None and after is not None else [])
@@ -333,6 +352,10 @@ def read_effect(action, target, owner, save, posted):
             flag = ACCEPTED_RELATION_FLAGS.get(before["origin"]["tag"])
             if flag and target["accept"] and all(flag in b and a[flag] == "yes" and b[flag] != "yes"
                     for b, a in zip(before["relations"], after["relations"])):
+                verified = True
+            if target["accept"] and before.get("guarantee") is False and after.get("guarantee"):
+                verified = True
+            if target["accept"] and before.get("shared_federations") == [] and len(after.get("shared_federations", ())) == 1:
                 verified = True
             if before.get("subject_agreements") is not None and target["accept"]:
                 added = set(after["subject_agreements"]) - set(before["subject_agreements"])

@@ -4,6 +4,15 @@ from types import SimpleNamespace
 from iag.platform.observation import ObservationSource
 
 
+def test_live_menu_and_colony_search_only_read_their_dependencies():
+    from iag.platform.service import PlatformTools
+    assert PlatformTools.domains("etc__inspect_diplomatic_menu", {}) == {"relations"}
+    assert PlatformTools.domains("economy_governance__inspect_native_instances",
+                                 {"action_type": "start_research"}) == {"research"}
+    assert PlatformTools.domains("economy_governance__search_construction_candidates", {}) == {"economy"}
+    assert PlatformTools.domains("observe_empire", {"domain": "military"}) == {"military"}
+
+
 class Reader:
     def __init__(self):
         self.reads, self.day = [], 1
@@ -31,8 +40,8 @@ def test_readers_share_one_reading_and_the_tick_or_an_explicit_request_renews_it
 
     reader.day = 2
     assert source.live_world(0) is first              # nobody but the tick moves the shared reading on
-    renewed = source.renew_live()                     # every empire being read, the player's last
-    assert reader.reads == [0, 14, 14, 0] and renewed.game_date == "2200.01.02"
+    renewed = source.renew_live()                     # the controller establishes the roster first
+    assert reader.reads == [0, 14, 0, 14] and renewed.game_date == "2200.01.02"
     assert source.live_world(0) is renewed and source.snapshot is renewed and source.game_date == "2200.01.02"
 
     reader.day = 3

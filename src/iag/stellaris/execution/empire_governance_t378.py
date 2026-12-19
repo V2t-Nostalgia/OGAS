@@ -84,6 +84,12 @@ def _situation(index, owner, identity):
     key, approach = _string(row.one("type")), _string(row.one("approach"))
     if not key or not approach:
         return None
+    if "revolt" in key:
+        target = _section(row, "target")
+        if target is not None and _string(target.one("type")) == "planet":
+            planet = index.planets().get(_id(target.one("id")))
+            if not planet or _id(_parse(planet).one("owner")) != owner:
+                return None
     SituationApproachTargetT378(situation_id=identity, approach_key=approach)
     return {"situation_type": key, "approach_key": approach}
 
@@ -158,19 +164,23 @@ def candidates(action, saved, *, limit=16, target=None, lots=1, definition_key=N
     wanted = target_for(action, target) if target is not None else None
     where = validate_where(SimpleNamespace(target_model=MODELS[action]), where)
     rows, scanned, exhausted = [], 0, True
+    key_source = "explicit_request_or_actor_saved_agenda_history"
     if saved.same_version:
         owner, index = saved.visible["country_id"], saved.snapshot.index
         probes = []
+        eligible = None
         if wanted is not None:
             probes = [wanted]
         elif action == ASCEND:
             probes = ({"colony_id": ref} for ref in index.numeric_map("colony"))
         elif action == APPROACH:
-            # The save contains the selected approach, not alternative definitions.
-            # An explicit requested key can probe each current actor situation.
-            if where and "approach_key" in where:
-                probes = ({"situation_id": ref, "approach_key": where["approach_key"]}
-                          for ref in _situations(index))
+            choices = getattr(getattr(saved, "rules", None), "situation_approaches", {})
+            for ref in _situations(index):
+                current = _situation(index, owner, ref)
+                if current:
+                    keys = ([where["approach_key"]] if where and "approach_key" in where
+                            else choices.get(current["situation_type"], ()))
+                    probes.extend({"situation_id": ref, "approach_key": key} for key in keys)
         else:
             current = _agenda(index, owner, include_cooldowns=action == SELECT)
             if current is not None:
@@ -179,9 +189,18 @@ def candidates(action, saved, *, limit=16, target=None, lots=1, definition_key=N
                 elif action in (LAUNCH, EARLY) and current["agenda_key"]:
                     probes = [{"agenda_key": current["agenda_key"]}]
                 elif action == SELECT:
-                    probes = ({"agenda_key": key} for key in dict.fromkeys(
-                        row["agenda_key"] for row in current["cooldowns"]))
+                    if hasattr(saved, "rules"):
+                        keys = saved.rules.agenda_keys_for(index, owner)
+                        eligible = set(keys)
+                        key_source = "effective_council_agendas"
+                    else:
+                        keys = dict.fromkeys(row["agenda_key"] for row in current["cooldowns"])
+                    probes = ({"agenda_key": key} for key in keys)
+        if eligible is None and action == SELECT and hasattr(saved, "rules"):
+            eligible = set(saved.rules.agenda_keys_for(index, owner))
         for probe in probes:
+            if eligible is not None and probe["agenda_key"] not in eligible:
+                continue
             if scanned == SCAN_ROW_CAP:
                 exhausted = False
                 break
@@ -195,7 +214,7 @@ def candidates(action, saved, *, limit=16, target=None, lots=1, definition_key=N
                 "ownership": "current_actor_country_or_owned_object",
                 "price_status": "unknown", "time_status": "unknown",
                 "eligibility": "saved_candidate_requires_current_native_validation",
-                "key_source": "explicit_request_or_actor_saved_agenda_history",
+                "key_source": key_source,
             }})
             if len(rows) > limit:
                 exhausted = False
@@ -216,17 +235,17 @@ def basis(action, target, owner, saved, **proof):
 
 
 def read_effect(action, target, owner, save, posted):
-    from .save_reconciliation import _evidence
+    from .save_reconciliation import _evidence, baseline_date_matches
     target = target_for(action, target)
     proof = posted.get("department_effect_basis") or {}
     before, after, error = proof.get("before"), None, None
     bound = (proof.get("action_type") == action and proof.get("target") == target
-             and proof.get("owner") == owner and proof.get("before_game_date") == posted["game_date"]
+             and proof.get("owner") == owner and baseline_date_matches(proof, posted, owner)
              and _probeable(action, target, before))
     dates = game_date_parts(posted["game_date"]), game_date_parts(save["date"])
     if bound and all(dates) and dates[1] >= dates[0]:
         try:
-            after = measure(action, target, owner, WorldStateIndex(save["gamestate"]))
+            after = measure(action, target, owner, save.get("index") or WorldStateIndex(save["gamestate"]))
         except ValueError as exc:
             error = str(exc)
     verdict, stage = None, None

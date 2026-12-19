@@ -98,6 +98,10 @@ def actor_transport_supports(candidate, transport) -> bool:
 
 
 # One submission may read the same ticket through both Store and Broker.
+# Desktop supplies the session-bound save gate. The runtime still validates
+# world, actor and candidate at transfer.
+BEFORE_POST = ContextVar("before_native_post", default=lambda: None)
+DEFERRED_READS = ContextVar("deferred_receipt_reads", default=None)
 RECEIPT_READS = ContextVar("receipt_reads", default=None)
 
 
@@ -829,11 +833,11 @@ class NativeCapabilityStore:
             self._migrate_unevidenced_independence(db)
 
     @contextmanager
-    def _connect(self):
+    def _connect(self, *, read=False):
         db = sqlite3.connect(self.path, timeout=15)
         try:
             db.execute("PRAGMA busy_timeout=15000")
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN" if read else "BEGIN IMMEDIATE")
             yield db
             db.commit()
         except BaseException:
@@ -913,6 +917,10 @@ class NativeCapabilityStore:
     def reconcile_live_request(self, request_id):
         """Read the original request and current facts; never redispatch/promote."""
         if self.live_receipts is None:
+            return None
+        work = DEFERRED_READS.get()
+        if work is not None:
+            work[request_id] = self
             return None
         with self._connect() as db:
             row = db.execute(
@@ -1016,7 +1024,7 @@ class NativeCapabilityStore:
             db.execute('UPDATE native_broker_requests SET result=? WHERE request_id=?', (encoded, request_id))
 
     def candidates(self) -> tuple[NativeCapability, ...]:
-        with self._connect() as db:
+        with self._connect(read=True) as db:
             rows = db.execute(
                 "SELECT body FROM native_capability_candidates "
                 "WHERE json_extract(body,'$.context.process_id')=? "
@@ -1151,7 +1159,7 @@ class NativeCapabilityStore:
         ), key=lambda row: (row[1].command_name, self.variant_order(row[1]))))
 
     def command_contracts(self):
-        with self._connect() as db:
+        with self._connect(read=True) as db:
             rows = db.execute(
                 "SELECT id,body FROM native_capability_contracts WHERE build_id=? AND sdk=? ORDER BY id",
                 (self.context.build_id, self.context.sdk_fingerprint),
@@ -1407,13 +1415,15 @@ class NativeCapabilityStore:
                 "source":str(source), "sha256":sha256, "context":candidate.context.model_dump(mode="json")})
 
     def execution_quarantines(self):
-        with self._connect() as db:
+        with self._connect(read=True) as db:
             return self._execution_quarantines(db)
 
-    def command_quarantines(self):
+    def command_quarantines(self, *, contracts=None):
         incidents = self.execution_quarantines()
+        if not incidents:
+            return {}
         grouped = {}
-        for _, candidate in self.contracts():
+        for _, candidate in self.contracts() if contracts is None else contracts:
             grouped.setdefault(candidate.command_name, []).append(incidents.get(self.variant_identity(candidate)))
         return {name: values[0] for name, values in grouped.items() if all(values)}
 
@@ -1921,7 +1931,16 @@ class NativeCapabilityStore:
             if prior is None:
                 raise ValueError("Save reconciliation has no matching durable reservation")
             previous = NativeRuntimeResponse.model_validate_json(prior[0]) if prior[0] else None
-            if verified is None or prior[1] not in {"execution_pending", "accepted_unverified", "indeterminate"}:
+            if prior[1] not in {"execution_pending", "accepted_unverified", "indeterminate"}:
+                return previous
+            if verified is None:
+                if (previous is not None and candidate.tool.action_type == "propose_diplomatic_action"
+                        and save_evidence.get("effect_stage") == "proposal_sent"
+                        and not previous.evidence.get("save_evidence")):
+                    recorded = previous.model_copy(update={"evidence": {**previous.evidence, "save_evidence": save_evidence}})
+                    db.execute("UPDATE native_capability_requests SET result=? WHERE request_id=? AND candidate_id=?",
+                               (recorded.model_dump_json(), request_id, candidate.candidate_id))
+                    return recorded
                 return previous
             prior_evidence = previous.evidence if previous else {}
             action, stage = candidate.tool.action_type, save_evidence.get("effect_stage")
@@ -2035,21 +2054,16 @@ class NativeCapabilityStore:
         return response
 
     def pending(self) -> tuple[dict, ...]:
-        ids = {c.candidate_id for c in self.candidates()}
-        with self._connect() as db:
+        with self._connect(read=True) as db:
             rows = db.execute(
-                "SELECT request_id,candidate_id,phase,result FROM native_capability_requests "
-                "WHERE phase IN ('execution_pending','accepted_unverified','indeterminate')"
+                "SELECT r.request_id,r.candidate_id,r.phase,r.result,c.body "
+                "FROM native_capability_requests r JOIN native_capability_candidates c ON c.id=r.candidate_id "
+                "WHERE r.phase IN ('execution_pending','accepted_unverified','indeterminate')"
             ).fetchall()
         return tuple(
-            {
-                "request_id": r[0],
-                "candidate_id": r[1],
-                "phase": r[2],
-                "result": json.loads(r[3]) if r[3] else None,
-            }
-            for r in rows
-            if r[1] in ids
+            {"request_id": r[0], "candidate_id": r[1], "phase": r[2],
+             "result": json.loads(r[3]) if r[3] else None}
+            for r in rows if NativeCapability.model_validate_json(r[4]).context == self.context
         )
 
     def request_history(self) -> tuple[dict, ...]:

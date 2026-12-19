@@ -190,7 +190,7 @@ def effect_basis(action, target, owner, saved, **proof):
 def read_effect(action, target, owner, save, posted):
     basis = posted.get("department_effect_basis") or {}
     before = basis.get("before") if (basis.get("owner"), basis.get("target")) == (owner, target) else None
-    after = facts(action, WorldStateIndex(save["gamestate"]), owner, target)
+    after = facts(action, save.get("index") or WorldStateIndex(save["gamestate"]), owner, target)
     stage = "unconfirmed"
     identity = ("ideology", "rival_ideology") if action in (RIVAL, INVITE) else ("overlord",)
     if action in OBSERVED:

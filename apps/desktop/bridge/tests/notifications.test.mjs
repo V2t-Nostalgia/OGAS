@@ -4,6 +4,28 @@ import { createToastQueue, createEventCenter, isToastWorthy } from '../js/logic/
 
 const ev = (seq, severity = 'notice', extra = {}) => ({ seq, severity, title: `e${seq}`, read: false, acknowledged: false, category: 'department', ...extra });
 
+test('a new letter arriving during history pagination is the only live notification', () => {
+  const center = createEventCenter();
+  const live = [];
+  for (const start of [1, 101, 201]) {
+    const end = Math.min(204, start + 99);
+    const events = Array.from({length: end - start + 1}, (_, i) => ev(start + i, 'notice', {kind: 'diplomacy_inbound'}));
+    const page = center.ingest({events, latest_seq: end, ...(start === 1 ? {history_through: 203} : {})});
+    live.push(...page.filter(center.isLive).map(e => e.seq));
+    assert.equal(center.latestSeq, end);
+  }
+  assert.deepEqual(live, [204]);
+  assert.equal(center.counts().unread, 204);
+  assert.equal(center.ingest({events: [ev(204)], latest_seq: 204}).length, 0);
+});
+
+test('a quiet first poll does not silence the first subsequent letter', () => {
+  const center = createEventCenter();
+  center.ingest({events: [], history_through: 0, latest_seq: 0});
+  const fresh = center.ingest({events: [ev(1)], history_through: 1, latest_seq: 1});
+  assert.equal(center.isLive(fresh[0]), true);
+});
+
 test('toast worthiness', () => {
   assert.equal(isToastWorthy(ev(1, 'info')), false);
   assert.equal(isToastWorthy(ev(1, 'info', { requires_attention: true })), true);

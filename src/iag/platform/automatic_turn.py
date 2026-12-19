@@ -375,6 +375,29 @@ class AutomaticTurn:
             time.time() - history.get("player_pending_at", 0) < 60) else set()
         return False, ids - seen, ids, roles
 
+    def await_write_window(self):
+        """A save owns the game writer. Wait outside the command queue."""
+        from iag.core.tool_timing import cancelled, phase
+        from .session_policy import SessionWriteDenied
+
+        session = self.service._windows_native_session
+        if not session:
+            return
+        scope = {key: session[key] for key in ("country_id", "world_identity", "instance_id", "token")}
+        client = self.service.executor.native_client()
+        with phase("save_wait"):
+            waited = False
+            start = time.monotonic()
+            while True:
+                status = client.pause_control_status(request_id="write-window-" + uuid.uuid4().hex, **scope)
+                if status.get("save_in_progress", False) is False:
+                    return waited
+                waited = True
+                if time.monotonic() - start >= 5:
+                    raise SessionWriteDenied("save_in_progress")
+                if cancelled.get()() or self.stopping.wait(0.08):
+                    raise InterruptedError("Cancelled during save")
+
     @contextmanager
     def submission_pause(self, country):
         from iag.core.tool_timing import phase
